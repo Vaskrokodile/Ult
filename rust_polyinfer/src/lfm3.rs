@@ -1,0 +1,1817 @@
+//! Pure Native Rust LFM3-1.7B (`alien_v8_bitplane_lop3`) Inference Runtime.
+//!
+//! Zero Python, zero PyTorch, zero external crates — direct `nvcuda.dll` CUDA Driver API
+//! executing the exact 24-layer Hybrid Conv/GQA + 2-bit BitPlane-LOP3 FFN + Coarse-to-Fine
+//! LM-Head + U=16/U=32 Autonomous GPU-Feedback CUDAGraph decode loop.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+use std::time::Instant;
+
+use crate::cuda_driver::{
+    CUcontext, CUdeviceptr, CUfunction, CUgraph, CUgraphExec, CUmodule, CUstream, CudaDriver,
+    CU_STREAM_CAPTURE_MODE_RELAXED, CU_STREAM_NON_BLOCKING,
+};
+
+pub const NUM_LAYERS: usize = 24;
+pub const NUM_CONV_LAYERS: usize = 13;
+pub const NUM_FULL_LAYERS: usize = 6;
+pub const NUM_SLIDING_LAYERS: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayerKind {
+    Conv,
+    FullAttn,
+    SlidingAttn,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lfm3Config {
+    pub vocab_size: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub num_layers: usize,
+    pub num_q_heads: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    pub conv_l_cache: i32,
+    pub sliding_window: i32,
+    pub block_size: i32,
+    pub max_seq_len: i32,
+    pub norm_eps: f32,
+    pub cascaded_gate_thresh: f32,
+    pub outer_gate_thresh: f32,
+    pub use_poly_swiglu: i32,
+    pub layer_kinds: Vec<LayerKind>,
+}
+
+impl Default for Lfm3Config {
+    fn default() -> Self {
+        use LayerKind::*;
+        Self {
+            vocab_size: 128000,
+            hidden_size: 2048,
+            intermediate_size: 7680,
+            num_layers: 24,
+            num_q_heads: 16,
+            num_kv_heads: 4,
+            head_dim: 128,
+            conv_l_cache: 7,
+            sliding_window: 256,
+            block_size: 16,
+            max_seq_len: 1024,
+            norm_eps: 1e-5,
+            cascaded_gate_thresh: 0.15,
+            outer_gate_thresh: 0.06,
+            use_poly_swiglu: 1,
+            layer_kinds: vec![
+                Conv, Conv, FullAttn, Conv, SlidingAttn, Conv, FullAttn, Conv, SlidingAttn, Conv,
+                FullAttn, Conv, SlidingAttn, Conv, FullAttn, Conv, SlidingAttn, Conv, FullAttn,
+                Conv, SlidingAttn, Conv, FullAttn, Conv,
+            ],
+        }
+    }
+}
+
+struct KernelSet {
+    fused_embed_rope_gather_b1: CUfunction,
+    zero_int32: CUfunction,
+    rmsnorm_bf16_vec8: CUfunction,
+    fused_conv_inproj_shortconv_l7_w4a16: CUfunction,
+    int4_gemv_bf16_b1_k2048: CUfunction,
+    sandwich_norm_residual_b1_2048: CUfunction,
+    fused_qk_norm_partial_rope_kv_write_int8: CUfunction,
+    fused_paged_gqa_decode_gated_int8_d128: CUfunction,
+    cascaded_w1_hi_scout_2bit_lop3: CUfunction,
+    fused_w1_lo_refine_w3_w4a16: CUfunction,
+    ktransposed_sparse_w2_stage1: CUfunction,
+    ktransposed_sparse_w2_sandwich_epilogue: CUfunction,
+    c2f_proj_128_b1: CUfunction,
+    coarse_lm_head_r128_top2: CUfunction,
+    fine_lm_head_768: CUfunction,
+    argmax_768_cand: CUfunction,
+    advance_b1_decode_state_gpu: CUfunction,
+}
+
+impl KernelSet {
+    fn load(drv: &CudaDriver, module: CUmodule) -> Result<Self, String> {
+        Ok(Self {
+            fused_embed_rope_gather_b1: drv
+                .module_get_function(module, "fused_embed_rope_gather_b1_kernel")?,
+            zero_int32: drv.module_get_function(module, "zero_int32_kernel")?,
+            rmsnorm_bf16_vec8: drv.module_get_function(module, "rmsnorm_bf16_vec8_kernel")?,
+            fused_conv_inproj_shortconv_l7_w4a16: drv
+                .module_get_function(module, "fused_conv_inproj_shortconv_l7_w4a16_kernel")?,
+            int4_gemv_bf16_b1_k2048: drv
+                .module_get_function(module, "int4_gemv_bf16_b1_k2048_kernel")?,
+            sandwich_norm_residual_b1_2048: drv
+                .module_get_function(module, "sandwich_norm_residual_b1_2048_kernel")?,
+            fused_qk_norm_partial_rope_kv_write_int8: drv.module_get_function(
+                module,
+                "fused_qk_norm_partial_rope_kv_write_int8_kernel",
+            )?,
+            fused_paged_gqa_decode_gated_int8_d128: drv
+                .module_get_function(module, "fused_paged_gqa_decode_gated_int8_d128_kernel")?,
+            cascaded_w1_hi_scout_2bit_lop3: drv
+                .module_get_function(module, "cascaded_w1_hi_scout_2bit_lop3_kernel")?,
+            fused_w1_lo_refine_w3_w4a16: drv
+                .module_get_function(module, "fused_w1_lo_refine_w3_w4a16_kernel")?,
+            ktransposed_sparse_w2_stage1: drv
+                .module_get_function(module, "ktransposed_sparse_w2_stage1_kernel")?,
+            ktransposed_sparse_w2_sandwich_epilogue: drv
+                .module_get_function(module, "ktransposed_sparse_w2_sandwich_epilogue_kernel")?,
+            c2f_proj_128_b1: drv.module_get_function(module, "c2f_proj_128_b1_kernel")?,
+            coarse_lm_head_r128_top2: drv
+                .module_get_function(module, "coarse_lm_head_r128_top2_kernel")?,
+            fine_lm_head_768: drv.module_get_function(module, "fine_lm_head_768_kernel")?,
+            argmax_768_cand: drv.module_get_function(module, "argmax_768_cand_kernel")?,
+            advance_b1_decode_state_gpu: drv
+                .module_get_function(module, "advance_b1_decode_state_gpu_kernel")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Int4Weight {
+    qw: CUdeviceptr,
+    sc: CUdeviceptr,
+    zr: CUdeviceptr,
+}
+
+#[derive(Clone, Copy)]
+struct BitplaneLop3Weights {
+    w1_hi: CUdeviceptr,
+    w1_lo: CUdeviceptr,
+    w1_sc: CUdeviceptr,
+    w1_zr: CUdeviceptr,
+    w3_qw: CUdeviceptr,
+    w3_sc: CUdeviceptr,
+    w3_zr: CUdeviceptr,
+    w2_t_qw: CUdeviceptr,
+    w2_t_sc: CUdeviceptr,
+    w2_t_zr: CUdeviceptr,
+}
+
+enum OpWeights {
+    Conv {
+        conv_idx: usize,
+        conv_weight: CUdeviceptr,
+        in_proj: Int4Weight,
+        out_proj: Int4Weight,
+    },
+    Attn {
+        is_sliding: bool,
+        kv_idx: usize,
+        q_norm: CUdeviceptr,
+        k_norm: CUdeviceptr,
+        qkvg: Int4Weight,
+        o_proj: Int4Weight,
+    },
+}
+
+struct LayerWeights {
+    operator_norm: CUdeviceptr,
+    post_operator_norm: CUdeviceptr,
+    ffn_norm: CUdeviceptr,
+    post_ffn_norm: CUdeviceptr,
+    op: OpWeights,
+    bp: BitplaneLop3Weights,
+}
+
+struct C2fLmHeadWeights {
+    v_proj: CUdeviceptr,
+    u_qw: CUdeviceptr,
+    u_sc: CUdeviceptr,
+    u_zr: CUdeviceptr,
+    full_qw: CUdeviceptr,
+    full_sc: CUdeviceptr,
+    full_zr: CUdeviceptr,
+    perm_ids: CUdeviceptr, // 0 if unused
+}
+
+struct ScratchBuffers {
+    h_buf: CUdeviceptr,             // (1, 2048) BF16
+    h_norm_buf: CUdeviceptr,        // (1, 2048) BF16
+    op_tmp_buf: CUdeviceptr,        // (1, 2048) BF16
+    gemv_2048_tmp: CUdeviceptr,     // (1, 2048) BF16
+    qkvg_buf: CUdeviceptr,          // (1, 3088) BF16
+    q_rot_buf: CUdeviceptr,         // (1, 16, 128) BF16
+    gate_buf: CUdeviceptr,          // (1, 16) BF16
+    fcos_buf: CUdeviceptr,          // (1, 128) FP32
+    fsin_buf: CUdeviceptr,          // (1, 128) FP32
+    scos_buf: CUdeviceptr,          // (1, 128) FP32
+    ssin_buf: CUdeviceptr,          // (1, 128) FP32
+    next_op_norm_buf: CUdeviceptr,  // (1, 2048) BF16
+    casc_x_norm: CUdeviceptr,       // (1, 2048) BF16
+    casc_active_ids: CUdeviceptr,   // (7680,) int32
+    casc_active_act: CUdeviceptr,   // (7680,) BF16
+    casc_active_count: CUdeviceptr, // (1,) int32
+    bp_msb_partial: CUdeviceptr,    // (7680,) FP32
+    w2_partial_out: CUdeviceptr,    // (14, 2048) FP32
+    c2f_q_buf: CUdeviceptr,         // (1, 128) BF16
+    c2f_q_partial: CUdeviceptr,     // (16, 128) FP32
+    c2f_done_cnt: CUdeviceptr,      // (1,) int32
+    c2f_cand_ids: CUdeviceptr,      // (1, 512) int32
+    c2f_cand_scores: CUdeviceptr,   // (1, 768) FP32
+    next_tok_buf: CUdeviceptr,      // (1,) int64
+    g_token_ids: CUdeviceptr,       // (1,) int64
+    g_out_tokens: CUdeviceptr,      // (max_unroll,) int64
+    all_allocs: Vec<CUdeviceptr>,
+}
+
+struct KvConvCache {
+    num_full_blocks: usize,
+    num_sliding_blocks: usize,
+    max_blocks_per_seq: usize,
+    full_k_i8: Vec<CUdeviceptr>,     // 6 x (num_full_blocks, 16, 4, 128) int8
+    full_v_i8: Vec<CUdeviceptr>,     // 6 x (num_full_blocks, 16, 4, 128) int8
+    full_k_sc: Vec<CUdeviceptr>,     // 6 x (num_full_blocks, 16, 4) BF16
+    full_v_sc: Vec<CUdeviceptr>,     // 6 x (num_full_blocks, 16, 4) BF16
+    sliding_k_i8: Vec<CUdeviceptr>,  // 5 x (num_sliding_blocks, 16, 4, 128) int8
+    sliding_v_i8: Vec<CUdeviceptr>,  // 5 x (num_sliding_blocks, 16, 4, 128) int8
+    sliding_k_sc: Vec<CUdeviceptr>,  // 5 x (num_sliding_blocks, 16, 4) BF16
+    sliding_v_sc: Vec<CUdeviceptr>,  // 5 x (num_sliding_blocks, 16, 4) BF16
+    conv_states: Vec<CUdeviceptr>,   // 13 x (1, 2048, 7) BF16
+    full_block_table: CUdeviceptr,   // (max_blocks_per_seq,) int32
+    sliding_block_table: CUdeviceptr,// (max_blocks_per_seq,) int32
+    full_slot_mapping: CUdeviceptr,  // (1,) int32
+    sliding_slot_mapping: CUdeviceptr,// (1,) int32
+    positions: CUdeviceptr,          // (1,) int32
+    seq_lens: CUdeviceptr,           // (1,) int32
+    all_allocs: Vec<CUdeviceptr>,
+}
+
+pub struct UnrolledGraph {
+    pub unroll: usize,
+    graph: CUgraph,
+    exec: CUgraphExec,
+}
+
+pub struct RefStateInfo {
+    pub prompt_len: usize,
+    pub first_tok: i64,
+    pub ref_tokens: Vec<i64>, // length = decode_tokens (includes first_tok at index 0)
+    pub start_pos: i32,
+    pub start_seq_len: i32,
+    pub full_slot_0: i32,
+    pub sliding_slot_0: i32,
+    pub full_bt: Vec<i32>,
+    pub sliding_bt: Vec<i32>,
+    pub tensors: HashMap<String, (usize, usize)>,
+}
+
+pub struct DecodeStats {
+    pub tokens_generated: usize,
+    pub gpu_ms: f64,
+    pub wall_ms: f64,
+    pub tok_per_sec_gpu: f64,
+    pub tok_per_sec_wall: f64,
+    pub tpot_ms_gpu: f64,
+    pub host_overhead_us_per_graph: f64,
+    pub graph_launches: usize,
+}
+
+pub struct Lfm3Engine {
+    pub drv: CudaDriver,
+    pub device_name: String,
+    ctx: CUcontext,
+    module: CUmodule,
+    stream: CUstream,
+    pub config: Lfm3Config,
+    kernels: KernelSet,
+    weights_base: CUdeviceptr,
+    weights_bytes: usize,
+    embed_tokens: CUdeviceptr,
+    embedding_norm: CUdeviceptr,
+    full_cos: CUdeviceptr,
+    full_sin: CUdeviceptr,
+    sliding_cos: CUdeviceptr,
+    sliding_sin: CUdeviceptr,
+    c2f: C2fLmHeadWeights,
+    layers: Vec<LayerWeights>,
+    scratch: ScratchBuffers,
+    cache: KvConvCache,
+    graphs: HashMap<usize, UnrolledGraph>,
+    max_unroll_cap: usize,
+}
+
+#[inline]
+fn arg_ptr<T>(v: &mut T) -> *mut c_void {
+    v as *mut T as *mut c_void
+}
+
+fn parse_manifest(path: &Path) -> Result<(HashMap<String, String>, HashMap<String, (usize, usize)>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read manifest {}: {}", path.display(), e))?;
+    let mut kv = HashMap::new();
+    let mut tensors = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("tensor ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let name = parts[0].to_string();
+                let off: usize = parts[1]
+                    .parse()
+                    .map_err(|_| format!("Bad offset in manifest line: {}", line))?;
+                let len: usize = parts[2]
+                    .parse()
+                    .map_err(|_| format!("Bad len in manifest line: {}", line))?;
+                tensors.insert(name, (off, len));
+            }
+        } else if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    Ok((kv, tensors))
+}
+
+fn parse_kv_i32(kv: &HashMap<String, String>, key: &str, default: i32) -> i32 {
+    kv.get(key)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_kv_f32(kv: &HashMap<String, String>, key: &str, default: f32) -> f32 {
+    kv.get(key)
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(default)
+}
+
+impl Lfm3Engine {
+    pub fn load(model_dir: &Path, max_unroll_cap: usize) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let drv = CudaDriver::load()?;
+        drv.init()?;
+        let dev = drv.device_get(0)?;
+        let device_name = drv.device_name(dev)?;
+        let ctx = drv.ctx_create(dev)?;
+        let stream = drv.stream_create(CU_STREAM_NON_BLOCKING)?;
+
+        let ptx_path = model_dir.join("lfm3_megakernels.ptx");
+        let ptx_bytes = std::fs::read(&ptx_path)
+            .map_err(|e| format!("Failed to read PTX {}: {}", ptx_path.display(), e))?;
+        let module = drv.module_load_data(&ptx_bytes)?;
+        let kernels = KernelSet::load(&drv, module)?;
+
+        let manifest_path = model_dir.join("manifest.txt");
+        let (kv, tensors) = parse_manifest(&manifest_path)?;
+
+        let mut config = Lfm3Config::default();
+        config.vocab_size = parse_kv_i32(&kv, "vocab_size", config.vocab_size);
+        config.hidden_size = parse_kv_i32(&kv, "hidden_size", config.hidden_size);
+        config.intermediate_size = parse_kv_i32(&kv, "intermediate_size", config.intermediate_size);
+        config.num_q_heads = parse_kv_i32(&kv, "num_q_heads", config.num_q_heads);
+        config.num_kv_heads = parse_kv_i32(&kv, "num_kv_heads", config.num_kv_heads);
+        config.head_dim = parse_kv_i32(&kv, "head_dim", config.head_dim);
+        config.conv_l_cache = parse_kv_i32(&kv, "conv_l_cache", config.conv_l_cache);
+        config.sliding_window = parse_kv_i32(&kv, "sliding_window", config.sliding_window);
+        config.block_size = parse_kv_i32(&kv, "block_size", config.block_size);
+        config.max_seq_len = parse_kv_i32(&kv, "max_seq_len", config.max_seq_len);
+        config.norm_eps = parse_kv_f32(&kv, "norm_eps", config.norm_eps);
+        config.cascaded_gate_thresh =
+            parse_kv_f32(&kv, "cascaded_gate_thresh", config.cascaded_gate_thresh);
+        config.outer_gate_thresh =
+            parse_kv_f32(&kv, "outer_gate_thresh", config.outer_gate_thresh);
+        config.use_poly_swiglu = parse_kv_i32(&kv, "use_poly_swiglu", config.use_poly_swiglu);
+
+        if let Some(lt_str) = kv.get("layer_types") {
+            let mut kinds = Vec::new();
+            for tok in lt_str.split(',') {
+                match tok.trim() {
+                    "conv" => kinds.push(LayerKind::Conv),
+                    "full_attention" => kinds.push(LayerKind::FullAttn),
+                    "sliding_attention" => kinds.push(LayerKind::SlidingAttn),
+                    other => return Err(format!("Unknown layer_type: {}", other)),
+                }
+            }
+            if !kinds.is_empty() {
+                config.num_layers = kinds.len();
+                config.layer_kinds = kinds;
+            }
+        }
+
+        // Stream weights.bin into ONE contiguous 256-byte-aligned GPU allocation
+        let weights_path = model_dir.join("weights.bin");
+        let w_meta = std::fs::metadata(&weights_path)
+            .map_err(|e| format!("Failed to stat {}: {}", weights_path.display(), e))?;
+        let weights_bytes = w_meta.len() as usize;
+        let weights_base = drv.mem_alloc(weights_bytes)?;
+
+        {
+            let file = File::open(&weights_path)
+                .map_err(|e| format!("Failed to open {}: {}", weights_path.display(), e))?;
+            let mut reader = BufReader::new(file);
+            let chunk_size = 64 * 1024 * 1024;
+            let mut buf = vec![0u8; chunk_size.min(weights_bytes.max(1))];
+            let mut offset = 0usize;
+            while offset < weights_bytes {
+                let to_read = (weights_bytes - offset).min(buf.len());
+                reader
+                    .read_exact(&mut buf[..to_read])
+                    .map_err(|e| format!("Read error in weights.bin at {}: {}", offset, e))?;
+                drv.memcpy_htod(weights_base + offset as u64, &buf[..to_read])?;
+                offset += to_read;
+            }
+        }
+
+        let ptr_of = |name: &str| -> Result<CUdeviceptr, String> {
+            let (off, _len) = tensors
+                .get(name)
+                .ok_or_else(|| format!("Missing weight tensor `{}` in manifest", name))?;
+            Ok(weights_base + *off as u64)
+        };
+        let opt_ptr_of = |name: &str| -> CUdeviceptr {
+            tensors
+                .get(name)
+                .map(|(off, _)| weights_base + *off as u64)
+                .unwrap_or(0)
+        };
+
+        let embed_tokens = ptr_of("embed_tokens")?;
+        let embedding_norm = ptr_of("embedding_norm")?;
+        let full_cos = ptr_of("full_cos")?;
+        let full_sin = ptr_of("full_sin")?;
+        let sliding_cos = ptr_of("sliding_cos")?;
+        let sliding_sin = ptr_of("sliding_sin")?;
+
+        let c2f = C2fLmHeadWeights {
+            v_proj: ptr_of("c2f.v_proj")?,
+            u_qw: ptr_of("c2f.u_qweight")?,
+            u_sc: ptr_of("c2f.u_scales")?,
+            u_zr: ptr_of("c2f.u_zeros")?,
+            full_qw: ptr_of("c2f.full_qweight")?,
+            full_sc: ptr_of("c2f.full_scales")?,
+            full_zr: ptr_of("c2f.full_zeros")?,
+            perm_ids: opt_ptr_of("c2f.perm_ids"),
+        };
+
+        let mut layers = Vec::with_capacity(config.num_layers);
+        let mut conv_idx = 0usize;
+        let mut full_idx = 0usize;
+        let mut slid_idx = 0usize;
+
+        for (i, &kind) in config.layer_kinds.iter().enumerate() {
+            let pfx = format!("l{}", i);
+            let op = match kind {
+                LayerKind::Conv => {
+                    let c = conv_idx;
+                    conv_idx += 1;
+                    OpWeights::Conv {
+                        conv_idx: c,
+                        conv_weight: ptr_of(&format!("{}.conv_weight", pfx))?,
+                        in_proj: Int4Weight {
+                            qw: ptr_of(&format!("{}.in_proj.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.in_proj.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.in_proj.zr", pfx))?,
+                        },
+                        out_proj: Int4Weight {
+                            qw: ptr_of(&format!("{}.out_proj.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.out_proj.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.out_proj.zr", pfx))?,
+                        },
+                    }
+                }
+                LayerKind::FullAttn => {
+                    let f = full_idx;
+                    full_idx += 1;
+                    OpWeights::Attn {
+                        is_sliding: false,
+                        kv_idx: f,
+                        q_norm: ptr_of(&format!("{}.q_norm", pfx))?,
+                        k_norm: ptr_of(&format!("{}.k_norm", pfx))?,
+                        qkvg: Int4Weight {
+                            qw: ptr_of(&format!("{}.qkvg.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.qkvg.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.qkvg.zr", pfx))?,
+                        },
+                        o_proj: Int4Weight {
+                            qw: ptr_of(&format!("{}.o_proj.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.o_proj.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.o_proj.zr", pfx))?,
+                        },
+                    }
+                }
+                LayerKind::SlidingAttn => {
+                    let s = slid_idx;
+                    slid_idx += 1;
+                    OpWeights::Attn {
+                        is_sliding: true,
+                        kv_idx: s,
+                        q_norm: ptr_of(&format!("{}.q_norm", pfx))?,
+                        k_norm: ptr_of(&format!("{}.k_norm", pfx))?,
+                        qkvg: Int4Weight {
+                            qw: ptr_of(&format!("{}.qkvg.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.qkvg.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.qkvg.zr", pfx))?,
+                        },
+                        o_proj: Int4Weight {
+                            qw: ptr_of(&format!("{}.o_proj.qw", pfx))?,
+                            sc: ptr_of(&format!("{}.o_proj.sc", pfx))?,
+                            zr: ptr_of(&format!("{}.o_proj.zr", pfx))?,
+                        },
+                    }
+                }
+            };
+            let bp = BitplaneLop3Weights {
+                w1_hi: ptr_of(&format!("{}.bp.w1_hi", pfx))?,
+                w1_lo: ptr_of(&format!("{}.bp.w1_lo", pfx))?,
+                w1_sc: ptr_of(&format!("{}.bp.w1_sc", pfx))?,
+                w1_zr: ptr_of(&format!("{}.bp.w1_zr", pfx))?,
+                w3_qw: ptr_of(&format!("{}.bp.w3_qw", pfx))?,
+                w3_sc: ptr_of(&format!("{}.bp.w3_sc", pfx))?,
+                w3_zr: ptr_of(&format!("{}.bp.w3_zr", pfx))?,
+                w2_t_qw: ptr_of(&format!("{}.bp.w2_t_qw", pfx))?,
+                w2_t_sc: ptr_of(&format!("{}.bp.w2_t_sc", pfx))?,
+                w2_t_zr: ptr_of(&format!("{}.bp.w2_t_zr", pfx))?,
+            };
+            layers.push(LayerWeights {
+                operator_norm: ptr_of(&format!("{}.operator_norm", pfx))?,
+                post_operator_norm: ptr_of(&format!("{}.post_operator_norm", pfx))?,
+                ffn_norm: ptr_of(&format!("{}.ffn_norm", pfx))?,
+                post_ffn_norm: ptr_of(&format!("{}.post_ffn_norm", pfx))?,
+                op,
+                bp,
+            });
+        }
+
+        let scratch = Self::alloc_scratch(&drv, &config, max_unroll_cap)?;
+        let cache = Self::alloc_cache(&drv, &config, conv_idx, full_idx, slid_idx, stream)?;
+
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[rust_polyinfer] Loaded LFM3-1.7B on {} ({:.1} MB weights, {} layers) in {:.1} ms",
+            device_name,
+            weights_bytes as f64 / (1024.0 * 1024.0),
+            config.num_layers,
+            load_ms
+        );
+
+        Ok(Self {
+            drv,
+            device_name,
+            ctx,
+            module,
+            stream,
+            config,
+            kernels,
+            weights_base,
+            weights_bytes,
+            embed_tokens,
+            embedding_norm,
+            full_cos,
+            full_sin,
+            sliding_cos,
+            sliding_sin,
+            c2f,
+            layers,
+            scratch,
+            cache,
+            graphs: HashMap::new(),
+            max_unroll_cap,
+        })
+    }
+
+    fn alloc_zero(drv: &CudaDriver, bytes: usize, list: &mut Vec<CUdeviceptr>) -> Result<CUdeviceptr, String> {
+        let p = drv.mem_alloc(bytes)?;
+        drv.memset_d8(p, 0, bytes)?;
+        list.push(p);
+        Ok(p)
+    }
+
+    fn alloc_scratch(
+        drv: &CudaDriver,
+        cfg: &Lfm3Config,
+        max_unroll_cap: usize,
+    ) -> Result<ScratchBuffers, String> {
+        let d = cfg.hidden_size as usize;
+        let inter = cfg.intermediate_size as usize;
+        let hd = cfg.head_dim as usize;
+        let n_q = cfg.num_q_heads as usize;
+        let mut all = Vec::new();
+
+        Ok(ScratchBuffers {
+            h_buf: Self::alloc_zero(drv, d * 2, &mut all)?,
+            h_norm_buf: Self::alloc_zero(drv, d * 2, &mut all)?,
+            op_tmp_buf: Self::alloc_zero(drv, d * 2, &mut all)?,
+            gemv_2048_tmp: Self::alloc_zero(drv, d * 2, &mut all)?,
+            qkvg_buf: Self::alloc_zero(drv, 3088 * 2, &mut all)?,
+            q_rot_buf: Self::alloc_zero(drv, n_q * hd * 2, &mut all)?,
+            gate_buf: Self::alloc_zero(drv, n_q * 2, &mut all)?,
+            fcos_buf: Self::alloc_zero(drv, hd * 4, &mut all)?,
+            fsin_buf: Self::alloc_zero(drv, hd * 4, &mut all)?,
+            scos_buf: Self::alloc_zero(drv, hd * 4, &mut all)?,
+            ssin_buf: Self::alloc_zero(drv, hd * 4, &mut all)?,
+            next_op_norm_buf: Self::alloc_zero(drv, d * 2, &mut all)?,
+            casc_x_norm: Self::alloc_zero(drv, d * 2, &mut all)?,
+            casc_active_ids: Self::alloc_zero(drv, inter * 4, &mut all)?,
+            casc_active_act: Self::alloc_zero(drv, inter * 2, &mut all)?,
+            casc_active_count: Self::alloc_zero(drv, 4, &mut all)?,
+            bp_msb_partial: Self::alloc_zero(drv, inter * 4, &mut all)?,
+            w2_partial_out: Self::alloc_zero(drv, 14 * d * 4, &mut all)?,
+            c2f_q_buf: Self::alloc_zero(drv, 128 * 2, &mut all)?,
+            c2f_q_partial: Self::alloc_zero(drv, 16 * 128 * 4, &mut all)?,
+            c2f_done_cnt: Self::alloc_zero(drv, 4, &mut all)?,
+            c2f_cand_ids: Self::alloc_zero(drv, 512 * 4, &mut all)?,
+            c2f_cand_scores: Self::alloc_zero(drv, 768 * 4, &mut all)?,
+            next_tok_buf: Self::alloc_zero(drv, 8, &mut all)?,
+            g_token_ids: Self::alloc_zero(drv, 8, &mut all)?,
+            g_out_tokens: Self::alloc_zero(drv, max_unroll_cap.max(32) * 8, &mut all)?,
+            all_allocs: all,
+        })
+    }
+
+    fn alloc_cache(
+        drv: &CudaDriver,
+        cfg: &Lfm3Config,
+        n_conv: usize,
+        n_full: usize,
+        n_slid: usize,
+        stream: CUstream,
+    ) -> Result<KvConvCache, String> {
+        let bs = cfg.block_size as usize;
+        let max_blocks = ((cfg.max_seq_len as usize) + bs - 1) / bs;
+        let num_full_blocks = max_blocks + 2; // block 0 is scratch sink
+        let num_sliding_blocks = ((cfg.sliding_window as usize) / bs) + 3; // 19 blocks
+        let n_kv = cfg.num_kv_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let d = cfg.hidden_size as usize;
+        let conv_l = cfg.conv_l_cache as usize;
+
+        let mut all = Vec::new();
+        let full_kv_bytes = num_full_blocks * bs * n_kv * hd;
+        let full_sc_bytes = num_full_blocks * bs * n_kv * 2;
+        let slid_kv_bytes = num_sliding_blocks * bs * n_kv * hd;
+        let slid_sc_bytes = num_sliding_blocks * bs * n_kv * 2;
+        let conv_bytes = d * conv_l * 2;
+
+        let mut full_k_i8 = Vec::with_capacity(n_full);
+        let mut full_v_i8 = Vec::with_capacity(n_full);
+        let mut full_k_sc = Vec::with_capacity(n_full);
+        let mut full_v_sc = Vec::with_capacity(n_full);
+        for _ in 0..n_full {
+            full_k_i8.push(Self::alloc_zero(drv, full_kv_bytes, &mut all)?);
+            full_v_i8.push(Self::alloc_zero(drv, full_kv_bytes, &mut all)?);
+            full_k_sc.push(Self::alloc_zero(drv, full_sc_bytes, &mut all)?);
+            full_v_sc.push(Self::alloc_zero(drv, full_sc_bytes, &mut all)?);
+        }
+
+        let mut sliding_k_i8 = Vec::with_capacity(n_slid);
+        let mut sliding_v_i8 = Vec::with_capacity(n_slid);
+        let mut sliding_k_sc = Vec::with_capacity(n_slid);
+        let mut sliding_v_sc = Vec::with_capacity(n_slid);
+        for _ in 0..n_slid {
+            sliding_k_i8.push(Self::alloc_zero(drv, slid_kv_bytes, &mut all)?);
+            sliding_v_i8.push(Self::alloc_zero(drv, slid_kv_bytes, &mut all)?);
+            sliding_k_sc.push(Self::alloc_zero(drv, slid_sc_bytes, &mut all)?);
+            sliding_v_sc.push(Self::alloc_zero(drv, slid_sc_bytes, &mut all)?);
+        }
+
+        let mut conv_states = Vec::with_capacity(n_conv);
+        for _ in 0..n_conv {
+            let p = Self::alloc_zero(drv, conv_bytes, &mut all)?;
+            let _ = drv.pin_l2_window(p, conv_bytes, stream);
+            conv_states.push(p);
+        }
+
+        let full_block_table = Self::alloc_zero(drv, max_blocks * 4, &mut all)?;
+        let sliding_block_table = Self::alloc_zero(drv, max_blocks * 4, &mut all)?;
+        let full_slot_mapping = Self::alloc_zero(drv, 4, &mut all)?;
+        let sliding_slot_mapping = Self::alloc_zero(drv, 4, &mut all)?;
+        let positions = Self::alloc_zero(drv, 4, &mut all)?;
+        let seq_lens = Self::alloc_zero(drv, 4, &mut all)?;
+
+        Ok(KvConvCache {
+            num_full_blocks,
+            num_sliding_blocks,
+            max_blocks_per_seq: max_blocks,
+            full_k_i8,
+            full_v_i8,
+            full_k_sc,
+            full_v_sc,
+            sliding_k_i8,
+            sliding_v_i8,
+            sliding_k_sc,
+            sliding_v_sc,
+            conv_states,
+            full_block_table,
+            sliding_block_table,
+            full_slot_mapping,
+            sliding_slot_mapping,
+            positions,
+            seq_lens,
+            all_allocs: all,
+        })
+    }
+
+    /// Initialize default B=1 sequential block tables (`logical b -> physical b + 1`, leaving block 0 as scratch sink).
+    pub fn reset_for_fresh_sequence(&self) -> Result<(), String> {
+        let bs = self.config.block_size as usize;
+        let n_kv = self.config.num_kv_heads as usize;
+        let hd = self.config.head_dim as usize;
+        let d = self.config.hidden_size as usize;
+        let conv_l = self.config.conv_l_cache as usize;
+
+        for &p in &self.cache.conv_states {
+            self.drv.memset_d8(p, 0, d * conv_l * 2)?;
+        }
+        let full_kv_bytes = self.cache.num_full_blocks * bs * n_kv * hd;
+        for (&pk, &pv) in self.cache.full_k_i8.iter().zip(&self.cache.full_v_i8) {
+            self.drv.memset_d8(pk, 0, full_kv_bytes)?;
+            self.drv.memset_d8(pv, 0, full_kv_bytes)?;
+        }
+        let slid_kv_bytes = self.cache.num_sliding_blocks * bs * n_kv * hd;
+        for (&pk, &pv) in self.cache.sliding_k_i8.iter().zip(&self.cache.sliding_v_i8) {
+            self.drv.memset_d8(pk, 0, slid_kv_bytes)?;
+            self.drv.memset_d8(pv, 0, slid_kv_bytes)?;
+        }
+
+        let mut fbt = vec![0i32; self.cache.max_blocks_per_seq];
+        for (i, v) in fbt.iter_mut().enumerate() {
+            *v = (i + 1) as i32;
+        }
+        let mut sbt = vec![0i32; self.cache.max_blocks_per_seq];
+        let max_slid = (self.config.sliding_window / self.config.block_size) as usize;
+        for (i, v) in sbt.iter_mut().enumerate() {
+            *v = ((i % max_slid) + 1) as i32;
+        }
+        self.write_i32_slice(self.cache.full_block_table, &fbt)?;
+        self.write_i32_slice(self.cache.sliding_block_table, &sbt)?;
+        self.write_i32_slice(self.cache.positions, &[0])?;
+        self.write_i32_slice(self.cache.seq_lens, &[1])?;
+        self.write_i32_slice(self.cache.full_slot_mapping, &[self.config.block_size])?;
+        self.write_i32_slice(self.cache.sliding_slot_mapping, &[self.config.block_size])?;
+        self.drv.memset_d8(self.scratch.casc_active_count, 0, 4)?;
+        self.drv.memset_d8(self.scratch.c2f_done_cnt, 0, 4)?;
+        Ok(())
+    }
+
+    fn write_i32_slice(&self, dst: CUdeviceptr, data: &[i32]) -> Result<(), String> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+        };
+        self.drv.memcpy_htod(dst, bytes)
+    }
+
+    fn write_i64_slice(&self, dst: CUdeviceptr, data: &[i64]) -> Result<(), String> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 8)
+        };
+        self.drv.memcpy_htod(dst, bytes)
+    }
+
+    fn read_i64_slice(&self, src: CUdeviceptr, count: usize) -> Result<Vec<i64>, String> {
+        let mut out = vec![0i64; count];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, count * 8)
+        };
+        self.drv.memcpy_dtoh(bytes, src)?;
+        Ok(out)
+    }
+
+    /// Enqueue ONE complete B=1 decode step (embed -> 24 layers -> final RMSNorm -> C2F LM-Head -> next_tok)
+    /// onto `self.stream`. 100% CUDAGraph-capturable!
+    fn enqueue_decode_step(&self) -> Result<(), String> {
+        let s = self.stream;
+        let k = &self.kernels;
+        let cfg = &self.config;
+        let sc = &self.scratch;
+        let ca = &self.cache;
+
+        // 1. Fused embed + 4x RoPE gather
+        {
+            let mut p_tok = sc.g_token_ids;
+            let mut p_pos = ca.positions;
+            let mut p_emb = self.embed_tokens;
+            let mut p_fc = self.full_cos;
+            let mut p_fs = self.full_sin;
+            let mut p_sc = self.sliding_cos;
+            let mut p_ss = self.sliding_sin;
+            let mut p_oh = sc.h_buf;
+            let mut p_ofc = sc.fcos_buf;
+            let mut p_ofs = sc.fsin_buf;
+            let mut p_osc = sc.scos_buf;
+            let mut p_oss = sc.ssin_buf;
+            let mut rope_dim = cfg.head_dim;
+            let mut params = [
+                arg_ptr(&mut p_tok),
+                arg_ptr(&mut p_pos),
+                arg_ptr(&mut p_emb),
+                arg_ptr(&mut p_fc),
+                arg_ptr(&mut p_fs),
+                arg_ptr(&mut p_sc),
+                arg_ptr(&mut p_ss),
+                arg_ptr(&mut p_oh),
+                arg_ptr(&mut p_ofc),
+                arg_ptr(&mut p_ofs),
+                arg_ptr(&mut p_osc),
+                arg_ptr(&mut p_oss),
+                arg_ptr(&mut rope_dim),
+            ];
+            self.drv.launch_kernel(
+                k.fused_embed_rope_gather_b1,
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+
+        // 2. Ensure active_count[0] == 0
+        {
+            let mut p_cnt = sc.casc_active_count;
+            let mut params = [arg_ptr(&mut p_cnt)];
+            self.drv
+                .launch_kernel(k.zero_int32, (1, 1, 1), (1, 1, 1), 0, s, &mut params)?;
+        }
+
+        let mut h_ptr = sc.h_buf;
+        let mut precomputed_op_norm: Option<CUdeviceptr> = None;
+        let num_layers = self.layers.len();
+        let mut eps = cfg.norm_eps;
+        let mut d_i32 = cfg.hidden_size;
+        let mut inter_i32 = cfg.intermediate_size;
+        let mut use_poly = cfg.use_poly_swiglu;
+        let mut split_k: i32 = 14;
+        let mut self_reset: i32 = 1;
+        let mut n_q = cfg.num_q_heads;
+        let mut n_kv = cfg.num_kv_heads;
+        let mut hd = cfg.head_dim;
+        let mut max_blocks = ca.max_blocks_per_seq as i32;
+        let mut block_size = cfg.block_size;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let residual = h_ptr;
+
+            // Pre-operator RMSNorm (only layer 0; layers 1..23 use precomputed_op_norm from prev FFN epilogue!)
+            let h_norm = if let Some(pre) = precomputed_op_norm.take() {
+                pre
+            } else {
+                let mut p_x = h_ptr;
+                let mut p_w = layer.operator_norm;
+                let mut p_o = sc.h_norm_buf;
+                let mut params = [
+                    arg_ptr(&mut p_x),
+                    arg_ptr(&mut p_w),
+                    arg_ptr(&mut p_o),
+                    arg_ptr(&mut d_i32),
+                    arg_ptr(&mut eps),
+                ];
+                self.drv.launch_kernel(
+                    k.rmsnorm_bf16_vec8,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &mut params,
+                )?;
+                sc.h_norm_buf
+            };
+
+            // Operator: Conv OR Attention
+            match &layer.op {
+                OpWeights::Conv {
+                    conv_idx,
+                    conv_weight,
+                    in_proj,
+                    out_proj,
+                } => {
+                    // Fused Conv in_proj + ShortConv L=7
+                    {
+                        let mut p_xn = h_norm;
+                        let mut p_qw = in_proj.qw;
+                        let mut p_sc = in_proj.sc;
+                        let mut p_zr = in_proj.zr;
+                        let mut p_cs = ca.conv_states[*conv_idx];
+                        let mut p_cw = *conv_weight;
+                        let mut p_out = sc.op_tmp_buf;
+                        let mut params = [
+                            arg_ptr(&mut p_xn),
+                            arg_ptr(&mut p_qw),
+                            arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr),
+                            arg_ptr(&mut p_cs),
+                            arg_ptr(&mut p_cw),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut d_i32),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_conv_inproj_shortconv_l7_w4a16,
+                            (112, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    // out_proj (2048x2048 INT4 GEMV) + L2-resident Sandwich Norm Residual
+                    {
+                        let mut p_x = sc.op_tmp_buf;
+                        let mut p_qw = out_proj.qw;
+                        let mut p_sc = out_proj.sc;
+                        let mut p_zr = out_proj.zr;
+                        let mut p_tmp = sc.gemv_2048_tmp;
+                        let mut n_2048: i32 = 2048;
+                        let mut params = [
+                            arg_ptr(&mut p_x),
+                            arg_ptr(&mut p_qw),
+                            arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr),
+                            arg_ptr(&mut p_tmp),
+                            arg_ptr(&mut n_2048),
+                        ];
+                        self.drv.launch_kernel(
+                            k.int4_gemv_bf16_b1_k2048,
+                            (84, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    {
+                        let mut p_tmp = sc.gemv_2048_tmp;
+                        let mut p_pw = layer.post_operator_norm;
+                        let mut p_res = residual;
+                        let mut p_out = sc.h_buf;
+                        let mut params = [
+                            arg_ptr(&mut p_tmp),
+                            arg_ptr(&mut p_pw),
+                            arg_ptr(&mut p_res),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut eps),
+                        ];
+                        self.drv.launch_kernel(
+                            k.sandwich_norm_residual_b1_2048,
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    h_ptr = sc.h_buf;
+                }
+                OpWeights::Attn {
+                    is_sliding,
+                    kv_idx,
+                    q_norm,
+                    k_norm,
+                    qkvg,
+                    o_proj,
+                } => {
+                    // QKVG INT4 GEMV (3088 x 2048)
+                    {
+                        let mut p_x = h_norm;
+                        let mut p_qw = qkvg.qw;
+                        let mut p_sc = qkvg.sc;
+                        let mut p_zr = qkvg.zr;
+                        let mut p_out = sc.qkvg_buf;
+                        let mut n_qkvg: i32 = 3088;
+                        let mut params = [
+                            arg_ptr(&mut p_x),
+                            arg_ptr(&mut p_qw),
+                            arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut n_qkvg),
+                        ];
+                        self.drv.launch_kernel(
+                            k.int4_gemv_bf16_b1_k2048,
+                            (84, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+
+                    let (k_ci8, v_ci8, k_sc, v_sc, cos_b, sin_b, slots, bt, mut window) =
+                        if *is_sliding {
+                            (
+                                ca.sliding_k_i8[*kv_idx],
+                                ca.sliding_v_i8[*kv_idx],
+                                ca.sliding_k_sc[*kv_idx],
+                                ca.sliding_v_sc[*kv_idx],
+                                sc.scos_buf,
+                                sc.ssin_buf,
+                                ca.sliding_slot_mapping,
+                                ca.sliding_block_table,
+                                cfg.sliding_window,
+                            )
+                        } else {
+                            (
+                                ca.full_k_i8[*kv_idx],
+                                ca.full_v_i8[*kv_idx],
+                                ca.full_k_sc[*kv_idx],
+                                ca.full_v_sc[*kv_idx],
+                                sc.fcos_buf,
+                                sc.fsin_buf,
+                                ca.full_slot_mapping,
+                                ca.full_block_table,
+                                0i32,
+                            )
+                        };
+
+                    // Fused QK-Norm + Partial-RoPE + INT8 KV Cache Write
+                    {
+                        let mut p_qkvg = sc.qkvg_buf;
+                        let mut p_qn = *q_norm;
+                        let mut p_kn = *k_norm;
+                        let mut p_cos = cos_b;
+                        let mut p_sin = sin_b;
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_slots = slots;
+                        let mut p_qout = sc.q_rot_buf;
+                        let mut p_gout = sc.gate_buf;
+                        let mut params = [
+                            arg_ptr(&mut p_qkvg),
+                            arg_ptr(&mut p_qn),
+                            arg_ptr(&mut p_kn),
+                            arg_ptr(&mut p_cos),
+                            arg_ptr(&mut p_sin),
+                            arg_ptr(&mut p_ki8),
+                            arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc),
+                            arg_ptr(&mut p_vsc),
+                            arg_ptr(&mut p_slots),
+                            arg_ptr(&mut p_qout),
+                            arg_ptr(&mut p_gout),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut hd),
+                            arg_ptr(&mut eps),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_qk_norm_partial_rope_kv_write_int8,
+                            (1, (n_q + n_kv) as u32, 1),
+                            ((hd / 2) as u32, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+
+                    // Paged GQA Decode Gated (INT8 KV)
+                    {
+                        let mut p_q = sc.q_rot_buf;
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_bt = bt;
+                        let mut p_sl = ca.seq_lens;
+                        let mut p_g = sc.gate_buf;
+                        let mut p_out = sc.op_tmp_buf;
+                        let mut params = [
+                            arg_ptr(&mut p_q),
+                            arg_ptr(&mut p_ki8),
+                            arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc),
+                            arg_ptr(&mut p_vsc),
+                            arg_ptr(&mut p_bt),
+                            arg_ptr(&mut p_sl),
+                            arg_ptr(&mut p_g),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut max_blocks),
+                            arg_ptr(&mut block_size),
+                            arg_ptr(&mut window),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa_decode_gated_int8_d128,
+                            (n_q as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+
+                    // o_proj (2048x2048 INT4 GEMV) + L2-resident Sandwich Norm Residual
+                    {
+                        let mut p_x = sc.op_tmp_buf;
+                        let mut p_qw = o_proj.qw;
+                        let mut p_sc = o_proj.sc;
+                        let mut p_zr = o_proj.zr;
+                        let mut p_tmp = sc.gemv_2048_tmp;
+                        let mut n_2048: i32 = 2048;
+                        let mut params = [
+                            arg_ptr(&mut p_x),
+                            arg_ptr(&mut p_qw),
+                            arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr),
+                            arg_ptr(&mut p_tmp),
+                            arg_ptr(&mut n_2048),
+                        ];
+                        self.drv.launch_kernel(
+                            k.int4_gemv_bf16_b1_k2048,
+                            (84, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    {
+                        let mut p_tmp = sc.gemv_2048_tmp;
+                        let mut p_pw = layer.post_operator_norm;
+                        let mut p_res = residual;
+                        let mut p_out = sc.h_buf;
+                        let mut params = [
+                            arg_ptr(&mut p_tmp),
+                            arg_ptr(&mut p_pw),
+                            arg_ptr(&mut p_res),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut eps),
+                        ];
+                        self.drv.launch_kernel(
+                            k.sandwich_norm_residual_b1_2048,
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    h_ptr = sc.h_buf;
+                }
+            }
+
+            // FFN: BitPlane-LOP3 2-bit MSB Scout -> 2-bit LSB Refine + 4-bit W3 -> K-Transposed Sparse W2 + Sandwich Residual + Next PreNorm
+            let is_outer = layer_idx == 0 || layer_idx + 1 == num_layers;
+            let mut gate_thresh = if is_outer {
+                cfg.outer_gate_thresh
+            } else {
+                cfg.cascaded_gate_thresh
+            };
+            {
+                let mut p_x = h_ptr;
+                let mut p_nw = layer.ffn_norm;
+                let mut p_w1hi = layer.bp.w1_hi;
+                let mut p_w1sc = layer.bp.w1_sc;
+                let mut p_w1zr = layer.bp.w1_zr;
+                let mut p_ids = sc.casc_active_ids;
+                let mut p_msb = sc.bp_msb_partial;
+                let mut p_cnt = sc.casc_active_count;
+                let mut p_xn = sc.casc_x_norm;
+                let mut params = [
+                    arg_ptr(&mut p_x),
+                    arg_ptr(&mut p_nw),
+                    arg_ptr(&mut p_w1hi),
+                    arg_ptr(&mut p_w1sc),
+                    arg_ptr(&mut p_w1zr),
+                    arg_ptr(&mut p_ids),
+                    arg_ptr(&mut p_msb),
+                    arg_ptr(&mut p_cnt),
+                    arg_ptr(&mut p_xn),
+                    arg_ptr(&mut inter_i32),
+                    arg_ptr(&mut eps),
+                    arg_ptr(&mut gate_thresh),
+                    arg_ptr(&mut use_poly),
+                ];
+                self.drv.launch_kernel(
+                    k.cascaded_w1_hi_scout_2bit_lop3,
+                    (84, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &mut params,
+                )?;
+            }
+            {
+                let mut p_xn = sc.casc_x_norm;
+                let mut p_ids = sc.casc_active_ids;
+                let mut p_msb = sc.bp_msb_partial;
+                let mut p_cnt = sc.casc_active_count;
+                let mut p_w1lo = layer.bp.w1_lo;
+                let mut p_w1sc = layer.bp.w1_sc;
+                let mut p_w3qw = layer.bp.w3_qw;
+                let mut p_w3sc = layer.bp.w3_sc;
+                let mut p_w3zr = layer.bp.w3_zr;
+                let mut p_act = sc.casc_active_act;
+                let mut params = [
+                    arg_ptr(&mut p_xn),
+                    arg_ptr(&mut p_ids),
+                    arg_ptr(&mut p_msb),
+                    arg_ptr(&mut p_cnt),
+                    arg_ptr(&mut p_w1lo),
+                    arg_ptr(&mut p_w1sc),
+                    arg_ptr(&mut p_w3qw),
+                    arg_ptr(&mut p_w3sc),
+                    arg_ptr(&mut p_w3zr),
+                    arg_ptr(&mut p_act),
+                    arg_ptr(&mut use_poly),
+                ];
+                self.drv.launch_kernel(
+                    k.fused_w1_lo_refine_w3_w4a16,
+                    (84, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &mut params,
+                )?;
+            }
+            {
+                let mut p_ids = sc.casc_active_ids;
+                let mut p_act = sc.casc_active_act;
+                let mut p_cnt = sc.casc_active_count;
+                let mut p_w2qw = layer.bp.w2_t_qw;
+                let mut p_w2sc = layer.bp.w2_t_sc;
+                let mut p_w2zr = layer.bp.w2_t_zr;
+                let mut p_part = sc.w2_partial_out;
+                let mut params = [
+                    arg_ptr(&mut p_ids),
+                    arg_ptr(&mut p_act),
+                    arg_ptr(&mut p_cnt),
+                    arg_ptr(&mut p_w2qw),
+                    arg_ptr(&mut p_w2sc),
+                    arg_ptr(&mut p_w2zr),
+                    arg_ptr(&mut p_part),
+                ];
+                self.drv.launch_kernel(
+                    k.ktransposed_sparse_w2_stage1,
+                    (8, 14, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &mut params,
+                )?;
+            }
+            {
+                let mut p_part = sc.w2_partial_out;
+                let mut p_res = h_ptr;
+                let mut p_pw = layer.post_ffn_norm;
+                let (mut p_nw, mut p_xno) = if layer_idx + 1 < num_layers {
+                    (
+                        self.layers[layer_idx + 1].operator_norm,
+                        sc.next_op_norm_buf,
+                    )
+                } else {
+                    (0u64, 0u64)
+                };
+                let mut p_out = sc.h_buf;
+                let mut p_cnt = sc.casc_active_count;
+                let mut params = [
+                    arg_ptr(&mut p_part),
+                    arg_ptr(&mut p_res),
+                    arg_ptr(&mut p_pw),
+                    arg_ptr(&mut p_nw),
+                    arg_ptr(&mut p_out),
+                    arg_ptr(&mut p_xno),
+                    arg_ptr(&mut p_cnt),
+                    arg_ptr(&mut split_k),
+                    arg_ptr(&mut eps),
+                    arg_ptr(&mut self_reset),
+                ];
+                self.drv.launch_kernel(
+                    k.ktransposed_sparse_w2_sandwich_epilogue,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &mut params,
+                )?;
+                h_ptr = sc.h_buf;
+                if layer_idx + 1 < num_layers {
+                    precomputed_op_norm = Some(sc.next_op_norm_buf);
+                }
+            }
+        }
+
+        // 3. Final RMSNorm (embedding_norm) -> h_norm_buf
+        {
+            let mut p_x = h_ptr;
+            let mut p_w = self.embedding_norm;
+            let mut p_o = sc.h_norm_buf;
+            let mut params = [
+                arg_ptr(&mut p_x),
+                arg_ptr(&mut p_w),
+                arg_ptr(&mut p_o),
+                arg_ptr(&mut d_i32),
+                arg_ptr(&mut eps),
+            ];
+            self.drv.launch_kernel(
+                k.rmsnorm_bf16_vec8,
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+
+        // 4. Coarse-to-Fine SVD LM-Head Argmax (rank-128) -> next_tok_buf
+        {
+            let mut p_x = sc.h_norm_buf;
+            let mut p_v = self.c2f.v_proj;
+            let mut p_q = sc.c2f_q_buf;
+            let mut p_qp = sc.c2f_q_partial;
+            let mut p_dc = sc.c2f_done_cnt;
+            let mut params = [
+                arg_ptr(&mut p_x),
+                arg_ptr(&mut p_v),
+                arg_ptr(&mut p_q),
+                arg_ptr(&mut p_qp),
+                arg_ptr(&mut p_dc),
+            ];
+            self.drv.launch_kernel(
+                k.c2f_proj_128_b1,
+                (16, 1, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+        {
+            let mut p_q = sc.c2f_q_buf;
+            let mut p_uqw = self.c2f.u_qw;
+            let mut p_usc = self.c2f.u_sc;
+            let mut p_uzr = self.c2f.u_zr;
+            let mut p_cids = sc.c2f_cand_ids;
+            let mut p_perm = self.c2f.perm_ids;
+            let mut vocab = cfg.vocab_size;
+            let mut params = [
+                arg_ptr(&mut p_q),
+                arg_ptr(&mut p_uqw),
+                arg_ptr(&mut p_usc),
+                arg_ptr(&mut p_uzr),
+                arg_ptr(&mut p_cids),
+                arg_ptr(&mut p_perm),
+                arg_ptr(&mut vocab),
+            ];
+            self.drv.launch_kernel(
+                k.coarse_lm_head_r128_top2,
+                (256, 1, 1),
+                (256, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+        {
+            let mut p_x = sc.h_norm_buf;
+            let mut p_cids = sc.c2f_cand_ids;
+            let mut p_fqw = self.c2f.full_qw;
+            let mut p_fsc = self.c2f.full_sc;
+            let mut p_fzr = self.c2f.full_zr;
+            let mut p_cscores = sc.c2f_cand_scores;
+            let mut params = [
+                arg_ptr(&mut p_x),
+                arg_ptr(&mut p_cids),
+                arg_ptr(&mut p_fqw),
+                arg_ptr(&mut p_fsc),
+                arg_ptr(&mut p_fzr),
+                arg_ptr(&mut p_cscores),
+            ];
+            self.drv.launch_kernel(
+                k.fine_lm_head_768,
+                (192, 1, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+        {
+            let mut p_cscores = sc.c2f_cand_scores;
+            let mut p_cids = sc.c2f_cand_ids;
+            let mut p_out = sc.next_tok_buf;
+            let mut params = [
+                arg_ptr(&mut p_cscores),
+                arg_ptr(&mut p_cids),
+                arg_ptr(&mut p_out),
+            ];
+            self.drv.launch_kernel(
+                k.argmax_768_cand,
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn enqueue_advance_state(&self, step_offset: i32) -> Result<(), String> {
+        let mut p_next = self.scratch.next_tok_buf;
+        let mut p_gtok = self.scratch.g_token_ids;
+        let mut p_out = self.scratch.g_out_tokens;
+        let mut p_pos = self.cache.positions;
+        let mut p_sl = self.cache.seq_lens;
+        let mut p_fsm = self.cache.full_slot_mapping;
+        let mut p_ssm = self.cache.sliding_slot_mapping;
+        let mut p_fbt = self.cache.full_block_table;
+        let mut p_sbt = self.cache.sliding_block_table;
+        let mut off = step_offset;
+        let mut bs = self.config.block_size;
+        let mut sw = self.config.sliding_window;
+        let mut params = [
+            arg_ptr(&mut p_next),
+            arg_ptr(&mut p_gtok),
+            arg_ptr(&mut p_out),
+            arg_ptr(&mut p_pos),
+            arg_ptr(&mut p_sl),
+            arg_ptr(&mut p_fsm),
+            arg_ptr(&mut p_ssm),
+            arg_ptr(&mut p_fbt),
+            arg_ptr(&mut p_sbt),
+            arg_ptr(&mut off),
+            arg_ptr(&mut bs),
+            arg_ptr(&mut sw),
+        ];
+        self.drv.launch_kernel(
+            self.kernels.advance_b1_decode_state_gpu,
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            self.stream,
+            &mut params,
+        )
+    }
+
+    /// Capture an autonomous GPU-feedback CUDAGraph executing `unroll` consecutive B=1 decode steps!
+    pub fn capture_unrolled_graph(&mut self, unroll: usize) -> Result<(), String> {
+        if self.graphs.contains_key(&unroll) {
+            return Ok(());
+        }
+        if unroll == 0 || unroll > self.max_unroll_cap {
+            return Err(format!(
+                "Invalid unroll={} (must be 1..={})",
+                unroll, self.max_unroll_cap
+            ));
+        }
+
+        // Point metadata safely at scratch block 0 during warmup + capture
+        let zeros = vec![0i32; self.cache.max_blocks_per_seq];
+        self.write_i32_slice(self.cache.full_block_table, &zeros)?;
+        self.write_i32_slice(self.cache.sliding_block_table, &zeros)?;
+        self.write_i32_slice(self.cache.full_slot_mapping, &[0])?;
+        self.write_i32_slice(self.cache.sliding_slot_mapping, &[0])?;
+        self.write_i32_slice(self.cache.positions, &[0])?;
+        self.write_i32_slice(self.cache.seq_lens, &[1])?;
+        self.write_i64_slice(self.scratch.g_token_ids, &[0])?;
+        self.drv.memset_d8(self.scratch.casc_active_count, 0, 4)?;
+        self.drv.memset_d8(self.scratch.c2f_done_cnt, 0, 4)?;
+
+        // Warmup 2 steps
+        for _ in 0..2 {
+            self.write_i32_slice(self.cache.positions, &[0])?;
+            self.write_i32_slice(self.cache.seq_lens, &[1])?;
+            self.write_i32_slice(self.cache.full_slot_mapping, &[0])?;
+            self.write_i32_slice(self.cache.sliding_slot_mapping, &[0])?;
+            self.enqueue_decode_step()?;
+            self.enqueue_advance_state(0)?;
+            self.drv.stream_synchronize(self.stream)?;
+        }
+
+        // Reset scratch state to pos=0 before capture
+        self.write_i32_slice(self.cache.positions, &[0])?;
+        self.write_i32_slice(self.cache.seq_lens, &[1])?;
+        self.write_i32_slice(self.cache.full_slot_mapping, &[0])?;
+        self.write_i32_slice(self.cache.sliding_slot_mapping, &[0])?;
+        self.drv.stream_synchronize(self.stream)?;
+
+        // Capture U consecutive steps into ONE CUDAGraph
+        self.drv
+            .stream_begin_capture(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        for u in 0..unroll {
+            self.enqueue_decode_step()?;
+            self.enqueue_advance_state(u as i32)?;
+        }
+        let graph = self.drv.stream_end_capture(self.stream)?;
+        let exec = self.drv.graph_instantiate(graph)?;
+        self.drv.stream_synchronize(self.stream)?;
+
+        self.graphs.insert(unroll, UnrolledGraph { unroll, graph, exec });
+        Ok(())
+    }
+
+    /// Load post-prefill KV cache + conv states + reference tokens exported by `export_rust_lfm3.py`.
+    pub fn load_ref_state(&self, model_dir: &Path) -> Result<RefStateInfo, String> {
+        let ref_manifest = model_dir.join("ref_manifest.txt");
+        let (kv, tensors) = parse_manifest(&ref_manifest)?;
+
+        let prompt_len = parse_kv_i32(&kv, "prompt_len", 0) as usize;
+        let first_tok: i64 = kv
+            .get("first_tok")
+            .and_then(|s| s.parse().ok())
+            .ok_or("Missing first_tok in ref_manifest.txt")?;
+        let start_pos = parse_kv_i32(&kv, "start_pos", prompt_len as i32);
+        let start_seq_len = parse_kv_i32(&kv, "start_seq_len", prompt_len as i32 + 1);
+        let full_slot_0 = parse_kv_i32(&kv, "full_slot_0", 0);
+        let sliding_slot_0 = parse_kv_i32(&kv, "sliding_slot_0", 0);
+
+        let ref_tokens: Vec<i64> = kv
+            .get("ref_tokens")
+            .ok_or("Missing ref_tokens in ref_manifest.txt")?
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Bad ref_tokens: {}", e))?;
+
+        let full_bt: Vec<i32> = kv
+            .get("full_block_table")
+            .ok_or("Missing full_block_table in ref_manifest.txt")?
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i32>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Bad full_block_table: {}", e))?;
+
+        let sliding_bt: Vec<i32> = kv
+            .get("sliding_block_table")
+            .ok_or("Missing sliding_block_table in ref_manifest.txt")?
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i32>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Bad sliding_block_table: {}", e))?;
+
+        Ok(RefStateInfo {
+            prompt_len,
+            first_tok,
+            ref_tokens,
+            start_pos,
+            start_seq_len,
+            full_slot_0,
+            sliding_slot_0,
+            full_bt,
+            sliding_bt,
+            tensors,
+        })
+    }
+
+    pub fn restore_ref_state(&self, model_dir: &Path, info: &RefStateInfo) -> Result<(), String> {
+        let bin_path = model_dir.join("ref_state.bin");
+        let raw = std::fs::read(&bin_path)
+            .map_err(|e| format!("Failed to read {}: {}", bin_path.display(), e))?;
+
+        let upload = |name: &str, dst: CUdeviceptr| -> Result<(), String> {
+            let &(off, len) = info
+                .tensors
+                .get(name)
+                .ok_or_else(|| format!("Missing ref tensor `{}`", name))?;
+            self.drv.memcpy_htod(dst, &raw[off..off + len])
+        };
+
+        for c in 0..self.cache.conv_states.len() {
+            upload(&format!("conv_state.{}", c), self.cache.conv_states[c])?;
+        }
+        for f in 0..self.cache.full_k_i8.len() {
+            upload(&format!("full_k_i8.{}", f), self.cache.full_k_i8[f])?;
+            upload(&format!("full_v_i8.{}", f), self.cache.full_v_i8[f])?;
+            upload(&format!("full_k_sc.{}", f), self.cache.full_k_sc[f])?;
+            upload(&format!("full_v_sc.{}", f), self.cache.full_v_sc[f])?;
+        }
+        for s_idx in 0..self.cache.sliding_k_i8.len() {
+            upload(&format!("sliding_k_i8.{}", s_idx), self.cache.sliding_k_i8[s_idx])?;
+            upload(&format!("sliding_v_i8.{}", s_idx), self.cache.sliding_v_i8[s_idx])?;
+            upload(&format!("sliding_k_sc.{}", s_idx), self.cache.sliding_k_sc[s_idx])?;
+            upload(&format!("sliding_v_sc.{}", s_idx), self.cache.sliding_v_sc[s_idx])?;
+        }
+
+        // Write block tables (padded to max_blocks_per_seq)
+        let mut fbt = vec![0i32; self.cache.max_blocks_per_seq];
+        for (i, &v) in info.full_bt.iter().take(fbt.len()).enumerate() {
+            fbt[i] = v;
+        }
+        let mut sbt = vec![0i32; self.cache.max_blocks_per_seq];
+        for (i, &v) in info.sliding_bt.iter().take(sbt.len()).enumerate() {
+            sbt[i] = v;
+        }
+        self.write_i32_slice(self.cache.full_block_table, &fbt)?;
+        self.write_i32_slice(self.cache.sliding_block_table, &sbt)?;
+        self.write_i32_slice(self.cache.positions, &[info.start_pos])?;
+        self.write_i32_slice(self.cache.seq_lens, &[info.start_seq_len])?;
+        self.write_i32_slice(self.cache.full_slot_mapping, &[info.full_slot_0])?;
+        self.write_i32_slice(self.cache.sliding_slot_mapping, &[info.sliding_slot_0])?;
+        self.write_i64_slice(self.scratch.g_token_ids, &[info.first_tok])?;
+        self.drv.memset_d8(self.scratch.casc_active_count, 0, 4)?;
+        self.drv.memset_d8(self.scratch.c2f_done_cnt, 0, 4)?;
+        self.drv.stream_synchronize(self.stream)?;
+        Ok(())
+    }
+
+    /// Run `num_steps` greedy decode steps using the captured `U=unroll` (+ `U=1` tail) CUDAGraphs.
+    /// Returns `(generated_tokens, DecodeStats)`.
+    pub fn decode_steps_graphed(
+        &mut self,
+        num_steps: usize,
+        unroll: usize,
+    ) -> Result<(Vec<i64>, DecodeStats), String> {
+        self.capture_unrolled_graph(unroll)?;
+        let tail = num_steps % unroll;
+        if tail > 0 {
+            self.capture_unrolled_graph(1)?;
+        }
+
+        let n_chunks = num_steps / unroll;
+        let exec_u = self.graphs[&unroll].exec;
+        let exec_1 = if tail > 0 {
+            Some(self.graphs[&1].exec)
+        } else {
+            None
+        };
+
+        let mut out_tokens = Vec::with_capacity(num_steps);
+        let mut host_chunk = vec![0i64; unroll];
+
+        let ev_start = self.drv.event_create()?;
+        let ev_end = self.drv.event_create()?;
+
+        self.drv.stream_synchronize(self.stream)?;
+        let t_wall0 = Instant::now();
+        self.drv.event_record(ev_start, self.stream)?;
+
+        let mut graph_launches = 0usize;
+        let mut host_submit_ns = 0u128;
+
+        for _ in 0..n_chunks {
+            let ts = Instant::now();
+            self.drv.graph_launch(exec_u, self.stream)?;
+            host_submit_ns += ts.elapsed().as_nanos();
+            graph_launches += 1;
+
+            // Async copy chunk to host buffer (overlap with next graph or collect)
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(host_chunk.as_mut_ptr() as *mut u8, unroll * 8)
+            };
+            self.drv
+                .memcpy_dtoh_async(bytes, self.scratch.g_out_tokens, self.stream)?;
+            self.drv.stream_synchronize(self.stream)?;
+            out_tokens.extend_from_slice(&host_chunk);
+        }
+
+        if let Some(e1) = exec_1 {
+            for _ in 0..tail {
+                let ts = Instant::now();
+                self.drv.graph_launch(e1, self.stream)?;
+                host_submit_ns += ts.elapsed().as_nanos();
+                graph_launches += 1;
+
+                let tok = self.read_i64_slice(self.scratch.g_out_tokens, 1)?[0];
+                out_tokens.push(tok);
+            }
+        }
+
+        self.drv.event_record(ev_end, self.stream)?;
+        self.drv.event_synchronize(ev_end)?;
+        let wall_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = self.drv.event_elapsed_ms(ev_start, ev_end)? as f64;
+
+        self.drv.event_destroy(ev_start)?;
+        self.drv.event_destroy(ev_end)?;
+
+        let stats = DecodeStats {
+            tokens_generated: num_steps,
+            gpu_ms,
+            wall_ms,
+            tok_per_sec_gpu: (num_steps as f64) / (gpu_ms / 1000.0).max(1e-9),
+            tok_per_sec_wall: (num_steps as f64) / (wall_ms / 1000.0).max(1e-9),
+            tpot_ms_gpu: gpu_ms / (num_steps.max(1) as f64),
+            host_overhead_us_per_graph: (host_submit_ns as f64 / 1000.0)
+                / (graph_launches.max(1) as f64),
+            graph_launches,
+        };
+        Ok((out_tokens, stats))
+    }
+
+    /// Zero-sync pure-GPU benchmark: launches all `n_chunks` U-step CUDAGraphs back-to-back with
+    /// ZERO intermediate DtoH copies or syncs, measuring peak hardware throughput!
+    pub fn decode_steps_zero_sync_bench(
+        &mut self,
+        num_steps: usize,
+        unroll: usize,
+    ) -> Result<(Vec<i64>, DecodeStats), String> {
+        self.capture_unrolled_graph(unroll)?;
+        let tail = num_steps % unroll;
+        if tail > 0 {
+            self.capture_unrolled_graph(1)?;
+        }
+
+        // Allocate a device output collector for all `num_steps` tokens so ZERO host syncs happen!
+        let dev_all_out = self.drv.mem_alloc(num_steps.max(1) * 8)?;
+
+        let n_chunks = num_steps / unroll;
+        let exec_u = self.graphs[&unroll].exec;
+        let exec_1 = if tail > 0 {
+            Some(self.graphs[&1].exec)
+        } else {
+            None
+        };
+
+        let ev_start = self.drv.event_create()?;
+        let ev_end = self.drv.event_create()?;
+
+        self.drv.stream_synchronize(self.stream)?;
+        let t_wall0 = Instant::now();
+        self.drv.event_record(ev_start, self.stream)?;
+
+        let mut graph_launches = 0usize;
+        let mut cursor = 0usize;
+        let t_sub0 = Instant::now();
+        for _ in 0..n_chunks {
+            self.drv.graph_launch(exec_u, self.stream)?;
+            self.drv.memcpy_dtod_async(
+                dev_all_out + (cursor * 8) as u64,
+                self.scratch.g_out_tokens,
+                unroll * 8,
+                self.stream,
+            )?;
+            cursor += unroll;
+            graph_launches += 1;
+        }
+        if let Some(e1) = exec_1 {
+            for _ in 0..tail {
+                self.drv.graph_launch(e1, self.stream)?;
+                self.drv.memcpy_dtod_async(
+                    dev_all_out + (cursor * 8) as u64,
+                    self.scratch.g_out_tokens,
+                    8,
+                    self.stream,
+                )?;
+                cursor += 1;
+                graph_launches += 1;
+            }
+        }
+        let host_submit_us = t_sub0.elapsed().as_secs_f64() * 1e6;
+
+        self.drv.event_record(ev_end, self.stream)?;
+        self.drv.event_synchronize(ev_end)?;
+        let wall_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = self.drv.event_elapsed_ms(ev_start, ev_end)? as f64;
+
+        let out_tokens = self.read_i64_slice(dev_all_out, num_steps)?;
+        self.drv.mem_free(dev_all_out)?;
+        self.drv.event_destroy(ev_start)?;
+        self.drv.event_destroy(ev_end)?;
+
+        let stats = DecodeStats {
+            tokens_generated: num_steps,
+            gpu_ms,
+            wall_ms,
+            tok_per_sec_gpu: (num_steps as f64) / (gpu_ms / 1000.0).max(1e-9),
+            tok_per_sec_wall: (num_steps as f64) / (wall_ms / 1000.0).max(1e-9),
+            tpot_ms_gpu: gpu_ms / (num_steps.max(1) as f64),
+            host_overhead_us_per_graph: host_submit_us / (graph_launches.max(1) as f64),
+            graph_launches,
+        };
+        Ok((out_tokens, stats))
+    }
+
+    /// Standalone token-by-token prefill in pure Rust (zero Python!) using the U=1 CUDAGraph.
+    pub fn prefill_prompt_ids(&mut self, prompt_ids: &[i64]) -> Result<i64, String> {
+        if prompt_ids.is_empty() {
+            return Err("prompt_ids must not be empty".to_string());
+        }
+        self.capture_unrolled_graph(1)?;
+        self.reset_for_fresh_sequence()?;
+        let exec_1 = self.graphs[&1].exec;
+
+        for &tok in prompt_ids {
+            self.write_i64_slice(self.scratch.g_token_ids, &[tok])?;
+            self.drv.graph_launch(exec_1, self.stream)?;
+            self.drv.stream_synchronize(self.stream)?;
+        }
+        let first_next = self.read_i64_slice(self.scratch.g_token_ids, 1)?[0];
+        Ok(first_next)
+    }
+}
+
+impl Drop for Lfm3Engine {
+    fn drop(&mut self) {
+        let _ = self.drv.stream_synchronize(self.stream);
+        for (_, g) in self.graphs.drain() {
+            let _ = self.drv.graph_exec_destroy(g.exec);
+            let _ = self.drv.graph_destroy(g.graph);
+        }
+        for &p in &self.scratch.all_allocs {
+            let _ = self.drv.mem_free(p);
+        }
+        for &p in &self.cache.all_allocs {
+            let _ = self.drv.mem_free(p);
+        }
+        let _ = self.drv.mem_free(self.weights_base);
+        let _ = self.drv.module_unload(self.module);
+        let _ = self.drv.stream_destroy(self.stream);
+        let _ = self.drv.ctx_destroy(self.ctx);
+    }
+}
