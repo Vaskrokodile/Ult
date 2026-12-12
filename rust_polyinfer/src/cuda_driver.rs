@@ -24,6 +24,7 @@ pub const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
 pub const CU_STREAM_CAPTURE_MODE_RELAXED: i32 = 2;
 pub const CU_EVENT_DEFAULT: u32 = 0;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -44,6 +45,10 @@ type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
 type FnCuModuleGetFunction = unsafe extern "C" fn(*mut CUfunction, CUmodule, *const i8) -> CUresult;
 type FnCuMemAllocV2 = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 type FnCuMemFreeV2 = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
+type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> CUresult;
+type FnCuMemHostGetDevicePointerV2 =
+    unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, u32) -> CUresult;
+type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CUresult;
 type FnCuMemGetInfoV2 = unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult;
 type FnCuMemcpyHtoDV2 = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 type FnCuMemcpyDtoHV2 = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
@@ -117,6 +122,9 @@ pub struct CudaDriver {
     cuModuleGetFunction: FnCuModuleGetFunction,
     cuMemAlloc_v2: FnCuMemAllocV2,
     cuMemFree_v2: FnCuMemFreeV2,
+    cuMemHostAlloc: Option<FnCuMemHostAlloc>,
+    cuMemHostGetDevicePointer_v2: Option<FnCuMemHostGetDevicePointerV2>,
+    cuMemFreeHost: Option<FnCuMemFreeHost>,
     cuMemGetInfo_v2: Option<FnCuMemGetInfoV2>,
     cuMemcpyHtoD_v2: FnCuMemcpyHtoDV2,
     cuMemcpyDtoH_v2: FnCuMemcpyDtoHV2,
@@ -195,6 +203,9 @@ impl CudaDriver {
                 cuModuleGetFunction: load_sym(dll, b"cuModuleGetFunction\0")?,
                 cuMemAlloc_v2: load_sym(dll, b"cuMemAlloc_v2\0")?,
                 cuMemFree_v2: load_sym(dll, b"cuMemFree_v2\0")?,
+                cuMemHostAlloc: load_sym_opt(dll, b"cuMemHostAlloc\0"),
+                cuMemHostGetDevicePointer_v2: load_sym_opt(dll, b"cuMemHostGetDevicePointer_v2\0"),
+                cuMemFreeHost: load_sym_opt(dll, b"cuMemFreeHost\0"),
                 cuMemGetInfo_v2: load_sym_opt(dll, b"cuMemGetInfo_v2\0"),
                 cuMemcpyHtoD_v2: load_sym(dll, b"cuMemcpyHtoD_v2\0")?,
                 cuMemcpyDtoH_v2: load_sym(dll, b"cuMemcpyDtoH_v2\0")?,
@@ -326,6 +337,34 @@ impl CudaDriver {
         }
         let st = unsafe { (self.cuMemFree_v2)(dptr) };
         self.check(st, "cuMemFree_v2")
+    }
+
+    pub fn mem_host_alloc_mapped(&self, bytes: usize) -> Result<(*mut c_void, CUdeviceptr), String> {
+        let f_alloc = self
+            .cuMemHostAlloc
+            .ok_or("cuMemHostAlloc not available in nvcuda.dll")?;
+        let f_get = self
+            .cuMemHostGetDevicePointer_v2
+            .ok_or("cuMemHostGetDevicePointer_v2 not available in nvcuda.dll")?;
+        let mut hptr: *mut c_void = ptr::null_mut();
+        let alloc_b = bytes.max(64);
+        let st = unsafe { f_alloc(&mut hptr, alloc_b, CU_MEMHOSTALLOC_DEVICEMAP) };
+        self.check(st, &format!("cuMemHostAlloc({} bytes)", alloc_b))?;
+        let mut dptr: CUdeviceptr = 0;
+        let st2 = unsafe { f_get(&mut dptr, hptr, 0) };
+        self.check(st2, "cuMemHostGetDevicePointer_v2")?;
+        Ok((hptr, dptr))
+    }
+
+    pub fn mem_free_host(&self, hptr: *mut c_void) -> Result<(), String> {
+        if hptr.is_null() {
+            return Ok(());
+        }
+        if let Some(f) = self.cuMemFreeHost {
+            let st = unsafe { f(hptr) };
+            self.check(st, "cuMemFreeHost")?;
+        }
+        Ok(())
     }
 
     pub fn mem_get_info(&self) -> Option<(usize, usize)> {

@@ -37,7 +37,9 @@ from c2f_lm_head_nanbeige import DEFAULT_C2F_PATH, DEFAULT_MODEL_DIR  # noqa: E4
 from dflash2_c2f_head import DFlash2C2FHead  # noqa: E402
 from dflash2_drafter import DFlash2Drafter, TARGET_LAYER_IDS_DEFAULT  # noqa: E402
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine  # noqa: E402
+from nanbeige_attn_tc_m8 import gqa6_int4_verify_m8_tc_mma_dpos  # noqa: E402
 from nanbeige_fused_cycle_kernel import (  # noqa: E402
+    dflash2_accept_commit_gpu,
     embed_q4_1_lookup_t8,
     fused_dflash2_knorm_rope_ctx_dpos_t8,
     fused_dflash2_qknorm_rope_dpos_t8,
@@ -96,12 +98,14 @@ class NanbeigeDFlash2Engine:
         model_dir: str = DEFAULT_MODEL_DIR,
         max_ctx: int = 131072,
         max_draft_ctx: Optional[int] = None,
+        quest_top_p: Optional[int] = None,
         use_wave5_max: bool = True,
         use_wave4_turbo: bool = True,
         use_c2f_drafter: bool = False,
         c2f_path: Optional[str] = None,
         c2f_top_c: int = 256,
         use_fused_lm_argmax: bool = True,
+        use_tc_attn_m8: bool = False,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -109,6 +113,7 @@ class NanbeigeDFlash2Engine:
         self.verbose = bool(verbose)
 
         if engine is None:
+            q_local = 6 if (quest_top_p is not None and quest_top_p <= 40) else None
             self.engine = NanbeigeEngine(
                 q4_ckpt_path=q4_ckpt_path,
                 c2f_path=None,
@@ -116,6 +121,8 @@ class NanbeigeDFlash2Engine:
                 max_ctx=max_ctx,
                 share_quest_across_loops=True,
                 use_c2f=False,
+                quest_top_p=quest_top_p,
+                quest_local_pages=q_local,
                 use_wave5_max=use_wave5_max,
                 use_wave4_turbo=use_wave4_turbo,
                 device=device,
@@ -146,6 +153,7 @@ class NanbeigeDFlash2Engine:
         self.use_c2f_drafter = bool(use_c2f_drafter)
         self.c2f_top_c = int(c2f_top_c)
         self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
+        self.use_tc_attn_m8 = bool(use_tc_attn_m8)
         self.c2f_head: Optional[DFlash2C2FHead] = None
         if self.use_c2f_drafter:
             self.c2f_head = DFlash2C2FHead(
@@ -224,12 +232,20 @@ class NanbeigeDFlash2Engine:
         self._ev_v1 = torch.cuda.Event(enable_timing=True)
         self._ev_c1 = torch.cuda.Event(enable_timing=True)
 
+        # Pre-allocated static U=4 Single-Graph Zero-CPU-Round-Trip buffers (< 1 KB!)
+        self.u_cycles: int = 4
+        self._d_u4_out_ring = torch.zeros((self.u_cycles * B,), device=dev, dtype=torch.int32)
+        self._d_u4_out_count = torch.zeros((1,), device=dev, dtype=torch.int32)
+        self._d_u4_commit_meta = torch.zeros((3,), device=dev, dtype=torch.int32)
+
         # CUDAGraph handles (shared pool!)
         self._graph_pool = None
         self.graph_verify_m8: Optional[torch.cuda.CUDAGraph] = None
         self.graph_draft_block8: Optional[torch.cuda.CUDAGraph] = None
         self.graph_ctx_append_m8: Optional[torch.cuda.CUDAGraph] = None
+        self.graph_spec_u4: Optional[torch.cuda.CUDAGraph] = None
         self._graphs_captured = False
+        self._u4_graph_captured = False
 
         if self.verbose:
             dt = time.perf_counter() - t0
@@ -330,7 +346,10 @@ class NanbeigeDFlash2Engine:
                     )
 
                 # 8x Shared-KV Exact Causal Verification Attention -> direct BlockQ8_1 [8, 192*36]!
-                gqa6_int4_verify_m8_sparse_attn_dpos(
+                _verify_attn_fn = (
+                    gqa6_int4_verify_m8_tc_mma_dpos if self.use_tc_attn_m8 else gqa6_int4_verify_m8_sparse_attn_dpos
+                )
+                _verify_attn_fn(
                     self._q_rot_m8,
                     eng.k_int4[kv_l], eng.v_int4[kv_l], eng.k_sc[kv_l], eng.v_sc[kv_l],
                     sel_pages, d_n_pages, eng._d_pos,
@@ -496,6 +515,86 @@ class NanbeigeDFlash2Engine:
             vram_gib = torch.cuda.memory_allocated(dev) / (1024 ** 3)
             print(
                 f"[NanbeigeDFlash2Engine] Captured graph_verify_m8 + graph_draft_block8 + graph_ctx_append_m8 "
+                f"in {dt:.2f}s | VRAM={vram_gib:.3f} GiB",
+                flush=True,
+            )
+
+    def _run_spec_u4_in_graph(self) -> None:
+        """Single-Graph U=4 Unrolled `Draft -> Verify -> CtxAppend -> GPU Accept/Commit` (ZERO CPU syncs!)."""
+        eng = self.engine
+        df = self.drafter
+        eos_id = int(eng.eos_token_id) if eng.eos_token_id is not None else -1
+        for _ in range(self.u_cycles):
+            self._run_draft_block8_in_graph()
+            self._run_verify_m8_in_graph()
+            self._run_ctx_append_m8_in_graph()
+            dflash2_accept_commit_gpu(
+                self._d_block_ids_8,
+                self._argmax_m8,
+                eng._d_pos,
+                self._d_df_ctx_len,
+                self._df_ctx_k_5x8,
+                self._df_ctx_v_5x8,
+                df.draft_k,
+                df.draft_v,
+                self._df_ids_8,
+                self._d_u4_out_ring,
+                self._d_u4_out_count,
+                self.max_draft_ctx,
+                eos_id=eos_id,
+                d_commit_meta=self._d_u4_commit_meta,
+            )
+
+    @torch.inference_mode()
+    def capture_u4_graph(self, u_cycles: int = 4) -> None:
+        """Capture Single-Graph `U`-cycle zero-CPU-sync speculative graph sharing `self._graph_pool`."""
+        if not self._graphs_captured:
+            self.capture_graphs()
+        t0 = time.perf_counter()
+        dev = self.device
+        eng = self.engine
+        self.u_cycles = int(u_cycles)
+        if self._d_u4_out_ring.numel() != self.u_cycles * self.block_size:
+            self._d_u4_out_ring = torch.zeros((self.u_cycles * self.block_size,), device=dev, dtype=torch.int32)
+
+        self.reset_state()
+        self._df_ids_8[0].fill_(1)
+        self._df_ids_8[1:].fill_(self.drafter.mask_token_id)
+        self._d_df_ctx_len.zero_()
+        self._d_u4_out_count.zero_()
+        self._d_u4_commit_meta.zero_()
+
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                eng._d_pos.zero_()
+                self._d_df_ctx_len.zero_()
+                self._d_u4_out_count.zero_()
+                self._d_u4_commit_meta.zero_()
+                self._df_ids_8[0].fill_(1)
+                self._run_spec_u4_in_graph()
+        torch.cuda.current_stream(dev).wait_stream(s)
+        torch.cuda.synchronize(dev)
+
+        eng._d_pos.zero_()
+        self._d_df_ctx_len.zero_()
+        self._d_u4_out_count.zero_()
+        self._d_u4_commit_meta.zero_()
+        self._df_ids_8[0].fill_(1)
+        self.graph_spec_u4 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_spec_u4, pool=self._graph_pool):
+            self._run_spec_u4_in_graph()
+
+        torch.cuda.synchronize(dev)
+        self._u4_graph_captured = True
+        self.reset_state()
+
+        if self.verbose:
+            dt = time.perf_counter() - t0
+            vram_gib = torch.cuda.memory_allocated(dev) / (1024 ** 3)
+            print(
+                f"[NanbeigeDFlash2Engine] Captured graph_spec_u4 (U={self.u_cycles}) "
                 f"in {dt:.2f}s | VRAM={vram_gib:.3f} GiB",
                 flush=True,
             )
@@ -1033,6 +1132,209 @@ class NanbeigeDFlash2Engine:
             "ms_draft": round(ms_draft, 2),
             "ms_verify_m8": round(ms_verify, 2),
             "ms_ctx": round(ms_ctx, 2),
+            "ms_cycle": round(ms_cycle, 2),
+            "tau_avg": round(tau_avg, 3),
+            "ms_tok_effective": round(ms_tok_eff, 2),
+            "tok_s_effective": round(tok_s_eff, 2),
+            "vram_gib": round(vram_gib, 3),
+        }
+
+    # -------------------------------------------------------------------------
+    # 5. Wave 7: Single-Graph `U = 4` Zero-CPU-Round-Trip Generation & Sweep
+    # -------------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def generate_dflash2_u4(
+        self,
+        prompt_text: str,
+        max_new_tokens: int = 128,
+        prompt_ids: Optional[Sequence[int]] = None,
+        stop_on_eos: bool = True,
+        u_cycles: int = 4,
+    ) -> Dict[str, Any]:
+        """100% Exact (`EXACT=True`) Single-Graph `U=4` Zero-CPU-Round-Trip DFlash2 generation."""
+        eng = self.engine
+        df = self.drafter
+        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)):
+            self.capture_u4_graph(u_cycles=u_cycles)
+
+        ids = list(prompt_ids) if prompt_ids is not None else eng.format_prompt(prompt_text)
+        if not ids:
+            ids = [eng.eos_token_id]
+
+        self.reset_state()
+        t_pf0 = time.perf_counter()
+
+        feats_list: List[torch.Tensor] = []
+        anchor_tok = int(ids[-1])
+        for tid in ids:
+            anchor_tok, feat1 = self._prefill_step_capture_5layers(int(tid))
+            feats_list.append(feat1)
+        prompt_feats = torch.cat(feats_list, dim=0)
+        self.append_context_kv_fast(prompt_feats, start_pos=0)
+        torch.cuda.synchronize(self.device)
+        prefill_s = time.perf_counter() - t_pf0
+
+        self._df_ids_8[0].fill_(int(anchor_tok))
+        self._d_df_ctx_len.fill_(int(df.ctx_len))
+
+        gen_ids: List[int] = [anchor_tok]
+        cycles = 0
+        total_emitted_spec = 0
+        u_max_toks = self.u_cycles * self.block_size  # 32
+
+        t_dec0 = time.perf_counter()
+        while len(gen_ids) < max_new_tokens:
+            if stop_on_eos and gen_ids[-1] == eng.eos_token_id:
+                break
+            if eng.cur_pos + self.block_size >= eng.max_ctx:
+                break
+
+            remaining = max_new_tokens - len(gen_ids)
+            if remaining >= self.u_cycles * 3 and (eng.cur_pos + u_max_toks < eng.max_ctx):
+                if df.ctx_len + u_max_toks > df.max_draft_ctx:
+                    keep = df.max_draft_ctx - u_max_toks
+                    df.draft_k[:, :keep].copy_(df.draft_k[:, df.ctx_len - keep : df.ctx_len].clone())
+                    df.draft_v[:, :keep].copy_(df.draft_v[:, df.ctx_len - keep : df.ctx_len].clone())
+                    df.ctx_len = keep
+                    self._d_df_ctx_len.fill_(keep)
+
+                self._d_u4_out_count.zero_()
+                self._d_u4_commit_meta.zero_()
+                self.graph_spec_u4.replay()
+
+                # ONE single GPU->CPU sync for all U=4 cycles (~12-20 exact tokens!)
+                n_emitted = int(self._d_u4_out_count.item())
+                emitted = self._d_u4_out_ring[:n_emitted].tolist()
+                cycles += self.u_cycles
+                total_emitted_spec += n_emitted
+                eng.cur_pos += n_emitted
+                df.ctx_len = min(df.max_draft_ctx, df.ctx_len + n_emitted)
+            else:
+                # Tail < 12 tokens: single cycle so we never waste 3 extra cycles of overshoot!
+                pos_start = eng.cur_pos
+                self.draft_block8_gpu(anchor_tok, pos_start)
+                self.graph_verify_m8.replay()
+                self.graph_ctx_append_m8.replay()
+                out_16 = self._cycle_out_16.tolist()
+                draft_7 = out_16[1 : self.block_size]
+                argmax_8 = out_16[self.block_size :]
+
+                emitted = []
+                for m in range(self.block_size - 1):
+                    t_m = int(argmax_8[m])
+                    emitted.append(t_m)
+                    if t_m != int(draft_7[m]):
+                        break
+                else:
+                    emitted.append(int(argmax_8[self.block_size - 1]))
+
+                n_acc = len(emitted)
+                cycles += 1
+                total_emitted_spec += n_acc
+                eng.cur_pos = pos_start + n_acc
+                eng._d_pos.fill_(eng.cur_pos)
+
+                if df.ctx_len + n_acc > df.max_draft_ctx:
+                    keep = df.max_draft_ctx - n_acc
+                    df.draft_k[:, :keep].copy_(df.draft_k[:, df.ctx_len - keep : df.ctx_len].clone())
+                    df.draft_v[:, :keep].copy_(df.draft_v[:, df.ctx_len - keep : df.ctx_len].clone())
+                    df.ctx_len = keep
+                w0 = df.ctx_len
+                w1 = w0 + n_acc
+                df.draft_k[:, w0:w1].copy_(self._df_ctx_k_5x8[:, :n_acc])
+                df.draft_v[:, w0:w1].copy_(self._df_ctx_v_5x8[:, :n_acc])
+                df.ctx_len = w1
+                self._d_df_ctx_len.fill_(df.ctx_len)
+
+            stopped = False
+            for tok in emitted:
+                gen_ids.append(int(tok))
+                if len(gen_ids) >= max_new_tokens or (stop_on_eos and int(tok) == eng.eos_token_id):
+                    stopped = True
+                    break
+            anchor_tok = int(emitted[-1])
+            if stopped:
+                break
+
+        torch.cuda.synchronize(self.device)
+        decode_s = time.perf_counter() - t_dec0
+
+        gen_ids = gen_ids[:max_new_tokens]
+        spec_tokens = max(1, len(gen_ids) - 1)
+        tau = total_emitted_spec / max(1, cycles)
+        tok_s = spec_tokens / max(decode_s, 1e-9)
+        ms_tok = (decode_s * 1000.0) / spec_tokens
+
+        return {
+            "prompt": prompt_text,
+            "generated_text": eng.tokenizer.decode(gen_ids, skip_special_tokens=True),
+            "generated_ids": gen_ids,
+            "prompt_tokens": len(ids),
+            "generated_tokens": len(gen_ids),
+            "cycles": cycles,
+            "u_cycles": self.u_cycles,
+            "tau": round(tau, 3),
+            "ms_draft": None,
+            "ms_verify_m8": None,
+            "ms_ctx": None,
+            "prefill_s": round(prefill_s, 3),
+            "decode_s": round(decode_s, 3),
+            "tok_s": round(tok_s, 2),
+            "ms_tok": round(ms_tok, 2),
+        }
+
+    @torch.inference_mode()
+    def bench_context_latencies_u4(
+        self,
+        target_ctx: int,
+        tau_avg: float = 3.5,
+        warmup_iters: int = 2,
+        bench_iters: int = 8,
+        u_cycles: int = 4,
+    ) -> Dict[str, Any]:
+        """Measure exact `graph_spec_u4` per-cycle latency & effective tok/s at `target_ctx` (up to `128K`!)."""
+        eng = self.engine
+        df = self.drafter
+        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)):
+            self.capture_u4_graph(u_cycles=u_cycles)
+
+        u_max = self.u_cycles * self.block_size
+        ctx_eff = min(target_ctx, eng.max_ctx - u_max - 32)
+        eng.seed_kv_context(ctx_eff)
+        df_ctx = min(ctx_eff, df.max_draft_ctx - u_max - 8)
+        df.ctx_len = df_ctx
+        df.draft_k[:, :df_ctx].normal_(0.0, 0.05)
+        df.draft_v[:, :df_ctx].normal_(0.0, 0.05)
+        torch.cuda.synchronize(self.device)
+
+        def _one_u4_replay() -> None:
+            eng._d_pos.fill_(ctx_eff)
+            self._d_df_ctx_len.fill_(df_ctx)
+            self._d_u4_out_count.zero_()
+            self._d_u4_commit_meta.zero_()
+            self._df_ids_8[0].fill_(1)
+            self.graph_spec_u4.replay()
+
+        for _ in range(warmup_iters):
+            _one_u4_replay()
+        torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        for _ in range(bench_iters):
+            _one_u4_replay()
+        torch.cuda.synchronize(self.device)
+        ms_u4 = (time.perf_counter() - t0) * 1000.0 / bench_iters
+        ms_cycle = ms_u4 / self.u_cycles
+        tok_s_eff = (tau_avg * 1000.0) / max(ms_cycle, 1e-9)
+        ms_tok_eff = ms_cycle / max(tau_avg, 1e-9)
+        vram_gib = torch.cuda.memory_allocated(self.device) / (1024 ** 3)
+        return {
+            "ctx": int(target_ctx),
+            "u_cycles": self.u_cycles,
+            "ms_u4": round(ms_u4, 2),
+            "ms_draft": 0.0,
+            "ms_verify_m8": 0.0,
+            "ms_ctx": 0.0,
             "ms_cycle": round(ms_cycle, 2),
             "tau_avg": round(tau_avg, 3),
             "ms_tok_effective": round(ms_tok_eff, 2),

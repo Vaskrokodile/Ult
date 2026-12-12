@@ -86,8 +86,11 @@ def main() -> None:
     parser.add_argument("--use-c2f-drafter", action="store_true", help="Use C2F-128 T=7 top-16 LM head inside DFlash2 drafter")
     parser.add_argument("--c2f-top-c", type=int, default=256, help="Stage-1 candidate count for DFlash2 C2F-128 head")
     parser.add_argument("--q4-target", action="store_true", help="Use Pure Q4_1 target (cos=0.95, tau=3.84-5.04, <=9.38 GiB @ 128K with --dflash2-q3)")
+    parser.add_argument("--quest-top-p", type=int, default=None, help="Quest top-P pages (default 32 => 40 total pages in --wave6c, or 32/64 engine default)")
+    parser.add_argument("--u4", action="store_true", help="Wave 7: Single-Graph U=4 Zero-CPU-Round-Trip speculative loop (generate_dflash2_u4)")
+    parser.add_argument("--tc-attn", action="store_true", help="Use INT8 Tensor Core m16n8k32 M=8 sparse verify attention (gqa6_int4_verify_m8_tc_mma_dpos)")
     parser.add_argument("--direct-code", action="store_true", help="Also benchmark 3 direct Code/Math continuations (fibonacci_dp, HashTable, Euclid primes)")
-    parser.add_argument("--wave6c", action="store_true", help="Wave 6C preset: enables --dflash2-q3 + --use-c2f-drafter + --direct-code")
+    parser.add_argument("--wave6c", action="store_true", help="Wave 6C preset: enables --dflash2-q3 + --use-c2f-drafter + --direct-code + 40pg Quest")
     parser.add_argument("--model-dir", type=str, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--max-ctx", type=int, default=131072)
     parser.add_argument("--max-draft-ctx", type=int, default=None)
@@ -101,10 +104,13 @@ def main() -> None:
         args.dflash2_q3 = True
         args.use_c2f_drafter = True
         args.direct_code = True
+        if args.quest_top_p is None:
+            args.quest_top_p = 32  # 32 top + 2 sink + 6 local = 40pg Quest!
         if args.out == DEFAULT_RESULTS_PATH:
+            tag = "wave7_u4" if args.u4 else "wave6c"
             args.out = os.path.join(
                 _THIS_DIR,
-                "wave6c_q4target_results.json" if args.q4_target else "wave6c_dflash2_results.json",
+                f"{tag}_q4target_results.json" if args.q4_target else f"{tag}_dflash2_results.json",
             )
     if args.dflash2_q3 and args.dflash2_ckpt == DEFAULT_DFLASH2_OUT:
         args.dflash2_ckpt = DEFAULT_DFLASH2_Q3_OUT
@@ -118,9 +124,11 @@ def main() -> None:
 
     target_tag = "Pure Q4_1" if args.q4_target else "Wave 5A Q3_1"
     drafter_tag = "DFlash2 Q3_1" if args.dflash2_q3 else "DFlash2 Q4_1"
+    mode_tag = "Wave 7 U=4" if args.u4 else "Wave 6C"
+    q_local = 6 if (args.quest_top_p is not None and args.quest_top_p <= 40) else None
     print(
-        f"=== Track 4 Wave 6C Benchmark ({drafter_tag} + M=8 {target_tag}, "
-        f"c2f_drafter={args.use_c2f_drafter}, EXACT=True) | "
+        f"=== Track 4 {mode_tag} Benchmark ({drafter_tag} + M=8 {target_tag}, "
+        f"c2f_drafter={args.use_c2f_drafter}, u4={args.u4}, tc_attn={args.tc_attn}, quest_top_p={args.quest_top_p}, EXACT=True) | "
         f"max_ctx={args.max_ctx} | max_new={args.max_new} | smoke={args.smoke} ===",
         flush=True,
     )
@@ -132,6 +140,8 @@ def main() -> None:
         max_ctx=args.max_ctx,
         share_quest_across_loops=True,
         use_c2f=False,
+        quest_top_p=args.quest_top_p,
+        quest_local_pages=q_local,
         use_wave5_max=not args.q4_target,
         use_wave4_turbo=not args.q4_target,
         verbose=True,
@@ -142,13 +152,17 @@ def main() -> None:
         engine=eng,
         dflash2_ckpt_path=args.dflash2_ckpt,
         max_draft_ctx=args.max_draft_ctx,
+        quest_top_p=args.quest_top_p,
         use_wave5_max=not args.q4_target,
         use_wave4_turbo=not args.q4_target,
         use_c2f_drafter=args.use_c2f_drafter,
         c2f_top_c=args.c2f_top_c,
+        use_tc_attn_m8=args.tc_attn,
         verbose=True,
     )
     df_eng.capture_graphs()
+    if args.u4:
+        df_eng.capture_u4_graph(u_cycles=4)
 
     vram_alloc_gib = torch.cuda.memory_allocated(eng.device) / (1024 ** 3)
     vram_res_gib = torch.cuda.memory_reserved(eng.device) / (1024 ** 3)
@@ -168,13 +182,21 @@ def main() -> None:
         p_ids = eng.format_prompt(prompt)
 
         w5a = eng.generate_u16(prompt, max_new_tokens=args.max_new, prompt_ids=p_ids)
-        w6 = df_eng.generate_dflash2(
-            prompt,
-            max_new_tokens=args.max_new,
-            prompt_ids=p_ids,
-            stop_on_eos=True,
-            profile_breakdown=args.smoke,
-        )
+        if args.u4:
+            w6 = df_eng.generate_dflash2_u4(
+                prompt,
+                max_new_tokens=args.max_new,
+                prompt_ids=p_ids,
+                stop_on_eos=True,
+            )
+        else:
+            w6 = df_eng.generate_dflash2(
+                prompt,
+                max_new_tokens=args.max_new,
+                prompt_ids=p_ids,
+                stop_on_eos=True,
+                profile_breakdown=args.smoke,
+            )
 
         a_ids = w5a["generated_ids"]
         b_ids = w6["generated_ids"]
@@ -220,9 +242,12 @@ def main() -> None:
         # In full mode, ALSO run 256-token peak generation (profile_breakdown=False) to measure sustained tau & tok/s!
         if not args.smoke:
             w5a_256 = eng.generate_u16(prompt, max_new_tokens=256, prompt_ids=p_ids)
-            w6_256 = df_eng.generate_dflash2(
-                prompt, max_new_tokens=256, prompt_ids=p_ids, stop_on_eos=True, profile_breakdown=False
-            )
+            if args.u4:
+                w6_256 = df_eng.generate_dflash2_u4(prompt, max_new_tokens=256, prompt_ids=p_ids, stop_on_eos=True)
+            else:
+                w6_256 = df_eng.generate_dflash2(
+                    prompt, max_new_tokens=256, prompt_ids=p_ids, stop_on_eos=True, profile_breakdown=False
+                )
             sp256 = w6_256["tok_s"] / max(w5a_256["tok_s"], 1e-9)
             tau_list_256.append(float(w6_256["tau"]))
             print(
@@ -248,13 +273,21 @@ def main() -> None:
             print(f"\n--- Direct [{label}] ({args.max_new} tok) ---", flush=True)
             p_ids = eng.tokenizer.encode(prompt, add_special_tokens=False)
             w5a = eng.generate_u16(prompt, max_new_tokens=args.max_new, prompt_ids=p_ids)
-            w6 = df_eng.generate_dflash2(
-                prompt,
-                max_new_tokens=args.max_new,
-                prompt_ids=p_ids,
-                stop_on_eos=True,
-                profile_breakdown=args.smoke,
-            )
+            if args.u4:
+                w6 = df_eng.generate_dflash2_u4(
+                    prompt,
+                    max_new_tokens=args.max_new,
+                    prompt_ids=p_ids,
+                    stop_on_eos=True,
+                )
+            else:
+                w6 = df_eng.generate_dflash2(
+                    prompt,
+                    max_new_tokens=args.max_new,
+                    prompt_ids=p_ids,
+                    stop_on_eos=True,
+                    profile_breakdown=args.smoke,
+                )
             a_ids = w5a["generated_ids"]
             b_ids = w6["generated_ids"]
             n_cmp = min(len(a_ids), len(b_ids))
@@ -310,7 +343,10 @@ def main() -> None:
             if ctx > args.max_ctx:
                 continue
             w5a_c = _bench_w5a_u16_context(eng, ctx)
-            w6_c = df_eng.bench_context_latencies(ctx, tau_avg=sweep_tau, warmup_iters=3, bench_iters=16)
+            if args.u4:
+                w6_c = df_eng.bench_context_latencies_u4(ctx, tau_avg=sweep_tau, warmup_iters=2, bench_iters=8)
+            else:
+                w6_c = df_eng.bench_context_latencies(ctx, tau_avg=sweep_tau, warmup_iters=3, bench_iters=16)
             sp = w6_c["tok_s_effective"] / max(w5a_c["tok_s"], 1e-9)
             row = {
                 "ctx": int(ctx),
@@ -337,6 +373,10 @@ def main() -> None:
         "use_c2f_drafter": args.use_c2f_drafter,
         "c2f_top_c": args.c2f_top_c,
         "q4_target": args.q4_target,
+        "quest_top_p": eng.quest_top_p,
+        "max_sel_pages": eng.max_sel_pages,
+        "u4": args.u4,
+        "tc_attn": args.tc_attn,
         "all_exact": all_exact,
         "avg_tau": round(tau_avg, 3),
         "avg_tau_256": round(tau_avg_256, 3) if tau_list_256 else None,

@@ -6,6 +6,8 @@
 mod cuda_driver;
 mod lfm3;
 mod nanbeige;
+mod nanbeige_dflash2;
+mod qwen4;
 
 use std::collections::HashMap;
 use std::env;
@@ -14,6 +16,8 @@ use std::process;
 
 use crate::lfm3::Lfm3Engine;
 use crate::nanbeige::NanbeigeRustEngine;
+use crate::nanbeige_dflash2::NanbeigeDFlash2RustEngine;
+use crate::qwen4::Qwen4RustEngine;
 
 struct CliArgs {
     model: String,
@@ -22,7 +26,10 @@ struct CliArgs {
     tokens: usize,
     runs: usize,
     max_ctx: Option<usize>,
+    max_draft_ctx: Option<usize>,
     quest_stride: Option<usize>,
+    vram_budget_gb: f64,
+    cold_prune_tau: Option<f32>,
     verify_ref: bool,
     sweep: bool,
     prompt_ids: Option<Vec<i64>>,
@@ -35,7 +42,10 @@ fn parse_args() -> CliArgs {
     let mut tokens = 128usize;
     let mut runs = 5usize;
     let mut max_ctx: Option<usize> = None;
+    let mut max_draft_ctx: Option<usize> = None;
     let mut quest_stride: Option<usize> = None;
+    let mut vram_budget_gb: f64 = 7.50;
+    let mut cold_prune_tau: Option<f32> = None;
     let mut verify_ref = true;
     let mut sweep = false;
     let mut prompt_ids: Option<Vec<i64>> = None;
@@ -68,8 +78,20 @@ fn parse_args() -> CliArgs {
                 max_ctx = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--max-draft-ctx" if i + 1 < args.len() => {
+                max_draft_ctx = args[i + 1].parse().ok();
+                i += 2;
+            }
             "--quest-stride" if i + 1 < args.len() => {
                 quest_stride = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--vram-budget-gb" if i + 1 < args.len() => {
+                vram_budget_gb = args[i + 1].parse().unwrap_or(7.50);
+                i += 2;
+            }
+            "--cold-prune-tau" if i + 1 < args.len() => {
+                cold_prune_tau = args[i + 1].parse().ok();
                 i += 2;
             }
             "--verify-ref" => {
@@ -98,12 +120,15 @@ fn parse_args() -> CliArgs {
                 println!(
                     "rust_polyinfer — Pure Native Rust + nvcuda.dll Multi-Model Runtime\n\
                      Options:\n  \
-                       --model <lfm3|nanbeige> Target model runtime (default: lfm3)\n  \
+                       --model <lfm3|nanbeige|nanbeige-dflash2|qwen4> Target model runtime (default: lfm3)\n  \
                        --model-dir <DIR>       Exported binary model dir\n  \
                        --unroll <U>            Autonomous CUDAGraph unroll factor (default: 16)\n  \
                        --tokens <N>            Tokens to decode (default: 128)\n  \
                        --runs <R>              Benchmark repetitions (default: 5)\n  \
-                       --max-ctx <C>           [nanbeige] KV context capacity (default: 131072)\n  \
+                       --max-ctx <C>           [nanbeige*|qwen4] KV context capacity (default: 131072)\n  \
+                       --max-draft-ctx <D>     [nanbeige-dflash2] Drafter context KV (default: 1024)\n  \
+                       --vram-budget-gb <GB>   [qwen4] VRAM budget for Zipfian hot experts (default: 7.50)\n  \
+                       --cold-prune-tau <T>    [qwen4] Precision cold-tail prune threshold (default: 0.14)\n  \
                        --quest-stride <S>      [nanbeige] Quest refresh stride (default: 4)\n  \
                        --sweep                 [nanbeige] Run 512 -> 128K multi-context sweep\n  \
                        --verify-ref            Verify parity against exported Python reference\n  \
@@ -125,7 +150,10 @@ fn parse_args() -> CliArgs {
         tokens,
         runs,
         max_ctx,
+        max_draft_ctx,
         quest_stride,
+        vram_budget_gb,
+        cold_prune_tau,
         verify_ref,
         sweep,
         prompt_ids,
@@ -399,12 +427,177 @@ fn run_nanbeige(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
+    let model_dir = cli
+        .model_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(r"E:\models\nanbeige_dflash2_rust_bin"));
+    let mut eng = NanbeigeDFlash2RustEngine::load(&model_dir, cli.max_ctx, cli.max_draft_ctx)?;
+    eng.capture_cycle_graph()?;
+
+    if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
+        let used_gib = (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "[VRAM Post-Capture] Used = {:.3} GiB (max_ctx={}, max_draft_ctx={})",
+            used_gib, eng.config.max_ctx, eng.config.max_draft_ctx
+        );
+    }
+
+    if cli.verify_ref {
+        // Warmup + parity verification against Python Wave 6C Direct Code reference
+        let (anchor, start_pos, ref_tokens, py_tok_s) = eng.load_and_restore_ref_state(&model_dir)?;
+        let res0 = eng.generate_cycles(anchor, start_pos, cli.tokens, true)?;
+        let cmp_len = res0.generated_ids.len().min(ref_tokens.len());
+        let mut diffs = 0usize;
+        let mut first_diff: Option<(usize, i32, i32)> = None;
+        for idx in 0..cmp_len {
+            if res0.generated_ids[idx] != ref_tokens[idx] {
+                diffs += 1;
+                if first_diff.is_none() {
+                    first_diff = Some((idx, ref_tokens[idx], res0.generated_ids[idx]));
+                }
+            }
+        }
+        println!(
+            "[DFlash2 Parity] compared={} tokens | exact={}/{} | diffs={} | tau={:.3} | Python={} tok/s",
+            cmp_len,
+            cmp_len - diffs,
+            cmp_len,
+            diffs,
+            res0.tau,
+            py_tok_s,
+        );
+        if let Some((idx, p, r)) = first_diff {
+            println!("  First diff at idx {}: python={} vs rust={}", idx, p, r);
+        } else {
+            println!(
+                "  >>> 0-DIFF BIT-EXACT WAVE 6C DFLASH2 PARITY VERIFIED ({}/{})! <<<",
+                cmp_len, cmp_len
+            );
+        }
+
+        let mut best_gpu = 0.0f64;
+        let mut best_wall = 0.0f64;
+        let mut best_host_us = f64::MAX;
+        for r in 0..cli.runs {
+            let (anc, spos, _, _) = eng.load_and_restore_ref_state(&model_dir)?;
+            let st = eng.generate_cycles(anc, spos, cli.tokens, true)?;
+            println!(
+                "  [Run {}/{}] tokens={} | cycles={} | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s) | HostSubmit={:.2} us/cycle",
+                r + 1,
+                cli.runs,
+                st.generated_ids.len(),
+                st.cycles,
+                st.tau,
+                st.gpu_ms,
+                st.tok_s_gpu,
+                st.wall_ms,
+                st.tok_s_wall,
+                st.host_us_per_cycle,
+            );
+            if st.tok_s_gpu > best_gpu {
+                best_gpu = st.tok_s_gpu;
+            }
+            if st.tok_s_wall > best_wall {
+                best_wall = st.tok_s_wall;
+            }
+            if st.host_us_per_cycle < best_host_us {
+                best_host_us = st.host_us_per_cycle;
+            }
+        }
+        println!(
+            "\n=== BEST RUST NATIVE WAVE 6C DFLASH2 RESULT ===\n  GPU Decode : {:.2} tok/s\n  Wall Decode: {:.2} tok/s\n  Host Submit: {:.2} us/cycle\n  Parity     : {}/{} exact (diffs={})",
+            best_gpu, best_wall, best_host_us, cmp_len - diffs, cmp_len, diffs,
+        );
+    }
+
+    if cli.sweep {
+        let sweep_ctxs = [512usize, 4096, 16384, 32768, 65536, 131072];
+        println!("\n=== Pure Rust Wave 6C DFlash2 Cycle Latency Sweep (512 -> 128K) ===");
+        println!("{:>10} | {:>10} | {:>10} | {:>12}", "Context", "ms/cycle", "GPU tok/s", "Host us/cyc");
+        println!("{}", "-".repeat(52));
+        for &ctx in &sweep_ctxs {
+            if ctx > eng.config.max_ctx {
+                continue;
+            }
+            eng.seed_kv_context(ctx)?;
+            let _ = eng.generate_cycles(1, ctx as i32, 16, false)?;
+            let st = eng.generate_cycles(1, (ctx + 16) as i32, 32, false)?;
+            let ms_cyc = st.gpu_ms / (st.cycles.max(1) as f64);
+            println!(
+                "{:>10} | {:>10.2} | {:>10.2} | {:>12.2}",
+                ctx, ms_cyc, st.tok_s_gpu, st.host_us_per_cycle
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
+    let model_dir = cli
+        .model_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(r"E:\models\qwen4_rust_bin"));
+    let mut eng = Qwen4RustEngine::load(
+        &model_dir,
+        cli.vram_budget_gb,
+        cli.max_ctx,
+        cli.cold_prune_tau,
+    )?;
+    eng.capture_graphs()?;
+
+    if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
+        let used_gib = (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "[VRAM Post-Capture] Used = {:.3} GiB (max_ctx={}, budget={:.2} GiB)",
+            used_gib, eng.config.max_ctx, cli.vram_budget_gb
+        );
+    }
+
+    // Standard decode benchmark
+    eng.reset_state()?;
+    let _ = eng.bench_decode_steps(100, 8)?;
+    let (_, st) = eng.bench_decode_steps(100, cli.tokens)?;
+    println!(
+        "[Qwen4 Wave 11D Rust] tokens={} | GPU={:.2} ms ({:.2} tok/s) | Wall={:.2} ms ({:.2} tok/s) | K_avg={:.2} | VRAM_exp={}/256/L | HostSubmit={:.2} us/tok",
+        st.tokens, st.gpu_ms, st.tok_s_gpu, st.wall_ms, st.tok_s_wall, st.k_avg, st.vram_experts_per_layer, st.host_us_per_token,
+    );
+
+    if cli.sweep {
+        let sweep_ctxs = [512usize, 4096, 16384, 32768, 65536, 131072];
+        println!("\n=== Pure Rust Qwen4-35B-A3B Wave 11D Gold 128K Sweep (VRAM_exp={}/256/L, tau={}) ===",
+            st.vram_experts_per_layer, eng.config.cold_prune_tau);
+        println!("{:>10} | {:>10} | {:>10} | {:>7} | {:>12}", "Context", "GPU tok/s", "Wall tok/s", "K_avg", "Host us/tok");
+        println!("{}", "-".repeat(60));
+        for &ctx in &sweep_ctxs {
+            if ctx > eng.config.max_ctx {
+                continue;
+            }
+            eng.seed_qsa_context(ctx)?;
+            let _ = eng.bench_decode_steps(100, 4)?;
+            let (_, s_ctx) = eng.bench_decode_steps(100, 32)?;
+            println!(
+                "{:>10} | {:>10.2} | {:>10.2} | {:>7.2} | {:>12.2}",
+                ctx, s_ctx.tok_s_gpu, s_ctx.tok_s_wall, s_ctx.k_avg, s_ctx.host_us_per_token
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn main() {
     let cli = parse_args();
     let res = match cli.model.as_str() {
         "lfm3" => run_lfm3(&cli),
         "nanbeige" => run_nanbeige(&cli),
-        other => Err(format!("Unsupported --model `{}` (use `lfm3` or `nanbeige`)", other)),
+        "nanbeige-dflash2" | "dflash2" => run_nanbeige_dflash2(&cli),
+        "qwen4" => run_qwen4(&cli),
+        other => Err(format!(
+            "Unsupported --model `{}` (use `lfm3`, `nanbeige`, `nanbeige-dflash2`, or `qwen4`)",
+            other
+        )),
     };
     if let Err(e) = res {
         eprintln!("[rust_polyinfer ERROR] {}", e);
