@@ -1,0 +1,293 @@
+{
+  "max_ctx": 131072,
+  "max_draft_ctx": 2048,
+  "max_new": 128,
+  "smoke": false,
+  "all_exact": false,
+  "avg_tau": 2.263,
+  "avg_tau_256": 2.276,
+  "vram_allocated_gib": 9.01,
+  "vram_reserved_gib": 9.059,
+  "prompts": {
+    "Prose": {
+      "wave5a_u16": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need interpret prompt: \"Explain how a hash table handles collisions:\" likely wants explanation. Need perhaps clarify what is is? We need answer likely educational. Need address hash table handles collisions. Need maybe distinguish hashing and collisions. A hash table uses hashing to map keys to positions array positions positions/buckets; collisions occur when distinct keys produce same bucket/slot or same data within a bucket depending implementation. Handles collisions via several mechanisms depending design design: direct collision resolution by resizing/rehash? In hash table collisions handled by:\n1. Hash table design: hashing distributes keys uniformly across many slots/buckets; collisions occur in",
+        "prompt_tokens": 39,
+        "generated_tokens": 128,
+        "decode_steps": 127,
+        "prefill_s": 0.572,
+        "decode_s": 1.793,
+        "tok_s": 70.83,
+        "ms_tok": 14.12,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need interpret prompt: \"Explain how a hash table handles collisions:\" likely wants explanation. Need perhaps clarify what is being asked. We need answer likely educational. Need explain hash table handles collisions. Need maybe distinguish hashing and collisions. A hash table handles collisions via several mechanisms depending implementation: hashing distributes keys into distinct buckets/indices; collisions occur when same key or differing data produce same bucket/index or within same bucket. Hash table handles collisions by either (1) hashing/modulo distribution to reduce collisions, (2) within a bucket collisions handled by storing multiple items in same bucket/sub-hash/secondary hashing/",
+        "prompt_tokens": 39,
+        "generated_tokens": 128,
+        "cycles": 61,
+        "tau": 2.082,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.98,
+        "decode_s": 2.002,
+        "tok_s": 63.44,
+        "ms_tok": 15.76,
+        "exact_match": false,
+        "exact_token_matches": 30,
+        "expected_tokens": 128,
+        "first_diff_idx": 26,
+        "speedup_vs_5a": 0.896
+      }
+    },
+    "Code": {
+      "wave5a_u16": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants Python function to compute Fibonacci numbers. Need interpret. User says \"Write a Python function to compute Fibonacci numbers:\" We need respond with function perhaps plus explanation. Need decide context. Could be open prompt. Need produce Python function. Need maybe include multiple variants? We need satisfy. We can write function compute Fibonacci numbers. Need clarify input? A Python function to compute Fibonacci numbers. We can provide function that accepts n and returns nth Fibonacci number. Need perhaps account indexing and definition. Could include implementation using iterative efficient and perhaps optional parameter. Need maybe mention definition F(0)=0, F(1)=1. Let",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "decode_steps": 127,
+        "prefill_s": 0.553,
+        "decode_s": 1.789,
+        "tok_s": 71.0,
+        "ms_tok": 14.08,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants Python function to compute Fibonacci numbers. Need interpret. User says \"Write a Python function to compute Fibonacci numbers:\" open. We need respond perhaps provide function and explanation. Need decide desired. Could give Python function. Need maybe include multiple methods? We need satisfy. Since prompt only asks write function. We can provide a Python function. Need perhaps clarify input? Compute Fibonacci numbers generally. Could implement function accepting n and return nth Fibonacci number. Need perhaps include definition and examples. Let's craft answer with Python function. Could include iterative efficient function. Also maybe note indexing. Let's think.\n\nWe need",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "cycles": 46,
+        "tau": 2.826,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 1.175,
+        "decode_s": 1.516,
+        "tok_s": 83.76,
+        "ms_tok": 11.94,
+        "exact_match": false,
+        "exact_token_matches": 31,
+        "expected_tokens": 128,
+        "first_diff_idx": 27,
+        "speedup_vs_5a": 1.18
+      }
+    },
+    "Math": {
+      "wave5a_u16": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer. Need interpret prompt: \"Prove that there are infinitely many prime numbers:\" likely wants proof. Need decide context? Could be mathematical prompt. Need prove infinitely many prime numbers. Need perhaps clarify meaning: prime numbers? There are infinitely many prime numbers. Need provide proof. Could use Euclid's proof via contradiction or construct. Need perhaps show finite? We need prove infinitely many prime numbers. Several possible proofs:\n\n1. Classical proof via Euclid / minimal prime not divisible? Need show infinitely many primes. A simple proof: assume finite set of primes; construct a new prime not in finite set? Need ensure infinitely many",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "decode_steps": 127,
+        "prefill_s": 0.578,
+        "decode_s": 1.787,
+        "tok_s": 71.08,
+        "ms_tok": 14.07,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer. Need interpret prompt: \"Prove that there are infinitely many prime numbers:\" Means prove infinitely many prime numbers. Need perhaps context? They ask only. Need provide proof. Could be in number theory. Need decide desired level and perhaps address possible interpretations. Need prove infinitely many prime numbers. There are several proofs: using Euclid/Euclid? Need show infinitely many prime numbers. Simple proof via Euclid? Need establish infinitely many primes. Several possible proofs:\n\n1. Construct via Euclid? To prove infinitely many primes, show finite set of primes cannot exhaust? Or construct infinitely many distinct primes via induction? A direct constructive proof",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "cycles": 68,
+        "tau": 1.882,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 1.192,
+        "decode_s": 2.228,
+        "tok_s": 57.0,
+        "ms_tok": 17.54,
+        "exact_match": false,
+        "exact_token_matches": 22,
+        "expected_tokens": 128,
+        "first_diff_idx": 18,
+        "speedup_vs_5a": 0.802
+      }
+    }
+  },
+  "prompts_256": {
+    "Prose": {
+      "wave5a_u16": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need interpret prompt: \"Explain how a hash table handles collisions:\" likely wants explanation. Need perhaps clarify what is is? We need answer likely educational. Need address hash table handles collisions. Need maybe distinguish hashing and collisions. A hash table uses hashing to map keys to positions array positions positions/buckets; collisions occur when distinct keys produce same bucket/slot or same data within a bucket depending implementation. Handles collisions via several mechanisms depending design design: direct collision resolution by resizing/rehash? In hash table collisions handled by:\n1. Hash table design: hashing distributes keys uniformly across many slots (buckets/buckets (large table) reduces collisions; collisions are inevitable but average collisions controlled.\n2. Within a bucket/slot collisions handled in several ways depending depending depending actual implementation:\n   - open addressing: collisions occur when distinct keys map to same bucket/slot; within a bucket either store multiple values in sequentially or linked list/vector/other structure, or handle collisions by shifting/insertion (linear probing) or resizing.\n   - In many hash tables tables contexts open addressing, collisions are handled by either storing multiple values in same bucket (open addressing with linked list/vector) or by using alternative keys/buckets via probing/relocation.",
+        "prompt_tokens": 39,
+        "generated_tokens": 256,
+        "decode_steps": 255,
+        "prefill_s": 0.58,
+        "decode_s": 3.645,
+        "tok_s": 69.97,
+        "ms_tok": 14.29,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need interpret prompt: \"Explain how a hash table handles collisions:\" likely wants explanation. Need perhaps clarify what is being asked. We need answer likely educational. Need explain hash table handles collisions. Need maybe distinguish hashing and collisions. A hash table handles collisions via several mechanisms depending implementation: hashing distributes keys into distinct buckets/indices; collisions occur when same key or differing data produce same bucket/index or within same bucket. Hash table handles collisions by either (1) hashing/modulo distribution to reduce collisions, (2) within a bucket collisions handled by storing multiple items in same bucket/sub-hash/secondary hashing/open addressing/collision strategies. Need explain how a hash table handles collisions. Could include collision definition and methods.\n\nNeed ensure answer aligns prompt maybe they ask \"Explain how a hash table handles collisions:\" We need produce explanation. Could say: A hash table maps data to storage via hashing. Collisions occur when two distinct keys hash to same bucket/index or same bucket. Hash tables handle collisions in several ways depending design:\n\n- Hashing/modulo distribution: A hash table uses a hash function and a table size/modulus such that collisions are as unlikely as possible and average linear-time operations. If collisions occur",
+        "prompt_tokens": 39,
+        "generated_tokens": 256,
+        "cycles": 121,
+        "tau": 2.124,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 1.029,
+        "decode_s": 3.972,
+        "tok_s": 64.2,
+        "ms_tok": 15.58,
+        "speedup_vs_5a": 0.918
+      }
+    },
+    "Code": {
+      "wave5a_u16": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants Python function to compute Fibonacci numbers. Need interpret. User says \"Write a Python function to compute Fibonacci numbers:\" We need respond with function perhaps plus explanation. Need decide context. Could be open prompt. Need produce Python function. Need maybe include multiple variants? We need satisfy. We can write function compute Fibonacci numbers. Need clarify input? A Python function to compute Fibonacci numbers. We can provide function that accepts n and returns nth Fibonacci number. Need perhaps account indexing and definition. Could include implementation using iterative efficient and perhaps optional parameter. Need maybe mention definition F(0)=0, F(1)=1. Let's craft answer with Python function and explanation. Since desired oververbosity 5, moderate. Include function and maybe alternative using recursion? User only asked write function. We can give a clear function.\n\nNeed ensure correctness and perhaps Pythonic. Let's think.\n\n\"Write a Python function to compute Fibonacci numbers:\" Could be they expect code only? But as assistant should answer with function and explanation. We can include:\n\ndef fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\n    Assumes F(0)=0 and F(1)=1.\n    \"\"\"\n",
+        "prompt_tokens": 40,
+        "generated_tokens": 256,
+        "decode_steps": 255,
+        "prefill_s": 0.565,
+        "decode_s": 3.538,
+        "tok_s": 72.07,
+        "ms_tok": 13.88,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants Python function to compute Fibonacci numbers. Need interpret. User says \"Write a Python function to compute Fibonacci numbers:\" open. We need respond perhaps provide function and explanation. Need decide desired. Could give Python function. Need maybe include multiple methods? We need satisfy. Since prompt only asks write function. We can provide a Python function. Need perhaps clarify input? Compute Fibonacci numbers generally. Could implement function accepting n and return nth Fibonacci number. Need perhaps include definition and examples. Let's craft answer with Python function. Could include iterative efficient function. Also maybe note indexing. Let's think.\n\nWe need answer in context of prompt likely they want code. We can write a Python function to compute Fibonacci numbers. We can present a function `fibonacci(n)` that returns the nth Fibonacci number. Need handle n maybe positive integer. Could also implement function that computes a list of Fibonacci numbers? Hmm prompt ambiguous. \"Write a Python function to compute Fibonacci numbers:\" maybe they expect code. We can give a clear function plus explanation and examples.\n\nPotential solution: Python function `fibonacci(n)` using iterative method to compute nth Fibonacci number. Need decide indexing: Fibonacci numbers often F_1=1, F_2=1",
+        "prompt_tokens": 40,
+        "generated_tokens": 256,
+        "cycles": 94,
+        "tau": 2.734,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 1.285,
+        "decode_s": 3.166,
+        "tok_s": 80.55,
+        "ms_tok": 12.42,
+        "speedup_vs_5a": 1.118
+      }
+    },
+    "Math": {
+      "wave5a_u16": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer. Need interpret prompt: \"Prove that there are infinitely many prime numbers:\" likely wants proof. Need decide context? Could be mathematical prompt. Need prove infinitely many prime numbers. Need perhaps clarify meaning: prime numbers? There are infinitely many prime numbers. Need provide proof. Could use Euclid's proof via contradiction or construct. Need perhaps show finite? We need prove infinitely many prime numbers. Several possible proofs:\n\n1. Classical proof via Euclid / minimal prime not divisible? Need show infinitely many primes. A simple proof: assume finite set of primes; construct a new prime not in finite set? Need ensure infinitely many distinct prime numbers. There are several elegant proofs.\n\nWe need answer likely in prompt style: \"Prove that there are infinitely many prime numbers:\" Could be they expect proof maybe using contradiction and construction. Need formulate.\n\nWe need be careful: Prime numbers infinite. A direct proof: Suppose finite set of primes? To prove infinitely many primes, show construction depending on finite set or using infinitude of something. Several methods:\n\n- Euclid style: If finite set of primes P, consider N = (product of those primes) + 1. It is > 1 and not divisible by any prime in finite set.",
+        "prompt_tokens": 40,
+        "generated_tokens": 256,
+        "decode_steps": 255,
+        "prefill_s": 0.574,
+        "decode_s": 3.558,
+        "tok_s": 71.67,
+        "ms_tok": 13.95,
+        "vram_gib": 9.01
+      },
+      "wave6_dflash2": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer. Need interpret prompt: \"Prove that there are infinitely many prime numbers:\" Means prove infinitely many prime numbers. Need perhaps context? They ask only. Need provide proof. Could be in number theory. Need decide desired level and perhaps address possible interpretations. Need prove infinitely many prime numbers. There are several proofs: using Euclid/Euclid? Need show infinitely many prime numbers. Simple proof via Euclid? Need establish infinitely many primes. Several possible proofs:\n\n1. Construct via Euclid? To prove infinitely many primes, show finite set of primes cannot exhaust? Or construct infinitely many distinct primes via induction? A direct constructive proof using Euclid's lemma? Need prove infinitely many prime numbers. Could show using fact that set of prime divisors of a number? Hmm.\n\nWe need prove infinitely many prime numbers. A very simple proof: Suppose finite set of primes? To prove infinitely many primes, assume finite set and derive contradiction? Or construct an infinite list of primes. Need robust proof.\n\nApproaches:\n\n- Use Euclid's proof style: Let p1,...,pk be finite list of primes. Consider N = p1*...*pk + 1. By definition N is greater than each prime? Actually N is not divisible by",
+        "prompt_tokens": 40,
+        "generated_tokens": 256,
+        "cycles": 130,
+        "tau": 1.969,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 1.194,
+        "decode_s": 4.299,
+        "tok_s": 59.31,
+        "ms_tok": 16.86,
+        "speedup_vs_5a": 0.828
+      }
+    }
+  },
+  "context_sweep": [
+    {
+      "ctx": 512,
+      "wave5a_u16_tok_s": 69.86,
+      "wave5a_u16_ms_tok": 14.31,
+      "ms_draft": 5.99,
+      "ms_verify_m8": 28.25,
+      "ms_ctx": 0.95,
+      "ms_cycle": 35.19,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 15.47,
+      "tok_s_effective": 64.66,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.926
+    },
+    {
+      "ctx": 4096,
+      "wave5a_u16_tok_s": 68.22,
+      "wave5a_u16_ms_tok": 14.66,
+      "ms_draft": 8.81,
+      "ms_verify_m8": 31.57,
+      "ms_ctx": 0.83,
+      "ms_cycle": 41.21,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 18.11,
+      "tok_s_effective": 55.23,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.81
+    },
+    {
+      "ctx": 16384,
+      "wave5a_u16_tok_s": 63.93,
+      "wave5a_u16_ms_tok": 15.64,
+      "ms_draft": 8.24,
+      "ms_verify_m8": 32.36,
+      "ms_ctx": 1.05,
+      "ms_cycle": 41.64,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 18.3,
+      "tok_s_effective": 54.65,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.855
+    },
+    {
+      "ctx": 32768,
+      "wave5a_u16_tok_s": 66.46,
+      "wave5a_u16_ms_tok": 15.05,
+      "ms_draft": 8.35,
+      "ms_verify_m8": 32.22,
+      "ms_ctx": 0.84,
+      "ms_cycle": 41.41,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 18.2,
+      "tok_s_effective": 54.96,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.827
+    },
+    {
+      "ctx": 65536,
+      "wave5a_u16_tok_s": 66.0,
+      "wave5a_u16_ms_tok": 15.15,
+      "ms_draft": 8.44,
+      "ms_verify_m8": 31.57,
+      "ms_ctx": 0.99,
+      "ms_cycle": 41.0,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 18.02,
+      "tok_s_effective": 55.5,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.841
+    },
+    {
+      "ctx": 131072,
+      "wave5a_u16_tok_s": 67.6,
+      "wave5a_u16_ms_tok": 14.79,
+      "ms_draft": 8.26,
+      "ms_verify_m8": 32.72,
+      "ms_ctx": 0.8,
+      "ms_cycle": 41.78,
+      "tau_avg": 2.276,
+      "ms_tok_effective": 18.36,
+      "tok_s_effective": 54.47,
+      "vram_gib": 9.01,
+      "speedup_vs_5a": 0.806
+    }
+  ]
+}
