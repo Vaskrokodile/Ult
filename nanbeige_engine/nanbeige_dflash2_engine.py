@@ -33,9 +33,19 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
-from c2f_lm_head_nanbeige import DEFAULT_MODEL_DIR  # noqa: E402
+from c2f_lm_head_nanbeige import DEFAULT_C2F_PATH, DEFAULT_MODEL_DIR  # noqa: E402
+from dflash2_c2f_head import DFlash2C2FHead  # noqa: E402
 from dflash2_drafter import DFlash2Drafter, TARGET_LAYER_IDS_DEFAULT  # noqa: E402
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine  # noqa: E402
+from nanbeige_fused_cycle_kernel import (  # noqa: E402
+    embed_q4_1_lookup_t8,
+    fused_dflash2_knorm_rope_ctx_dpos_t8,
+    fused_dflash2_qknorm_rope_dpos_t8,
+)
+from nanbeige_lm_argmax_t8 import (  # noqa: E402
+    q3_1_g64_lm_head_argmax_t8,
+    q4_1_lm_head_argmax_t8,
+)
 from nanbeige_kernels import (  # noqa: E402
     Q8_1_BLOCK_BYTES,
     advance_d_pos,
@@ -43,9 +53,12 @@ from nanbeige_kernels import (  # noqa: E402
     quantize_x_q8_1,
     rmsnorm_bf16,
 )
+import nanbeige_m8_kernels as _m8_kernels_mod  # noqa: E402
 from nanbeige_m8_kernels import (  # noqa: E402
     GQA6Int4VerifyM8Scratch,
     dflash2_candidate_select_greedy,
+    dflash2_grouped_conv_add_res,
+    dflash2_grouped_conv_q8,
     dflash2_noncausal_gqa6_attn_dctx,
     gqa6_int4_verify_m8_sparse_attn_dpos,
     q3_1_g64_dp4a_gemv_t8,
@@ -57,6 +70,7 @@ from nanbeige_m8_kernels import (  # noqa: E402
     q4_1_fused_qkv_t8,
     q4_1_gemv_add_res_t8,
     rope_kv_int4_write_t8_dpos,
+    topk16_bf16_rows7,
 )
 from nanbeige_wave4_kernels import (  # noqa: E402
     gqa6_int4_sparse_attn_q8_out_dpos,
@@ -83,6 +97,11 @@ class NanbeigeDFlash2Engine:
         max_ctx: int = 131072,
         max_draft_ctx: Optional[int] = None,
         use_wave5_max: bool = True,
+        use_wave4_turbo: bool = True,
+        use_c2f_drafter: bool = False,
+        c2f_path: Optional[str] = None,
+        c2f_top_c: int = 256,
+        use_fused_lm_argmax: bool = True,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -98,7 +117,7 @@ class NanbeigeDFlash2Engine:
                 share_quest_across_loops=True,
                 use_c2f=False,
                 use_wave5_max=use_wave5_max,
-                use_wave4_turbo=True,
+                use_wave4_turbo=use_wave4_turbo,
                 device=device,
                 verbose=verbose,
             )
@@ -110,15 +129,30 @@ class NanbeigeDFlash2Engine:
         eng = self.engine
 
         if max_draft_ctx is None:
-            max_draft_ctx = 2048 if eng.max_ctx >= 65536 else 4096
+            if eng.max_ctx >= 65536 and not getattr(eng, "use_wave5_max", use_wave5_max):
+                max_draft_ctx = 1024
+            elif eng.max_ctx >= 65536:
+                max_draft_ctx = 2048
+            else:
+                max_draft_ctx = 4096
         self.max_draft_ctx = int(max_draft_ctx)
 
-        # Load official DFlash2 5-layer Q4_1 drafter (~583 MiB + ~40 MiB KV @ 2048)
+        # Load official DFlash2 5-layer Q4_1/Q3_1 drafter
         self.drafter = DFlash2Drafter.from_file(
             path=dflash2_ckpt_path,
             device=str(dev),
             max_draft_ctx=self.max_draft_ctx,
         )
+        self.use_c2f_drafter = bool(use_c2f_drafter)
+        self.c2f_top_c = int(c2f_top_c)
+        self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
+        self.c2f_head: Optional[DFlash2C2FHead] = None
+        if self.use_c2f_drafter:
+            self.c2f_head = DFlash2C2FHead(
+                c2f_path=c2f_path or DEFAULT_C2F_PATH,
+                top_c=self.c2f_top_c,
+                device=str(dev),
+            )
         self.block_size: int = self.drafter.block_size  # 8
         assert self.block_size == 8, f"Expected DFlash2 block_size=8, got {self.block_size}"
         self.target_layer_ids: Tuple[int, ...] = self.drafter.target_layer_ids  # (1, 10, 22, 32, 40)
@@ -153,6 +187,8 @@ class NanbeigeDFlash2Engine:
         self._df_h_8 = torch.empty((B, H), device=dev, dtype=torch.bfloat16)
         self._df_q_8 = torch.empty((B, eng.n_head_q, eng.head_dim), device=dev, dtype=torch.bfloat16)
         self._df_k_8 = torch.empty((B, eng.n_head_kv, eng.head_dim), device=dev, dtype=torch.bfloat16)
+        self._df_q_rot_8 = torch.empty((B, eng.n_head_q, eng.head_dim), device=dev, dtype=torch.bfloat16)
+        self._df_k_rot_8 = torch.empty((B, eng.n_head_kv, eng.head_dim), device=dev, dtype=torch.bfloat16)
         self._df_v_8 = torch.empty((B, eng.n_head_kv, eng.head_dim), device=dev, dtype=torch.bfloat16)
         self._df_attn_raw_8 = torch.empty((B, eng.n_head_q, eng.head_dim), device=dev, dtype=torch.bfloat16)
         self._df_attn_out_8 = torch.empty((B, H), device=dev, dtype=torch.bfloat16)
@@ -175,9 +211,9 @@ class NanbeigeDFlash2Engine:
             dtype=torch.bfloat16,
         )
         self._df_logits_7 = torch.empty((B - 1, V), device=dev, dtype=torch.bfloat16)
+        self._df_cand_ids_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.int32)
+        self._df_cand_vals_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.float32)
         self._df_pred_h_7 = torch.empty((B - 1, H), device=dev, dtype=torch.bfloat16)
-        self._df_pos_cos = torch.empty((B, 1, eng.head_dim // 2), device=dev, dtype=torch.bfloat16)
-        self._df_pos_sin = torch.empty((B, 1, eng.head_dim // 2), device=dev, dtype=torch.bfloat16)
 
         # Single-step prefill feature capture buffer
         self._prefill_feat_1 = torch.empty((1, self.n_target_feats * H), device=dev, dtype=torch.bfloat16)
@@ -220,9 +256,8 @@ class NanbeigeDFlash2Engine:
         H = eng.hidden_size
         B = self.block_size  # 8
 
-        # 1. Embed all 8 tokens into _h_m8 [8, 3072]
-        for m in range(B):
-            embed_q4_1_lookup(eng.emb_q4, eng.emb_sc, eng.emb_mn, self._d_block_ids_8[m : m + 1], self._h_m8[m], K=H)
+        # 1. Embed all 8 tokens into _h_m8 [8, 3072] (1-launch!)
+        embed_q4_1_lookup_t8(eng.emb_q4, eng.emb_sc, eng.emb_mn, self._d_block_ids_8, self._h_m8, K=H)
 
         # 2. Loop 0 (kv_l = 0..21) and Loop 1 (kv_l = 22..43)
         for loop_idx in range(eng.num_loops):
@@ -352,27 +387,39 @@ class NanbeigeDFlash2Engine:
 
         # 3. 1-Read T=8 Full Exact 166,144-Vocab LM Head -> _argmax_m8 [8]
         quantize_x_q8_1(self._h_m8, self._x_q8_3072_m8)
-        if getattr(eng, "is_q3_lm", False):
-            q3_1_g64_dp4a_gemv_t8(
-                eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
-                self._x_q8_3072_m8, self._logits_m8, N=eng.vocab_size, K=H,
-            )
+        if self.use_fused_lm_argmax:
+            if getattr(eng, "is_q3_lm", False):
+                q3_1_g64_lm_head_argmax_t8(
+                    eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
+                    self._x_q8_3072_m8, self._argmax_m8, N=eng.vocab_size, K=H,
+                )
+            else:
+                q4_1_lm_head_argmax_t8(
+                    eng.lm_q4, eng.lm_sc, eng.lm_mn,
+                    self._x_q8_3072_m8, self._argmax_m8, N=eng.vocab_size, K=H,
+                )
         else:
-            q4_1_dp4a_gemv_t8(
-                eng.lm_q4, eng.lm_sc, eng.lm_mn,
-                self._x_q8_3072_m8, self._logits_m8, N=eng.vocab_size, K=H,
-            )
-        self._argmax_m8.copy_(torch.argmax(self._logits_m8, dim=-1))
+            if getattr(eng, "is_q3_lm", False):
+                q3_1_g64_dp4a_gemv_t8(
+                    eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
+                    self._x_q8_3072_m8, self._logits_m8, N=eng.vocab_size, K=H,
+                )
+            else:
+                q4_1_dp4a_gemv_t8(
+                    eng.lm_q4, eng.lm_sc, eng.lm_mn,
+                    self._x_q8_3072_m8, self._logits_m8, N=eng.vocab_size, K=H,
+                )
+            self._argmax_m8.copy_(torch.argmax(self._logits_m8, dim=-1))
         self._cycle_out_16[:B].copy_(self._d_block_ids_8)
         self._cycle_out_16[B:].copy_(self._argmax_m8)
 
     def _run_ctx_append_m8_in_graph(self) -> None:
-        """100% CUDAGraph-safe M=8 DFlash2 context KV projection -> `_df_ctx_k_5x8` & `_df_ctx_v_5x8` (~0.6 ms!)."""
+        """100% CUDAGraph-safe M=8 DFlash2 context KV projection -> `_df_ctx_k_5x8` & `_df_ctx_v_5x8` (reads GPU `d_pos`!)."""
+        eng = self.engine
         df = self.drafter
         B = self.block_size
         H = df.hidden_size
         D = df.head_dim
-        d2 = D // 2
         n_kv = df.n_head_kv
         kv_dim = n_kv * D
         feat_dim = self.n_target_feats * H
@@ -383,13 +430,24 @@ class NanbeigeDFlash2Engine:
         quantize_x_q8_1(self._df_ctx_h_8, self._df_x_q8_3072_8)
 
         for l, lw in enumerate(df.layers):
-            q4_1_dp4a_gemv_t8(lw.wk_q4, lw.wk_sc, lw.wk_mn, self._df_x_q8_3072_8, self._df_ctx_k_8, N=kv_dim, K=H)
-            k = F.rms_norm(self._df_ctx_k_8.view(B, n_kv, D), (D,), lw.k_norm, df.eps)
-            k1, k2 = k[..., :d2], k[..., d2:]
-            self._df_ctx_k_5x8[l, :, :, :d2].copy_(k1 * self._df_pos_cos - k2 * self._df_pos_sin)
-            self._df_ctx_k_5x8[l, :, :, d2:].copy_(k1 * self._df_pos_sin + k2 * self._df_pos_cos)
+            if df.is_q3_layers:
+                q3_1_g64_dp4a_gemv_t8(lw.wk_lo2, lw.wk_hi1, lw.wk_sc, lw.wk_mn, self._df_x_q8_3072_8, self._df_ctx_k_8, N=kv_dim, K=H)
+            else:
+                q4_1_dp4a_gemv_t8(lw.wk_q4, lw.wk_sc, lw.wk_mn, self._df_x_q8_3072_8, self._df_ctx_k_8, N=kv_dim, K=H)
+            fused_dflash2_knorm_rope_ctx_dpos_t8(
+                self._df_ctx_k_8.view(B, n_kv, D),
+                lw.k_norm,
+                eng.rope_cos,
+                eng.rope_sin,
+                eng._d_pos,
+                self._df_ctx_k_5x8[l],
+                eps=df.eps,
+            )
 
-            q4_1_dp4a_gemv_t8(lw.wv_q4, lw.wv_sc, lw.wv_mn, self._df_x_q8_3072_8, self._df_ctx_v_8, N=kv_dim, K=H)
+            if df.is_q3_layers:
+                q3_1_g64_dp4a_gemv_t8(lw.wv_lo2, lw.wv_hi1, lw.wv_sc, lw.wv_mn, self._df_x_q8_3072_8, self._df_ctx_v_8, N=kv_dim, K=H)
+            else:
+                q4_1_dp4a_gemv_t8(lw.wv_q4, lw.wv_sc, lw.wv_mn, self._df_x_q8_3072_8, self._df_ctx_v_8, N=kv_dim, K=H)
             self._df_ctx_v_5x8[l].copy_(self._df_ctx_v_8.view(B, n_kv, D))
 
     @torch.inference_mode()
@@ -402,8 +460,6 @@ class NanbeigeDFlash2Engine:
         self._d_block_ids_8.fill_(1)
         self._df_ids_8[0].fill_(1)
         self._df_ids_8[1:].fill_(self.drafter.mask_token_id)
-        self._df_pos_cos.copy_(eng.rope_cos[: self.block_size].to(torch.bfloat16).unsqueeze(1))
-        self._df_pos_sin.copy_(eng.rope_sin[: self.block_size].to(torch.bfloat16).unsqueeze(1))
 
         s = torch.cuda.Stream(device=dev)
         s.wait_stream(torch.cuda.current_stream(dev))
@@ -492,13 +548,19 @@ class NanbeigeDFlash2Engine:
         d2 = df.head_dim // 2
 
         for l, lw in enumerate(df.layers):
-            q4_1_dp4a_gemv_t8(lw.wk_q4, lw.wk_sc, lw.wk_mn, x_q8_h, k_buf, N=df.n_head_kv * df.head_dim, K=H)
+            if df.is_q3_layers:
+                q3_1_g64_dp4a_gemv_t8(lw.wk_lo2, lw.wk_hi1, lw.wk_sc, lw.wk_mn, x_q8_h, k_buf, N=df.n_head_kv * df.head_dim, K=H)
+            else:
+                q4_1_dp4a_gemv_t8(lw.wk_q4, lw.wk_sc, lw.wk_mn, x_q8_h, k_buf, N=df.n_head_kv * df.head_dim, K=H)
             k = F.rms_norm(k_buf.view(N, df.n_head_kv, df.head_dim), (df.head_dim,), lw.k_norm, df.eps)
             k1, k2 = k[..., :d2], k[..., d2:]
             df.draft_k[l, w0:w1, :, :d2].copy_(k1 * cos_n - k2 * sin_n)
             df.draft_k[l, w0:w1, :, d2:].copy_(k1 * sin_n + k2 * cos_n)
 
-            q4_1_dp4a_gemv_t8(lw.wv_q4, lw.wv_sc, lw.wv_mn, x_q8_h, v_buf, N=df.n_head_kv * df.head_dim, K=H)
+            if df.is_q3_layers:
+                q3_1_g64_dp4a_gemv_t8(lw.wv_lo2, lw.wv_hi1, lw.wv_sc, lw.wv_mn, x_q8_h, v_buf, N=df.n_head_kv * df.head_dim, K=H)
+            else:
+                q4_1_dp4a_gemv_t8(lw.wv_q4, lw.wv_sc, lw.wv_mn, x_q8_h, v_buf, N=df.n_head_kv * df.head_dim, K=H)
             df.draft_v[l, w0:w1].copy_(v_buf.view(N, df.n_head_kv, df.head_dim))
 
         df.ctx_len = w1
@@ -511,84 +573,117 @@ class NanbeigeDFlash2Engine:
         H = df.hidden_size        # 3072
         Q = eng.q_dim             # 6144
         I = df.intermediate_size  # 10752
-        d2 = df.head_dim // 2
 
-        for m in range(B):
-            embed_q4_1_lookup(eng.emb_q4, eng.emb_sc, eng.emb_mn, self._df_ids_8[m : m + 1], self._df_h_8[m], K=H)
+        embed_q4_1_lookup_t8(eng.emb_q4, eng.emb_sc, eng.emb_mn, self._df_ids_8, self._df_h_8, K=H)
         h = self._df_h_8
 
         for l, lw in enumerate(df.layers):
             res = h
             h_in = F.rms_norm(h, (H,), lw.input_layernorm, df.eps)
             proj_a = F.linear(h_in, lw.attn_conv_proj).view(B, 2, 2, df.num_groups)
-            h_conv = df._grouped_conv(h_in, proj_a[:, 0], lw.attn_conv_base[0])
+            dflash2_grouped_conv_q8(h_in, proj_a[:, 0].contiguous(), lw.attn_conv_base[0], self._df_x_q8_3072_8)
 
-            quantize_x_q8_1(h_conv, self._df_x_q8_3072_8)
-            q4_1_fused_qkv_t8(
-                lw.wq_q4, lw.wq_sc, lw.wq_mn,
-                lw.wk_q4, lw.wk_sc, lw.wk_mn,
-                lw.wv_q4, lw.wv_sc, lw.wv_mn,
-                self._df_x_q8_3072_8,
-                self._df_q_8, self._df_k_8, self._df_v_8,
-                q_dim=Q, kv_dim=eng.kv_dim, K=H,
+            if df.is_q3_layers:
+                q3_1_g64_fused_qkv_t8(
+                    lw.wq_lo2, lw.wq_hi1, lw.wq_sc, lw.wq_mn,
+                    lw.wk_lo2, lw.wk_hi1, lw.wk_sc, lw.wk_mn,
+                    lw.wv_lo2, lw.wv_hi1, lw.wv_sc, lw.wv_mn,
+                    self._df_x_q8_3072_8,
+                    self._df_q_8, self._df_k_8, self._df_v_8,
+                    q_dim=Q, kv_dim=eng.kv_dim, K=H,
+                )
+            else:
+                q4_1_fused_qkv_t8(
+                    lw.wq_q4, lw.wq_sc, lw.wq_mn,
+                    lw.wk_q4, lw.wk_sc, lw.wk_mn,
+                    lw.wv_q4, lw.wv_sc, lw.wv_mn,
+                    self._df_x_q8_3072_8,
+                    self._df_q_8, self._df_k_8, self._df_v_8,
+                    q_dim=Q, kv_dim=eng.kv_dim, K=H,
+                )
+
+            # 1-launch fused QK-RMSNorm + NeoX RoPE reading GPU eng._d_pos!
+            fused_dflash2_qknorm_rope_dpos_t8(
+                self._df_q_8, self._df_k_8,
+                lw.q_norm, lw.k_norm,
+                eng.rope_cos, eng.rope_sin, eng._d_pos,
+                self._df_q_rot_8, self._df_k_rot_8,
+                eps=df.eps,
             )
-
-            qn = F.rms_norm(self._df_q_8, (df.head_dim,), lw.q_norm, df.eps)
-            q = torch.cat([qn[..., :d2] * self._df_pos_cos - qn[..., d2:] * self._df_pos_sin,
-                           qn[..., :d2] * self._df_pos_sin + qn[..., d2:] * self._df_pos_cos], dim=-1).contiguous()
-            kn = F.rms_norm(self._df_k_8, (df.head_dim,), lw.k_norm, df.eps)
-            k_blk = torch.cat([kn[..., :d2] * self._df_pos_cos - kn[..., d2:] * self._df_pos_sin,
-                               kn[..., :d2] * self._df_pos_sin + kn[..., d2:] * self._df_pos_cos], dim=-1).contiguous()
 
             # 0.23 ms CUDAGraph-safe non-causal GQA-6 attention reading ONLY 0..d_ctx_len-1 + 8 block tokens!
             dflash2_noncausal_gqa6_attn_dctx(
-                q, df.draft_k[l], df.draft_v[l], k_blk, self._df_v_8,
+                self._df_q_rot_8, df.draft_k[l], df.draft_v[l], self._df_k_rot_8, self._df_v_8,
                 self._d_df_ctx_len, self._df_attn_raw_8,
                 n_head_q=df.n_head_q, n_head_kv=df.n_head_kv,
             )
 
             quantize_x_q8_1(self._df_attn_raw_8.view(B, Q), self._df_x_q8_6144_8)
-            q4_1_dp4a_gemv_t8(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
-            h = df._grouped_conv(self._df_attn_out_8, proj_a[:, 1], lw.attn_conv_base[1]) + res
+            if df.is_q3_layers:
+                q3_1_g64_dp4a_gemv_t8(lw.wo_lo2, lw.wo_hi1, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
+            else:
+                q4_1_dp4a_gemv_t8(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
+
+            dflash2_grouped_conv_add_res(self._df_attn_out_8, proj_a[:, 1].contiguous(), lw.attn_conv_base[1], res, res)
+            h = res
 
             res = h
             h_in = F.rms_norm(h, (H,), lw.post_attn_layernorm, df.eps)
             proj_m = F.linear(h_in, lw.mlp_conv_proj).view(B, 2, 2, df.num_groups)
-            h_conv = df._grouped_conv(h_in, proj_m[:, 0], lw.mlp_conv_base[0])
+            dflash2_grouped_conv_q8(h_in, proj_m[:, 0].contiguous(), lw.mlp_conv_base[0], self._df_x_q8_3072_8)
 
-            quantize_x_q8_1(h_conv, self._df_x_q8_3072_8)
-            q4_1_fused_gate_up_swiglu_q8_1_t8(
-                lw.wg_q4, lw.wg_sc, lw.wg_mn,
-                lw.wu_q4, lw.wu_sc, lw.wu_mn,
-                self._df_x_q8_3072_8, out_q8=self._df_mlp_q8_8,
-                N=I, K=H,
-            )
-            q4_1_dp4a_gemv_t8(lw.wd_q4, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
-            h = df._grouped_conv(self._df_mlp_out_8, proj_m[:, 1], lw.mlp_conv_base[1]) + res
+            if df.is_q3_layers:
+                q3_1_g64_fused_gate_up_swiglu_q8_1_t8(
+                    lw.wg_lo2, lw.wg_hi1, lw.wg_sc, lw.wg_mn,
+                    lw.wu_lo2, lw.wu_hi1, lw.wu_sc, lw.wu_mn,
+                    self._df_x_q8_3072_8, out_q8=self._df_mlp_q8_8,
+                    N=I, K=H,
+                )
+                q3_1_g64_dp4a_gemv_t8(lw.wd_lo2, lw.wd_hi1, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
+            else:
+                q4_1_fused_gate_up_swiglu_q8_1_t8(
+                    lw.wg_q4, lw.wg_sc, lw.wg_mn,
+                    lw.wu_q4, lw.wu_sc, lw.wu_mn,
+                    self._df_x_q8_3072_8, out_q8=self._df_mlp_q8_8,
+                    N=I, K=H,
+                )
+                q4_1_dp4a_gemv_t8(lw.wd_q4, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
+
+            dflash2_grouped_conv_add_res(self._df_mlp_out_8, proj_m[:, 1].contiguous(), lw.mlp_conv_base[1], res, res)
+            h = res
 
         rmsnorm_bf16(h, df.final_norm, h, eps=df.eps)
         self._df_pred_h_7.copy_(h[1:B])
 
-        x_q8_7 = self._df_x_q8_3072_8[: B - 1]
-        quantize_x_q8_1(self._df_pred_h_7, x_q8_7)
-        if getattr(eng, "is_q3_lm", False):
-            q3_1_g64_dp4a_gemv_t8(
-                eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
-                x_q8_7, self._df_logits_7, N=eng.vocab_size, K=H,
+        if self.c2f_head is not None:
+            if getattr(eng, "is_q3_lm", False):
+                lm_weights = (eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn)
+            else:
+                lm_weights = (eng.lm_q4, eng.lm_sc, eng.lm_mn)
+            cand_ids, vals = self.c2f_head.c2f_lm_head_topk16_t7(
+                self._df_pred_h_7, lm_weights, top_c=self.c2f_top_c
             )
         else:
-            q4_1_dp4a_gemv_t8(
-                eng.lm_q4, eng.lm_sc, eng.lm_mn,
-                x_q8_7, self._df_logits_7, N=eng.vocab_size, K=H,
-            )
+            x_q8_7 = self._df_x_q8_3072_8[: B - 1]
+            quantize_x_q8_1(self._df_pred_h_7, x_q8_7)
+            if getattr(eng, "is_q3_lm", False):
+                q3_1_g64_dp4a_gemv_t8(
+                    eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
+                    x_q8_7, self._df_logits_7, N=eng.vocab_size, K=H,
+                )
+            else:
+                q4_1_dp4a_gemv_t8(
+                    eng.lm_q4, eng.lm_sc, eng.lm_mn,
+                    x_q8_7, self._df_logits_7, N=eng.vocab_size, K=H,
+                )
+            cand_ids, vals = topk16_bf16_rows7(self._df_logits_7, self._df_cand_ids_7, self._df_cand_vals_7)
 
-        # 100% GPU Top-16 + 0.045 ms GPU CandidateSelector writing [anchor, d0..d6] straight into _d_block_ids_8!
-        vals, cand_ids = torch.topk(self._df_logits_7.float(), k=df.selector_top_k, dim=-1)
+        # 100% GPU CandidateSelector writing [anchor, d0..d6] straight into _d_block_ids_8!
         pred_h_sel = F.linear(self._df_pred_h_7, df.sel_hidden_proj).float()
         dflash2_candidate_select_greedy(
             self._df_ids_8[:1],
             pred_h_sel,
-            cand_ids.to(torch.int32),
+            cand_ids,
             vals,
             df.pred_cb_i8,
             df.pred_cb_sc,
@@ -598,14 +693,13 @@ class NanbeigeDFlash2Engine:
         )
 
     @torch.inference_mode()
-    def draft_block8_gpu(self, anchor_tok: int, pos: int) -> None:
+    def draft_block8_gpu(self, anchor_tok: int, pos: Optional[int] = None) -> None:
         """Zero-CPU-sync CUDAGraph Block-8 Draft: writes `[anchor, d0..d6]` straight into `self._d_block_ids_8`!"""
         eng = self.engine
-        B = self.block_size
         self._df_ids_8[0].fill_(int(anchor_tok))
         self._d_df_ctx_len.fill_(int(self.drafter.ctx_len))
-        self._df_pos_cos.copy_(eng.rope_cos[pos : pos + B].to(torch.bfloat16).unsqueeze(1))
-        self._df_pos_sin.copy_(eng.rope_sin[pos : pos + B].to(torch.bfloat16).unsqueeze(1))
+        if pos is not None and int(pos) != eng.cur_pos:
+            eng._d_pos.fill_(int(pos))
         self.graph_draft_block8.replay()
 
     @torch.inference_mode()

@@ -48,7 +48,11 @@ from nanbeige_kernels import (  # noqa: E402
     rmsnorm_q8_1,
     rope_kv_int4_write_quest_dpos,
 )
-from quant_dflash2 import DEFAULT_DFLASH2_OUT  # noqa: E402
+from nanbeige_wave4_kernels import (  # noqa: E402
+    dequantize_q3_1_g64_gpu,
+    q3_1_g64_dp4a_gemv,
+)
+from quant_dflash2 import DEFAULT_DFLASH2_OUT, DEFAULT_DFLASH2_Q3_OUT  # noqa: E402
 from quant_nanbeige import dequantize_q4_1  # noqa: E402
 
 # Optional Wave 6 M=8 fused kernels (auto-used when available!)
@@ -77,27 +81,44 @@ class DFlash2LayerWeights:
     attn_conv_proj: torch.Tensor       # [768, 3072] BF16
     mlp_conv_base: torch.Tensor        # [2, 2, 3072] BF16
     mlp_conv_proj: torch.Tensor        # [768, 3072] BF16
-    wq_q4: torch.Tensor
-    wq_sc: torch.Tensor
-    wq_mn: torch.Tensor
-    wk_q4: torch.Tensor
-    wk_sc: torch.Tensor
-    wk_mn: torch.Tensor
-    wv_q4: torch.Tensor
-    wv_sc: torch.Tensor
-    wv_mn: torch.Tensor
-    wo_q4: torch.Tensor
-    wo_sc: torch.Tensor
-    wo_mn: torch.Tensor
-    wg_q4: torch.Tensor
-    wg_sc: torch.Tensor
-    wg_mn: torch.Tensor
-    wu_q4: torch.Tensor
-    wu_sc: torch.Tensor
-    wu_mn: torch.Tensor
-    wd_q4: torch.Tensor
-    wd_sc: torch.Tensor
-    wd_mn: torch.Tensor
+    is_q3: bool = False
+    # Q4_1 weights (populated when is_q3=False)
+    wq_q4: Optional[torch.Tensor] = None
+    wq_sc: Optional[torch.Tensor] = None
+    wq_mn: Optional[torch.Tensor] = None
+    wk_q4: Optional[torch.Tensor] = None
+    wk_sc: Optional[torch.Tensor] = None
+    wk_mn: Optional[torch.Tensor] = None
+    wv_q4: Optional[torch.Tensor] = None
+    wv_sc: Optional[torch.Tensor] = None
+    wv_mn: Optional[torch.Tensor] = None
+    wo_q4: Optional[torch.Tensor] = None
+    wo_sc: Optional[torch.Tensor] = None
+    wo_mn: Optional[torch.Tensor] = None
+    wg_q4: Optional[torch.Tensor] = None
+    wg_sc: Optional[torch.Tensor] = None
+    wg_mn: Optional[torch.Tensor] = None
+    wu_q4: Optional[torch.Tensor] = None
+    wu_sc: Optional[torch.Tensor] = None
+    wu_mn: Optional[torch.Tensor] = None
+    wd_q4: Optional[torch.Tensor] = None
+    wd_sc: Optional[torch.Tensor] = None
+    wd_mn: Optional[torch.Tensor] = None
+    # Q3_1 Group-64 weights (populated when is_q3=True)
+    wq_lo2: Optional[torch.Tensor] = None
+    wq_hi1: Optional[torch.Tensor] = None
+    wk_lo2: Optional[torch.Tensor] = None
+    wk_hi1: Optional[torch.Tensor] = None
+    wv_lo2: Optional[torch.Tensor] = None
+    wv_hi1: Optional[torch.Tensor] = None
+    wo_lo2: Optional[torch.Tensor] = None
+    wo_hi1: Optional[torch.Tensor] = None
+    wg_lo2: Optional[torch.Tensor] = None
+    wg_hi1: Optional[torch.Tensor] = None
+    wu_lo2: Optional[torch.Tensor] = None
+    wu_hi1: Optional[torch.Tensor] = None
+    wd_lo2: Optional[torch.Tensor] = None
+    wd_hi1: Optional[torch.Tensor] = None
 
 
 class DFlash2Drafter:
@@ -143,42 +164,35 @@ class DFlash2Drafter:
         self.hidden_norm = ckpt["hidden_norm"].to(dev, dtype=torch.bfloat16).contiguous()
         self.final_norm = ckpt["norm"].to(dev, dtype=torch.bfloat16).contiguous()
 
-        # 5 layers
+        # 5 layers (supports BOTH Q4_1 and Q3_1 Group-64!)
+        self.is_q3_layers: bool = bool(
+            ckpt.get("is_q3_layers", False) or (len(ckpt["layers"]) > 0 and "wq.lo2" in ckpt["layers"][0])
+        )
         self.layers: List[DFlash2LayerWeights] = []
         for ld in ckpt["layers"]:
-            self.layers.append(
-                DFlash2LayerWeights(
-                    input_layernorm=ld["input_layernorm"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    post_attn_layernorm=ld["post_attention_layernorm"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    q_norm=ld["q_norm"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    k_norm=ld["k_norm"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    attn_conv_base=ld["attention_conv.base_kernel"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    attn_conv_proj=ld["attention_conv.kernel_projection"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    mlp_conv_base=ld["mlp_conv.base_kernel"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    mlp_conv_proj=ld["mlp_conv.kernel_projection"].to(dev, dtype=torch.bfloat16).contiguous(),
-                    wq_q4=ld["wq.q4"].to(dev).contiguous(),
-                    wq_sc=ld["wq.sc"].to(dev).contiguous(),
-                    wq_mn=ld["wq.mn"].to(dev).contiguous(),
-                    wk_q4=ld["wk.q4"].to(dev).contiguous(),
-                    wk_sc=ld["wk.sc"].to(dev).contiguous(),
-                    wk_mn=ld["wk.mn"].to(dev).contiguous(),
-                    wv_q4=ld["wv.q4"].to(dev).contiguous(),
-                    wv_sc=ld["wv.sc"].to(dev).contiguous(),
-                    wv_mn=ld["wv.mn"].to(dev).contiguous(),
-                    wo_q4=ld["wo.q4"].to(dev).contiguous(),
-                    wo_sc=ld["wo.sc"].to(dev).contiguous(),
-                    wo_mn=ld["wo.mn"].to(dev).contiguous(),
-                    wg_q4=ld["wg.q4"].to(dev).contiguous(),
-                    wg_sc=ld["wg.sc"].to(dev).contiguous(),
-                    wg_mn=ld["wg.mn"].to(dev).contiguous(),
-                    wu_q4=ld["wu.q4"].to(dev).contiguous(),
-                    wu_sc=ld["wu.sc"].to(dev).contiguous(),
-                    wu_mn=ld["wu.mn"].to(dev).contiguous(),
-                    wd_q4=ld["wd.q4"].to(dev).contiguous(),
-                    wd_sc=ld["wd.sc"].to(dev).contiguous(),
-                    wd_mn=ld["wd.mn"].to(dev).contiguous(),
-                )
+            common_kw: Dict[str, Any] = dict(
+                input_layernorm=ld["input_layernorm"].to(dev, dtype=torch.bfloat16).contiguous(),
+                post_attn_layernorm=ld["post_attention_layernorm"].to(dev, dtype=torch.bfloat16).contiguous(),
+                q_norm=ld["q_norm"].to(dev, dtype=torch.bfloat16).contiguous(),
+                k_norm=ld["k_norm"].to(dev, dtype=torch.bfloat16).contiguous(),
+                attn_conv_base=ld["attention_conv.base_kernel"].to(dev, dtype=torch.bfloat16).contiguous(),
+                attn_conv_proj=ld["attention_conv.kernel_projection"].to(dev, dtype=torch.bfloat16).contiguous(),
+                mlp_conv_base=ld["mlp_conv.base_kernel"].to(dev, dtype=torch.bfloat16).contiguous(),
+                mlp_conv_proj=ld["mlp_conv.kernel_projection"].to(dev, dtype=torch.bfloat16).contiguous(),
+                is_q3=self.is_q3_layers,
             )
+            if self.is_q3_layers:
+                for p in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                    common_kw[f"{p}_lo2"] = ld[f"{p}.lo2"].to(dev).contiguous()
+                    common_kw[f"{p}_hi1"] = ld[f"{p}.hi1"].to(dev).contiguous()
+                    common_kw[f"{p}_sc"] = ld[f"{p}.sc"].to(dev).contiguous()
+                    common_kw[f"{p}_mn"] = ld[f"{p}.mn"].to(dev).contiguous()
+            else:
+                for p in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                    common_kw[f"{p}_q4"] = ld[f"{p}.q4"].to(dev).contiguous()
+                    common_kw[f"{p}_sc"] = ld[f"{p}.sc"].to(dev).contiguous()
+                    common_kw[f"{p}_mn"] = ld[f"{p}.mn"].to(dev).contiguous()
+            self.layers.append(DFlash2LayerWeights(**common_kw))
 
         # CandidateSelector (hidden_projection BF16 + INT8 codebooks)
         sel = ckpt["candidate_selector"]
@@ -282,6 +296,62 @@ class DFlash2Drafter:
             del wc
         return out
 
+    def _q3_linear(
+        self,
+        x_bf16: torch.Tensor,
+        w_lo2: torch.Tensor,
+        w_hi1: torch.Tensor,
+        w_sc: torch.Tensor,
+        w_mn: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fast Q3_1 Group-64 linear `[T, K] -> [T, N]` BF16."""
+        T, K = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+        N = int(w_lo2.shape[0])
+        if _m8_mod is not None and T <= 8 and hasattr(_m8_mod, "q3_1_g64_dp4a_gemv_t8"):
+            q8_buf = self._x_q8_bufs.get((T, K))
+            if q8_buf is None:
+                q8_buf = torch.empty((T, (K // 32) * Q8_1_BLOCK_BYTES), device=self.device, dtype=torch.uint8)
+                self._x_q8_bufs[(T, K)] = q8_buf
+            for t in range(T):
+                quantize_x_q8_1(x_bf16[t].contiguous(), q8_buf[t])
+            out = torch.empty((T, N), device=self.device, dtype=torch.bfloat16)
+            _m8_mod.q3_1_g64_dp4a_gemv_t8(w_lo2, w_hi1, w_sc, w_mn, q8_buf, out, N=N, K=K)
+            return out
+        if T <= 8:
+            q8_1d = self._x_q8_bufs.get((1, K))
+            if q8_1d is None:
+                q8_1d = torch.empty(((K // 32) * Q8_1_BLOCK_BYTES,), device=self.device, dtype=torch.uint8)
+                self._x_q8_bufs[(1, K)] = q8_1d
+            out = torch.empty((T, N), device=self.device, dtype=torch.bfloat16)
+            for t in range(T):
+                quantize_x_q8_1(x_bf16[t].contiguous(), q8_1d)
+                q3_1_g64_dp4a_gemv(w_lo2, w_hi1, w_sc, w_mn, q8_1d, out[t], N=N, K=K)
+            return out
+        out = torch.empty((T, N), device=self.device, dtype=torch.bfloat16)
+        chunk = 4096
+        for r0 in range(0, N, chunk):
+            r1 = min(r0 + chunk, N)
+            wc = dequantize_q3_1_g64_gpu(w_lo2[r0:r1], w_hi1[r0:r1], w_sc[r0:r1], w_mn[r0:r1]).to(torch.bfloat16)
+            out[:, r0:r1] = F.linear(x_bf16, wc)
+            del wc
+        return out
+
+    def _layer_linear(self, lw: DFlash2LayerWeights, name: str, x_bf16: torch.Tensor) -> torch.Tensor:
+        if lw.is_q3:
+            return self._q3_linear(
+                x_bf16,
+                getattr(lw, f"{name}_lo2"),
+                getattr(lw, f"{name}_hi1"),
+                getattr(lw, f"{name}_sc"),
+                getattr(lw, f"{name}_mn"),
+            )
+        return self._q4_linear(
+            x_bf16,
+            getattr(lw, f"{name}_q4"),
+            getattr(lw, f"{name}_sc"),
+            getattr(lw, f"{name}_mn"),
+        )
+
     @staticmethod
     def _grouped_conv(
         x: torch.Tensor,      # [B=8, 3072] BF16
@@ -329,10 +399,10 @@ class DFlash2Drafter:
         w0 = self.ctx_len
         w1 = w0 + N
         for l, lw in enumerate(self.layers):
-            k = self._q4_linear(ctx_h, lw.wk_q4, lw.wk_sc, lw.wk_mn).view(N, self.n_head_kv, self.head_dim)
+            k = self._layer_linear(lw, "wk", ctx_h).view(N, self.n_head_kv, self.head_dim)
             k = F.rms_norm(k, (self.head_dim,), lw.k_norm, self.eps)
             k = self._apply_rope_neox(k, start_pos)
-            v = self._q4_linear(ctx_h, lw.wv_q4, lw.wv_sc, lw.wv_mn).view(N, self.n_head_kv, self.head_dim)
+            v = self._layer_linear(lw, "wv", ctx_h).view(N, self.n_head_kv, self.head_dim)
             self.draft_k[l, w0:w1].copy_(k)
             self.draft_v[l, w0:w1].copy_(v)
 
@@ -391,9 +461,9 @@ class DFlash2Drafter:
             proj_a = F.linear(h_in, lw.attn_conv_proj).view(B, 2, 2, self.num_groups)
             h_conv = self._grouped_conv(h_in, proj_a[:, 0], lw.attn_conv_base[0])
 
-            q = self._q4_linear(h_conv, lw.wq_q4, lw.wq_sc, lw.wq_mn).view(B, self.n_head_q, self.head_dim)
-            k_blk = self._q4_linear(h_conv, lw.wk_q4, lw.wk_sc, lw.wk_mn).view(B, self.n_head_kv, self.head_dim)
-            v_blk = self._q4_linear(h_conv, lw.wv_q4, lw.wv_sc, lw.wv_mn).view(B, self.n_head_kv, self.head_dim)
+            q = self._layer_linear(lw, "wq", h_conv).view(B, self.n_head_q, self.head_dim)
+            k_blk = self._layer_linear(lw, "wk", h_conv).view(B, self.n_head_kv, self.head_dim)
+            v_blk = self._layer_linear(lw, "wv", h_conv).view(B, self.n_head_kv, self.head_dim)
 
             q = self._apply_rope_neox(F.rms_norm(q, (self.head_dim,), lw.q_norm, self.eps), pos)
             k_blk = self._apply_rope_neox(F.rms_norm(k_blk, (self.head_dim,), lw.k_norm, self.eps), pos)
@@ -412,7 +482,7 @@ class DFlash2Drafter:
             attn = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=False, enable_gqa=True)
             attn_flat = attn[0].transpose(0, 1).contiguous().view(B, self.n_head_q * self.head_dim)
 
-            attn_out = self._q4_linear(attn_flat, lw.wo_q4, lw.wo_sc, lw.wo_mn)
+            attn_out = self._layer_linear(lw, "wo", attn_flat)
             h = self._grouped_conv(attn_out, proj_a[:, 1], lw.attn_conv_base[1]) + res
 
             # 2. MLP block with 2-tap grouped conv (prepare + finish)
@@ -421,9 +491,9 @@ class DFlash2Drafter:
             proj_m = F.linear(h_in, lw.mlp_conv_proj).view(B, 2, 2, self.num_groups)
             h_conv = self._grouped_conv(h_in, proj_m[:, 0], lw.mlp_conv_base[0])
 
-            gate = self._q4_linear(h_conv, lw.wg_q4, lw.wg_sc, lw.wg_mn)
-            up = self._q4_linear(h_conv, lw.wu_q4, lw.wu_sc, lw.wu_mn)
-            mlp_out = self._q4_linear(F.silu(gate) * up, lw.wd_q4, lw.wd_sc, lw.wd_mn)
+            gate = self._layer_linear(lw, "wg", h_conv)
+            up = self._layer_linear(lw, "wu", h_conv)
+            mlp_out = self._layer_linear(lw, "wd", F.silu(gate) * up)
             h = self._grouped_conv(mlp_out, proj_m[:, 1], lw.mlp_conv_base[1]) + res
 
         h = F.rms_norm(h, (self.hidden_size,), self.final_norm, self.eps)

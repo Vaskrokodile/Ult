@@ -66,6 +66,35 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
 }
 
+__device__ __forceinline__ unsigned int smem_u32addr(const void* smem_ptr) {
+    unsigned int addr;
+    asm volatile("{ .reg .u64 u64addr; cvta.to.shared.u64 u64addr, %1; cvt.u32.u64 %0, u64addr; }"
+                 : "=r"(addr) : "l"(smem_ptr));
+    return addr;
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+    unsigned int saddr = smem_u32addr(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_ca_8(void* smem_dst, const void* gmem_src) {
+    unsigned int saddr = smem_u32addr(smem_dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void cp_async_wait_1() {
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void cp_async_wait_0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
 __device__ __forceinline__ float m8_f16_to_f32(unsigned short h) {
     float out;
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
@@ -895,8 +924,8 @@ __device__ __forceinline__ void tc_load_x_tile_16(
     }
 }
 
-// Warp-cooperative 128-byte coalesced uint4 load of 16 rows x 8 Group-32 Q4_1 weights
-__device__ __forceinline__ void tc_stage_q4_warp(
+// Warp-cooperative 128-byte ASYNC (cp.async.cg.shared.global) load of 16 rows x 8 Group-32 Q4_1 weights
+__device__ __forceinline__ void tc_stage_q4_warp_async(
     unsigned int s_w[16][32],
     unsigned short s_sc[16][8],
     unsigned short s_mn[16][8],
@@ -905,7 +934,7 @@ __device__ __forceinline__ void tc_stage_q4_warp(
     const unsigned short* __restrict__ w_mn,
     int base_row, int N, int n_g32, int g_tile, int tile_g, int lane
 ) {
-    int c8 = lane & 7;   // 0..7 -> 8 consecutive uint4s = 128B cache line!
+    int c8 = lane & 7;   // 0..7 -> 8 consecutive 16B transfers = 128B cache line!
     int r4 = lane >> 3;  // 0..3 -> 4 rows per iter
     #pragma unroll
     for (int rb = 0; rb < 16; rb += 4) {
@@ -913,20 +942,30 @@ __device__ __forceinline__ void tc_stage_q4_warp(
         int row = min(base_row + r_loc, N - 1);
         if (c8 < tile_g) {
             int gk = g_tile + c8;
-            uint4 v = __ldg((const uint4*)(w_q4 + (long long)row * (long long)n_g32 * 16 + (long long)gk * 16));
-            s_w[r_loc][c8 * 4 + 0] = v.x;
-            s_w[r_loc][c8 * 4 + 1] = v.y;
-            s_w[r_loc][c8 * 4 + 2] = v.z;
-            s_w[r_loc][c8 * 4 + 3] = v.w;
-            s_sc[r_loc][c8] = __ldg(w_sc + (long long)row * n_g32 + gk);
-            s_mn[r_loc][c8] = __ldg(w_mn + (long long)row * n_g32 + gk);
+            cp_async_cg_16(&s_w[r_loc][c8 * 4], w_q4 + (long long)row * (long long)n_g32 * 16 + (long long)gk * 16);
         }
     }
-    __syncwarp();
+    // 16B async copy of 8 x f16 scales & mins for all 16 rows (lanes 0..15 -> 1 row each!)
+    if (tile_g == 8 && lane < 16) {
+        int row = min(base_row + lane, N - 1);
+        cp_async_cg_16(&s_sc[lane][0], w_sc + (long long)row * n_g32 + g_tile);
+        cp_async_cg_16(&s_mn[lane][0], w_mn + (long long)row * n_g32 + g_tile);
+    } else if (tile_g < 8) {
+        #pragma unroll
+        for (int rb = 0; rb < 16; rb += 4) {
+            int r_loc = rb + r4;
+            int row = min(base_row + r_loc, N - 1);
+            if (c8 < tile_g) {
+                int gk = g_tile + c8;
+                s_sc[r_loc][c8] = __ldg(w_sc + (long long)row * n_g32 + gk);
+                s_mn[r_loc][c8] = __ldg(w_mn + (long long)row * n_g32 + gk);
+            }
+        }
+    }
 }
 
-// Warp-cooperative 128-byte coalesced uint4/uint2 load of 16 rows x 8 Group-64 Q3_1 weights
-__device__ __forceinline__ void tc_stage_q3_warp(
+// Warp-cooperative 128-byte ASYNC (cp.async.cg 16B + cp.async.ca 8B) load of 16 rows x 8 Group-64 Q3_1 weights
+__device__ __forceinline__ void tc_stage_q3_warp_async(
     unsigned int s_lo[16][32],
     unsigned int s_hi[16][16],
     unsigned short s_sc[16][8],
@@ -945,23 +984,30 @@ __device__ __forceinline__ void tc_stage_q3_warp(
         int row = min(base_row + r_loc, N - 1);
         if (c8 < tile_g64) {
             int gk = g_tile + c8;
-            uint4 vlo = __ldg((const uint4*)(w_lo2 + (long long)row * (long long)n_g64 * 16 + (long long)gk * 16));
-            uint2 vhi = __ldg((const uint2*)(w_hi1 + (long long)row * (long long)n_g64 * 8  + (long long)gk * 8));
-            s_lo[r_loc][c8 * 4 + 0] = vlo.x;
-            s_lo[r_loc][c8 * 4 + 1] = vlo.y;
-            s_lo[r_loc][c8 * 4 + 2] = vlo.z;
-            s_lo[r_loc][c8 * 4 + 3] = vlo.w;
-            s_hi[r_loc][c8 * 2 + 0] = vhi.x;
-            s_hi[r_loc][c8 * 2 + 1] = vhi.y;
-            s_sc[r_loc][c8] = __ldg(w_sc + (long long)row * n_g64 + gk);
-            s_mn[r_loc][c8] = __ldg(w_mn + (long long)row * n_g64 + gk);
+            cp_async_cg_16(&s_lo[r_loc][c8 * 4], w_lo2 + (long long)row * (long long)n_g64 * 16 + (long long)gk * 16);
+            cp_async_ca_8(&s_hi[r_loc][c8 * 2],  w_hi1 + (long long)row * (long long)n_g64 * 8  + (long long)gk * 8);
         }
     }
-    __syncwarp();
+    if (tile_g64 == 8 && lane < 16) {
+        int row = min(base_row + lane, N - 1);
+        cp_async_cg_16(&s_sc[lane][0], w_sc + (long long)row * n_g64 + g_tile);
+        cp_async_cg_16(&s_mn[lane][0], w_mn + (long long)row * n_g64 + g_tile);
+    } else if (tile_g64 < 8) {
+        #pragma unroll
+        for (int rb = 0; rb < 16; rb += 4) {
+            int r_loc = rb + r4;
+            int row = min(base_row + r_loc, N - 1);
+            if (c8 < tile_g64) {
+                int gk = g_tile + c8;
+                s_sc[r_loc][c8] = __ldg(w_sc + (long long)row * n_g64 + gk);
+                s_mn[r_loc][c8] = __ldg(w_mn + (long long)row * n_g64 + gk);
+            }
+        }
+    }
 }
 
-// Q4_1 Tensor Core GEMV (ADD_RES=0 or 1, T in {7, 8})
-// Grid: ((N + 63) / 64,), Block: (128,) -> 4 warps = 64 rows/CTA, 12.5 KB SMEM!
+// Q4_1 Tensor Core GEMV with 2-Stage Ampere cp.async Double-Buffered SMEM Pipeline (25.1 KB SMEM!)
+// Grid: ((N + 63) / 64,), Block: (128,) -> 4 warps = 64 rows/CTA
 template <int ADD_RES>
 __device__ __forceinline__ void q4_1_gemv_tc_m16n8k32_impl(
     const unsigned char* __restrict__ w_q4,
@@ -972,12 +1018,12 @@ __device__ __forceinline__ void q4_1_gemv_tc_m16n8k32_impl(
     int N, int K, int T
 ) {
     int tid = threadIdx.x;
-    int warp_id = tid >> 5;  // 0..3
+    int warp_id = tid >> 5;
     int lane = tid & 31;
-    int g = lane >> 2;       // 0..7
-    int t = lane & 3;        // 0..3
-    int w_idx = t >> 1;      // 0 or 1
-    int sh = (t & 1) << 2;   // 0 or 4
+    int g = lane >> 2;
+    int t = lane & 3;
+    int w_idx = t >> 1;
+    int sh = (t & 1) << 2;
     int col0 = t * 2;
     int col1 = col0 + 1;
 
@@ -985,43 +1031,64 @@ __device__ __forceinline__ void q4_1_gemv_tc_m16n8k32_impl(
     int row0 = base_row + g;
     int row1 = base_row + g + 8;
     int n_g32 = K >> 5;
+    int n_tiles = (n_g32 + 7) >> 3;
 
-    __shared__ BlockQ8_1 s_x[8][8];          // 2,304 B
-    __shared__ unsigned int s_w[4][16][32];  // 8,192 B
-    __shared__ unsigned short s_sc[4][16][8];// 1,024 B
-    __shared__ unsigned short s_mn[4][16][8];// 1,024 B
+    __shared__ BlockQ8_1 s_x[2][8][8];                     // 4,608 B
+    __shared__ __align__(16) unsigned int s_w[2][4][16][32];   // 16,384 B
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8]; // 2,048 B
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8]; // 2,048 B
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g32; g_tile += 8) {
+    // Prologue: prefetch tile 0 into stage 0
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g32);
+        tc_load_x_tile_8(s_x[0], x_q8, tid, T, n_g32, 0, tg0);
+        tc_stage_q4_warp_async(s_w[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], w_q4, w_sc, w_mn, base_row, N, n_g32, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cur = it & 1;
+        int nxt = cur ^ 1;
+        int g_tile = it << 3;
         int tile_g = min(8, n_g32 - g_tile);
-        tc_load_x_tile_8(s_x, x_q8, tid, T, n_g32, g_tile, tile_g);
-        tc_stage_q4_warp(s_w[warp_id], s_sc[warp_id], s_mn[warp_id], w_q4, w_sc, w_mn, base_row, N, n_g32, g_tile, tile_g, lane);
+
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g = min(8, n_g32 - ng_tile);
+            tc_load_x_tile_8(s_x[nxt], x_q8, tid, T, n_g32, ng_tile, ntile_g);
+            tc_stage_q4_warp_async(s_w[nxt][warp_id], s_sc[nxt][warp_id], s_mn[nxt][warp_id], w_q4, w_sc, w_mn, base_row, N, n_g32, ng_tile, ntile_g, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
         __syncthreads();
 
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g) {
                 int off = gi * 4 + w_idx;
-                unsigned int a0 = (s_w[warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
-                unsigned int a1 = (s_w[warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a2 = (s_w[warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a3 = (s_w[warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
+                unsigned int a0 = (s_w[cur][warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
+                unsigned int a1 = (s_w[cur][warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a2 = (s_w[cur][warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a3 = (s_w[cur][warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
 
-                unsigned int b0 = (unsigned int)s_x[g][gi].qs[t];
-                unsigned int b1 = (unsigned int)s_x[g][gi].qs[4 + t];
+                unsigned int b0 = (unsigned int)s_x[cur][g][gi].qs[t];
+                unsigned int b1 = (unsigned int)s_x[cur][g][gi].qs[4 + t];
 
                 int d0, d1, d2, d3;
                 mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
 
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
-                float dx0 = m8_f16_to_f32(s_x[col0][gi].d_f16);
-                float sx0 = m8_f16_to_f32(s_x[col0][gi].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][gi].d_f16);
-                float sx1 = m8_f16_to_f32(s_x[col1][gi].s_f16);
+                float sc0 = m8_f16_to_f32(s_sc[cur][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[cur][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[cur][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[cur][warp_id][g + 8][gi]);
+                float dx0 = m8_f16_to_f32(s_x[cur][col0][gi].d_f16);
+                float sx0 = m8_f16_to_f32(s_x[cur][col0][gi].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cur][col1][gi].d_f16);
+                float sx1 = m8_f16_to_f32(s_x[cur][col1][gi].s_f16);
 
                 f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
@@ -1066,7 +1133,7 @@ extern "C" __global__ void q4_1_gemv_add_res_tc_t8_kernel(
     unsigned short* __restrict__ res_bf16, int N, int K, int T
 ) { q4_1_gemv_tc_m16n8k32_impl<1>(w_q4, w_sc, w_mn, x_q8, res_bf16, N, K, T); }
 
-// Q4_1 Fused QKV Tensor Core (Grid=((q_dim + 2*kv_dim + 63)/64,), Block=(128,))
+// Q4_1 Fused QKV Tensor Core with 2-Stage cp.async Pipeline
 extern "C" __global__ void q4_1_fused_qkv_tc_t8_kernel(
     const unsigned char* __restrict__ wq_q4, const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
     const unsigned char* __restrict__ wk_q4, const unsigned short* __restrict__ wk_sc, const unsigned short* __restrict__ wk_mn,
@@ -1088,6 +1155,7 @@ extern "C" __global__ void q4_1_fused_qkv_tc_t8_kernel(
     int base_g_row = blockIdx.x * 64 + warp_id * 16;
     int total_rows = q_dim + 2 * kv_dim;
     int n_g32 = K >> 5;
+    int n_tiles = (n_g32 + 7) >> 3;
 
     const unsigned char* w_q4 = wq_q4;
     const unsigned short* w_sc = wq_sc;
@@ -1105,42 +1173,61 @@ extern "C" __global__ void q4_1_fused_qkv_tc_t8_kernel(
     int row0 = local_base + g;
     int row1 = local_base + g + 8;
 
-    __shared__ BlockQ8_1 s_x[8][8];
-    __shared__ unsigned int s_w[4][16][32];
-    __shared__ unsigned short s_sc[4][16][8];
-    __shared__ unsigned short s_mn[4][16][8];
+    __shared__ BlockQ8_1 s_x[2][8][8];
+    __shared__ __align__(16) unsigned int s_w[2][4][16][32];
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8];
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8];
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g32; g_tile += 8) {
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g32);
+        tc_load_x_tile_8(s_x[0], x_q8, tid, T, n_g32, 0, tg0);
+        tc_stage_q4_warp_async(s_w[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], w_q4, w_sc, w_mn, local_base, dst_stride, n_g32, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cur = it & 1;
+        int nxt = cur ^ 1;
+        int g_tile = it << 3;
         int tile_g = min(8, n_g32 - g_tile);
-        tc_load_x_tile_8(s_x, x_q8, tid, T, n_g32, g_tile, tile_g);
-        tc_stage_q4_warp(s_w[warp_id], s_sc[warp_id], s_mn[warp_id], w_q4, w_sc, w_mn, local_base, dst_stride, n_g32, g_tile, tile_g, lane);
+
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g = min(8, n_g32 - ng_tile);
+            tc_load_x_tile_8(s_x[nxt], x_q8, tid, T, n_g32, ng_tile, ntile_g);
+            tc_stage_q4_warp_async(s_w[nxt][warp_id], s_sc[nxt][warp_id], s_mn[nxt][warp_id], w_q4, w_sc, w_mn, local_base, dst_stride, n_g32, ng_tile, ntile_g, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
         __syncthreads();
 
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g) {
                 int off = gi * 4 + w_idx;
-                unsigned int a0 = (s_w[warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
-                unsigned int a1 = (s_w[warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a2 = (s_w[warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a3 = (s_w[warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
+                unsigned int a0 = (s_w[cur][warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
+                unsigned int a1 = (s_w[cur][warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a2 = (s_w[cur][warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a3 = (s_w[cur][warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
 
-                unsigned int b0 = (unsigned int)s_x[g][gi].qs[t];
-                unsigned int b1 = (unsigned int)s_x[g][gi].qs[4 + t];
+                unsigned int b0 = (unsigned int)s_x[cur][g][gi].qs[t];
+                unsigned int b1 = (unsigned int)s_x[cur][g][gi].qs[4 + t];
 
                 int d0, d1, d2, d3;
                 mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
 
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
-                float dx0 = m8_f16_to_f32(s_x[col0][gi].d_f16);
-                float sx0 = m8_f16_to_f32(s_x[col0][gi].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][gi].d_f16);
-                float sx1 = m8_f16_to_f32(s_x[col1][gi].s_f16);
+                float sc0 = m8_f16_to_f32(s_sc[cur][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[cur][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[cur][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[cur][warp_id][g + 8][gi]);
+                float dx0 = m8_f16_to_f32(s_x[cur][col0][gi].d_f16);
+                float sx0 = m8_f16_to_f32(s_x[cur][col0][gi].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cur][col1][gi].d_f16);
+                float sx1 = m8_f16_to_f32(s_x[cur][col1][gi].s_f16);
 
                 f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
@@ -1163,7 +1250,7 @@ extern "C" __global__ void q4_1_fused_qkv_tc_t8_kernel(
     }
 }
 
-// Q4_1 Fused Gate+Up+SwiGLU+Q8_1 Tensor Core (Grid=((N+63)/64,) = 168 CTAs = 6x28 SMs! Block=(128,))
+// Q4_1 Fused Gate+Up+SwiGLU+Q8_1 Tensor Core with 2-Stage Gate/Up cp.async Pipeline (27.1 KB SMEM!)
 extern "C" __global__ void q4_1_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
     const unsigned char* __restrict__ wg_q4, const unsigned short* __restrict__ wg_sc, const unsigned short* __restrict__ wg_mn,
     const unsigned char* __restrict__ wu_q4, const unsigned short* __restrict__ wu_sc, const unsigned short* __restrict__ wu_mn,
@@ -1172,7 +1259,7 @@ extern "C" __global__ void q4_1_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
     int N, int K, int T
 ) {
     int tid = threadIdx.x;
-    int warp_id = tid >> 5;  // 0..3
+    int warp_id = tid >> 5;
     int lane = tid & 31;
     int g = lane >> 2;
     int t = lane & 3;
@@ -1185,75 +1272,100 @@ extern "C" __global__ void q4_1_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
     int local_base = warp_id * 16;
     int base_row = cta_row + local_base;
     int n_g32 = K >> 5;
+    int n_tiles = (n_g32 + 7) >> 3;
     int n_out_grps = N >> 5;
 
-    __shared__ BlockQ8_1 s_x[8][8];          // 2,304 B
-    __shared__ unsigned int s_w[4][16][32];  // 8,192 B (reused for Gate then Up!)
-    __shared__ unsigned short s_sc[4][16][8];// 1,024 B
-    __shared__ unsigned short s_mn[4][16][8];// 1,024 B
-    __shared__ float sm_act[8][64];          // 2,048 B (total 14.5 KB -> 6 CTAs/SM!)
+    __shared__ BlockQ8_1 s_x[2][8][8];                     // 4,608 B
+    __shared__ __align__(16) unsigned int s_w[2][4][16][32];   // 16,384 B (0=Gate, 1=Up)
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8]; // 2,048 B
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8]; // 2,048 B
+    __shared__ float sm_act[8][64];                        // 2,048 B (total 27.1 KB)
 
     float fg0 = 0.0f, fg1 = 0.0f, fg2 = 0.0f, fg3 = 0.0f;
     float fu0 = 0.0f, fu1 = 0.0f, fu2 = 0.0f, fu3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g32; g_tile += 8) {
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g32);
+        tc_load_x_tile_8(s_x[0], x_q8, tid, T, n_g32, 0, tg0);
+        tc_stage_q4_warp_async(s_w[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], wg_q4, wg_sc, wg_mn, base_row, N, n_g32, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cx = it & 1;
+        int nx = cx ^ 1;
+        int g_tile = it << 3;
         int tile_g = min(8, n_g32 - g_tile);
-        tc_load_x_tile_8(s_x, x_q8, tid, T, n_g32, g_tile, tile_g);
-        tc_stage_q4_warp(s_w[warp_id], s_sc[warp_id], s_mn[warp_id], wg_q4, wg_sc, wg_mn, base_row, N, n_g32, g_tile, tile_g, lane);
+
+        // Prefetch Up(it) into stage 1 while waiting for Gate(it) in stage 0
+        tc_stage_q4_warp_async(s_w[1][warp_id], s_sc[1][warp_id], s_mn[1][warp_id], wu_q4, wu_sc, wu_mn, base_row, N, n_g32, g_tile, tile_g, lane);
+        cp_async_commit();
+        cp_async_wait_1();
         __syncthreads();
 
-        // Gate MMAs from SMEM
+        // Gate(it) MMAs from stage 0
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g) {
                 int off = gi * 4 + w_idx;
-                unsigned int a0 = (s_w[warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
-                unsigned int a1 = (s_w[warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a2 = (s_w[warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a3 = (s_w[warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
-                unsigned int b0 = (unsigned int)s_x[g][gi].qs[t];
-                unsigned int b1 = (unsigned int)s_x[g][gi].qs[4 + t];
+                unsigned int a0 = (s_w[0][warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
+                unsigned int a1 = (s_w[0][warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a2 = (s_w[0][warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a3 = (s_w[0][warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
+                unsigned int b0 = (unsigned int)s_x[cx][g][gi].qs[t];
+                unsigned int b1 = (unsigned int)s_x[cx][g][gi].qs[4 + t];
                 int d0, d1, d2, d3;
                 mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
-                float dx0 = m8_f16_to_f32(s_x[col0][gi].d_f16);
-                float sx0 = m8_f16_to_f32(s_x[col0][gi].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][gi].d_f16);
-                float sx1 = m8_f16_to_f32(s_x[col1][gi].s_f16);
+                float sc0 = m8_f16_to_f32(s_sc[0][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[0][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[0][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[0][warp_id][g + 8][gi]);
+                float dx0 = m8_f16_to_f32(s_x[cx][col0][gi].d_f16);
+                float sx0 = m8_f16_to_f32(s_x[cx][col0][gi].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cx][col1][gi].d_f16);
+                float sx1 = m8_f16_to_f32(s_x[cx][col1][gi].s_f16);
                 fg0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fg1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fg2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
                 fg3 += fmaf(sc1 * dx1, (float)d3, mn1 * sx1);
             }
         }
+        __syncthreads();
 
-        // Stage Up weights into the SAME per-warp SMEM (only __syncwarp() needed!)
-        tc_stage_q4_warp(s_w[warp_id], s_sc[warp_id], s_mn[warp_id], wu_q4, wu_sc, wu_mn, base_row, N, n_g32, g_tile, tile_g, lane);
+        // Prefetch next Gate(it+1) into stage 0 + s_x[nx] while waiting for Up(it) in stage 1
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g = min(8, n_g32 - ng_tile);
+            tc_load_x_tile_8(s_x[nx], x_q8, tid, T, n_g32, ng_tile, ntile_g);
+            tc_stage_q4_warp_async(s_w[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], wg_q4, wg_sc, wg_mn, base_row, N, n_g32, ng_tile, ntile_g, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
+        __syncthreads();
 
-        // Up MMAs from SMEM
+        // Up(it) MMAs from stage 1
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g) {
                 int off = gi * 4 + w_idx;
-                unsigned int a0 = (s_w[warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
-                unsigned int a1 = (s_w[warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a2 = (s_w[warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
-                unsigned int a3 = (s_w[warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
-                unsigned int b0 = (unsigned int)s_x[g][gi].qs[t];
-                unsigned int b1 = (unsigned int)s_x[g][gi].qs[4 + t];
+                unsigned int a0 = (s_w[1][warp_id][g][off]         >> sh) & 0x0F0F0F0Fu;
+                unsigned int a1 = (s_w[1][warp_id][g + 8][off]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a2 = (s_w[1][warp_id][g][off + 2]     >> sh) & 0x0F0F0F0Fu;
+                unsigned int a3 = (s_w[1][warp_id][g + 8][off + 2] >> sh) & 0x0F0F0F0Fu;
+                unsigned int b0 = (unsigned int)s_x[cx][g][gi].qs[t];
+                unsigned int b1 = (unsigned int)s_x[cx][g][gi].qs[4 + t];
                 int d0, d1, d2, d3;
                 mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
-                float dx0 = m8_f16_to_f32(s_x[col0][gi].d_f16);
-                float sx0 = m8_f16_to_f32(s_x[col0][gi].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][gi].d_f16);
-                float sx1 = m8_f16_to_f32(s_x[col1][gi].s_f16);
+                float sc0 = m8_f16_to_f32(s_sc[1][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[1][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[1][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[1][warp_id][g + 8][gi]);
+                float dx0 = m8_f16_to_f32(s_x[cx][col0][gi].d_f16);
+                float sx0 = m8_f16_to_f32(s_x[cx][col0][gi].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cx][col1][gi].d_f16);
+                float sx1 = m8_f16_to_f32(s_x[cx][col1][gi].s_f16);
                 fu0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fu1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fu2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
@@ -1291,8 +1403,8 @@ __device__ __forceinline__ void tc_q3_unpack_pair(
     a_hi = (unsigned int)m8_q3_unpack4((lo_w >> (lo_sh0 + 16)) & 0xFFu, (hi32 >> (hi_sh0 + 8)) & 0xFu);
 }
 
-// Q3_1 Group-64 Tensor Core GEMV (ADD_RES=0 or 1, T in {7, 8})
-// Grid: ((N + 63) / 64,), Block: (128,) -> 4 warps = 64 rows/CTA, 18.9 KB SMEM!
+// Q3_1 Group-64 Tensor Core GEMV with 2-Stage Ampere cp.async Pipeline (37.9 KB SMEM!)
+// Grid: ((N + 63) / 64,), Block: (128,) -> 4 warps = 64 rows/CTA
 template <int ADD_RES>
 __device__ __forceinline__ void q3_1_g64_gemv_tc_m16n8k32_impl(
     const unsigned char* __restrict__ w_lo2,
@@ -1306,10 +1418,10 @@ __device__ __forceinline__ void q3_1_g64_gemv_tc_m16n8k32_impl(
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
-    int g = lane >> 2;       // 0..7
-    int t = lane & 3;        // 0..3
-    int is_odd = t & 1;      // 0 or 1
-    int blk8 = t >> 1;       // 0 or 1
+    int g = lane >> 2;
+    int t = lane & 3;
+    int is_odd = t & 1;
+    int blk8 = t >> 1;
     int col0 = t * 2;
     int col1 = col0 + 1;
 
@@ -1318,61 +1430,79 @@ __device__ __forceinline__ void q3_1_g64_gemv_tc_m16n8k32_impl(
     int row1 = base_row + g + 8;
     int n_g32 = K >> 5;
     int n_g64 = K >> 6;
+    int n_tiles = (n_g64 + 7) >> 3;
 
-    __shared__ BlockQ8_1 s_x[8][16];           // 4,608 B
-    __shared__ unsigned int s_lo[4][16][32];   // 8,192 B
-    __shared__ unsigned int s_hi[4][16][16];   // 4,096 B
-    __shared__ unsigned short s_sc[4][16][8];  // 1,024 B
-    __shared__ unsigned short s_mn[4][16][8];  // 1,024 B
+    __shared__ BlockQ8_1 s_x[2][8][16];                     // 9,216 B
+    __shared__ __align__(16) unsigned int s_lo[2][4][16][32];   // 16,384 B
+    __shared__ __align__(16) unsigned int s_hi[2][4][16][16];   // 8,192 B
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8];  // 2,048 B
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8];  // 2,048 B
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g64; g_tile += 8) {
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g64);
+        tc_load_x_tile_16(s_x[0], x_q8, tid, T, n_g32, 0, tg0 << 1);
+        tc_stage_q3_warp_async(s_lo[0][warp_id], s_hi[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], w_lo2, w_hi1, w_sc, w_mn, base_row, N, n_g64, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cur = it & 1;
+        int nxt = cur ^ 1;
+        int g_tile = it << 3;
         int tile_g64 = min(8, n_g64 - g_tile);
-        tc_load_x_tile_16(s_x, x_q8, tid, T, n_g32, g_tile << 1, tile_g64 << 1);
-        tc_stage_q3_warp(s_lo[warp_id], s_hi[warp_id], s_sc[warp_id], s_mn[warp_id], w_lo2, w_hi1, w_sc, w_mn, base_row, N, n_g64, g_tile, tile_g64, lane);
+
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g64 = min(8, n_g64 - ng_tile);
+            tc_load_x_tile_16(s_x[nxt], x_q8, tid, T, n_g32, ng_tile << 1, ntile_g64 << 1);
+            tc_stage_q3_warp_async(s_lo[nxt][warp_id], s_hi[nxt][warp_id], s_sc[nxt][warp_id], s_mn[nxt][warp_id], w_lo2, w_hi1, w_sc, w_mn, base_row, N, n_g64, ng_tile, ntile_g64, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
         __syncthreads();
 
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g64) {
                 int s0 = gi << 1;
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
+                float sc0 = m8_f16_to_f32(s_sc[cur][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[cur][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[cur][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[cur][warp_id][g + 8][gi]);
 
-                // Sub-block 0
                 {
                     unsigned int a0, a1, a2, a3;
-                    tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + is_odd],     s_hi[warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
-                    tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + is_odd], s_hi[warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
-                    unsigned int b0 = (unsigned int)s_x[g][s0].qs[t];
-                    unsigned int b1 = (unsigned int)s_x[g][s0].qs[4 + t];
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g][gi * 4 + is_odd],     s_hi[cur][warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g + 8][gi * 4 + is_odd], s_hi[cur][warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
+                    unsigned int b0 = (unsigned int)s_x[cur][g][s0].qs[t];
+                    unsigned int b1 = (unsigned int)s_x[cur][g][s0].qs[4 + t];
                     int d0, d1, d2, d3;
                     mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                    float dx0 = m8_f16_to_f32(s_x[col0][s0].d_f16);
-                    float sx0 = m8_f16_to_f32(s_x[col0][s0].s_f16);
-                    float dx1 = m8_f16_to_f32(s_x[col1][s0].d_f16);
-                    float sx1 = m8_f16_to_f32(s_x[col1][s0].s_f16);
+                    float dx0 = m8_f16_to_f32(s_x[cur][col0][s0].d_f16);
+                    float sx0 = m8_f16_to_f32(s_x[cur][col0][s0].s_f16);
+                    float dx1 = m8_f16_to_f32(s_x[cur][col1][s0].d_f16);
+                    float sx1 = m8_f16_to_f32(s_x[cur][col1][s0].s_f16);
                     f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                     f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                     f2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
                     f3 += fmaf(sc1 * dx1, (float)d3, mn1 * sx1);
                 }
-                // Sub-block 1
                 {
                     unsigned int a0, a1, a2, a3;
-                    tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + 2 + is_odd],     s_hi[warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
-                    tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
-                    unsigned int b0 = (unsigned int)s_x[g][s0 + 1].qs[t];
-                    unsigned int b1 = (unsigned int)s_x[g][s0 + 1].qs[4 + t];
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g][gi * 4 + 2 + is_odd],     s_hi[cur][warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[cur][warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
+                    unsigned int b0 = (unsigned int)s_x[cur][g][s0 + 1].qs[t];
+                    unsigned int b1 = (unsigned int)s_x[cur][g][s0 + 1].qs[4 + t];
                     int d0, d1, d2, d3;
                     mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                    float dx0 = m8_f16_to_f32(s_x[col0][s0 + 1].d_f16);
-                    float sx0 = m8_f16_to_f32(s_x[col0][s0 + 1].s_f16);
-                    float dx1 = m8_f16_to_f32(s_x[col1][s0 + 1].d_f16);
-                    float sx1 = m8_f16_to_f32(s_x[col1][s0 + 1].s_f16);
+                    float dx0 = m8_f16_to_f32(s_x[cur][col0][s0 + 1].d_f16);
+                    float sx0 = m8_f16_to_f32(s_x[cur][col0][s0 + 1].s_f16);
+                    float dx1 = m8_f16_to_f32(s_x[cur][col1][s0 + 1].d_f16);
+                    float sx1 = m8_f16_to_f32(s_x[cur][col1][s0 + 1].s_f16);
                     f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                     f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                     f2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
@@ -1417,7 +1547,7 @@ extern "C" __global__ void q3_1_g64_gemv_add_res_tc_t8_kernel(
     const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ res_bf16, int N, int K, int T
 ) { q3_1_g64_gemv_tc_m16n8k32_impl<1>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, T); }
 
-// Q3_1 Group-64 Fused QKV Tensor Core (Grid=((q_dim + 2*kv_dim + 63)/64,), Block=(128,))
+// Q3_1 Group-64 Fused QKV Tensor Core with 2-Stage cp.async Pipeline
 extern "C" __global__ void q3_1_g64_fused_qkv_tc_t8_kernel(
     const unsigned char* __restrict__ wq_lo2, const unsigned char* __restrict__ wq_hi1,
     const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
@@ -1443,6 +1573,7 @@ extern "C" __global__ void q3_1_g64_fused_qkv_tc_t8_kernel(
     int total_rows = q_dim + 2 * kv_dim;
     int n_g32 = K >> 5;
     int n_g64 = K >> 6;
+    int n_tiles = (n_g64 + 7) >> 3;
 
     const unsigned char* w_lo2 = wq_lo2;
     const unsigned char* w_hi1 = wq_hi1;
@@ -1461,41 +1592,60 @@ extern "C" __global__ void q3_1_g64_fused_qkv_tc_t8_kernel(
     int row0 = local_base + g;
     int row1 = local_base + g + 8;
 
-    __shared__ BlockQ8_1 s_x[8][16];
-    __shared__ unsigned int s_lo[4][16][32];
-    __shared__ unsigned int s_hi[4][16][16];
-    __shared__ unsigned short s_sc[4][16][8];
-    __shared__ unsigned short s_mn[4][16][8];
+    __shared__ BlockQ8_1 s_x[2][8][16];
+    __shared__ __align__(16) unsigned int s_lo[2][4][16][32];
+    __shared__ __align__(16) unsigned int s_hi[2][4][16][16];
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8];
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8];
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g64; g_tile += 8) {
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g64);
+        tc_load_x_tile_16(s_x[0], x_q8, tid, T, n_g32, 0, tg0 << 1);
+        tc_stage_q3_warp_async(s_lo[0][warp_id], s_hi[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], w_lo2, w_hi1, w_sc, w_mn, local_base, dst_stride, n_g64, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cur = it & 1;
+        int nxt = cur ^ 1;
+        int g_tile = it << 3;
         int tile_g64 = min(8, n_g64 - g_tile);
-        tc_load_x_tile_16(s_x, x_q8, tid, T, n_g32, g_tile << 1, tile_g64 << 1);
-        tc_stage_q3_warp(s_lo[warp_id], s_hi[warp_id], s_sc[warp_id], s_mn[warp_id], w_lo2, w_hi1, w_sc, w_mn, local_base, dst_stride, n_g64, g_tile, tile_g64, lane);
+
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g64 = min(8, n_g64 - ng_tile);
+            tc_load_x_tile_16(s_x[nxt], x_q8, tid, T, n_g32, ng_tile << 1, ntile_g64 << 1);
+            tc_stage_q3_warp_async(s_lo[nxt][warp_id], s_hi[nxt][warp_id], s_sc[nxt][warp_id], s_mn[nxt][warp_id], w_lo2, w_hi1, w_sc, w_mn, local_base, dst_stride, n_g64, ng_tile, ntile_g64, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
         __syncthreads();
 
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g64) {
                 int s0 = gi << 1;
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
+                float sc0 = m8_f16_to_f32(s_sc[cur][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[cur][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[cur][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[cur][warp_id][g + 8][gi]);
 
                 {
                     unsigned int a0, a1, a2, a3;
-                    tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + is_odd],     s_hi[warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
-                    tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + is_odd], s_hi[warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
-                    unsigned int b0 = (unsigned int)s_x[g][s0].qs[t];
-                    unsigned int b1 = (unsigned int)s_x[g][s0].qs[4 + t];
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g][gi * 4 + is_odd],     s_hi[cur][warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g + 8][gi * 4 + is_odd], s_hi[cur][warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
+                    unsigned int b0 = (unsigned int)s_x[cur][g][s0].qs[t];
+                    unsigned int b1 = (unsigned int)s_x[cur][g][s0].qs[4 + t];
                     int d0, d1, d2, d3;
                     mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                    float dx0 = m8_f16_to_f32(s_x[col0][s0].d_f16);
-                    float sx0 = m8_f16_to_f32(s_x[col0][s0].s_f16);
-                    float dx1 = m8_f16_to_f32(s_x[col1][s0].d_f16);
-                    float sx1 = m8_f16_to_f32(s_x[col1][s0].s_f16);
+                    float dx0 = m8_f16_to_f32(s_x[cur][col0][s0].d_f16);
+                    float sx0 = m8_f16_to_f32(s_x[cur][col0][s0].s_f16);
+                    float dx1 = m8_f16_to_f32(s_x[cur][col1][s0].d_f16);
+                    float sx1 = m8_f16_to_f32(s_x[cur][col1][s0].s_f16);
                     f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                     f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                     f2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
@@ -1503,16 +1653,16 @@ extern "C" __global__ void q3_1_g64_fused_qkv_tc_t8_kernel(
                 }
                 {
                     unsigned int a0, a1, a2, a3;
-                    tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + 2 + is_odd],     s_hi[warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
-                    tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
-                    unsigned int b0 = (unsigned int)s_x[g][s0 + 1].qs[t];
-                    unsigned int b1 = (unsigned int)s_x[g][s0 + 1].qs[4 + t];
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g][gi * 4 + 2 + is_odd],     s_hi[cur][warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
+                    tc_q3_unpack_pair(s_lo[cur][warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[cur][warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
+                    unsigned int b0 = (unsigned int)s_x[cur][g][s0 + 1].qs[t];
+                    unsigned int b1 = (unsigned int)s_x[cur][g][s0 + 1].qs[4 + t];
                     int d0, d1, d2, d3;
                     mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, 0, 0, 0, 0);
-                    float dx0 = m8_f16_to_f32(s_x[col0][s0 + 1].d_f16);
-                    float sx0 = m8_f16_to_f32(s_x[col0][s0 + 1].s_f16);
-                    float dx1 = m8_f16_to_f32(s_x[col1][s0 + 1].d_f16);
-                    float sx1 = m8_f16_to_f32(s_x[col1][s0 + 1].s_f16);
+                    float dx0 = m8_f16_to_f32(s_x[cur][col0][s0 + 1].d_f16);
+                    float sx0 = m8_f16_to_f32(s_x[cur][col0][s0 + 1].s_f16);
+                    float dx1 = m8_f16_to_f32(s_x[cur][col1][s0 + 1].d_f16);
+                    float sx1 = m8_f16_to_f32(s_x[cur][col1][s0 + 1].s_f16);
                     f0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                     f1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                     f2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
@@ -1535,7 +1685,7 @@ extern "C" __global__ void q3_1_g64_fused_qkv_tc_t8_kernel(
     }
 }
 
-// Q3_1 Group-64 Fused Gate+Up+SwiGLU+Q8_1 Tensor Core (Grid=((N+63)/64,) = 168 CTAs! Block=(128,))
+// Q3_1 Group-64 Fused Gate+Up+SwiGLU+Q8_1 Tensor Core with 2-Stage Gate/Up cp.async Pipeline (39.9 KB SMEM!)
 extern "C" __global__ void q3_1_g64_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
     const unsigned char* __restrict__ wg_lo2, const unsigned char* __restrict__ wg_hi1,
     const unsigned short* __restrict__ wg_sc, const unsigned short* __restrict__ wg_mn,
@@ -1560,88 +1710,113 @@ extern "C" __global__ void q3_1_g64_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
     int base_row = cta_row + local_base;
     int n_g32 = K >> 5;
     int n_g64 = K >> 6;
+    int n_tiles = (n_g64 + 7) >> 3;
     int n_out_grps = N >> 5;
 
-    __shared__ BlockQ8_1 s_x[8][16];           // 4,608 B
-    __shared__ unsigned int s_lo[4][16][32];   // 8,192 B (reused for Gate then Up!)
-    __shared__ unsigned int s_hi[4][16][16];   // 4,096 B
-    __shared__ unsigned short s_sc[4][16][8];  // 1,024 B
-    __shared__ unsigned short s_mn[4][16][8];  // 1,024 B
-    __shared__ float sm_act[8][64];            // 2,048 B (total 21.0 KB -> 4 CTAs/SM!)
+    __shared__ BlockQ8_1 s_x[2][8][16];                     // 9,216 B
+    __shared__ __align__(16) unsigned int s_lo[2][4][16][32];   // 16,384 B (0=Gate, 1=Up)
+    __shared__ __align__(16) unsigned int s_hi[2][4][16][16];   // 8,192 B
+    __shared__ __align__(16) unsigned short s_sc[2][4][16][8];  // 2,048 B
+    __shared__ __align__(16) unsigned short s_mn[2][4][16][8];  // 2,048 B
+    __shared__ float sm_act[8][64];                         // 2,048 B (total 39.9 KB <= 48 KB!)
 
     float fg0 = 0.0f, fg1 = 0.0f, fg2 = 0.0f, fg3 = 0.0f;
     float fu0 = 0.0f, fu1 = 0.0f, fu2 = 0.0f, fu3 = 0.0f;
 
-    for (int g_tile = 0; g_tile < n_g64; g_tile += 8) {
+    if (n_tiles > 0) {
+        int tg0 = min(8, n_g64);
+        tc_load_x_tile_16(s_x[0], x_q8, tid, T, n_g32, 0, tg0 << 1);
+        tc_stage_q3_warp_async(s_lo[0][warp_id], s_hi[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], wg_lo2, wg_hi1, wg_sc, wg_mn, base_row, N, n_g64, 0, tg0, lane);
+        cp_async_commit();
+    }
+
+    for (int it = 0; it < n_tiles; ++it) {
+        int cx = it & 1;
+        int nx = cx ^ 1;
+        int g_tile = it << 3;
         int tile_g64 = min(8, n_g64 - g_tile);
-        tc_load_x_tile_16(s_x, x_q8, tid, T, n_g32, g_tile << 1, tile_g64 << 1);
-        tc_stage_q3_warp(s_lo[warp_id], s_hi[warp_id], s_sc[warp_id], s_mn[warp_id], wg_lo2, wg_hi1, wg_sc, wg_mn, base_row, N, n_g64, g_tile, tile_g64, lane);
+
+        // Prefetch Up(it) into stage 1 while waiting for Gate(it) in stage 0
+        tc_stage_q3_warp_async(s_lo[1][warp_id], s_hi[1][warp_id], s_sc[1][warp_id], s_mn[1][warp_id], wu_lo2, wu_hi1, wu_sc, wu_mn, base_row, N, n_g64, g_tile, tile_g64, lane);
+        cp_async_commit();
+        cp_async_wait_1();
         __syncthreads();
 
-        // Gate MMAs from SMEM
+        // Gate(it) MMAs from stage 0
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g64) {
                 int s0 = gi << 1;
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
+                float sc0 = m8_f16_to_f32(s_sc[0][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[0][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[0][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[0][warp_id][g + 8][gi]);
                 unsigned int a0, a1, a2, a3;
                 int d0, d1, d2, d3;
 
-                tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + is_odd],     s_hi[warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
-                tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + is_odd], s_hi[warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
-                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[g][s0].qs[t], (unsigned int)s_x[g][s0].qs[4 + t], 0, 0, 0, 0);
-                float dx0 = m8_f16_to_f32(s_x[col0][s0].d_f16), sx0 = m8_f16_to_f32(s_x[col0][s0].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][s0].d_f16), sx1 = m8_f16_to_f32(s_x[col1][s0].s_f16);
+                tc_q3_unpack_pair(s_lo[0][warp_id][g][gi * 4 + is_odd],     s_hi[0][warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
+                tc_q3_unpack_pair(s_lo[0][warp_id][g + 8][gi * 4 + is_odd], s_hi[0][warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[cx][g][s0].qs[t], (unsigned int)s_x[cx][g][s0].qs[4 + t], 0, 0, 0, 0);
+                float dx0 = m8_f16_to_f32(s_x[cx][col0][s0].d_f16), sx0 = m8_f16_to_f32(s_x[cx][col0][s0].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cx][col1][s0].d_f16), sx1 = m8_f16_to_f32(s_x[cx][col1][s0].s_f16);
                 fg0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fg1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fg2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
                 fg3 += fmaf(sc1 * dx1, (float)d3, mn1 * sx1);
 
-                tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + 2 + is_odd],     s_hi[warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
-                tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
-                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[g][s0 + 1].qs[t], (unsigned int)s_x[g][s0 + 1].qs[4 + t], 0, 0, 0, 0);
-                dx0 = m8_f16_to_f32(s_x[col0][s0 + 1].d_f16); sx0 = m8_f16_to_f32(s_x[col0][s0 + 1].s_f16);
-                dx1 = m8_f16_to_f32(s_x[col1][s0 + 1].d_f16); sx1 = m8_f16_to_f32(s_x[col1][s0 + 1].s_f16);
+                tc_q3_unpack_pair(s_lo[0][warp_id][g][gi * 4 + 2 + is_odd],     s_hi[0][warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
+                tc_q3_unpack_pair(s_lo[0][warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[0][warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[cx][g][s0 + 1].qs[t], (unsigned int)s_x[cx][g][s0 + 1].qs[4 + t], 0, 0, 0, 0);
+                dx0 = m8_f16_to_f32(s_x[cx][col0][s0 + 1].d_f16); sx0 = m8_f16_to_f32(s_x[cx][col0][s0 + 1].s_f16);
+                dx1 = m8_f16_to_f32(s_x[cx][col1][s0 + 1].d_f16); sx1 = m8_f16_to_f32(s_x[cx][col1][s0 + 1].s_f16);
                 fg0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fg1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fg2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
                 fg3 += fmaf(sc1 * dx1, (float)d3, mn1 * sx1);
             }
         }
+        __syncthreads();
 
-        // Stage Up weights into SAME per-warp SMEM (__syncwarp() only!)
-        tc_stage_q3_warp(s_lo[warp_id], s_hi[warp_id], s_sc[warp_id], s_mn[warp_id], wu_lo2, wu_hi1, wu_sc, wu_mn, base_row, N, n_g64, g_tile, tile_g64, lane);
+        // Prefetch next Gate(it+1) into stage 0 + s_x[nx] while waiting for Up(it) in stage 1
+        if (it + 1 < n_tiles) {
+            int ng_tile = (it + 1) << 3;
+            int ntile_g64 = min(8, n_g64 - ng_tile);
+            tc_load_x_tile_16(s_x[nx], x_q8, tid, T, n_g32, ng_tile << 1, ntile_g64 << 1);
+            tc_stage_q3_warp_async(s_lo[0][warp_id], s_hi[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id], wg_lo2, wg_hi1, wg_sc, wg_mn, base_row, N, n_g64, ng_tile, ntile_g64, lane);
+            cp_async_commit();
+            cp_async_wait_1();
+        } else {
+            cp_async_wait_0();
+        }
+        __syncthreads();
 
-        // Up MMAs from SMEM
+        // Up(it) MMAs from stage 1
         #pragma unroll
         for (int gi = 0; gi < 8; ++gi) {
             if (gi < tile_g64) {
                 int s0 = gi << 1;
-                float sc0 = m8_f16_to_f32(s_sc[warp_id][g][gi]);
-                float mn0 = m8_f16_to_f32(s_mn[warp_id][g][gi]);
-                float sc1 = m8_f16_to_f32(s_sc[warp_id][g + 8][gi]);
-                float mn1 = m8_f16_to_f32(s_mn[warp_id][g + 8][gi]);
+                float sc0 = m8_f16_to_f32(s_sc[1][warp_id][g][gi]);
+                float mn0 = m8_f16_to_f32(s_mn[1][warp_id][g][gi]);
+                float sc1 = m8_f16_to_f32(s_sc[1][warp_id][g + 8][gi]);
+                float mn1 = m8_f16_to_f32(s_mn[1][warp_id][g + 8][gi]);
                 unsigned int a0, a1, a2, a3;
                 int d0, d1, d2, d3;
 
-                tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + is_odd],     s_hi[warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
-                tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + is_odd], s_hi[warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
-                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[g][s0].qs[t], (unsigned int)s_x[g][s0].qs[4 + t], 0, 0, 0, 0);
-                float dx0 = m8_f16_to_f32(s_x[col0][s0].d_f16), sx0 = m8_f16_to_f32(s_x[col0][s0].s_f16);
-                float dx1 = m8_f16_to_f32(s_x[col1][s0].d_f16), sx1 = m8_f16_to_f32(s_x[col1][s0].s_f16);
+                tc_q3_unpack_pair(s_lo[1][warp_id][g][gi * 4 + is_odd],     s_hi[1][warp_id][g][gi * 2],     is_odd, blk8, a0, a2);
+                tc_q3_unpack_pair(s_lo[1][warp_id][g + 8][gi * 4 + is_odd], s_hi[1][warp_id][g + 8][gi * 2], is_odd, blk8, a1, a3);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[cx][g][s0].qs[t], (unsigned int)s_x[cx][g][s0].qs[4 + t], 0, 0, 0, 0);
+                float dx0 = m8_f16_to_f32(s_x[cx][col0][s0].d_f16), sx0 = m8_f16_to_f32(s_x[cx][col0][s0].s_f16);
+                float dx1 = m8_f16_to_f32(s_x[cx][col1][s0].d_f16), sx1 = m8_f16_to_f32(s_x[cx][col1][s0].s_f16);
                 fu0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fu1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fu2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
                 fu3 += fmaf(sc1 * dx1, (float)d3, mn1 * sx1);
 
-                tc_q3_unpack_pair(s_lo[warp_id][g][gi * 4 + 2 + is_odd],     s_hi[warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
-                tc_q3_unpack_pair(s_lo[warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
-                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[g][s0 + 1].qs[t], (unsigned int)s_x[g][s0 + 1].qs[4 + t], 0, 0, 0, 0);
-                dx0 = m8_f16_to_f32(s_x[col0][s0 + 1].d_f16); sx0 = m8_f16_to_f32(s_x[col0][s0 + 1].s_f16);
-                dx1 = m8_f16_to_f32(s_x[col1][s0 + 1].d_f16); sx1 = m8_f16_to_f32(s_x[col1][s0 + 1].s_f16);
+                tc_q3_unpack_pair(s_lo[1][warp_id][g][gi * 4 + 2 + is_odd],     s_hi[1][warp_id][g][gi * 2 + 1],     is_odd, blk8, a0, a2);
+                tc_q3_unpack_pair(s_lo[1][warp_id][g + 8][gi * 4 + 2 + is_odd], s_hi[1][warp_id][g + 8][gi * 2 + 1], is_odd, blk8, a1, a3);
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (unsigned int)s_x[cx][g][s0 + 1].qs[t], (unsigned int)s_x[cx][g][s0 + 1].qs[4 + t], 0, 0, 0, 0);
+                dx0 = m8_f16_to_f32(s_x[cx][col0][s0 + 1].d_f16); sx0 = m8_f16_to_f32(s_x[cx][col0][s0 + 1].s_f16);
+                dx1 = m8_f16_to_f32(s_x[cx][col1][s0 + 1].d_f16); sx1 = m8_f16_to_f32(s_x[cx][col1][s0 + 1].s_f16);
                 fu0 += fmaf(sc0 * dx0, (float)d0, mn0 * sx0);
                 fu1 += fmaf(sc0 * dx1, (float)d1, mn0 * sx1);
                 fu2 += fmaf(sc1 * dx0, (float)d2, mn1 * sx0);
@@ -2432,6 +2607,63 @@ extern "C" __global__ void topk16_bf16_stage2_kernel(
         }
     }
 }
+// ============================================================================
+// 8. Fused DFlashGroupedConv Megakernels (100% CUDAGraph-safe, 1 launch!)
+//    Exact 2-tap causal grouped block conv:
+//      coeff[b, tap, grp16, ch] = base[tap, j] + delta[b, tap, grp16]
+//      out[b, j] = coeff[b, 0, j]*x[b, j] + (b>0 ? coeff[b, 1, j]*x[b-1, j] : 0)
+// ============================================================================
+extern "C" __global__ void dflash2_grouped_conv_q8_kernel(
+    const unsigned short* __restrict__ x_bf16,      // [B, 3072] BF16
+    const unsigned short* __restrict__ delta_bf16,  // [B, 2, 192] BF16
+    const unsigned short* __restrict__ base_bf16,   // [2, 3072] BF16
+    BlockQ8_1* __restrict__ out_q8,                 // [B, 96] BlockQ8_1
+    int H
+) {
+    int warp_id = threadIdx.x >> 5;  // 0..3
+    int lane = threadIdx.x & 31;
+    int g32 = blockIdx.x * 4 + warp_id;  // 0..95
+    int b = blockIdx.y;                  // 0..B-1
+    int n_g32 = H >> 5;
+    if (g32 >= n_g32) return;
+
+    int j = (g32 << 5) + lane;
+    int n_g16 = H >> 4;
+    int g16 = j >> 4;
+
+    float c0 = bf16_to_f32(__ldg(base_bf16 + j)) + bf16_to_f32(__ldg(delta_bf16 + ((long long)b * 2) * n_g16 + g16));
+    float val = c0 * bf16_to_f32(__ldg(x_bf16 + (long long)b * H + j));
+    if (b > 0) {
+        float c1 = bf16_to_f32(__ldg(base_bf16 + H + j)) + bf16_to_f32(__ldg(delta_bf16 + ((long long)b * 2 + 1) * n_g16 + g16));
+        val = fmaf(c1, bf16_to_f32(__ldg(x_bf16 + (long long)(b - 1) * H + j)), val);
+    }
+    m8_warp_quantize_q8_1(val, lane, out_q8 + (long long)b * n_g32 + g32);
+}
+
+extern "C" __global__ void dflash2_grouped_conv_add_res_kernel(
+    const unsigned short* __restrict__ x_bf16,      // [B, 3072] BF16
+    const unsigned short* __restrict__ delta_bf16,  // [B, 2, 192] BF16
+    const unsigned short* __restrict__ base_bf16,   // [2, 3072] BF16
+    const unsigned short* __restrict__ res_bf16,    // [B, 3072] BF16
+    unsigned short* __restrict__ out_bf16,          // [B, 3072] BF16
+    int H
+) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (j >= H) return;
+
+    int n_g16 = H >> 4;
+    int g16 = j >> 4;
+
+    float c0 = bf16_to_f32(__ldg(base_bf16 + j)) + bf16_to_f32(__ldg(delta_bf16 + ((long long)b * 2) * n_g16 + g16));
+    float val = c0 * bf16_to_f32(__ldg(x_bf16 + (long long)b * H + j));
+    if (b > 0) {
+        float c1 = bf16_to_f32(__ldg(base_bf16 + H + j)) + bf16_to_f32(__ldg(delta_bf16 + ((long long)b * 2 + 1) * n_g16 + g16));
+        val = fmaf(c1, bf16_to_f32(__ldg(x_bf16 + (long long)(b - 1) * H + j)), val);
+    }
+    long long idx = (long long)b * H + j;
+    out_bf16[idx] = f32_to_bf16(val + bf16_to_f32(__ldg(res_bf16 + idx)));
+}
 """
 
 _M8_MOD: Optional[CudaModule] = None
@@ -2443,7 +2675,7 @@ def _get_m8_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_NANBEIGE, exist_ok=True)
         _M8_MOD = compile_and_load(
             _M8_CUDA_SRC,
-            name="nanbeige_m8_kernels_v5_tc",
+            name="nanbeige_m8_kernels_v6_tc",
             cache_dir=PTX_CACHE_DIR_NANBEIGE,
         )
     return _M8_MOD
@@ -2888,6 +3120,40 @@ def topk16_bf16_rows7(
     return out_ids_i32, out_vals_f32
 
 
+def dflash2_grouped_conv_q8(
+    x_bf16: torch.Tensor,
+    delta_bf16: torch.Tensor,
+    base_bf16: torch.Tensor,
+    out_q8: torch.Tensor,
+) -> torch.Tensor:
+    """1-launch fused 2-tap DFlashGroupedConv + BlockQ8_1 quantization ([B, 3072] -> [B, 96*36], CUDAGraph-safe)."""
+    B, H = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    n_g32 = H // 32
+    _get_m8_module().get_kernel("dflash2_grouped_conv_q8_kernel").launch(
+        ((n_g32 + 3) // 4, B),
+        (128,),
+        (x_bf16, delta_bf16, base_bf16, out_q8, int(H)),
+    )
+    return out_q8
+
+
+def dflash2_grouped_conv_add_res(
+    x_bf16: torch.Tensor,
+    delta_bf16: torch.Tensor,
+    base_bf16: torch.Tensor,
+    res_bf16: torch.Tensor,
+    out_bf16: torch.Tensor,
+) -> torch.Tensor:
+    """1-launch fused 2-tap DFlashGroupedConv + BF16 residual add ([B, 3072], CUDAGraph-safe)."""
+    B, H = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    _get_m8_module().get_kernel("dflash2_grouped_conv_add_res_kernel").launch(
+        ((H + 255) // 256, B),
+        (256,),
+        (x_bf16, delta_bf16, base_bf16, res_bf16, out_bf16, int(H)),
+    )
+    return out_bf16
+
+
 __all__ = [
     "q4_1_dp4a_gemv_t8",
     "q4_1_gemv_add_res_t8",
@@ -2903,4 +3169,6 @@ __all__ = [
     "dflash2_noncausal_gqa6_attn_dctx",
     "dflash2_candidate_select_greedy",
     "topk16_bf16_rows7",
+    "dflash2_grouped_conv_q8",
+    "dflash2_grouped_conv_add_res",
 ]

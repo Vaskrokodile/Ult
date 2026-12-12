@@ -30,6 +30,8 @@ from nanbeige_wave4_kernels import (
 from nanbeige_m8_kernels import (
     GQA6Int4VerifyM8Scratch,
     dflash2_candidate_select_greedy,
+    dflash2_grouped_conv_add_res,
+    dflash2_grouped_conv_q8,
     dflash2_noncausal_gqa6_attn_dctx,
     gqa6_int4_verify_m8_sparse_attn_dpos,
     q3_1_g64_dp4a_gemv_t8,
@@ -418,6 +420,37 @@ def test_section3_dflash2_helpers(device: torch.device) -> None:
     us_tk_torch = bench_cudagraph(lambda: torch.topk(logits, k=16, dim=-1, largest=True, sorted=True), warmup=5, iters=30)
     us_tk_fast = bench_cudagraph(lambda: topk16_bf16_rows7(logits, out_ids, out_vals), warmup=5, iters=30)
     print(f"  topk16_bf16_rows7 [7x166144]: BIT-EXACT | torch.topk={us_tk_torch:.2f} us -> fast={us_tk_fast:.2f} us ({us_tk_torch/us_tk_fast:.2f}x) [PASS]")
+
+    # 3D. dflash2_grouped_conv_q8 & dflash2_grouped_conv_add_res
+    x_gc = torch.randn((8, 3072), device=device, dtype=torch.bfloat16)
+    delta_gc = torch.randn((8, 2, 192), device=device, dtype=torch.bfloat16) * 0.2
+    base_gc = torch.randn((2, 3072), device=device, dtype=torch.bfloat16) * 0.5
+    res_gc = torch.randn((8, 3072), device=device, dtype=torch.bfloat16)
+
+    def _ref_grouped_conv(x, delta, base):
+        B = x.shape[0]
+        blocks = x.float().view(B, 192, 16)
+        coeff = base.float().view(1, 2, 192, 16) + delta.float().unsqueeze(-1)
+        out = coeff[:, 0] * blocks
+        shifted = F.pad(blocks[:-1], (0, 0, 0, 0, 1, 0))
+        out = out + coeff[:, 1] * shifted
+        return out.reshape(B, 3072)
+
+    ref_gc = _ref_grouped_conv(x_gc, delta_gc, base_gc)
+    out_gc_q8 = torch.empty((8, 96 * Q8_1_BLOCK_BYTES), device=device, dtype=torch.uint8)
+    dflash2_grouped_conv_q8(x_gc, delta_gc, base_gc, out_gc_q8)
+    cos_gc_q8 = cosine_sim(dequant_q8_1_even_odd(out_gc_q8), ref_gc)
+    assert cos_gc_q8 >= 0.99995, f"dflash2_grouped_conv_q8 cos={cos_gc_q8}"
+
+    out_gc_res = torch.empty((8, 3072), device=device, dtype=torch.bfloat16)
+    dflash2_grouped_conv_add_res(x_gc, delta_gc, base_gc, res_gc, out_gc_res)
+    cos_gc_res = cosine_sim(out_gc_res, ref_gc + res_gc.float())
+    assert cos_gc_res >= 0.99998, f"dflash2_grouped_conv_add_res cos={cos_gc_res}"
+
+    us_gc_q8 = bench_cudagraph(lambda: dflash2_grouped_conv_q8(x_gc, delta_gc, base_gc, out_gc_q8))
+    us_gc_res = bench_cudagraph(lambda: dflash2_grouped_conv_add_res(x_gc, delta_gc, base_gc, res_gc, out_gc_res))
+    print(f"  dflash2_grouped_conv_q8: cos={cos_gc_q8:.7f} | {us_gc_q8:.2f} us [PASS]")
+    print(f"  dflash2_grouped_conv_add_res: cos={cos_gc_res:.7f} | {us_gc_res:.2f} us [PASS]")
 
 
 if __name__ == "__main__":
