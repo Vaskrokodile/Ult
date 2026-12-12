@@ -1,0 +1,88 @@
+{
+  "max_ctx": 131072,
+  "max_new": 64,
+  "share_quest_across_loops": true,
+  "use_wave4_turbo": true,
+  "quest_pages": 40,
+  "vram_allocated_gib": 8.574,
+  "vram_reserved_gib": 8.676,
+  "prompts": {
+    "Prose": {
+      "prompt": "Explain how a hash table handles collisions:",
+      "generated_text": "We need answer. User asks \"Explain how a hash table handles collisions:\" likely general explanation. Need provide clear explanation. Could include definition, collision, handling methods (open addressing and closed/resizing), maybe mention common approaches. Need not overdo but desired oververbosity 5. Need answer likely educational. We",
+      "prompt_tokens": 39,
+      "generated_tokens": 64,
+      "decode_steps": 63,
+      "prefill_s": 0.601,
+      "decode_s": 0.918,
+      "tok_s": 68.64,
+      "ms_tok": 14.57,
+      "vram_gib": 8.574,
+      "cos_vs_hf_bf16": 0.9083273410797119
+    },
+    "Code": {
+      "prompt": "Write a Python function to compute Fibonacci numbers:",
+      "generated_text": "We need answer likely user asks \"Write a Python function to compute Fibonacci numbers:\" Ambiguous. Need provide function. We need decide what exactly. Could provide multiple approaches maybe iterative and recursive? Since prompt minimal. We should clarify? We can write a Python function to compute Fibonacci numbers. Need likely answer with code and",
+      "prompt_tokens": 40,
+      "generated_tokens": 64,
+      "decode_steps": 63,
+      "prefill_s": 0.601,
+      "decode_s": 0.916,
+      "tok_s": 68.78,
+      "ms_tok": 14.54,
+      "vram_gib": 8.574,
+      "cos_vs_hf_bf16": 0.8533599376678467
+    },
+    "Math": {
+      "prompt": "Prove that there are infinitely many prime numbers:",
+      "generated_text": "We need answer user asks \"Prove that there are infinitely many prime numbers:\" likely wants proof. Need provide clear proof. Could use Euclid-style: assume finite primes, construct composite, contradiction. Need be careful because \"prove there are infinitely many prime numbers\" standard. We can present several proofs maybe. Desired oververb",
+      "prompt_tokens": 40,
+      "generated_tokens": 64,
+      "decode_steps": 63,
+      "prefill_s": 0.601,
+      "decode_s": 0.906,
+      "tok_s": 69.55,
+      "ms_tok": 14.38,
+      "vram_gib": 8.574,
+      "cos_vs_hf_bf16": 0.9048234820365906
+    }
+  },
+  "context_sweep": [
+    {
+      "ctx": 512,
+      "tokens": 32,
+      "tok_s": 66.69,
+      "ms_tok": 14.99
+    },
+    {
+      "ctx": 4096,
+      "tokens": 32,
+      "tok_s": 62.95,
+      "ms_tok": 15.89
+    },
+    {
+      "ctx": 16384,
+      "tokens": 32,
+      "tok_s": 63.12,
+      "ms_tok": 15.84
+    },
+    {
+      "ctx": 32768,
+      "tokens": 32,
+      "tok_s": 62.43,
+      "ms_tok": 16.02
+    },
+    {
+      "ctx": 65536,
+      "tokens": 32,
+      "tok_s": 61.07,
+      "ms_tok": 16.37
+    },
+    {
+      "ctx": 131072,
+      "tokens": 32,
+      "tok_s": 60.82,
+      "ms_tok": 16.44
+    }
+  ]
+}

@@ -59,6 +59,15 @@ from nanbeige_cascaded_kernels import (  # noqa: E402
     q4_1_down_t_sparse_add_res,
     repack_mlp_bitplane_q4_1,
 )
+from nanbeige_wave4_kernels import (  # noqa: E402
+    gqa6_int4_sparse_attn_q8_out_dpos,
+    q3_1_g64_fused_gate_up_swiglu_q8_1,
+    q3_1_g64_gemv_add_res,
+    quest_page_select_fast_dpos,
+    repack_q4_1_to_q3_1_g64,
+    rmsnorm_q8_1_vec4,
+    rope_kv_int4_write_quest_quant_q_dpos,
+)
 
 
 DEFAULT_Q4_CKPT_PATH = r"E:\models\Nanbeige4.3-3B\nanbeige_q4_1.pt"
@@ -98,6 +107,20 @@ class NanbeigeLayerWeights:
     wd_t_q4: Optional[torch.Tensor] = None
     wd_t_sc: Optional[torch.Tensor] = None
     wd_t_mn: Optional[torch.Tensor] = None
+    # Optional Wave 4 Turbo Asymmetric Group-64 Q3_1 (3.50 bpw) MLP weights (layers 2..19)
+    is_q3_mlp: bool = False
+    wg_lo2: Optional[torch.Tensor] = None
+    wg_hi1: Optional[torch.Tensor] = None
+    wg_q3_sc: Optional[torch.Tensor] = None
+    wg_q3_mn: Optional[torch.Tensor] = None
+    wu_lo2: Optional[torch.Tensor] = None
+    wu_hi1: Optional[torch.Tensor] = None
+    wu_q3_sc: Optional[torch.Tensor] = None
+    wu_q3_mn: Optional[torch.Tensor] = None
+    wd_lo2: Optional[torch.Tensor] = None
+    wd_hi1: Optional[torch.Tensor] = None
+    wd_q3_sc: Optional[torch.Tensor] = None
+    wd_q3_mn: Optional[torch.Tensor] = None
 
 
 class NanbeigeEngine:
@@ -111,9 +134,10 @@ class NanbeigeEngine:
         max_ctx: int = 131072,
         share_quest_across_loops: bool = True,
         use_c2f: bool = False,
-        quest_top_p: int = 64,
-        quest_sink_pages: int = 2,
-        quest_local_pages: int = 8,
+        quest_top_p: Optional[int] = None,
+        quest_sink_pages: Optional[int] = None,
+        quest_local_pages: Optional[int] = None,
+        use_wave4_turbo: bool = False,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -123,10 +147,11 @@ class NanbeigeEngine:
         self.max_ctx = int(max_ctx)
         self.share_quest_across_loops = bool(share_quest_across_loops)
         self.use_c2f = bool(use_c2f)
-        self.quest_top_p = int(quest_top_p)
-        self.quest_sink_pages = int(quest_sink_pages)
-        self.quest_local_pages = int(quest_local_pages)
-        self.max_sel_pages = self.quest_top_p + self.quest_sink_pages + self.quest_local_pages  # 74
+        self.use_wave4_turbo = bool(use_wave4_turbo)
+        self.quest_top_p = int(quest_top_p if quest_top_p is not None else (32 if self.use_wave4_turbo else 64))
+        self.quest_sink_pages = int(quest_sink_pages if quest_sink_pages is not None else 2)
+        self.quest_local_pages = int(quest_local_pages if quest_local_pages is not None else (6 if self.use_wave4_turbo else 8))
+        self.max_sel_pages = self.quest_top_p + self.quest_sink_pages + self.quest_local_pages
         self.verbose = bool(verbose)
 
         # 1. Load Q4_1 checkpoint directly to GPU
@@ -195,6 +220,19 @@ class NanbeigeEngine:
         self.emb_sc = emb["sc"].to(dev, non_blocking=True).contiguous()
         self.emb_mn = emb["mn"].to(dev, non_blocking=True).contiguous()
         del ckpt
+
+        # 1b. Wave 4 Turbo: Repack middle 18 layers (il in 2..19) MLPs -> Asymmetric Group-64 Q3_1 (3.50 bpw, -390 MiB!)
+        if self.use_wave4_turbo:
+            for il in range(2, min(20, self.num_layers)):
+                lw = self.layers[il]
+                lw.wg_lo2, lw.wg_hi1, lw.wg_q3_sc, lw.wg_q3_mn = repack_q4_1_to_q3_1_g64(lw.wg_q4, lw.wg_sc, lw.wg_mn)
+                lw.wu_lo2, lw.wu_hi1, lw.wu_q3_sc, lw.wu_q3_mn = repack_q4_1_to_q3_1_g64(lw.wu_q4, lw.wu_sc, lw.wu_mn)
+                lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn = repack_q4_1_to_q3_1_g64(lw.wd_q4, lw.wd_sc, lw.wd_mn)
+                lw.wg_q4 = lw.wg_sc = lw.wg_mn = None  # type: ignore[assignment]
+                lw.wu_q4 = lw.wu_sc = lw.wu_mn = None  # type: ignore[assignment]
+                lw.wd_q4 = lw.wd_sc = lw.wd_mn = None  # type: ignore[assignment]
+                lw.is_q3_mlp = True
+            torch.cuda.empty_cache()
 
         # 2. Optional C2F-128 LM Head (only loaded when use_c2f=True; saves 12.75 MB VRAM otherwise!)
         self.c2f_head: Optional[C2FLMHeadNanbeige] = None
@@ -291,6 +329,7 @@ class NanbeigeEngine:
             print(
                 f"[NanbeigeEngine] Ready in {self.load_time_s:.2f}s | max_ctx={self.max_ctx} | "
                 f"share_quest={self.share_quest_across_loops} | c2f={self.use_c2f} | "
+                f"wave4_turbo={self.use_wave4_turbo} (pages={self.max_sel_pages}) | "
                 f"VRAM={vram_gib:.3f} GiB (res={vram_res_gib:.3f} GiB)",
                 flush=True,
             )
@@ -353,7 +392,10 @@ class NanbeigeEngine:
                 kv_l = kv_base + il
 
                 # Pre-Attention RMSNorm + Q8_1
-                rmsnorm_q8_1(self._h, lw.input_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
+                if self.use_wave4_turbo:
+                    rmsnorm_q8_1_vec4(self._h, lw.input_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
+                else:
+                    rmsnorm_q8_1(self._h, lw.input_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
 
                 # Fused QKV Q4_1 GEMV (1 launch!)
                 q4_1_fused_qkv_gemv(
@@ -376,22 +418,35 @@ class NanbeigeEngine:
                     pmax_buf = self.k_pmax[q_idx]
                     psc_buf = self.k_psc[q_idx]
 
-                rope_kv_int4_write_quest_dpos(
-                    self._q_bf16, self._k_bf16, self._v_bf16,
-                    self.rope_cos, self.rope_sin,
-                    self.k_int4[kv_l], self.v_int4[kv_l],
-                    self.k_sc[kv_l], self.v_sc[kv_l],
-                    pmin_buf, pmax_buf, psc_buf,
-                    self._d_pos, self._q_rot,
-                    n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
-                )
+                if self.use_wave4_turbo:
+                    rope_kv_int4_write_quest_quant_q_dpos(
+                        self._q_bf16, self._k_bf16, self._v_bf16,
+                        self.rope_cos, self.rope_sin,
+                        self.k_int4[kv_l], self.v_int4[kv_l],
+                        self.k_sc[kv_l], self.v_sc[kv_l],
+                        pmin_buf, pmax_buf, psc_buf,
+                        self._d_pos, self._q_rot,
+                        self._attn_scratch,
+                        n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
+                    )
+                else:
+                    rope_kv_int4_write_quest_dpos(
+                        self._q_bf16, self._k_bf16, self._v_bf16,
+                        self.rope_cos, self.rope_sin,
+                        self.k_int4[kv_l], self.v_int4[kv_l],
+                        self.k_sc[kv_l], self.v_sc[kv_l],
+                        pmin_buf, pmax_buf, psc_buf,
+                        self._d_pos, self._q_rot,
+                        n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
+                    )
 
                 # Block-32 Quest Page Selection (or reuse Loop 0's selected pages in Loop 1!)
+                _quest_fn = quest_page_select_fast_dpos if self.use_wave4_turbo else quest_page_select_dpos
                 if self.share_quest_across_loops:
                     sel_pages = self._sel_pages_loop0[il]
                     d_n_pages = self._d_n_pages_loop0[il]
                     if loop_idx == 0:
-                        quest_page_select_dpos(
+                        _quest_fn(
                             self._q_rot, pmin_buf, pmax_buf, psc_buf, self._d_pos,
                             sel_pages, d_n_pages,
                             top_p=self.quest_top_p,
@@ -402,7 +457,7 @@ class NanbeigeEngine:
                 else:
                     sel_pages = self._sel_pages_tmp
                     d_n_pages = self._d_n_pages_tmp
-                    quest_page_select_dpos(
+                    _quest_fn(
                         self._q_rot, pmin_buf, pmax_buf, psc_buf, self._d_pos,
                         sel_pages, d_n_pages,
                         top_p=self.quest_top_p,
@@ -411,27 +466,51 @@ class NanbeigeEngine:
                         n_head_kv=self.n_head_kv,
                     )
 
-                # GQA 6:1 Shared-KV Sparse INT4 Flash-Decode
-                gqa6_int4_sparse_attn_dpos(
-                    self._q_rot,
-                    self.k_int4[kv_l], self.v_int4[kv_l],
-                    self.k_sc[kv_l], self.v_sc[kv_l],
-                    sel_pages, d_n_pages, self._d_pos,
-                    self._attn_out,
-                    scratch=self._attn_scratch,
-                    n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
-                    n_splits=16,
-                )
+                # GQA 6:1 Shared-KV Sparse INT4 Flash-Decode + O Projection + Residual Add
+                if self.use_wave4_turbo:
+                    gqa6_int4_sparse_attn_q8_out_dpos(
+                        self.k_int4[kv_l], self.v_int4[kv_l],
+                        self.k_sc[kv_l], self.v_sc[kv_l],
+                        sel_pages, d_n_pages, self._d_pos,
+                        self._x_q8_6144,
+                        scratch=self._attn_scratch,
+                        n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
+                        n_splits=16,
+                    )
+                else:
+                    gqa6_int4_sparse_attn_dpos(
+                        self._q_rot,
+                        self.k_int4[kv_l], self.v_int4[kv_l],
+                        self.k_sc[kv_l], self.v_sc[kv_l],
+                        sel_pages, d_n_pages, self._d_pos,
+                        self._attn_out,
+                        scratch=self._attn_scratch,
+                        n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
+                        n_splits=16,
+                    )
+                    quantize_x_q8_1(self._attn_out.view(-1), self._x_q8_6144)
 
-                # O Projection + Residual Add
-                quantize_x_q8_1(self._attn_out.view(-1), self._x_q8_6144)
                 q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._x_q8_6144, self._h, N=self.hidden_size, K=self.q_dim)
 
                 # Post-Attention RMSNorm + Q8_1
-                rmsnorm_q8_1(self._h, lw.post_attn_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
+                if self.use_wave4_turbo:
+                    rmsnorm_q8_1_vec4(self._h, lw.post_attn_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
+                else:
+                    rmsnorm_q8_1(self._h, lw.post_attn_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
 
                 # Fused Gate+Up+SwiGLU+Q8_1 (1 launch!) + Down Proj + Residual Add
-                if self.use_cascaded_mlp:
+                if self.use_wave4_turbo and lw.is_q3_mlp:
+                    q3_1_g64_fused_gate_up_swiglu_q8_1(
+                        lw.wg_lo2, lw.wg_hi1, lw.wg_q3_sc, lw.wg_q3_mn,
+                        lw.wu_lo2, lw.wu_hi1, lw.wu_q3_sc, lw.wu_q3_mn,
+                        self._x_q8_3072, out_q8_10752=self._mlp_q8,
+                        N=self.intermediate_size, K=self.hidden_size,
+                    )
+                    q3_1_g64_gemv_add_res(
+                        lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn,
+                        self._mlp_q8, self._h, N=self.hidden_size, K=self.intermediate_size,
+                    )
+                elif self.use_cascaded_mlp:
                     tau_g = self.tau_loop0 if loop_idx == 0 else self.tau_loop1
                     bitplane_q4_1_mlp_stage1_scout_refine(
                         lw.wg_hi_2b, lw.wg_lo_2b, lw.wg_sc, lw.wg_mn,
