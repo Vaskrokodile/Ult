@@ -61,10 +61,13 @@ from nanbeige_cascaded_kernels import (  # noqa: E402
 )
 from nanbeige_wave4_kernels import (  # noqa: E402
     gqa6_int4_sparse_attn_q8_out_dpos,
+    q3_1_g64_dp4a_gemv,
     q3_1_g64_fused_gate_up_swiglu_q8_1,
+    q3_1_g64_fused_qkv_gemv,
     q3_1_g64_gemv_add_res,
     quest_page_select_fast_dpos,
     repack_q4_1_to_q3_1_g64,
+    repack_q4_1_to_q3_1_g64_chunked,
     rmsnorm_q8_1_vec4,
     rope_kv_int4_write_quest_quant_q_dpos,
 )
@@ -121,6 +124,24 @@ class NanbeigeLayerWeights:
     wd_hi1: Optional[torch.Tensor] = None
     wd_q3_sc: Optional[torch.Tensor] = None
     wd_q3_mn: Optional[torch.Tensor] = None
+    # Optional Wave 5 Max Asymmetric Group-64 Q3_1 Attention weights (layers 3..18)
+    is_q3_attn: bool = False
+    wq_lo2: Optional[torch.Tensor] = None
+    wq_hi1: Optional[torch.Tensor] = None
+    wq_q3_sc: Optional[torch.Tensor] = None
+    wq_q3_mn: Optional[torch.Tensor] = None
+    wk_lo2: Optional[torch.Tensor] = None
+    wk_hi1: Optional[torch.Tensor] = None
+    wk_q3_sc: Optional[torch.Tensor] = None
+    wk_q3_mn: Optional[torch.Tensor] = None
+    wv_lo2: Optional[torch.Tensor] = None
+    wv_hi1: Optional[torch.Tensor] = None
+    wv_q3_sc: Optional[torch.Tensor] = None
+    wv_q3_mn: Optional[torch.Tensor] = None
+    wo_lo2: Optional[torch.Tensor] = None
+    wo_hi1: Optional[torch.Tensor] = None
+    wo_q3_sc: Optional[torch.Tensor] = None
+    wo_q3_mn: Optional[torch.Tensor] = None
 
 
 class NanbeigeEngine:
@@ -138,6 +159,8 @@ class NanbeigeEngine:
         quest_sink_pages: Optional[int] = None,
         quest_local_pages: Optional[int] = None,
         use_wave4_turbo: bool = False,
+        use_wave5_max: bool = False,
+        quest_refresh_stride: int = 4,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -147,7 +170,9 @@ class NanbeigeEngine:
         self.max_ctx = int(max_ctx)
         self.share_quest_across_loops = bool(share_quest_across_loops)
         self.use_c2f = bool(use_c2f)
-        self.use_wave4_turbo = bool(use_wave4_turbo)
+        self.use_wave5_max = bool(use_wave5_max)
+        self.use_wave4_turbo = bool(use_wave4_turbo or self.use_wave5_max)
+        self.quest_refresh_stride = max(1, int(quest_refresh_stride))
         self.quest_top_p = int(quest_top_p if quest_top_p is not None else (32 if self.use_wave4_turbo else 64))
         self.quest_sink_pages = int(quest_sink_pages if quest_sink_pages is not None else 2)
         self.quest_local_pages = int(quest_local_pages if quest_local_pages is not None else (6 if self.use_wave4_turbo else 8))
@@ -221,7 +246,13 @@ class NanbeigeEngine:
         self.emb_mn = emb["mn"].to(dev, non_blocking=True).contiguous()
         del ckpt
 
-        # 1b. Wave 4 Turbo: Repack middle 18 layers (il in 2..19) MLPs -> Asymmetric Group-64 Q3_1 (3.50 bpw, -390 MiB!)
+        # 1b. Wave 4 Turbo / Wave 5 Max: Repack middle layers + LM head to Asymmetric Group-64 Q3_1 (3.50 bpw!)
+        self.is_q3_lm: bool = False
+        self.lm_lo2: Optional[torch.Tensor] = None
+        self.lm_hi1: Optional[torch.Tensor] = None
+        self.lm_q3_sc: Optional[torch.Tensor] = None
+        self.lm_q3_mn: Optional[torch.Tensor] = None
+
         if self.use_wave4_turbo:
             for il in range(2, min(20, self.num_layers)):
                 lw = self.layers[il]
@@ -232,6 +263,26 @@ class NanbeigeEngine:
                 lw.wu_q4 = lw.wu_sc = lw.wu_mn = None  # type: ignore[assignment]
                 lw.wd_q4 = lw.wd_sc = lw.wd_mn = None  # type: ignore[assignment]
                 lw.is_q3_mlp = True
+
+            if self.use_wave5_max:
+                for il in range(3, min(19, self.num_layers)):
+                    lw = self.layers[il]
+                    lw.wq_lo2, lw.wq_hi1, lw.wq_q3_sc, lw.wq_q3_mn = repack_q4_1_to_q3_1_g64(lw.wq_q4, lw.wq_sc, lw.wq_mn)
+                    lw.wk_lo2, lw.wk_hi1, lw.wk_q3_sc, lw.wk_q3_mn = repack_q4_1_to_q3_1_g64(lw.wk_q4, lw.wk_sc, lw.wk_mn)
+                    lw.wv_lo2, lw.wv_hi1, lw.wv_q3_sc, lw.wv_q3_mn = repack_q4_1_to_q3_1_g64(lw.wv_q4, lw.wv_sc, lw.wv_mn)
+                    lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn = repack_q4_1_to_q3_1_g64(lw.wo_q4, lw.wo_sc, lw.wo_mn)
+                    lw.wq_q4 = lw.wq_sc = lw.wq_mn = None  # type: ignore[assignment]
+                    lw.wk_q4 = lw.wk_sc = lw.wk_mn = None  # type: ignore[assignment]
+                    lw.wv_q4 = lw.wv_sc = lw.wv_mn = None  # type: ignore[assignment]
+                    lw.wo_q4 = lw.wo_sc = lw.wo_mn = None  # type: ignore[assignment]
+                    lw.is_q3_attn = True
+
+                self.lm_lo2, self.lm_hi1, self.lm_q3_sc, self.lm_q3_mn = repack_q4_1_to_q3_1_g64_chunked(
+                    self.lm_q4, self.lm_sc, self.lm_mn, chunk_rows=16384
+                )
+                self.lm_q4 = self.lm_sc = self.lm_mn = None  # type: ignore[assignment]
+                self.is_q3_lm = True
+
             torch.cuda.empty_cache()
 
         # 2. Optional C2F-128 LM Head (only loaded when use_c2f=True; saves 12.75 MB VRAM otherwise!)
@@ -329,7 +380,7 @@ class NanbeigeEngine:
             print(
                 f"[NanbeigeEngine] Ready in {self.load_time_s:.2f}s | max_ctx={self.max_ctx} | "
                 f"share_quest={self.share_quest_across_loops} | c2f={self.use_c2f} | "
-                f"wave4_turbo={self.use_wave4_turbo} (pages={self.max_sel_pages}) | "
+                f"wave4_turbo={self.use_wave4_turbo} | wave5_max={self.use_wave5_max} (pages={self.max_sel_pages}, stride={self.quest_refresh_stride}) | "
                 f"VRAM={vram_gib:.3f} GiB (res={vram_res_gib:.3f} GiB)",
                 flush=True,
             )
@@ -379,7 +430,7 @@ class NanbeigeEngine:
     # Exact 1-Token Forward Step (100% CUDAGraph-Safe!)
     # -------------------------------------------------------------------------
 
-    def _forward_1step_in_graph(self, use_c2f: bool) -> None:
+    def _forward_1step_in_graph(self, use_c2f: bool, run_quest: bool = True) -> None:
         """Execute 1 exact Nanbeige4.3-3B token (22L x 2 Loops + LM Head + advance_d_pos) on GPU."""
         # 1. Token embedding lookup via GPU d_tok_id[0]
         embed_q4_1_lookup(self.emb_q4, self.emb_sc, self.emb_mn, self._d_tok_id, self._h, K=self.hidden_size)
@@ -397,15 +448,25 @@ class NanbeigeEngine:
                 else:
                     rmsnorm_q8_1(self._h, lw.input_layernorm, out_q8=self._x_q8_3072, eps=self.eps)
 
-                # Fused QKV Q4_1 GEMV (1 launch!)
-                q4_1_fused_qkv_gemv(
-                    lw.wq_q4, lw.wq_sc, lw.wq_mn,
-                    lw.wk_q4, lw.wk_sc, lw.wk_mn,
-                    lw.wv_q4, lw.wv_sc, lw.wv_mn,
-                    self._x_q8_3072,
-                    self._q_bf16, self._k_bf16, self._v_bf16,
-                    q_dim=self.q_dim, kv_dim=self.kv_dim, K=self.hidden_size,
-                )
+                # Fused QKV GEMV (1 launch! Q3_1 on middle 16L in Wave 5 Max, else Q4_1)
+                if self.use_wave5_max and lw.is_q3_attn:
+                    q3_1_g64_fused_qkv_gemv(
+                        lw.wq_lo2, lw.wq_hi1, lw.wq_q3_sc, lw.wq_q3_mn,
+                        lw.wk_lo2, lw.wk_hi1, lw.wk_q3_sc, lw.wk_q3_mn,
+                        lw.wv_lo2, lw.wv_hi1, lw.wv_q3_sc, lw.wv_q3_mn,
+                        self._x_q8_3072,
+                        self._q_bf16, self._k_bf16, self._v_bf16,
+                        q_dim=self.q_dim, kv_dim=self.kv_dim, K=self.hidden_size,
+                    )
+                else:
+                    q4_1_fused_qkv_gemv(
+                        lw.wq_q4, lw.wq_sc, lw.wq_mn,
+                        lw.wk_q4, lw.wk_sc, lw.wk_mn,
+                        lw.wv_q4, lw.wv_sc, lw.wv_mn,
+                        self._x_q8_3072,
+                        self._q_bf16, self._k_bf16, self._v_bf16,
+                        q_dim=self.q_dim, kv_dim=self.kv_dim, K=self.hidden_size,
+                    )
 
                 # RoPE + INT4 KV write + Quest page bounds update
                 if self.share_quest_across_loops and loop_idx > 0:
@@ -440,12 +501,12 @@ class NanbeigeEngine:
                         n_head_q=self.n_head_q, n_head_kv=self.n_head_kv,
                     )
 
-                # Block-32 Quest Page Selection (or reuse Loop 0's selected pages in Loop 1!)
+                # Block-32 Quest Page Selection (or reuse Loop 0's selected pages in Loop 1 / strided refresh!)
                 _quest_fn = quest_page_select_fast_dpos if self.use_wave4_turbo else quest_page_select_dpos
                 if self.share_quest_across_loops:
                     sel_pages = self._sel_pages_loop0[il]
                     d_n_pages = self._d_n_pages_loop0[il]
-                    if loop_idx == 0:
+                    if loop_idx == 0 and run_quest:
                         _quest_fn(
                             self._q_rot, pmin_buf, pmax_buf, psc_buf, self._d_pos,
                             sel_pages, d_n_pages,
@@ -457,14 +518,15 @@ class NanbeigeEngine:
                 else:
                     sel_pages = self._sel_pages_tmp
                     d_n_pages = self._d_n_pages_tmp
-                    _quest_fn(
-                        self._q_rot, pmin_buf, pmax_buf, psc_buf, self._d_pos,
-                        sel_pages, d_n_pages,
-                        top_p=self.quest_top_p,
-                        sink_pages=self.quest_sink_pages,
-                        local_pages=self.quest_local_pages,
-                        n_head_kv=self.n_head_kv,
-                    )
+                    if run_quest:
+                        _quest_fn(
+                            self._q_rot, pmin_buf, pmax_buf, psc_buf, self._d_pos,
+                            sel_pages, d_n_pages,
+                            top_p=self.quest_top_p,
+                            sink_pages=self.quest_sink_pages,
+                            local_pages=self.quest_local_pages,
+                            n_head_kv=self.n_head_kv,
+                        )
 
                 # GQA 6:1 Shared-KV Sparse INT4 Flash-Decode + O Projection + Residual Add
                 if self.use_wave4_turbo:
@@ -490,7 +552,13 @@ class NanbeigeEngine:
                     )
                     quantize_x_q8_1(self._attn_out.view(-1), self._x_q8_6144)
 
-                q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._x_q8_6144, self._h, N=self.hidden_size, K=self.q_dim)
+                if self.use_wave5_max and lw.is_q3_attn:
+                    q3_1_g64_gemv_add_res(
+                        lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn,
+                        self._x_q8_6144, self._h, N=self.hidden_size, K=self.q_dim,
+                    )
+                else:
+                    q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._x_q8_6144, self._h, N=self.hidden_size, K=self.q_dim)
 
                 # Post-Attention RMSNorm + Q8_1
                 if self.use_wave4_turbo:
@@ -538,9 +606,13 @@ class NanbeigeEngine:
                 self._h.copy_(F.rms_norm(self._h, (self.hidden_size,), self.final_norm_bf16, self.eps))
 
         # 3. LM Head -> d_next_tok[0] (int32)
-        if use_c2f and self.c2f_head is not None:
+        if use_c2f and self.c2f_head is not None and not self.is_q3_lm:
             top1_id, _, _ = self.c2f_head.forward(self._h, self.lm_q4, self.lm_sc, self.lm_mn)
             self._d_next_tok.copy_(top1_id)
+        elif self.is_q3_lm:
+            quantize_x_q8_1(self._h, self._x_q8_3072)
+            q3_1_g64_dp4a_gemv(self.lm_lo2, self.lm_hi1, self.lm_q3_sc, self.lm_q3_mn, self._x_q8_3072, self._logits_bf16, N=self.vocab_size, K=self.hidden_size)
+            self._d_next_tok.copy_(torch.argmax(self._logits_bf16, dim=0, keepdim=True).to(torch.int32))
         else:
             quantize_x_q8_1(self._h, self._x_q8_3072)
             q4_1_dp4a_gemv(self.lm_q4, self.lm_sc, self.lm_mn, self._x_q8_3072, self._logits_bf16, N=self.vocab_size, K=self.hidden_size)
@@ -579,12 +651,12 @@ class NanbeigeEngine:
         torch.cuda.empty_cache()
         self._graph_pool = torch.cuda.graph_pool_handle()
 
-        # 1. Capture U=1 graph
+        # 1. Capture U=1 graph (always run_quest=True!)
         self.reset_state()
         g1 = torch.cuda.CUDAGraph()
         with torch.cuda.stream(cap_stream):
             with torch.cuda.graph(g1, pool=self._graph_pool):
-                self._forward_1step_in_graph(use_c2f=self.use_c2f)
+                self._forward_1step_in_graph(use_c2f=self.use_c2f, run_quest=True)
         self._g_u1 = g1
 
         # 2. Capture U=16 Autonomous GPU-Feedback graph (ZERO CPU syncs across 16 consecutive tokens!)
@@ -593,7 +665,8 @@ class NanbeigeEngine:
         with torch.cuda.stream(cap_stream):
             with torch.cuda.graph(g16, pool=self._graph_pool):
                 for u in range(self._u_steps):
-                    self._forward_1step_in_graph(use_c2f=self.use_c2f)
+                    do_quest = (not self.use_wave5_max) or (u % self.quest_refresh_stride == 0)
+                    self._forward_1step_in_graph(use_c2f=self.use_c2f, run_quest=do_quest)
                     self._u_out_tokens[u : u + 1].copy_(self._d_next_tok)
                     self._d_tok_id.copy_(self._d_next_tok)
         self._g_u16 = g16

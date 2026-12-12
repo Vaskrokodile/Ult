@@ -59,8 +59,29 @@ from nanbeige_lockstep_kernels import (  # noqa: E402
     lockstep_l0_cands_sparse_attn_dpos,
     lockstep_t4_rope_kv_write_dpos,
 )
+from nanbeige_wave4_kernels import (  # noqa: E402
+    q3_1_g64_dp4a_gemv,
+    q3_1_g64_fused_gate_up_swiglu_q8_1,
+    q3_1_g64_fused_qkv_gemv,
+    q3_1_g64_gemv_add_res,
+    quest_page_select_fast_dpos,
+    rmsnorm_q8_1_vec4,
+)
 
 DEFAULT_BRIDGE_PATH = r"E:\models\Nanbeige4.3-3B\loop0_to_loop1_bridge.pt"
+
+
+def _suffix_boost_next_token(history: Sequence[int]) -> Optional[int]:
+    """Zero-cost 3-gram (with 2-gram fallback) backward suffix predictor for Lockstep slot 2."""
+    n = len(history)
+    for ngram in (3, 2):
+        if n < ngram + 1:
+            continue
+        tail = history[n - ngram :]
+        for i in range(n - ngram - 1, -1, -1):
+            if history[i : i + ngram] == tail:
+                return int(history[i + ngram])
+    return None
 
 
 class NanbeigeLockstepTreeEngine:
@@ -151,19 +172,33 @@ class NanbeigeLockstepTreeEngine:
         """Init / miss fallback: Loop-0 on `eng._d_tok_id` at `eng._d_pos` -> `h_t4[0]` + `d_cand_ids_3`."""
         eng = self.engine
         h0 = self._h_t4[0]
+        use_w4 = bool(getattr(eng, "use_wave4_turbo", False) or getattr(eng, "use_wave5_max", False))
+        _rmsnorm_q8 = rmsnorm_q8_1_vec4 if use_w4 else rmsnorm_q8_1
+        _quest_fn = quest_page_select_fast_dpos if use_w4 else quest_page_select_dpos
+
         embed_q4_1_lookup(eng.emb_q4, eng.emb_sc, eng.emb_mn, eng._d_tok_id, h0, K=eng.hidden_size)
 
         for il in range(eng.num_layers):
             lw = eng.layers[il]
-            rmsnorm_q8_1(h0, lw.input_layernorm, eng._x_q8_3072, eps=eng.eps)
-            q4_1_fused_qkv_gemv(
-                lw.wq_q4, lw.wq_sc, lw.wq_mn,
-                lw.wk_q4, lw.wk_sc, lw.wk_mn,
-                lw.wv_q4, lw.wv_sc, lw.wv_mn,
-                eng._x_q8_3072,
-                eng._q_bf16, eng._k_bf16, eng._v_bf16,
-                q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
-            )
+            _rmsnorm_q8(h0, lw.input_layernorm, eng._x_q8_3072, eps=eng.eps)
+            if getattr(lw, "is_q3_attn", False):
+                q3_1_g64_fused_qkv_gemv(
+                    lw.wq_lo2, lw.wq_hi1, lw.wq_q3_sc, lw.wq_q3_mn,
+                    lw.wk_lo2, lw.wk_hi1, lw.wk_q3_sc, lw.wk_q3_mn,
+                    lw.wv_lo2, lw.wv_hi1, lw.wv_q3_sc, lw.wv_q3_mn,
+                    eng._x_q8_3072,
+                    eng._q_bf16, eng._k_bf16, eng._v_bf16,
+                    q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
+                )
+            else:
+                q4_1_fused_qkv_gemv(
+                    lw.wq_q4, lw.wq_sc, lw.wq_mn,
+                    lw.wk_q4, lw.wk_sc, lw.wk_mn,
+                    lw.wv_q4, lw.wv_sc, lw.wv_mn,
+                    eng._x_q8_3072,
+                    eng._q_bf16, eng._k_bf16, eng._v_bf16,
+                    q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
+                )
             rope_kv_int4_write_quest_dpos(
                 eng._q_bf16, eng._k_bf16, eng._v_bf16,
                 eng.rope_cos, eng.rope_sin,
@@ -172,7 +207,7 @@ class NanbeigeLockstepTreeEngine:
                 eng._d_pos, eng._q_rot,
                 n_head_q=eng.n_head_q, n_head_kv=eng.n_head_kv,
             )
-            quest_page_select_dpos(
+            _quest_fn(
                 eng._q_rot, eng.k_pmin[il], eng.k_pmax[il], eng.k_psc[il],
                 eng._d_pos, eng._sel_pages_loop0[il], eng._d_n_pages_loop0[il],
                 top_p=eng.quest_top_p, sink_pages=eng.quest_sink_pages,
@@ -186,21 +221,33 @@ class NanbeigeLockstepTreeEngine:
                 n_head_q=eng.n_head_q, n_head_kv=eng.n_head_kv, n_splits=16,
             )
             quantize_x_q8_1(eng._attn_out.view(-1), eng._x_q8_6144)
-            q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, eng._x_q8_6144, h0, N=eng.hidden_size, K=eng.q_dim)
+            if getattr(lw, "is_q3_attn", False):
+                q3_1_g64_gemv_add_res(lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn, eng._x_q8_6144, h0, N=eng.hidden_size, K=eng.q_dim)
+            else:
+                q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, eng._x_q8_6144, h0, N=eng.hidden_size, K=eng.q_dim)
 
-            rmsnorm_q8_1(h0, lw.post_attn_layernorm, eng._x_q8_3072, eps=eng.eps)
-            q4_1_fused_gate_up_swiglu_q8_1(
-                lw.wg_q4, lw.wg_sc, lw.wg_mn,
-                lw.wu_q4, lw.wu_sc, lw.wu_mn,
-                eng._x_q8_3072, eng._mlp_q8,
-                N=eng.intermediate_size, K=eng.hidden_size,
-            )
-            q4_1_gemv_add_res(lw.wd_q4, lw.wd_sc, lw.wd_mn, eng._mlp_q8, h0, N=eng.hidden_size, K=eng.intermediate_size)
+            _rmsnorm_q8(h0, lw.post_attn_layernorm, eng._x_q8_3072, eps=eng.eps)
+            if getattr(lw, "is_q3_mlp", False):
+                q3_1_g64_fused_gate_up_swiglu_q8_1(
+                    lw.wg_lo2, lw.wg_hi1, lw.wg_q3_sc, lw.wg_q3_mn,
+                    lw.wu_lo2, lw.wu_hi1, lw.wu_q3_sc, lw.wu_q3_mn,
+                    eng._x_q8_3072, eng._mlp_q8,
+                    N=eng.intermediate_size, K=eng.hidden_size,
+                )
+                q3_1_g64_gemv_add_res(lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn, eng._mlp_q8, h0, N=eng.hidden_size, K=eng.intermediate_size)
+            else:
+                q4_1_fused_gate_up_swiglu_q8_1(
+                    lw.wg_q4, lw.wg_sc, lw.wg_mn,
+                    lw.wu_q4, lw.wu_sc, lw.wu_mn,
+                    eng._x_q8_3072, eng._mlp_q8,
+                    N=eng.intermediate_size, K=eng.hidden_size,
+                )
+                q4_1_gemv_add_res(lw.wd_q4, lw.wd_sc, lw.wd_mn, eng._mlp_q8, h0, N=eng.hidden_size, K=eng.intermediate_size)
 
         if not eng.skip_loop_final_norm:
             rmsnorm_bf16(h0, eng.final_norm_bf16, h0, eps=eng.eps)
 
-        # Project h_loop0 -> h_hat via Ridge W_align (Q4_1) + b_align -> Full Exact Q4_1 LM Head -> Top-3
+        # Project h_loop0 -> h_hat via Ridge W_align (Q4_1) + b_align -> Full Exact LM Head -> Top-3
         quantize_x_q8_1(h0, eng._x_q8_3072)
         q4_1_dp4a_gemv(
             self.W_align_q4, self.W_align_sc, self.W_align_mn,
@@ -211,16 +258,25 @@ class NanbeigeLockstepTreeEngine:
             rmsnorm_bf16(self._h_hat_1, eng.final_norm_bf16, self._h_hat_1, eps=eng.eps)
 
         quantize_x_q8_1(self._h_hat_1, eng._x_q8_3072)
-        q4_1_dp4a_gemv(
-            eng.lm_q4, eng.lm_sc, eng.lm_mn,
-            eng._x_q8_3072, eng._logits_bf16, N=eng.vocab_size, K=eng.hidden_size,
-        )
+        if getattr(eng, "is_q3_lm", False):
+            q3_1_g64_dp4a_gemv(
+                eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
+                eng._x_q8_3072, eng._logits_bf16, N=eng.vocab_size, K=eng.hidden_size,
+            )
+        else:
+            q4_1_dp4a_gemv(
+                eng.lm_q4, eng.lm_sc, eng.lm_mn,
+                eng._x_q8_3072, eng._logits_bf16, N=eng.vocab_size, K=eng.hidden_size,
+            )
         top3 = torch.topk(eng._logits_bf16, k=3, dim=0).indices
         self._d_cand_ids_3.copy_(top3)
 
     def _run_lockstep_t4_in_graph(self) -> None:
         """1-Read `T=4` Cross-Loop Lockstep Step: Slot 0 = Loop 1 @ pos, Slots 1..3 = Loop 0 @ pos+1."""
         eng = self.engine
+        use_w4 = bool(getattr(eng, "use_wave4_turbo", False) or getattr(eng, "use_wave5_max", False))
+        _rmsnorm_q8 = rmsnorm_q8_1_vec4 if use_w4 else rmsnorm_q8_1
+
         # Embed 3 candidate tokens into h_t4[1:4] (Slot 0 already holds h_loop0 of current token!)
         embed_q4_1_lookup_t3(eng.emb_q4, eng.emb_sc, eng.emb_mn, self._d_cand_ids_3, self._h_t4[1:4], K=eng.hidden_size)
 
@@ -229,15 +285,25 @@ class NanbeigeLockstepTreeEngine:
             kv_l1 = eng.num_layers + il
 
             # 1-Read T=4 QKV GEMV
-            rmsnorm_q8_1(self._h_t4, lw.input_layernorm, self._x_q8_3072_t4, eps=eng.eps)
-            q4_1_fused_qkv_gemv(
-                lw.wq_q4, lw.wq_sc, lw.wq_mn,
-                lw.wk_q4, lw.wk_sc, lw.wk_mn,
-                lw.wv_q4, lw.wv_sc, lw.wv_mn,
-                self._x_q8_3072_t4,
-                self._q_t4, self._k_t4, self._v_t4,
-                q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
-            )
+            _rmsnorm_q8(self._h_t4, lw.input_layernorm, self._x_q8_3072_t4, eps=eng.eps)
+            if getattr(lw, "is_q3_attn", False):
+                q3_1_g64_fused_qkv_gemv(
+                    lw.wq_lo2, lw.wq_hi1, lw.wq_q3_sc, lw.wq_q3_mn,
+                    lw.wk_lo2, lw.wk_hi1, lw.wk_q3_sc, lw.wk_q3_mn,
+                    lw.wv_lo2, lw.wv_hi1, lw.wv_q3_sc, lw.wv_q3_mn,
+                    self._x_q8_3072_t4,
+                    self._q_t4, self._k_t4, self._v_t4,
+                    q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
+                )
+            else:
+                q4_1_fused_qkv_gemv(
+                    lw.wq_q4, lw.wq_sc, lw.wq_mn,
+                    lw.wk_q4, lw.wk_sc, lw.wk_mn,
+                    lw.wv_q4, lw.wv_sc, lw.wv_mn,
+                    self._x_q8_3072_t4,
+                    self._q_t4, self._k_t4, self._v_t4,
+                    q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=eng.hidden_size,
+                )
 
             # T=4 RoPE + Slot 0 L1 KV write @ pos + Slots 1..3 L0 cand scratch KV write @ pos+1
             lockstep_t4_rope_kv_write_dpos(
@@ -274,22 +340,34 @@ class NanbeigeLockstepTreeEngine:
 
             # 1-Read T=4 O_proj + Residual Add
             quantize_x_q8_1(self._attn_out_t4.view(4, eng.q_dim), self._x_q8_6144_t4)
-            q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._x_q8_6144_t4, self._h_t4, N=eng.hidden_size, K=eng.q_dim)
+            if getattr(lw, "is_q3_attn", False):
+                q3_1_g64_gemv_add_res(lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn, self._x_q8_6144_t4, self._h_t4, N=eng.hidden_size, K=eng.q_dim)
+            else:
+                q4_1_gemv_add_res(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._x_q8_6144_t4, self._h_t4, N=eng.hidden_size, K=eng.q_dim)
 
             # 1-Read T=4 MLP (Gate+Up+SwiGLU+Q8_1 + Down+Residual)
-            rmsnorm_q8_1(self._h_t4, lw.post_attn_layernorm, self._x_q8_3072_t4, eps=eng.eps)
-            q4_1_fused_gate_up_swiglu_q8_1(
-                lw.wg_q4, lw.wg_sc, lw.wg_mn,
-                lw.wu_q4, lw.wu_sc, lw.wu_mn,
-                self._x_q8_3072_t4, self._mlp_q8_t4,
-                N=eng.intermediate_size, K=eng.hidden_size,
-            )
-            q4_1_gemv_add_res(lw.wd_q4, lw.wd_sc, lw.wd_mn, self._mlp_q8_t4, self._h_t4, N=eng.hidden_size, K=eng.intermediate_size)
+            _rmsnorm_q8(self._h_t4, lw.post_attn_layernorm, self._x_q8_3072_t4, eps=eng.eps)
+            if getattr(lw, "is_q3_mlp", False):
+                q3_1_g64_fused_gate_up_swiglu_q8_1(
+                    lw.wg_lo2, lw.wg_hi1, lw.wg_q3_sc, lw.wg_q3_mn,
+                    lw.wu_lo2, lw.wu_hi1, lw.wu_q3_sc, lw.wu_q3_mn,
+                    self._x_q8_3072_t4, self._mlp_q8_t4,
+                    N=eng.intermediate_size, K=eng.hidden_size,
+                )
+                q3_1_g64_gemv_add_res(lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn, self._mlp_q8_t4, self._h_t4, N=eng.hidden_size, K=eng.intermediate_size)
+            else:
+                q4_1_fused_gate_up_swiglu_q8_1(
+                    lw.wg_q4, lw.wg_sc, lw.wg_mn,
+                    lw.wu_q4, lw.wu_sc, lw.wu_mn,
+                    self._x_q8_3072_t4, self._mlp_q8_t4,
+                    N=eng.intermediate_size, K=eng.hidden_size,
+                )
+                q4_1_gemv_add_res(lw.wd_q4, lw.wd_sc, lw.wd_mn, self._mlp_q8_t4, self._h_t4, N=eng.hidden_size, K=eng.intermediate_size)
 
         # Final RMSNorm on all 4 rows of h_t4
         rmsnorm_bf16(self._h_t4, eng.final_norm_bf16, self._h_t4, eps=eng.eps)
 
-        # 1-Read T=4 Full Exact Q4_1 LM Head:
+        # 1-Read T=4 Full Exact LM Head (Q3_1 in Wave 5 Max, else Q4_1):
         #   Row 0 = exact Loop-1 hidden state; Rows 1..3 = Ridge-projected Loop-0 cands!
         self._lm_in_t4[0].copy_(self._h_t4[0])
         quantize_x_q8_1(self._h_t4[1:4], self._x_q8_3072_t3)
@@ -302,10 +380,16 @@ class NanbeigeLockstepTreeEngine:
             rmsnorm_bf16(self._lm_in_t4[1:4], eng.final_norm_bf16, self._lm_in_t4[1:4], eps=eng.eps)
 
         quantize_x_q8_1(self._lm_in_t4, self._x_q8_3072_t4)
-        q4_1_dp4a_gemv(
-            eng.lm_q4, eng.lm_sc, eng.lm_mn,
-            self._x_q8_3072_t4, self._logits_t4, N=eng.vocab_size, K=eng.hidden_size,
-        )
+        if getattr(eng, "is_q3_lm", False):
+            q3_1_g64_dp4a_gemv(
+                eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn,
+                self._x_q8_3072_t4, self._logits_t4, N=eng.vocab_size, K=eng.hidden_size,
+            )
+        else:
+            q4_1_dp4a_gemv(
+                eng.lm_q4, eng.lm_sc, eng.lm_mn,
+                self._x_q8_3072_t4, self._logits_t4, N=eng.vocab_size, K=eng.hidden_size,
+            )
 
         # Exact target argmax (Slot 0) + Top-3 next candidates for each of Slots 1..3
         self._out_exact_tok.copy_(torch.argmax(self._logits_t4[0], dim=0))
@@ -388,8 +472,9 @@ class NanbeigeLockstepTreeEngine:
         max_new_tokens: int = 64,
         prompt_ids: Optional[Sequence[int]] = None,
         stop_on_eos: bool = True,
+        use_suffix_boost: bool = True,
     ) -> Dict[str, Any]:
-        """100% Exact (`EXACT=True`) T=4 Cross-Loop Lockstep Tree generation."""
+        """100% Exact (`EXACT=True`) T=4 Cross-Loop Lockstep Tree generation (+ optional 2/3-gram Suffix Boost)."""
         eng = self.engine
         if not eng._graphs_captured:
             eng.capture_cudagraphs(u_steps=16)
@@ -412,17 +497,31 @@ class NanbeigeLockstepTreeEngine:
         prefill_s = time.perf_counter() - t_pf0
 
         gen_ids: List[int] = []
+        history_ids: List[int] = list(ids)
         n_hits = 0
         n_misses = 0
         n_top1_hits = 0
+        n_suffix_injects = 0
+        n_suffix_hits = 0
 
         t_dec0 = time.perf_counter()
         for step in range(max_new_tokens):
+            suffix_injected_tok = -1
+            if use_suffix_boost:
+                tok_s = _suffix_boost_next_token(history_ids)
+                if tok_s is not None:
+                    cur_c = self._d_cand_ids_3.tolist()
+                    if tok_s not in cur_c:
+                        self._d_cand_ids_3[2].fill_(tok_s)
+                        suffix_injected_tok = tok_s
+                        n_suffix_injects += 1
+
             self.graph_lockstep_t4.replay()
             chk = self._step_check_i32.tolist()
             exact_tok = int(chk[0])
             c0, c1, c2 = int(chk[1]), int(chk[2]), int(chk[3])
             gen_ids.append(exact_tok)
+            history_ids.append(exact_tok)
 
             if exact_tok == c0:
                 win = 0
@@ -431,6 +530,8 @@ class NanbeigeLockstepTreeEngine:
                 win = 1
             elif exact_tok == c2:
                 win = 2
+                if suffix_injected_tok == exact_tok:
+                    n_suffix_hits += 1
             else:
                 win = -1
 
@@ -487,6 +588,8 @@ class NanbeigeLockstepTreeEngine:
             "misses": n_misses,
             "hit_pct": round(hit_pct, 2),
             "top1_pct": round(top1_pct, 2),
+            "suffix_injects": n_suffix_injects,
+            "suffix_hits": n_suffix_hits,
             "prefill_s": round(prefill_s, 3),
             "decode_s": round(decode_s, 3),
             "tok_s": round(tok_s, 2),

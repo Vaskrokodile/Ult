@@ -400,9 +400,8 @@ __device__ __forceinline__ float w4_sub8_sum_down(float v) {
     return v;
 }
 
-// 1B. Q3_1 Group-64 GEMV + In-Place BF16 Residual Add (T in {1,2,3,4})
-//     T=1: 32 lanes/row (100% coalesced 512B/warp); T>1: 8 lanes/row (168/8=21 exact iters, 0% idle!)
-template <int BT, int ADD_RES>
+// 1B. Q3_1 Group-64 GEMV (ADD_RES=0 or 1, SUB_W=32/16/8, T in {1,2,3,4})
+template <int BT, int ADD_RES, int SUB_W>
 __device__ __forceinline__ void q3_1_g64_gemv_impl(
     const unsigned char* __restrict__ w_lo2,
     const unsigned char* __restrict__ w_hi1,
@@ -412,7 +411,6 @@ __device__ __forceinline__ void q3_1_g64_gemv_impl(
     unsigned short* __restrict__ out_bf16,
     int N, int K, int T
 ) {
-    constexpr int SUB_W = (BT == 1) ? 32 : 8;
     constexpr int ROWS_PER_CTA = 128 / SUB_W;
     int sub_id = threadIdx.x / SUB_W;
     int slane = threadIdx.x & (SUB_W - 1);
@@ -482,7 +480,8 @@ __device__ __forceinline__ void q3_1_g64_gemv_impl(
     }
 
     if (BT == 1) {
-        float val = w4_warp_sum_down(acc[0]);
+        float val = (SUB_W == 32) ? w4_warp_sum_down(acc[0])
+                  : ((SUB_W == 16) ? w4_halfwarp_sum_down(acc[0]) : w4_sub8_sum_down(acc[0]));
         if (slane == 0) {
             if (ADD_RES) val += bf16_to_f32(out_bf16[row]);
             out_bf16[row] = f32_to_bf16(val);
@@ -490,7 +489,8 @@ __device__ __forceinline__ void q3_1_g64_gemv_impl(
     } else if (BT == 4) {
         #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            float val = w4_sub8_sum_down(acc[t]);
+            float val = (SUB_W == 32) ? w4_warp_sum_down(acc[t])
+                      : ((SUB_W == 16) ? w4_halfwarp_sum_down(acc[t]) : w4_sub8_sum_down(acc[t]));
             if (slane == 0) {
                 long long idx = (long long)t * N + row;
                 if (ADD_RES) val += bf16_to_f32(out_bf16[idx]);
@@ -499,7 +499,8 @@ __device__ __forceinline__ void q3_1_g64_gemv_impl(
         }
     } else {
         for (int t = 0; t < T; ++t) {
-            float val = w4_sub8_sum_down(acc[t]);
+            float val = (SUB_W == 32) ? w4_warp_sum_down(acc[t])
+                      : ((SUB_W == 16) ? w4_halfwarp_sum_down(acc[t]) : w4_sub8_sum_down(acc[t]));
             if (slane == 0) {
                 long long idx = (long long)t * N + row;
                 if (ADD_RES) val += bf16_to_f32(out_bf16[idx]);
@@ -514,21 +515,218 @@ extern "C" __global__ void q3_1_g64_gemv_add_res_t1_kernel(
     const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
     const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ res_bf16,
     int N, int K, int T
-) { q3_1_g64_gemv_impl<1, 1>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, 1); }
+) { q3_1_g64_gemv_impl<1, 1, 32>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, 1); }
 
 extern "C" __global__ void q3_1_g64_gemv_add_res_t4_kernel(
     const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
     const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
     const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ res_bf16,
     int N, int K, int T
-) { q3_1_g64_gemv_impl<4, 1>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, 4); }
+) { q3_1_g64_gemv_impl<4, 1, 8>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, 4); }
 
 extern "C" __global__ void q3_1_g64_gemv_add_res_tm_kernel(
     const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
     const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
     const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ res_bf16,
     int N, int K, int T
-) { q3_1_g64_gemv_impl<0, 1>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, T); }
+) { q3_1_g64_gemv_impl<0, 1, 8>(w_lo2, w_hi1, w_sc, w_mn, x_q8, res_bf16, N, K, T); }
+
+// ADD_RES=0 plain GEMV kernels (SUB_W=16 for K<=3072 e.g. lm_head; SUB_W=32/8 for larger K)
+extern "C" __global__ void q3_1_g64_gemv_t1_s16_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<1, 0, 16>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, 1); }
+
+extern "C" __global__ void q3_1_g64_gemv_t4_s16_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<4, 0, 16>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, 4); }
+
+extern "C" __global__ void q3_1_g64_gemv_tm_s16_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<0, 0, 16>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, T); }
+
+extern "C" __global__ void q3_1_g64_gemv_t1_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<1, 0, 32>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, 1); }
+
+extern "C" __global__ void q3_1_g64_gemv_t4_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<4, 0, 8>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, 4); }
+
+extern "C" __global__ void q3_1_g64_gemv_tm_kernel(
+    const unsigned char* __restrict__ w_lo2, const unsigned char* __restrict__ w_hi1,
+    const unsigned short* __restrict__ w_sc, const unsigned short* __restrict__ w_mn,
+    const BlockQ8_1* __restrict__ x_q8, unsigned short* __restrict__ out_bf16,
+    int N, int K, int T
+) { q3_1_g64_gemv_impl<0, 0, 8>(w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, N, K, T); }
+
+// 1C. Fused 1-Launch Q+K+V Q3_1 Group-64 GEMV (16-lane half-warps -> 8 rows/CTA, 48/16=3 exact iters!)
+template <int BT>
+__device__ __forceinline__ void q3_1_g64_fused_qkv_impl(
+    const unsigned char* __restrict__ wq_lo2, const unsigned char* __restrict__ wq_hi1,
+    const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
+    const unsigned char* __restrict__ wk_lo2, const unsigned char* __restrict__ wk_hi1,
+    const unsigned short* __restrict__ wk_sc, const unsigned short* __restrict__ wk_mn,
+    const unsigned char* __restrict__ wv_lo2, const unsigned char* __restrict__ wv_hi1,
+    const unsigned short* __restrict__ wv_sc, const unsigned short* __restrict__ wv_mn,
+    const BlockQ8_1* __restrict__ x_q8,
+    unsigned short* __restrict__ q_out,
+    unsigned short* __restrict__ k_out,
+    unsigned short* __restrict__ v_out,
+    int q_dim, int kv_dim, int K, int T
+) {
+    int hw_id = threadIdx.x >> 4;  // 0..7 (8 rows/CTA)
+    int hlane = threadIdx.x & 15;  // 0..15
+    int g_row = blockIdx.x * 8 + hw_id;
+    int total_rows = q_dim + 2 * kv_dim;
+    if (g_row >= total_rows) return;
+
+    const unsigned char* w_lo2;
+    const unsigned char* w_hi1;
+    const unsigned short* w_sc;
+    const unsigned short* w_mn;
+    unsigned short* dst;
+    int local_row, dst_stride;
+
+    if (g_row < q_dim) {
+        w_lo2 = wq_lo2; w_hi1 = wq_hi1; w_sc = wq_sc; w_mn = wq_mn;
+        dst = q_out; local_row = g_row; dst_stride = q_dim;
+    } else if (g_row < q_dim + kv_dim) {
+        w_lo2 = wk_lo2; w_hi1 = wk_hi1; w_sc = wk_sc; w_mn = wk_mn;
+        dst = k_out; local_row = g_row - q_dim; dst_stride = kv_dim;
+    } else {
+        w_lo2 = wv_lo2; w_hi1 = wv_hi1; w_sc = wv_sc; w_mn = wv_mn;
+        dst = v_out; local_row = g_row - q_dim - kv_dim; dst_stride = kv_dim;
+    }
+
+    int n_g32 = K >> 5;
+    int n_g64 = K >> 6;
+    const uint4* r_lo = (const uint4*)(w_lo2 + (long long)local_row * (long long)n_g64 * 16);
+    const uint2* r_hi = (const uint2*)(w_hi1 + (long long)local_row * (long long)n_g64 * 8);
+    const unsigned short* r_sc = w_sc + (long long)local_row * n_g64;
+    const unsigned short* r_mn = w_mn + (long long)local_row * n_g64;
+
+    constexpr int NT = (BT == 1) ? 1 : 4;
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    for (int g = hlane; g < n_g64; g += 16) {
+        uint4 vlo = __ldg(r_lo + g);
+        uint2 vhi = __ldg(r_hi + g);
+        float s = w4_f16_to_f32(__ldg(r_sc + g));
+        float m = w4_f16_to_f32(__ldg(r_mn + g));
+
+        int w[8];
+        int g0 = g << 1;
+
+        q3_unpack_sb32(vlo.x, vlo.y, vhi.x, w);
+        if (BT == 1) {
+            const BlockQ8_1* bq0 = x_q8 + g0;
+            int d0i = q3_dot_sb32_ldg(w, bq0);
+            acc[0] += fmaf(s * w4_f16_to_f32(__ldg(&bq0->d_f16)), (float)d0i, m * w4_f16_to_f32(__ldg(&bq0->s_f16)));
+        } else if (BT == 4) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const BlockQ8_1* bq0 = x_q8 + (long long)t * n_g32 + g0;
+                int d0i = q3_dot_sb32_ldg(w, bq0);
+                acc[t] += fmaf(s * w4_f16_to_f32(__ldg(&bq0->d_f16)), (float)d0i, m * w4_f16_to_f32(__ldg(&bq0->s_f16)));
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const BlockQ8_1* bq0 = x_q8 + (long long)t * n_g32 + g0;
+                int d0i = q3_dot_sb32_ldg(w, bq0);
+                acc[t] += fmaf(s * w4_f16_to_f32(__ldg(&bq0->d_f16)), (float)d0i, m * w4_f16_to_f32(__ldg(&bq0->s_f16)));
+            }
+        }
+
+        q3_unpack_sb32(vlo.z, vlo.w, vhi.y, w);
+        if (BT == 1) {
+            const BlockQ8_1* bq1 = x_q8 + g0 + 1;
+            int d1i = q3_dot_sb32_ldg(w, bq1);
+            acc[0] += fmaf(s * w4_f16_to_f32(__ldg(&bq1->d_f16)), (float)d1i, m * w4_f16_to_f32(__ldg(&bq1->s_f16)));
+        } else if (BT == 4) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const BlockQ8_1* bq1 = x_q8 + (long long)t * n_g32 + g0 + 1;
+                int d1i = q3_dot_sb32_ldg(w, bq1);
+                acc[t] += fmaf(s * w4_f16_to_f32(__ldg(&bq1->d_f16)), (float)d1i, m * w4_f16_to_f32(__ldg(&bq1->s_f16)));
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const BlockQ8_1* bq1 = x_q8 + (long long)t * n_g32 + g0 + 1;
+                int d1i = q3_dot_sb32_ldg(w, bq1);
+                acc[t] += fmaf(s * w4_f16_to_f32(__ldg(&bq1->d_f16)), (float)d1i, m * w4_f16_to_f32(__ldg(&bq1->s_f16)));
+            }
+        }
+    }
+
+    if (BT == 1) {
+        float val = w4_halfwarp_sum_down(acc[0]);
+        if (hlane == 0) dst[local_row] = f32_to_bf16(val);
+    } else if (BT == 4) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float val = w4_halfwarp_sum_down(acc[t]);
+            if (hlane == 0) dst[(long long)t * dst_stride + local_row] = f32_to_bf16(val);
+        }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            float val = w4_halfwarp_sum_down(acc[t]);
+            if (hlane == 0) dst[(long long)t * dst_stride + local_row] = f32_to_bf16(val);
+        }
+    }
+}
+
+extern "C" __global__ void q3_1_g64_fused_qkv_t1_kernel(
+    const unsigned char* __restrict__ wq_lo2, const unsigned char* __restrict__ wq_hi1,
+    const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
+    const unsigned char* __restrict__ wk_lo2, const unsigned char* __restrict__ wk_hi1,
+    const unsigned short* __restrict__ wk_sc, const unsigned short* __restrict__ wk_mn,
+    const unsigned char* __restrict__ wv_lo2, const unsigned char* __restrict__ wv_hi1,
+    const unsigned short* __restrict__ wv_sc, const unsigned short* __restrict__ wv_mn,
+    const BlockQ8_1* __restrict__ x_q8,
+    unsigned short* __restrict__ q_out, unsigned short* __restrict__ k_out, unsigned short* __restrict__ v_out,
+    int q_dim, int kv_dim, int K, int T
+) { q3_1_g64_fused_qkv_impl<1>(wq_lo2, wq_hi1, wq_sc, wq_mn, wk_lo2, wk_hi1, wk_sc, wk_mn, wv_lo2, wv_hi1, wv_sc, wv_mn, x_q8, q_out, k_out, v_out, q_dim, kv_dim, K, 1); }
+
+extern "C" __global__ void q3_1_g64_fused_qkv_t4_kernel(
+    const unsigned char* __restrict__ wq_lo2, const unsigned char* __restrict__ wq_hi1,
+    const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
+    const unsigned char* __restrict__ wk_lo2, const unsigned char* __restrict__ wk_hi1,
+    const unsigned short* __restrict__ wk_sc, const unsigned short* __restrict__ wk_mn,
+    const unsigned char* __restrict__ wv_lo2, const unsigned char* __restrict__ wv_hi1,
+    const unsigned short* __restrict__ wv_sc, const unsigned short* __restrict__ wv_mn,
+    const BlockQ8_1* __restrict__ x_q8,
+    unsigned short* __restrict__ q_out, unsigned short* __restrict__ k_out, unsigned short* __restrict__ v_out,
+    int q_dim, int kv_dim, int K, int T
+) { q3_1_g64_fused_qkv_impl<4>(wq_lo2, wq_hi1, wq_sc, wq_mn, wk_lo2, wk_hi1, wk_sc, wk_mn, wv_lo2, wv_hi1, wv_sc, wv_mn, x_q8, q_out, k_out, v_out, q_dim, kv_dim, K, 4); }
+
+extern "C" __global__ void q3_1_g64_fused_qkv_tm_kernel(
+    const unsigned char* __restrict__ wq_lo2, const unsigned char* __restrict__ wq_hi1,
+    const unsigned short* __restrict__ wq_sc, const unsigned short* __restrict__ wq_mn,
+    const unsigned char* __restrict__ wk_lo2, const unsigned char* __restrict__ wk_hi1,
+    const unsigned short* __restrict__ wk_sc, const unsigned short* __restrict__ wk_mn,
+    const unsigned char* __restrict__ wv_lo2, const unsigned char* __restrict__ wv_hi1,
+    const unsigned short* __restrict__ wv_sc, const unsigned short* __restrict__ wv_mn,
+    const BlockQ8_1* __restrict__ x_q8,
+    unsigned short* __restrict__ q_out, unsigned short* __restrict__ k_out, unsigned short* __restrict__ v_out,
+    int q_dim, int kv_dim, int K, int T
+) { q3_1_g64_fused_qkv_impl<0>(wq_lo2, wq_hi1, wq_sc, wq_mn, wk_lo2, wk_hi1, wk_sc, wk_mn, wv_lo2, wv_hi1, wv_sc, wv_mn, x_q8, q_out, k_out, v_out, q_dim, kv_dim, K, T); }
 
 // ============================================================================
 // 2. Zero-Glue Fusions
@@ -1296,7 +1494,7 @@ def _get_w4_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_NANBEIGE, exist_ok=True)
         _W4_MOD = compile_and_load(
             _WAVE4_CUDA_SRC,
-            name="nanbeige_wave4_kernels_v6",
+            name="nanbeige_wave4_kernels_v7",
             cache_dir=PTX_CACHE_DIR_NANBEIGE,
         )
     return _W4_MOD
@@ -1391,6 +1589,100 @@ def repack_q4_1_to_q3_1_g64(
     """Dequantize Q4_1 -> quantize to Asymmetric Group-64 Q3_1 in one call."""
     w_f32 = dequantize_q4_1_gpu(w_q4, w_sc, w_mn)
     return quantize_q3_1_g64_gpu(w_f32)
+
+
+def repack_q4_1_to_q3_1_g64_chunked(
+    w_q4: torch.Tensor,
+    w_sc: torch.Tensor,
+    w_mn: torch.Tensor,
+    chunk_rows: int = 16384,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunked Q4_1 -> Q3_1 Group-64 repacker for large matrices (e.g. lm_head [166144, 3072], < 200 MB peak)."""
+    N = int(w_q4.shape[0])
+    K = int(w_q4.shape[1]) * 2
+    if K % 64 != 0:
+        raise ValueError(f"K={K} must be divisible by 64")
+    device = w_q4.device
+    w_lo2 = torch.empty((N, K // 4), device=device, dtype=torch.uint8)
+    w_hi1 = torch.empty((N, K // 8), device=device, dtype=torch.uint8)
+    w_sc_out = torch.empty((N, K // 64), device=device, dtype=torch.float16)
+    w_mn_out = torch.empty((N, K // 64), device=device, dtype=torch.float16)
+    for r0 in range(0, N, chunk_rows):
+        r1 = min(r0 + chunk_rows, N)
+        lo_c, hi_c, sc_c, mn_c = repack_q4_1_to_q3_1_g64(w_q4[r0:r1], w_sc[r0:r1], w_mn[r0:r1])
+        w_lo2[r0:r1].copy_(lo_c)
+        w_hi1[r0:r1].copy_(hi_c)
+        w_sc_out[r0:r1].copy_(sc_c)
+        w_mn_out[r0:r1].copy_(mn_c)
+    return w_lo2, w_hi1, w_sc_out, w_mn_out
+
+
+def q3_1_g64_dp4a_gemv(
+    w_lo2: torch.Tensor,
+    w_hi1: torch.Tensor,
+    w_sc: torch.Tensor,
+    w_mn: torch.Tensor,
+    x_q8: torch.Tensor,
+    out_bf16: Optional[torch.Tensor],
+    N: int,
+    K: int,
+) -> torch.Tensor:
+    """Asymmetric Group-64 Q3_1 __dp4a GEMV (ADD_RES=0, T in {1,2,3,4}, 16-lane half-warps for K<=3072)."""
+    T = 1 if x_q8.ndim == 1 else int(x_q8.shape[0])
+    if out_bf16 is None:
+        out_bf16 = torch.empty((N,) if T == 1 else (T, N), device=x_q8.device, dtype=torch.bfloat16)
+    if K <= 3072:
+        kname = (
+            "q3_1_g64_gemv_t1_s16_kernel"
+            if T == 1
+            else ("q3_1_g64_gemv_t4_s16_kernel" if T == 4 else "q3_1_g64_gemv_tm_s16_kernel")
+        )
+        grid_x = (N + 7) // 8
+    else:
+        kname = (
+            "q3_1_g64_gemv_t1_kernel"
+            if T == 1
+            else ("q3_1_g64_gemv_t4_kernel" if T == 4 else "q3_1_g64_gemv_tm_kernel")
+        )
+        grid_x = ((N + 3) // 4) if T == 1 else ((N + 15) // 16)
+    k = _get_w4_module().get_kernel(kname)
+    k.launch((grid_x,), (128,), (w_lo2, w_hi1, w_sc, w_mn, x_q8, out_bf16, int(N), int(K), int(T)))
+    return out_bf16
+
+
+def q3_1_g64_fused_qkv_gemv(
+    wq_lo2: torch.Tensor, wq_hi1: torch.Tensor, wq_sc: torch.Tensor, wq_mn: torch.Tensor,
+    wk_lo2: torch.Tensor, wk_hi1: torch.Tensor, wk_sc: torch.Tensor, wk_mn: torch.Tensor,
+    wv_lo2: torch.Tensor, wv_hi1: torch.Tensor, wv_sc: torch.Tensor, wv_mn: torch.Tensor,
+    x_q8: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    q_dim: int = 6144,
+    kv_dim: int = 1024,
+    K: int = 3072,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-launch fused Q+K+V Asymmetric Group-64 Q3_1 __dp4a GEMV (16-lane half-warps, T in 1..4, CUDAGraph-safe)."""
+    T = 1 if x_q8.ndim == 1 else int(x_q8.shape[0])
+    total_rows = q_dim + 2 * kv_dim
+    kname = (
+        "q3_1_g64_fused_qkv_t1_kernel"
+        if T == 1
+        else ("q3_1_g64_fused_qkv_t4_kernel" if T == 4 else "q3_1_g64_fused_qkv_tm_kernel")
+    )
+    k = _get_w4_module().get_kernel(kname)
+    k.launch(
+        ((total_rows + 7) // 8,),
+        (128,),
+        (
+            wq_lo2, wq_hi1, wq_sc, wq_mn,
+            wk_lo2, wk_hi1, wk_sc, wk_mn,
+            wv_lo2, wv_hi1, wv_sc, wv_mn,
+            x_q8, q_out, k_out, v_out,
+            int(q_dim), int(kv_dim), int(K), int(T),
+        ),
+    )
+    return q_out, k_out, v_out
 
 
 def q3_1_g64_fused_gate_up_swiglu_q8_1(
@@ -1661,6 +1953,9 @@ __all__ = [
     "quantize_q3_1_g64_gpu",
     "dequantize_q3_1_g64_gpu",
     "repack_q4_1_to_q3_1_g64",
+    "repack_q4_1_to_q3_1_g64_chunked",
+    "q3_1_g64_dp4a_gemv",
+    "q3_1_g64_fused_qkv_gemv",
     "q3_1_g64_fused_gate_up_swiglu_q8_1",
     "q3_1_g64_gemv_add_res",
     "rmsnorm_q8_1_vec4",

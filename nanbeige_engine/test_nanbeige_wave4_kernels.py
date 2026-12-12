@@ -18,7 +18,9 @@ from nanbeige_kernels import (
     build_quest_pages_from_k_int4,
     dequantize_q4_1_gpu,
     gqa6_int4_sparse_attn_dpos,
+    q4_1_dp4a_gemv,
     q4_1_fused_gate_up_swiglu_q8_1,
+    q4_1_fused_qkv_gemv,
     q4_1_gemv_add_res,
     quantize_q4_1_gpu,
     quantize_x_q8_1,
@@ -31,11 +33,14 @@ from nanbeige_wave4_kernels import (
     dequantize_q3_1_g64_gpu,
     gqa6_int4_sparse_attn_q8_out_dpos,
     gqa6_int4_verify_m4_sparse_attn_dpos,
+    q3_1_g64_dp4a_gemv,
     q3_1_g64_fused_gate_up_swiglu_q8_1,
+    q3_1_g64_fused_qkv_gemv,
     q3_1_g64_gemv_add_res,
     quantize_q3_1_g64_gpu,
     quest_page_select_fast_dpos,
     repack_q4_1_to_q3_1_g64,
+    repack_q4_1_to_q3_1_g64_chunked,
     rmsnorm_q8_1_vec4,
     rope_kv_int4_write_quest_quant_q_dpos,
 )
@@ -334,9 +339,91 @@ def test_section3_quest_and_verify_m4(device: torch.device) -> None:
     print(f"  [CUDAGraph 128K 40pg] Verify M=4 Attn: 4x single={us_4x1:.2f} us -> 1x M=4 Shared-KV={us_m4:.2f} us ({us_4x1/us_m4:.2f}x, 44L={44*us_m4/1000:.2f} ms)")
 
 
+def test_section4_q3_1_qkv_and_lmhead(device: torch.device) -> None:
+    print("\n=== Section 4: Q3_1 Group-64 Fused QKV + Full Exact LM-Head (N=166144, K=3072) ===")
+    torch.manual_seed(999)
+    H, q_dim, kv_dim = 3072, 6144, 1024
+
+    # 4A. Fused QKV
+    wq_f = torch.randn((q_dim, H), device=device, dtype=torch.bfloat16) * 0.04
+    wk_f = torch.randn((kv_dim, H), device=device, dtype=torch.bfloat16) * 0.04
+    wv_f = torch.randn((kv_dim, H), device=device, dtype=torch.bfloat16) * 0.04
+
+    wq_q4, wq_sc4, wq_mn4 = quantize_q4_1_gpu(wq_f)
+    wk_q4, wk_sc4, wk_mn4 = quantize_q4_1_gpu(wk_f)
+    wv_q4, wv_sc4, wv_mn4 = quantize_q4_1_gpu(wv_f)
+
+    wq_lo2, wq_hi1, wq_sc, wq_mn = repack_q4_1_to_q3_1_g64(wq_q4, wq_sc4, wq_mn4)
+    wk_lo2, wk_hi1, wk_sc, wk_mn = repack_q4_1_to_q3_1_g64(wk_q4, wk_sc4, wk_mn4)
+    wv_lo2, wv_hi1, wv_sc, wv_mn = repack_q4_1_to_q3_1_g64(wv_q4, wv_sc4, wv_mn4)
+
+    # Verify chunked repack is BIT-EXACT
+    c_lo2, c_hi1, c_sc, c_mn = repack_q4_1_to_q3_1_g64_chunked(wq_q4, wq_sc4, wq_mn4, chunk_rows=2048)
+    assert torch.equal(wq_lo2, c_lo2) and torch.equal(wq_hi1, c_hi1) and torch.equal(wq_sc, c_sc) and torch.equal(wq_mn, c_mn)
+
+    wq_ref = dequantize_q3_1_g64_gpu(wq_lo2, wq_hi1, wq_sc, wq_mn)
+    wk_ref = dequantize_q3_1_g64_gpu(wk_lo2, wk_hi1, wk_sc, wk_mn)
+    wv_ref = dequantize_q3_1_g64_gpu(wv_lo2, wv_hi1, wv_sc, wv_mn)
+
+    for T in (1, 4):
+        x = torch.randn((H,) if T == 1 else (T, H), device=device, dtype=torch.bfloat16)
+        x_q8 = quantize_x_q8_1(x)
+        x_dq = dequant_q8_1_even_odd(x_q8)
+        x_dq_2d = x_dq.unsqueeze(0) if T == 1 else x_dq
+
+        q_out = torch.empty((q_dim,) if T == 1 else (T, q_dim), device=device, dtype=torch.bfloat16)
+        k_out = torch.empty((kv_dim,) if T == 1 else (T, kv_dim), device=device, dtype=torch.bfloat16)
+        v_out = torch.empty((kv_dim,) if T == 1 else (T, kv_dim), device=device, dtype=torch.bfloat16)
+
+        q3_1_g64_fused_qkv_gemv(
+            wq_lo2, wq_hi1, wq_sc, wq_mn,
+            wk_lo2, wk_hi1, wk_sc, wk_mn,
+            wv_lo2, wv_hi1, wv_sc, wv_mn,
+            x_q8, q_out, k_out, v_out, q_dim=q_dim, kv_dim=kv_dim, K=H,
+        )
+        cos_q = cosine_sim(q_out, (x_dq_2d @ wq_ref.t()).squeeze(0) if T == 1 else (x_dq_2d @ wq_ref.t()))
+        cos_k = cosine_sim(k_out, (x_dq_2d @ wk_ref.t()).squeeze(0) if T == 1 else (x_dq_2d @ wk_ref.t()))
+        cos_v = cosine_sim(v_out, (x_dq_2d @ wv_ref.t()).squeeze(0) if T == 1 else (x_dq_2d @ wv_ref.t()))
+        assert min(cos_q, cos_k, cos_v) >= 0.99999, f"Q3_1 Fused QKV T={T}: cos=({cos_q},{cos_k},{cos_v})"
+
+        us_q4 = bench_cudagraph(lambda: q4_1_fused_qkv_gemv(wq_q4, wq_sc4, wq_mn4, wk_q4, wk_sc4, wk_mn4, wv_q4, wv_sc4, wv_mn4, x_q8, q_out, k_out, v_out, q_dim, kv_dim, H))
+        us_q3 = bench_cudagraph(lambda: q3_1_g64_fused_qkv_gemv(wq_lo2, wq_hi1, wq_sc, wq_mn, wk_lo2, wk_hi1, wk_sc, wk_mn, wv_lo2, wv_hi1, wv_sc, wv_mn, x_q8, q_out, k_out, v_out, q_dim, kv_dim, H))
+        bw_qkv = ((q_dim + 2 * kv_dim) * H * 3.5 / 8) / (us_q3 * 1e-6) / 1e9
+        print(f"  Fused QKV T={T}: cos=({cos_q:.7f},{cos_k:.7f},{cos_v:.7f}) | Q4_1={us_q4:.2f} us -> Q3_1={us_q3:.2f} us ({us_q4/us_q3:.2f}x, {bw_qkv:.1f} GB/s) [PASS]")
+
+    # 4B. Full Exact LM-Head (N=166144, K=3072) via chunked repack
+    V = 166144
+    # Create synthetic Q4_1 lm_head directly to avoid allocating huge FP32
+    lm_q4 = torch.randint(0, 256, (V, H // 2), device=device, dtype=torch.uint8)
+    lm_sc4 = (torch.rand((V, H // 32), device=device, dtype=torch.float16) * 0.02 + 0.005)
+    lm_mn4 = (torch.rand((V, H // 32), device=device, dtype=torch.float16) * 0.1 - 0.15)
+    lm_lo2, lm_hi1, lm_sc, lm_mn = repack_q4_1_to_q3_1_g64_chunked(lm_q4, lm_sc4, lm_mn4, chunk_rows=16384)
+
+    # Verify accuracy on first 4096 rows against FP32 dequant ref
+    lm_ref_4k = dequantize_q3_1_g64_gpu(lm_lo2[:4096], lm_hi1[:4096], lm_sc[:4096], lm_mn[:4096])
+    for T in (1, 4):
+        x = torch.randn((H,) if T == 1 else (T, H), device=device, dtype=torch.bfloat16)
+        x_q8 = quantize_x_q8_1(x)
+        x_dq = dequant_q8_1_even_odd(x_q8)
+        x_dq_2d = x_dq.unsqueeze(0) if T == 1 else x_dq
+
+        out = torch.empty((V,) if T == 1 else (T, V), device=device, dtype=torch.bfloat16)
+        q3_1_g64_dp4a_gemv(lm_lo2, lm_hi1, lm_sc, lm_mn, x_q8, out, N=V, K=H)
+        got_4k = out[:4096] if T == 1 else out[:, :4096]
+        ref_4k = (x_dq_2d @ lm_ref_4k.t()).squeeze(0) if T == 1 else (x_dq_2d @ lm_ref_4k.t())
+        cos_lm = cosine_sim(got_4k, ref_4k)
+        assert cos_lm >= 0.99999, f"Q3_1 LM-Head T={T} cos={cos_lm}"
+
+        us_q4 = bench_cudagraph(lambda: q4_1_dp4a_gemv(lm_q4, lm_sc4, lm_mn4, x_q8, out, N=V, K=H), warmup=5, iters=30)
+        us_q3 = bench_cudagraph(lambda: q3_1_g64_dp4a_gemv(lm_lo2, lm_hi1, lm_sc, lm_mn, x_q8, out, N=V, K=H), warmup=5, iters=30)
+        bw_lm = (V * H * 3.5 / 8) / (us_q3 * 1e-6) / 1e9
+        print(f"  LM-Head [166144x3072] T={T}: cos={cos_lm:.7f} | Q4_1={us_q4:.2f} us -> Q3_1={us_q3:.2f} us ({us_q4/us_q3:.2f}x, {bw_lm:.1f} GB/s) [PASS]")
+
+
 if __name__ == "__main__":
     dev = torch.device("cuda:0")
     test_section1_q3_1_mlp(dev)
     test_section2_zero_glue(dev)
     test_section3_quest_and_verify_m4(dev)
+    test_section4_q3_1_qkv_and_lmhead(dev)
     print("\nALL WAVE 4 & WAVE 5 KERNEL TESTS PASSED!")
