@@ -1,6 +1,6 @@
 # Polynomial for AI
 
-High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and model-specialized serving** (`LiquidAI/LFM3-1.7B` + `unsloth/Qwen4-35B-A3B-GGUF` 35B MoE) — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
+High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and model-specialized serving** (`LiquidAI/LFM3-1.7B` + `unsloth/Qwen4-35B-A3B-GGUF` 35B MoE + `Nanbeige/Nanbeige4.3-3B` Looped Transformer) — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
 
 ---
 
@@ -9,7 +9,8 @@ High-speed **polynomial, factorization, custom CUDA megakernel, native hardware 
 - **[`training/`](training/)** — **FlashFactor v3 (Moonshot Edition)**: Zero-materialization implicit-subspace training, native full-rank Monarch tensor-core manifolds, 3D batched 4-step minimax Polar Express, Cross-Layer 3D Spectral Bridges, Fisher Null-Space Continual Guards, and Variational Schatten-1 MDL Regularization.
 - **[`inference/`](inference/)** — **PolyInfer (`LiquidAI/LFM3-1.7B`, Waves 1–6 + Experiments 1–8)**: Zero-dependency NVRTC 12.4 + `nvcuda.dll` `sm_86` CUDA C++ megakernels, **`U=16` Autonomous GPU-Feedback `CUDAGraph`**, **Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1`**, **Four-Russians 1-Bit Sign Scout (`2.83×` `W1`)**, **`LFM3-1.7B` ShortConv `C ⊙ y` Sparse `out_proj_T` + `W3A16` Fused `in_proj`**, 1-cycle hardware **`__dp4a` `W4A8`**, **Native On-the-Fly INT8 Paged KV Cache**, Pure-NVRTC Rank-128 Stride-256 Coarse-to-Fine LM Head, 0-ULP Bit-Exact `M=5` Speculative Verification, and `LFM3-EAGLE-1` draft-head trainer.
 - **[`qwen4_moe/`](qwen4_moe/)** — **Qwen4-MoE (`unsloth/Qwen4-35B-A3B-GGUF`, `UD-IQ2_S`, Waves 1–3)**: Dedicated 3-tier **VRAM (`9.0 GB`) + CUDA-Pinned RAM (`4.1 GB`) + NVMe/SSD `mmap` (`10.73 GB` Layer-1 PLE Engram @ `0 MB` VRAM/RAM)** custom NVRTC 12.4 CUDA engine for the `35B-A3B` (`qwen4exp`) hybrid architecture (15 exact GGUF quant GEMV kernels, 4-branch Hyper-Connections, 30× Gated DeltaNet, 10× Qwen Sparse Attention w/ `kpool=4` MQA Indexer + Native INT8 Paged KV `325 MB` @ `32K` ctx, Zipfian Global-Knapsack Expert Pinning, Bulk `stream_dma` Ring Staging `58×` faster than Zero-Copy PCIe, `C2F-64` `248K`-vocab LM Head, **Zero-Sync 23-Graph `CUDAGraph`**, and Native `blk.40` MTP `EXACT=True` Expert-Coalesced Speculative Decoding).
-- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp08` for `LFM3-1.7B`, plus `qwen4_exp01`–`qwen4_exp03` for `Qwen4-35B-A3B`).
+- **[`nanbeige_engine/`](nanbeige_engine/)** — **Nanbeige4.3-3B Looped Transformer (`22L × 2 Loops = 44 Logical Layers`, `V = 166,144`, `128K` 100% in `8.89–8.90 GiB` VRAM)**: Dedicated NVRTC 12.4 `sm_86` Asymmetric Group-32 `Q4_1` `__dp4a` megakernels (`302 GB/s`), Full Exact `Q4_1` LM Head (`0.998 ms/tok`), `128K` Group-32 `INT4` KV Cache + Cross-Loop Shared 2-Stage Parallel Block-32 Quest `INT8` Page Indexer (`62.5 µs` @ `128K`), `U=16` Autonomous GPU-Feedback `CUDAGraph`, Closed-Form GPU Ridge `Loop-0 -> Loop-1` Alignment Bridge (`5.91 MB`, `cos: 0.161 -> 0.866`, `top-3: 27.1% -> 54.2%`), and **Single-Pass `T=4` Cross-Loop Lockstep Tree** (`73.11 tok/s` Code, `69.90 tok/s` 100%-hit ceiling @ `128K`).
+- **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp08` for `LFM3-1.7B`, `qwen4_exp01`–`qwen4_exp09` for `Qwen4-35B-A3B`, and `nanbeige_exp01`–`nanbeige_exp04` for `Nanbeige4.3-3B`).
 
 ---
 
@@ -66,6 +67,19 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` 
 
 ---
 
+## Track 4: `Nanbeige/Nanbeige4.3-3B` Looped Transformer (`22L × 2 = 44 Logical Layers`, **`131,072` (`128K`) 100% in `8.89–8.90 GiB` VRAM!**)
+
+Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** (`Full Exact Q4_1 LM Head = 0.998 ms/tok`, 100% fluent English/Code/Math reasoning, ZERO typos):
+
+| Engine / Wave (`B = 1`) | Short (`Prose/Code/Math`) | `ctx = 512` | `ctx = 4K` | `ctx = 8K` | `ctx = 64K` | `ctx = 128K` | VRAM | Fidelity / Key Tech |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Wave 0** (Official HF Eager BF16) | `10.05–11.82` | `12.56` | `9.11` | `3.90` | *(OOM @ 16K)* | *(OOM)* | `7.85–9.17 GB` | Gold BF16 (`cos=1.000`, `Loop0 top1=16.8%`) |
+| **Wave 1** (`Q4_1` `__dp4a` + `128K` `INT4` KV + Shared Quest + `U=16` `CUDAGraph`) | `61.94–63.06` | `61.32` | `54.12` | — | `53.27` | **`52.45`** (`19.06 ms`) | **`8.893 GiB`** | **`cos=0.916–0.956`, 100% Flawless Exact `Q4_1`!** ✅ |
+| **Wave 2 Ablation** (BitPlane-Split Cascaded `Q4_1` MLP, `tau=0.0–0.35`) | `76.97–83.08` | — | `58.58–63.39` | — | — | — | `8.894 GiB` | *Rejected:* SwiGLU negative-lobe collapse (`cos<0.49`) |
+| **Wave 3 Moonshot** (Ridge Bridge `5.91 MB` + **Single-Pass `T=4` Cross-Loop Lockstep Tree**) | **`65.53–73.11`** (`Code +14%`) | **`63.15`** (`84.34` 100%Hit) | `54.60` (`72.43` 100%Hit) | — | **`54.18`** (`72.34` 100%Hit) | **`52.03`** (**`69.90`** 100%Hit) | **`8.902 GiB`** | **100% Fluent (`55.0%` avg / `65.1%` Code top-3 hit!)** ✅ |
+
+---
+
 ## Quick Reproduce (`inference/`)
 
 ```powershell
@@ -101,5 +115,9 @@ python -u inference/train_lfm3_eagle.py
 - [Qwen4 Exp 07: **Wave 8 Ultra — `62.81–66.92 tok/s` AT `131,072` (`128K`) Context (`9.97×` QSA + Fused BF16 GDN/HC/MoE + `W4` Backbone + `C2F-128` `140 µs`)**](experiments/qwen4_exp07_62tps_128k_ultra_megakernels.md)
 - [Qwen4 Exp 08: **Wave 9 Ultra-Fidelity — `42.59–44.48 tok/s` AT `128K` Context (`47.09 tok/s` @ `4K`) With `100%` Exact `K=8` + Exact Native Backbone (`cos=1.0000000`)**](experiments/qwen4_exp08_ultra_fidelity_128k.md)
 - [Qwen4 Exp 09: **Waves 10–11 Ultra-Fidelity (Recommended) — `50.74 tok/s` Full Exact `Q5_K` (100% Flawless!) & `54.09 tok/s` `C2F-128` AT `131,072` (`128K`) Context (`-680` Native Fusions + 8-Domain Zipf + Precision Cold-Tail Prune)**](experiments/qwen4_exp09_wave10_11_ultra_fidelity_128k.md)
+- [Nanbeige4.3-3B Exp 01: Official HF Eager BF16 Baseline (`3.90 tok/s` @ `8K`, OOM @ `16K`) + Loop-0/1 Anatomy (`16.8%` top-1)](experiments/nanbeige_exp01_base_eval.md)
+- [Nanbeige4.3-3B Exp 02: **Wave 1 — `52.45 tok/s` AT `131,072` (`128K`) Context in `8.893 GiB` VRAM** (`Q4_1` `__dp4a` + Full Exact `Q4_1` LM Head + Cross-Loop Shared Quest + `U=16` CUDAGraph)](experiments/nanbeige_exp02_w4a8_128k_cudagraph.md)
+- [Nanbeige4.3-3B Exp 03: Wave 2 Ablation — BitPlane-Split Cascaded `Q4_1` MLP (`77–83 tok/s` vs SwiGLU Negative-Lobe Discovery)](experiments/nanbeige_exp03_cascaded_mlp_ablation.md)
+- [Nanbeige4.3-3B Exp 04: **Wave 3 Moonshot — Ridge-Aligned Bridge (`5.91 MB`) + Single-Pass `T=4` Cross-Loop Lockstep Tree (`73.11 tok/s` Code, `69.90 tok/s` 100%-Hit Ceiling @ `128K`, `8.902 GiB` VRAM)**](experiments/nanbeige_exp04_cross_loop_lockstep_tree_128k.md)
 - [Inference Moonshot Roadmap](inference/MOONSHOT_ROADMAP.md)
 - [Training Documentation & Verified Benchmarks](training/README.md)

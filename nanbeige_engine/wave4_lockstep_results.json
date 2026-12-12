@@ -1,0 +1,187 @@
+{
+  "max_ctx": 131072,
+  "max_new": 64,
+  "bridge_path": "E:\\models\\Nanbeige4.3-3B\\loop0_to_loop1_bridge.pt",
+  "all_exact": false,
+  "avg_top3_hit_rate": 0.5503,
+  "vram_allocated_gib": 8.902,
+  "vram_reserved_gib": 8.932,
+  "prompts": {
+    "Prose": {
+      "wave1_u16": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer user asks: \"Explain how a hash table handles collisions:\" Need provide explanation likely covering collision handling methods in hash tables. Need be clear, maybe mention definition collision, strategies: open addressing (linear/quadratic/Fibonacci probing), closed addressing (separate chaining), maybe resizing, load factor, etc. Since",
+        "prompt_tokens": 39,
+        "generated_tokens": 64,
+        "decode_steps": 63,
+        "prefill_s": 0.612,
+        "decode_s": 0.982,
+        "tok_s": 64.14,
+        "ms_tok": 15.59,
+        "vram_gib": 8.902
+      },
+      "lockstep_t4": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer user asks: \"Explain how a hash table handles collisions:\" Need provide explanation likely covering collision handling methods in hash tables. Need be clear, maybe mention definition collision, strategies: open addressing (linear/quadratic/Fibonacci probing), closed addressing (chaining/singly linked list), maybe resizing, load",
+        "prompt_tokens": 39,
+        "generated_tokens": 64,
+        "hits": 29,
+        "misses": 34,
+        "hit_pct": 46.03,
+        "top1_pct": 37.5,
+        "prefill_s": 0.615,
+        "decode_s": 0.977,
+        "tok_s": 65.53,
+        "ms_tok": 15.26,
+        "exact_match": false,
+        "exact_token_matches": 52,
+        "expected_tokens": 64,
+        "speedup_vs_wave1": 1.022
+      }
+    },
+    "Code": {
+      "wave1_u16": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely provide Python function compute Fibonacci numbers. Need infer request: \"Write a Python function to compute Fibonacci numbers:\" Ambiguous. Need craft response with function(s). Could include iterative efficient, maybe nth Fibonacci. Need maybe explain. Since no specific constraints, provide robust function. We can present function to",
+        "prompt_tokens": 40,
+        "generated_tokens": 64,
+        "decode_steps": 63,
+        "prefill_s": 0.623,
+        "decode_s": 0.982,
+        "tok_s": 64.13,
+        "ms_tok": 15.59,
+        "vram_gib": 8.902
+      },
+      "lockstep_t4": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely provide Python function compute Fibonacci numbers. Need infer request: \"Write a Python function to compute Fibonacci numbers:\" Ambiguous. Need craft response with function(s). Could include iterative efficient, maybe nth Fibonacci. Need maybe explain. Since no specific requirements, provide robust function. We can state assumptions and",
+        "prompt_tokens": 40,
+        "generated_tokens": 64,
+        "hits": 41,
+        "misses": 22,
+        "hit_pct": 65.08,
+        "top1_pct": 50.0,
+        "prefill_s": 0.633,
+        "decode_s": 0.875,
+        "tok_s": 73.11,
+        "ms_tok": 13.68,
+        "exact_match": false,
+        "exact_token_matches": 60,
+        "expected_tokens": 64,
+        "speedup_vs_wave1": 1.14
+      }
+    },
+    "Math": {
+      "wave1_u16": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer prove infinitely many primes. Need likely standard Euclid proof. User asks \"Prove that there are infinitely many prime numbers:\" We need provide proof. Could include multiple approaches? Desired oververbosity 5. Need be clear. We can present classic proof by contradiction using largest prime or constructed number. Need ensure rigorous",
+        "prompt_tokens": 40,
+        "generated_tokens": 64,
+        "decode_steps": 63,
+        "prefill_s": 0.625,
+        "decode_s": 1.0,
+        "tok_s": 62.99,
+        "ms_tok": 15.88,
+        "vram_gib": 8.902
+      },
+      "lockstep_t4": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer prove infinitely many primes. Need likely standard Euclid proof. User asks \"Prove that there are infinitely many prime numbers:\" Need provide proof. Could include multiple approaches? Desired oververbosity 5. Need be clear. We can present standard proof by contradiction using n*p+1 or Euclid's proof",
+        "prompt_tokens": 40,
+        "generated_tokens": 64,
+        "hits": 34,
+        "misses": 29,
+        "hit_pct": 53.97,
+        "top1_pct": 35.94,
+        "prefill_s": 0.615,
+        "decode_s": 0.934,
+        "tok_s": 68.55,
+        "ms_tok": 14.59,
+        "exact_match": false,
+        "exact_token_matches": 26,
+        "expected_tokens": 64,
+        "speedup_vs_wave1": 1.088
+      }
+    }
+  },
+  "context_sweep": [
+    {
+      "ctx": 512,
+      "wave1_u16_tok_s": 61.96,
+      "wave1_u16_ms_tok": 16.14,
+      "ms_hit": 11.86,
+      "ms_miss_extra": 8.85,
+      "ms_miss_total": 20.71,
+      "tok_s_100pct_hit": 84.34,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 15.84,
+      "tok_s_effective": 63.15,
+      "speedup_effective": 1.019
+    },
+    {
+      "ctx": 4096,
+      "wave1_u16_tok_s": 54.97,
+      "wave1_u16_ms_tok": 18.19,
+      "ms_hit": 13.81,
+      "ms_miss_extra": 10.02,
+      "ms_miss_total": 23.83,
+      "tok_s_100pct_hit": 72.43,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 18.31,
+      "tok_s_effective": 54.6,
+      "speedup_effective": 0.993
+    },
+    {
+      "ctx": 16384,
+      "wave1_u16_tok_s": 52.91,
+      "wave1_u16_ms_tok": 18.9,
+      "ms_hit": 14.03,
+      "ms_miss_extra": 10.0,
+      "ms_miss_total": 24.03,
+      "tok_s_100pct_hit": 71.3,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 18.52,
+      "tok_s_effective": 53.98,
+      "speedup_effective": 1.02
+    },
+    {
+      "ctx": 32768,
+      "wave1_u16_tok_s": 54.47,
+      "wave1_u16_ms_tok": 18.36,
+      "ms_hit": 14.08,
+      "ms_miss_extra": 10.21,
+      "ms_miss_total": 24.29,
+      "tok_s_100pct_hit": 71.03,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 18.67,
+      "tok_s_effective": 53.56,
+      "speedup_effective": 0.983
+    },
+    {
+      "ctx": 65536,
+      "wave1_u16_tok_s": 52.26,
+      "wave1_u16_ms_tok": 19.13,
+      "ms_hit": 13.82,
+      "ms_miss_extra": 10.3,
+      "ms_miss_total": 24.13,
+      "tok_s_100pct_hit": 72.34,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 18.46,
+      "tok_s_effective": 54.18,
+      "speedup_effective": 1.037
+    },
+    {
+      "ctx": 131072,
+      "wave1_u16_tok_s": 52.63,
+      "wave1_u16_ms_tok": 19.0,
+      "ms_hit": 14.31,
+      "ms_miss_extra": 10.92,
+      "ms_miss_total": 25.23,
+      "tok_s_100pct_hit": 69.9,
+      "avg_hit_rate": 0.5503,
+      "ms_effective": 19.22,
+      "tok_s_effective": 52.03,
+      "speedup_effective": 0.989
+    }
+  ]
+}
