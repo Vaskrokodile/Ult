@@ -65,7 +65,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` 
 | **Wave 10A** (`-600` Zero-Loss Native Fusions, `100% Exact K=8`, Exact Native Backbone) | **`38.05`** | **`38.31`** | `41.12` | **`48.21`** | **`46.97`** | **`46.06`** (`21.7 ms`) | **`9.48 / 3.75 GB`** | **`53.16 tok/s` @ `4K`, `100% Exact K=8`!** |
 | **Wave 11D Gold Recommended** (`-680` Native Fusions + 8-Domain Zipf `169/256` + Precision Cold-Tail Prune `tau=0.14`, **Full `Q5_K`**, `QSA 2048`) | **`47.07`** | **`46.36`** | **`55.00`** | **`50.03`** | **`49.56`** | **`50.74`** (**`19.7 ms`**) | **`9.52 / 3.63 GB`** | **`K_avg=7.76/8`, 100% FLAWLESS (ZERO TYPOS!)** ✅ |
 | **Wave 14 (`172/256` VRAM Experts, 2-Graph, Full `Q5_K` / `C2F-128`)** | **`64.77` / `70.87`** | `48.48` / **`55.24`** | **`67.87` / `74.71`** | **`68.51` / `69.55`** | `65.91` / **`69.97`** | **`67.29` / `70.12`** (**`14.26 ms`!**) | `9.69 / 3.50 GB` | **`cos=1.0000`, 100% FLAWLESS! Smashed `70 tok/s` @ `128K`!** ✅ |
-| **Pure Rust `rust_polyinfer.exe` (`--model qwen4`, ZERO Python/PyTorch!)** | — | — | `46.92` | **`51.55`** | `48.44` | **`50.98`** (`19.61 ms`) | `10.52 GiB` sys | **First 35B MoE @ `128K` in 887 KB Zero-Crate Rust (`Full Q5_K`)!** ✅ |
+| **Pure Rust `rust_polyinfer.exe` (`--model qwen4`, ZERO Python/PyTorch!)** | — | — | `56.87` | `58.01` | `64.16` | **`65.35`** (**`15.30 ms`**, `68.62` peak!) | `10.28 GiB` sys | **Clean 1-Tok `g_step` `CUDAGraph` (`188 µs` HostSubmit, 984 KB Zero-Crate Rust!)** ✅ |
 
 ---
 
@@ -84,6 +84,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** (`Full Exact Q4_1 LM He
 | **Wave 5A Pure Rust (`rust_polyinfer.exe`)** (Zero-Python `nvcuda.dll` `U=16` `stride=4`, Non-Speculative!) | **`79.10`** (`12.64 ms`) | **`75.44`** | **`71.41`** | — | **`71.25`** | **`72.17`** (**`13.86 ms`**, **`+8.3%` vs Python!**) | `9.415 GiB` | **NEW 128K Non-Speculative Record (Zero PyTorch!)** ✅ |
 | **Wave 8 Overnight Champion** (Hybrid `12L/16L` Middle-MLP `Q3_1` + Pure `Q4_1` Attn/LM + `DFlash2 Q3_1` + `U=4` + **`4.69×` INT8 TC `M=8` Attention**) | **`106.67–114.74`** *(Chat)* / **`237.68`** *(Direct Code, `τ=6.00`, **`23.65×` BF16!**)* | **`96.85`** | **`89.81`** | — | **`87.70`** | **`95.32`** *(Chat)* / **`220.18`** *(Code, **`27.25 ms/cyc`!**)* | **`9.163 GiB`** | **ALL Attn/LM Pure `Q4_1`, 100% Fluent @ `128K`!** ✅ |
 | **Wave 10 Champion** (Wave 8+9 BF16 TC Superfuse + **2-Slice Zero-VRAM BPE Shortlist** `[0..16K/32K) ∪ [151552..153600)`) | **`107.01`** *(Mean Chat `32K`)* / **`257.02`** *(Direct Code `16K`, **`25.57×` BF16!**)* | **`257.02`** *(Code)* | — | — | — | **`94.72`** *(Chat `32K`)* / **`236.22`** *(Code `16K`, **`25.40 ms/cyc`!**)* | **`9.116 GiB`** | **`100% EXACT=True` (Full `166K` Verifier LM Head!)** ✅ |
+| **Wave 13 Champion** (Wave 10 + **32-Row/CTA High-Occupancy `Q4_1` QKV + Zero-Fence `O_proj+Res+1-Pass RMSNorm`**, `+4.25 ms/cyc`!) | **`112.85`** *(Mean Chat, `125.16` Code)* / **`269.79`** *(Direct Code, **`26.84×` BF16!**)* | **`269.79`** *(Code, `23.90 ms/c`)* | — | — | — | **`228.88`** *(Code)* / **`25.75 ms/cyc`** | **`9.132 GiB`** | **`100% EXACT=True`, `cos = 1.0000000`!** ✅ |
 
 ---
 

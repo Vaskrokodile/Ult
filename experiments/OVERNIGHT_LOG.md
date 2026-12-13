@@ -36,3 +36,13 @@
   - Pure Rust `rust_polyinfer --model qwen4 --c2f` jumped `50.98 -> 60.09 tok/s` (`61.46 tok/s @ 16K`, `51.48 tok/s @ 128K`).
 - **Nanbeige `M=16` Full-Occupancy INT8 TC Kernels (`nanbeige_m16_tc_kernels.py`)**:
   - Passed bit-exact (`cos=0.9999599–1.0000001`): `Q4_1 Gate+Up` `194.00 -> 222.12 µs` (**`1.14×` latency for `2.00×` tokens!**), `Q3_1 Gate+Up` `167.22 -> 196.36 µs` (**`1.17×` for `2.00×` tokens!**).
+
+
+## Round 9–11 Verified Update (`02:15 AM` Local Time)
+- **Nanbeige4.3-3B Wave 13 (`EXACT=True`, `9.132 GiB` @ `128K`) — NEW WORLD RECORD**:
+  - `nanbeige_m8_turbo_down_qkv.py` (`32 rows/CTA` `Q4_1 O_proj+Res+1-Pass RMSNorm` `149.18 -> 76.79 µs`, `Q4_1 Fused QKV` `105.43 -> 81.29 µs` = **`+4.25 ms/cycle` bit-exact `cos = 1.0000000`!**).
+  - **Direct Code**: **`269.79 tok/s`** (`3.71 ms/tok`, `τ=6.09`, **`26.84×` HF BF16**); **Chat Suite**: **`114.39` Prose / `125.16` Code / `98.99` Math = `112.85 tok/s` Mean Chat** (`23.90 ms/cyc` @ `512`, `25.75 ms/cyc` @ `128K`).
+  - **Pure Rust `Nanbeige4.3-3B` Wave 10** (`--no-superfuse`): **`99.82 tok/s` Chat (`22.72 ms/cyc` @ `512`, `25.21 ms/cyc` @ `128K`)**!
+- **Pure Native Rust `Qwen4-35B-A3B` (`g_step` 1-Token `CUDAGraph` + `16 KB` Pinned Staging)**:
+  - Slashed `HostSubmit` `7,766 -> 188.57 µs/tok` (`41.2×` lower!), jumping Pure Rust `Qwen4-35B-A3B` from **`50.98 -> 68.62 tok/s`** (`68.30 @ 4K`, **`65.35 tok/s` AT `128K`** — `+28.2%`!).
+- **Honest Ablations**: `Nanbeige M=16` (`τ=8.312`, `230.52 / 210.56 @ 128K`) & Single-Pass `Block-12` (`τ=7.529`, `198.99 / 181.29 @ 128K`) both broke `M=8` `τ` cap but lost to `M=8 U=4` on cycle time; `Qwen4 Wave 16` (`M=3` MTP) hit `50.45 tok/s` Prose (`1.35×`) confirming `160/256` experts spill over PCIe -> Wave 17 (`194/256` VRAM via `W2_G128`) running now!

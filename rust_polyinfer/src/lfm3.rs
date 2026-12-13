@@ -83,7 +83,11 @@ struct KernelSet {
     zero_int32: CUfunction,
     rmsnorm_bf16_vec8: CUfunction,
     fused_conv_inproj_shortconv_l7_w4a16: CUfunction,
+    fused_conv_ampere: Option<CUfunction>,
+    fused_conv_sparse: Option<CUfunction>,
+    fused_conv_sparse_w3: Option<CUfunction>,
     int4_gemv_bf16_b1_k2048: CUfunction,
+    int4_gemv_ampere: Option<CUfunction>,
     sandwich_norm_residual_b1_2048: CUfunction,
     fused_qk_norm_partial_rope_kv_write_int8: CUfunction,
     fused_paged_gqa_decode_gated_int8_d128: CUfunction,
@@ -100,9 +104,33 @@ struct KernelSet {
 }
 
 impl KernelSet {
-    fn load(drv: &CudaDriver, module: CUmodule, module_bp1: Option<CUmodule>) -> Result<Self, String> {
+    fn load(
+        drv: &CudaDriver,
+        module: CUmodule,
+        module_bp1: Option<CUmodule>,
+        module_ampere: Option<CUmodule>,
+        module_v9: Option<CUmodule>,
+    ) -> Result<Self, String> {
         let fused_bitplane_1pass = if let Some(m1) = module_bp1 {
             Some(drv.module_get_function(m1, "fused_bitplane_w1_hi_lo_w3_1pass_w4a16_kernel")?)
+        } else {
+            None
+        };
+        let (fused_conv_ampere, int4_gemv_ampere) = if let Some(ma) = module_ampere {
+            (
+                Some(drv.module_get_function(ma, "fused_conv_inproj_shortconv_l7_ampere_w4a16_kernel")?),
+                Some(drv.module_get_function(ma, "int4_gemv_bf16_b1_k2048_ampere_kernel")?),
+            )
+        } else {
+            (None, None)
+        };
+        let fused_conv_sparse = if let Some(mv9) = module_v9 {
+            Some(drv.module_get_function(mv9, "fused_conv_inproj_shortconv_l7_sparse_w4a16_kernel")?)
+        } else {
+            None
+        };
+        let fused_conv_sparse_w3 = if let Some(mv9) = module_v9 {
+            drv.module_get_function(mv9, "fused_conv_inproj_shortconv_l7_sparse_w3a16_kernel").ok()
         } else {
             None
         };
@@ -113,8 +141,12 @@ impl KernelSet {
             rmsnorm_bf16_vec8: drv.module_get_function(module, "rmsnorm_bf16_vec8_kernel")?,
             fused_conv_inproj_shortconv_l7_w4a16: drv
                 .module_get_function(module, "fused_conv_inproj_shortconv_l7_w4a16_kernel")?,
+            fused_conv_ampere,
+            fused_conv_sparse,
+            fused_conv_sparse_w3,
             int4_gemv_bf16_b1_k2048: drv
                 .module_get_function(module, "int4_gemv_bf16_b1_k2048_kernel")?,
+            int4_gemv_ampere,
             sandwich_norm_residual_b1_2048: drv
                 .module_get_function(module, "sandwich_norm_residual_b1_2048_kernel")?,
             fused_qk_norm_partial_rope_kv_write_int8: drv.module_get_function(
@@ -164,12 +196,23 @@ struct BitplaneLop3Weights {
     w2_t_zr: CUdeviceptr,
 }
 
+#[derive(Clone, Copy)]
+struct W3SplitWeight {
+    q_lo: CUdeviceptr,
+    q_hi: CUdeviceptr,
+    sc: CUdeviceptr,
+    zr: CUdeviceptr,
+}
+
 enum OpWeights {
     Conv {
         conv_idx: usize,
         conv_weight: CUdeviceptr,
         in_proj: Int4Weight,
+        in_proj_w3: Option<W3SplitWeight>,
         out_proj: Int4Weight,
+        out_proj_t: Option<Int4Weight>,
+        conv_thresh: f32,
     },
     Attn {
         is_sliding: bool,
@@ -289,6 +332,10 @@ pub struct Lfm3Engine {
     ctx: CUcontext,
     module: CUmodule,
     module_bp1: Option<CUmodule>,
+    module_ampere: Option<CUmodule>,
+    module_v9: Option<CUmodule>,
+    v9_base: Option<CUdeviceptr>,
+    w3_conv_base: Option<CUdeviceptr>,
     stream: CUstream,
     pub config: Lfm3Config,
     kernels: KernelSet,
@@ -355,7 +402,15 @@ fn parse_kv_f32(kv: &HashMap<String, String>, key: &str, default: f32) -> f32 {
 }
 
 impl Lfm3Engine {
-    pub fn load(model_dir: &Path, max_unroll_cap: usize) -> Result<Self, String> {
+    pub fn load(
+        model_dir: &Path,
+        max_unroll_cap: usize,
+        use_bp_1pass: bool,
+        use_ampere_conv: bool,
+        use_v9_conv_sparse: bool,
+        use_w3_conv: bool,
+    ) -> Result<Self, String> {
+        let use_v9_conv_sparse = use_v9_conv_sparse || use_w3_conv;
         let t0 = Instant::now();
         let drv = CudaDriver::load()?;
         drv.init()?;
@@ -369,14 +424,30 @@ impl Lfm3Engine {
             .map_err(|e| format!("Failed to read PTX {}: {}", ptx_path.display(), e))?;
         let module = drv.module_load_data(&ptx_bytes)?;
         let bp1_path = model_dir.join("lfm3_bitplane_1pass.ptx");
-        let module_bp1 = if bp1_path.is_file() {
+        let module_bp1 = if use_bp_1pass && bp1_path.is_file() {
             let b = std::fs::read(&bp1_path)
                 .map_err(|e| format!("Failed to read PTX {}: {}", bp1_path.display(), e))?;
             Some(drv.module_load_data(&b)?)
         } else {
             None
         };
-        let kernels = KernelSet::load(&drv, module, module_bp1)?;
+        let amp_path = model_dir.join("lfm3_ampere_conv_attn.ptx");
+        let module_ampere = if use_ampere_conv && amp_path.is_file() {
+            let b = std::fs::read(&amp_path)
+                .map_err(|e| format!("Failed to read PTX {}: {}", amp_path.display(), e))?;
+            Some(drv.module_load_data(&b)?)
+        } else {
+            None
+        };
+        let v9_ptx_path = model_dir.join("lfm3_v9_conv_sparse.ptx");
+        let module_v9 = if use_v9_conv_sparse {
+            let b = std::fs::read(&v9_ptx_path)
+                .map_err(|e| format!("Failed to read PTX {}: {}", v9_ptx_path.display(), e))?;
+            Some(drv.module_load_data(&b)?)
+        } else {
+            None
+        };
+        let kernels = KernelSet::load(&drv, module, module_bp1, module_ampere, module_v9)?;
 
         let manifest_path = model_dir.join("manifest.txt");
         let (kv, tensors) = parse_manifest(&manifest_path)?;
@@ -470,6 +541,34 @@ impl Lfm3Engine {
             perm_ids: opt_ptr_of("c2f.perm_ids"),
         };
 
+        // Optional v9_conv_sparse sidecar (27.62 MiB K-transposed out_proj_t + per-layer calibrated thresholds)
+        let (v9_base, v9_tensors, v9_thresh) = if use_v9_conv_sparse {
+            let (v9_kv, v9_t) = parse_manifest(&model_dir.join("v9_manifest.txt"))?;
+            let v9_bytes = std::fs::read(model_dir.join("v9_conv_sparse.bin"))
+                .map_err(|e| format!("Failed to read v9_conv_sparse.bin: {}", e))?;
+            let vb = drv.mem_alloc(v9_bytes.len())?;
+            drv.memcpy_htod(vb, &v9_bytes)?;
+            let th: Vec<f32> = v9_kv
+                .get("layer_conv_thresh")
+                .map(|s| s.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect())
+                .unwrap_or_default();
+            (Some(vb), Some(v9_t), th)
+        } else {
+            (None, None, Vec::new())
+        };
+
+        // Optional w3_conv_inproj sidecar (52.5 MiB W3A16 G64 split-plane for inner conv layers 3,5,7,9,11,13,15,17,19,21)
+        let (w3_conv_base, w3_conv_tensors) = if use_w3_conv {
+            let (_, w3_t) = parse_manifest(&model_dir.join("w3_conv_manifest.txt"))?;
+            let w3_bytes = std::fs::read(model_dir.join("w3_conv_inproj.bin"))
+                .map_err(|e| format!("Failed to read w3_conv_inproj.bin: {}", e))?;
+            let wb = drv.mem_alloc(w3_bytes.len())?;
+            drv.memcpy_htod(wb, &w3_bytes)?;
+            (Some(wb), Some(w3_t))
+        } else {
+            (None, None)
+        };
+
         let mut layers = Vec::with_capacity(config.num_layers);
         let mut conv_idx = 0usize;
         let mut full_idx = 0usize;
@@ -481,6 +580,43 @@ impl Lfm3Engine {
                 LayerKind::Conv => {
                     let c = conv_idx;
                     conv_idx += 1;
+                    let out_proj_t = if let (Some(vb), Some(ref vt)) = (v9_base, &v9_tensors) {
+                        let v9_ptr = |nm: &str| -> Result<CUdeviceptr, String> {
+                            let &(off, _) = vt
+                                .get(nm)
+                                .ok_or_else(|| format!("Missing v9 tensor `{}` in v9_manifest.txt", nm))?;
+                            Ok(vb + off as u64)
+                        };
+                        Some(Int4Weight {
+                            qw: v9_ptr(&format!("{}.out_proj_t.qw", pfx))?,
+                            sc: v9_ptr(&format!("{}.out_proj_t.sc", pfx))?,
+                            zr: v9_ptr(&format!("{}.out_proj_t.zr", pfx))?,
+                        })
+                    } else {
+                        None
+                    };
+                    let in_proj_w3 = if let (Some(wb), Some(ref wt)) = (w3_conv_base, &w3_conv_tensors) {
+                        let k_lo = format!("{}.in_proj_w3.q_lo", pfx);
+                        if wt.contains_key(&k_lo) {
+                            let w3_ptr = |nm: &str| -> Result<CUdeviceptr, String> {
+                                let &(off, _) = wt
+                                    .get(nm)
+                                    .ok_or_else(|| format!("Missing w3 tensor `{}` in w3_conv_manifest.txt", nm))?;
+                                Ok(wb + off as u64)
+                            };
+                            Some(W3SplitWeight {
+                                q_lo: w3_ptr(&k_lo)?,
+                                q_hi: w3_ptr(&format!("{}.in_proj_w3.q_hi", pfx))?,
+                                sc: w3_ptr(&format!("{}.in_proj_w3.sc", pfx))?,
+                                zr: w3_ptr(&format!("{}.in_proj_w3.zr", pfx))?,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let conv_thresh = v9_thresh.get(i).copied().unwrap_or(0.0);
                     OpWeights::Conv {
                         conv_idx: c,
                         conv_weight: ptr_of(&format!("{}.conv_weight", pfx))?,
@@ -489,11 +625,14 @@ impl Lfm3Engine {
                             sc: ptr_of(&format!("{}.in_proj.sc", pfx))?,
                             zr: ptr_of(&format!("{}.in_proj.zr", pfx))?,
                         },
+                        in_proj_w3,
                         out_proj: Int4Weight {
                             qw: ptr_of(&format!("{}.out_proj.qw", pfx))?,
                             sc: ptr_of(&format!("{}.out_proj.sc", pfx))?,
                             zr: ptr_of(&format!("{}.out_proj.zr", pfx))?,
                         },
+                        out_proj_t,
+                        conv_thresh,
                     }
                 }
                 LayerKind::FullAttn => {
@@ -564,11 +703,14 @@ impl Lfm3Engine {
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "[rust_polyinfer] Loaded LFM3-1.7B on {} ({:.1} MB weights, {} layers, bp_1pass={}) in {:.1} ms",
+            "[rust_polyinfer] Loaded LFM3-1.7B on {} ({:.1} MB weights, {} layers, bp_1pass={}, ampere_cp_async={}, v9_conv_sparse={}, w3_conv={}) in {:.1} ms",
             device_name,
             weights_bytes as f64 / (1024.0 * 1024.0),
             config.num_layers,
             kernels.fused_bitplane_1pass.is_some(),
+            kernels.fused_conv_ampere.is_some(),
+            kernels.fused_conv_sparse.is_some(),
+            w3_conv_base.is_some(),
             load_ms
         );
 
@@ -578,6 +720,10 @@ impl Lfm3Engine {
             ctx,
             module,
             module_bp1,
+            module_ampere,
+            module_v9,
+            v9_base,
+            w3_conv_base,
             stream,
             config,
             kernels,
@@ -901,81 +1047,169 @@ impl Lfm3Engine {
                     conv_idx,
                     conv_weight,
                     in_proj,
+                    in_proj_w3,
                     out_proj,
+                    out_proj_t,
+                    conv_thresh,
                 } => {
-                    // Fused Conv in_proj + ShortConv L=7
-                    {
-                        let mut p_xn = h_norm;
-                        let mut p_qw = in_proj.qw;
-                        let mut p_sc = in_proj.sc;
-                        let mut p_zr = in_proj.zr;
-                        let mut p_cs = ca.conv_states[*conv_idx];
-                        let mut p_cw = *conv_weight;
-                        let mut p_out = sc.op_tmp_buf;
-                        let mut params = [
-                            arg_ptr(&mut p_xn),
-                            arg_ptr(&mut p_qw),
-                            arg_ptr(&mut p_sc),
-                            arg_ptr(&mut p_zr),
-                            arg_ptr(&mut p_cs),
-                            arg_ptr(&mut p_cw),
-                            arg_ptr(&mut p_out),
-                            arg_ptr(&mut d_i32),
-                        ];
-                        self.drv.launch_kernel(
-                            k.fused_conv_inproj_shortconv_l7_w4a16,
-                            (112, 1, 1),
-                            (128, 1, 1),
-                            0,
-                            s,
-                            &mut params,
-                        )?;
-                    }
-                    // out_proj (2048x2048 INT4 GEMV) + L2-resident Sandwich Norm Residual
-                    {
-                        let mut p_x = sc.op_tmp_buf;
-                        let mut p_qw = out_proj.qw;
-                        let mut p_sc = out_proj.sc;
-                        let mut p_zr = out_proj.zr;
-                        let mut p_tmp = sc.gemv_2048_tmp;
-                        let mut n_2048: i32 = 2048;
-                        let mut params = [
-                            arg_ptr(&mut p_x),
-                            arg_ptr(&mut p_qw),
-                            arg_ptr(&mut p_sc),
-                            arg_ptr(&mut p_zr),
-                            arg_ptr(&mut p_tmp),
-                            arg_ptr(&mut n_2048),
-                        ];
-                        self.drv.launch_kernel(
-                            k.int4_gemv_bf16_b1_k2048,
-                            (84, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            s,
-                            &mut params,
-                        )?;
-                    }
-                    {
-                        let mut p_tmp = sc.gemv_2048_tmp;
-                        let mut p_pw = layer.post_operator_norm;
-                        let mut p_res = residual;
-                        let mut p_out = sc.h_buf;
-                        let mut params = [
-                            arg_ptr(&mut p_tmp),
-                            arg_ptr(&mut p_pw),
-                            arg_ptr(&mut p_res),
-                            arg_ptr(&mut p_out),
-                            arg_ptr(&mut eps),
-                        ];
-                        self.drv.launch_kernel(
-                            k.sandwich_norm_residual_b1_2048,
-                            (1, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            s,
-                            &mut params,
-                        )?;
+                    if let (Some(f_sparse), Some(opt)) = (k.fused_conv_sparse, out_proj_t) {
+                        // v9 Calibrated Conv-Sparse (with optional W3A16 Split-Plane G64 on inner conv layers!)
+                        if let (Some(f_w3), Some(w3)) = (k.fused_conv_sparse_w3, in_proj_w3) {
+                            let mut p_xn = h_norm;
+                            let mut p_lo = w3.q_lo;
+                            let mut p_hi = w3.q_hi;
+                            let mut p_sc = w3.sc;
+                            let mut p_zr = w3.zr;
+                            let mut p_cs = ca.conv_states[*conv_idx];
+                            let mut p_cw = *conv_weight;
+                            let mut p_ids = sc.casc_active_ids;
+                            let mut p_vals = sc.casc_active_act;
+                            let mut p_cnt = sc.casc_active_count;
+                            let mut cth = *conv_thresh;
+                            let mut params = [
+                                arg_ptr(&mut p_xn), arg_ptr(&mut p_lo), arg_ptr(&mut p_hi),
+                                arg_ptr(&mut p_sc), arg_ptr(&mut p_zr),
+                                arg_ptr(&mut p_cs), arg_ptr(&mut p_cw),
+                                arg_ptr(&mut p_ids), arg_ptr(&mut p_vals), arg_ptr(&mut p_cnt),
+                                arg_ptr(&mut d_i32), arg_ptr(&mut cth),
+                            ];
+                            self.drv.launch_kernel(f_w3, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                        } else {
+                            let mut p_xn = h_norm;
+                            let mut p_qw = in_proj.qw;
+                            let mut p_sc = in_proj.sc;
+                            let mut p_zr = in_proj.zr;
+                            let mut p_cs = ca.conv_states[*conv_idx];
+                            let mut p_cw = *conv_weight;
+                            let mut p_ids = sc.casc_active_ids;
+                            let mut p_vals = sc.casc_active_act;
+                            let mut p_cnt = sc.casc_active_count;
+                            let mut cth = *conv_thresh;
+                            let mut params = [
+                                arg_ptr(&mut p_xn), arg_ptr(&mut p_qw), arg_ptr(&mut p_sc), arg_ptr(&mut p_zr),
+                                arg_ptr(&mut p_cs), arg_ptr(&mut p_cw),
+                                arg_ptr(&mut p_ids), arg_ptr(&mut p_vals), arg_ptr(&mut p_cnt),
+                                arg_ptr(&mut d_i32), arg_ptr(&mut cth),
+                            ];
+                            self.drv.launch_kernel(f_sparse, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                        }
+                        {
+                            let mut p_ids = sc.casc_active_ids;
+                            let mut p_vals = sc.casc_active_act;
+                            let mut p_cnt = sc.casc_active_count;
+                            let mut p_qw = opt.qw;
+                            let mut p_sc = opt.sc;
+                            let mut p_zr = opt.zr;
+                            let mut p_part = sc.w2_partial_out;
+                            let mut params = [
+                                arg_ptr(&mut p_ids), arg_ptr(&mut p_vals), arg_ptr(&mut p_cnt),
+                                arg_ptr(&mut p_qw), arg_ptr(&mut p_sc), arg_ptr(&mut p_zr),
+                                arg_ptr(&mut p_part),
+                            ];
+                            self.drv.launch_kernel(k.ktransposed_sparse_w2_stage1, (8, 14, 1), (256, 1, 1), 0, s, &mut params)?;
+                        }
+                        {
+                            let mut p_part = sc.w2_partial_out;
+                            let mut p_res = residual;
+                            let mut p_pw = layer.post_operator_norm;
+                            let mut p_nw: u64 = 0;
+                            let mut p_out = sc.h_buf;
+                            let mut p_xno: u64 = 0;
+                            let mut p_cnt = sc.casc_active_count;
+                            let mut n_sp: i32 = 14;
+                            let mut self_rst: i32 = 1;
+                            let mut params = [
+                                arg_ptr(&mut p_part), arg_ptr(&mut p_res), arg_ptr(&mut p_pw),
+                                arg_ptr(&mut p_nw), arg_ptr(&mut p_out), arg_ptr(&mut p_xno),
+                                arg_ptr(&mut p_cnt), arg_ptr(&mut n_sp), arg_ptr(&mut eps), arg_ptr(&mut self_rst),
+                            ];
+                            self.drv.launch_kernel(k.ktransposed_sparse_w2_sandwich_epilogue, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                        }
+                    } else {
+                        // Fused Conv in_proj + ShortConv L=7
+                        {
+                            let mut p_xn = h_norm;
+                            let mut p_qw = in_proj.qw;
+                            let mut p_sc = in_proj.sc;
+                            let mut p_zr = in_proj.zr;
+                            let mut p_cs = ca.conv_states[*conv_idx];
+                            let mut p_cw = *conv_weight;
+                            let mut p_out = sc.op_tmp_buf;
+                            let mut params = [
+                                arg_ptr(&mut p_xn),
+                                arg_ptr(&mut p_qw),
+                                arg_ptr(&mut p_sc),
+                                arg_ptr(&mut p_zr),
+                                arg_ptr(&mut p_cs),
+                                arg_ptr(&mut p_cw),
+                                arg_ptr(&mut p_out),
+                                arg_ptr(&mut d_i32),
+                            ];
+                            let (f_conv, g_conv, b_conv) = if let Some(fa) = k.fused_conv_ampere {
+                                (fa, (56, 1, 1), (256, 1, 1))
+                            } else {
+                                (k.fused_conv_inproj_shortconv_l7_w4a16, (112, 1, 1), (128, 1, 1))
+                            };
+                            self.drv.launch_kernel(
+                                f_conv,
+                                g_conv,
+                                b_conv,
+                                0,
+                                s,
+                                &mut params,
+                            )?;
+                        }
+                        // out_proj (2048x2048 INT4 GEMV) + L2-resident Sandwich Norm Residual
+                        {
+                            let mut p_x = sc.op_tmp_buf;
+                            let mut p_qw = out_proj.qw;
+                            let mut p_sc = out_proj.sc;
+                            let mut p_zr = out_proj.zr;
+                            let mut p_tmp = sc.gemv_2048_tmp;
+                            let mut n_2048: i32 = 2048;
+                            let mut params = [
+                                arg_ptr(&mut p_x),
+                                arg_ptr(&mut p_qw),
+                                arg_ptr(&mut p_sc),
+                                arg_ptr(&mut p_zr),
+                                arg_ptr(&mut p_tmp),
+                                arg_ptr(&mut n_2048),
+                            ];
+                            let (f_out, g_out) = if let Some(fa) = k.int4_gemv_ampere {
+                                (fa, (56, 1, 1))
+                            } else {
+                                (k.int4_gemv_bf16_b1_k2048, (84, 1, 1))
+                            };
+                            self.drv.launch_kernel(
+                                f_out,
+                                g_out,
+                                (256, 1, 1),
+                                0,
+                                s,
+                                &mut params,
+                            )?;
+                        }
+                        {
+                            let mut p_tmp = sc.gemv_2048_tmp;
+                            let mut p_pw = layer.post_operator_norm;
+                            let mut p_res = residual;
+                            let mut p_out = sc.h_buf;
+                            let mut params = [
+                                arg_ptr(&mut p_tmp),
+                                arg_ptr(&mut p_pw),
+                                arg_ptr(&mut p_res),
+                                arg_ptr(&mut p_out),
+                                arg_ptr(&mut eps),
+                            ];
+                            self.drv.launch_kernel(
+                                k.sandwich_norm_residual_b1_2048,
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                s,
+                                &mut params,
+                            )?;
+                        }
                     }
                     h_ptr = sc.h_buf;
                 }
@@ -1135,9 +1369,14 @@ impl Lfm3Engine {
                             arg_ptr(&mut p_tmp),
                             arg_ptr(&mut n_2048),
                         ];
+                        let (f_o, g_o) = if let Some(fa) = k.int4_gemv_ampere {
+                            (fa, (56, 1, 1))
+                        } else {
+                            (k.int4_gemv_bf16_b1_k2048, (84, 1, 1))
+                        };
                         self.drv.launch_kernel(
-                            k.int4_gemv_bf16_b1_k2048,
-                            (84, 1, 1),
+                            f_o,
+                            g_o,
                             (256, 1, 1),
                             0,
                             s,
@@ -1868,9 +2107,21 @@ impl Drop for Lfm3Engine {
         for &p in &self.cache.all_allocs {
             let _ = self.drv.mem_free(p);
         }
+        if let Some(wb) = self.w3_conv_base {
+            let _ = self.drv.mem_free(wb);
+        }
+        if let Some(vb) = self.v9_base {
+            let _ = self.drv.mem_free(vb);
+        }
         let _ = self.drv.mem_free(self.weights_base);
+        if let Some(mv9) = self.module_v9 {
+            let _ = self.drv.module_unload(mv9);
+        }
         if let Some(m1) = self.module_bp1 {
             let _ = self.drv.module_unload(m1);
+        }
+        if let Some(ma) = self.module_ampere {
+            let _ = self.drv.module_unload(ma);
         }
         let _ = self.drv.module_unload(self.module);
         let _ = self.drv.stream_destroy(self.stream);

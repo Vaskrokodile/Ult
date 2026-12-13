@@ -31,6 +31,14 @@ struct CliArgs {
     vram_budget_gb: f64,
     cold_prune_tau: Option<f32>,
     u4: bool,
+    c2f: bool,
+    mtp: bool,
+    bp_1pass: bool,
+    ampere_conv: bool,
+    v9_conv_sparse: bool,
+    w3_conv: bool,
+    superfuse: bool,
+    no_shortlist: bool,
     debug_sync: bool,
     verify_ref: bool,
     sweep: bool,
@@ -49,6 +57,14 @@ fn parse_args() -> CliArgs {
     let mut vram_budget_gb: f64 = 7.50;
     let mut cold_prune_tau: Option<f32> = None;
     let mut u4 = false;
+    let mut c2f = false;
+    let mut mtp = false;
+    let mut bp_1pass = false;
+    let mut ampere_conv = false;
+    let mut v9_conv_sparse = false;
+    let mut w3_conv = false;
+    let mut superfuse = false;
+    let mut no_shortlist = false;
     let mut debug_sync = false;
     let mut verify_ref = true;
     let mut sweep = false;
@@ -100,6 +116,43 @@ fn parse_args() -> CliArgs {
             }
             "--u4" => {
                 u4 = true;
+                i += 1;
+            }
+            "--c2f" => {
+                c2f = true;
+                i += 1;
+            }
+            "--mtp" => {
+                mtp = true;
+                i += 1;
+            }
+            "--bp-1pass" => {
+                bp_1pass = true;
+                i += 1;
+            }
+            "--ampere-conv" => {
+                ampere_conv = true;
+                i += 1;
+            }
+            "--v9-conv-sparse" => {
+                v9_conv_sparse = true;
+                i += 1;
+            }
+            "--w3-conv" => {
+                w3_conv = true;
+                v9_conv_sparse = true;
+                i += 1;
+            }
+            "--superfuse" => {
+                superfuse = true;
+                i += 1;
+            }
+            "--no-superfuse" => {
+                superfuse = false;
+                i += 1;
+            }
+            "--no-shortlist" => {
+                no_shortlist = true;
                 i += 1;
             }
             "--debug-sync" => {
@@ -168,6 +221,14 @@ fn parse_args() -> CliArgs {
         vram_budget_gb,
         cold_prune_tau,
         u4,
+        c2f,
+        mtp,
+        bp_1pass,
+        ampere_conv,
+        v9_conv_sparse,
+        w3_conv,
+        superfuse,
+        no_shortlist,
         debug_sync,
         verify_ref,
         sweep,
@@ -181,7 +242,7 @@ fn run_lfm3(cli: &CliArgs) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(r"E:\models\lfm3_rust_bin"));
     let max_unroll_cap = cli.unroll.max(32);
-    let mut engine = Lfm3Engine::load(&model_dir, max_unroll_cap)?;
+    let mut engine = Lfm3Engine::load(&model_dir, max_unroll_cap, cli.bp_1pass, cli.ampere_conv, cli.v9_conv_sparse, cli.w3_conv)?;
 
     engine.capture_unrolled_graph(cli.unroll)?;
     engine.capture_unrolled_graph(1)?;
@@ -448,7 +509,13 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(r"E:\models\nanbeige_dflash2_rust_bin"));
     let u_cyc = if cli.u4 { 4 } else { 1 };
-    let mut eng = NanbeigeDFlash2RustEngine::load(&model_dir, cli.max_ctx, cli.max_draft_ctx)?;
+    let mut eng = NanbeigeDFlash2RustEngine::load(
+        &model_dir,
+        cli.max_ctx,
+        cli.max_draft_ctx,
+        cli.superfuse,
+        cli.no_shortlist,
+    )?;
     eng.capture_cycle_graph(u_cyc)?;
 
     if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
@@ -538,9 +605,10 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
             if ctx > eng.config.max_ctx {
                 continue;
             }
-            eng.seed_kv_context(ctx)?;
-            let _ = eng.generate_cycles(1, ctx as i32, 16, false, u_cyc)?;
-            let st = eng.generate_cycles(1, (ctx + 16) as i32, 32, false, u_cyc)?;
+            let pos0 = ctx.min(eng.config.max_ctx.saturating_sub(128));
+            eng.seed_kv_context(pos0)?;
+            let _ = eng.generate_cycles(1, pos0 as i32, 16, false, u_cyc)?;
+            let st = eng.generate_cycles(1, (pos0 + 16) as i32, 32, false, u_cyc)?;
             let ms_cyc = st.gpu_ms / (st.cycles.max(1) as f64);
             println!(
                 "{:>10} | {:>10.2} | {:>10.2} | {:>12.2}",
@@ -562,8 +630,46 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
         cli.vram_budget_gb,
         cli.max_ctx,
         cli.cold_prune_tau,
+        cli.c2f,
     )?;
     eng.set_debug_sync(cli.debug_sync);
+    if cli.mtp {
+        let mut runner = crate::qwen4::mtp::Qwen4MtpRunner::load(&mut eng, &model_dir)?;
+        runner.capture_graphs(&mut eng)?;
+        if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
+            let used_gib = (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+            println!(
+                "[VRAM Post-Capture MTP] Used = {:.3} GiB (max_ctx={}, budget={:.2} GiB)",
+                used_gib, eng.config.max_ctx, cli.vram_budget_gb
+            );
+        }
+        eng.reset_state()?;
+        let st = runner.bench_mtp_steps(&mut eng, 100, cli.tokens)?;
+        println!(
+            "[Qwen4 MTP K=2 M=3 Rust] emitted={} ({} cycles, mean_acc={:.2}/cyc, acc_rate={:.1}%) | GPU={:.2} ms ({:.2} tok/s) | Wall={:.2} ms ({:.2} tok/s) | VRAM_exp={}/256/L",
+            st.tokens_emitted, st.cycles, st.mean_accepted_per_cycle, st.acceptance_rate * 100.0,
+            st.gpu_ms, st.tok_s_gpu, st.wall_ms, st.tok_s_wall, st.vram_experts_per_layer,
+        );
+        if cli.sweep {
+            let sweep_ctxs = [512usize, 4096, 16384, 32768, 65536, 131072];
+            println!("\n=== Pure Rust Qwen4-35B-A3B Native blk.40 MTP (K=2, M=3) 128K Sweep ===");
+            println!("{:>10} | {:>10} | {:>10} | {:>8} | {:>7}", "Context", "GPU tok/s", "Wall tok/s", "Acc/Cyc", "Acc %");
+            println!("{}", "-".repeat(58));
+            for &ctx in &sweep_ctxs {
+                if ctx > eng.config.max_ctx {
+                    continue;
+                }
+                eng.seed_qsa_context(ctx)?;
+                let ss = runner.bench_mtp_steps(&mut eng, 100, cli.tokens.min(64))?;
+                println!(
+                    "{:>10} | {:>10.2} | {:>10.2} | {:>8.2} | {:>6.1}%",
+                    ctx, ss.tok_s_gpu, ss.tok_s_wall, ss.mean_accepted_per_cycle, ss.acceptance_rate * 100.0
+                );
+            }
+        }
+        runner.destroy(&eng);
+        return Ok(());
+    }
     eng.capture_graphs()?;
 
     if let Some((free_b, total_b)) = eng.drv.mem_get_info() {

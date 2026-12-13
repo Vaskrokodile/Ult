@@ -123,6 +123,16 @@ def main() -> None:
         shutil.copy2(bp1_cands[0], bp1_dst)
         print(f"[export_rust_lfm3] Copied 1-Pass BitPlane PTX: {bp1_cands[0].name} -> {bp1_dst} ({bp1_dst.stat().st_size:,} bytes)")
 
+    amp_cands = sorted(
+        Path(cuda_runtime.PTX_CACHE_DIR).glob("lfm3_ampere_conv_attn_v1_*.ptx"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if amp_cands:
+        amp_dst = out_dir / "lfm3_ampere_conv_attn.ptx"
+        shutil.copy2(amp_cands[0], amp_dst)
+        print(f"[export_rust_lfm3] Copied Ampere cp.async PTX: {amp_cands[0].name} -> {amp_dst} ({amp_dst.stat().st_size:,} bytes)")
+
     # 2. Export all weights into 256-byte-aligned weights.bin
     cfg = engine.config
     packer = _BinaryPacker(out_dir / "weights.bin")

@@ -49,6 +49,10 @@ from nanbeige_lm_argmax_t8 import (  # noqa: E402
     q3_1_g64_lm_head_argmax_t8,
     q4_1_lm_head_argmax_t8,
 )
+from nanbeige_m8_turbo_down_qkv import (  # noqa: E402
+    q4_1_fused_qkv_turbo_t8,
+    q4_1_o_proj_res_rmsnorm_q8_t8,
+)
 from nanbeige_kernels import (  # noqa: E402
     Q8_1_BLOCK_BYTES,
     advance_d_pos,
@@ -109,6 +113,7 @@ class NanbeigeDFlash2Engine:
         use_fused_lm_argmax: bool = True,
         use_tc_attn_m8: bool = False,
         use_dflash2_superfuse: bool = False,
+        use_turbo_o_qkv: bool = True,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -166,6 +171,7 @@ class NanbeigeDFlash2Engine:
         self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
         self.use_tc_attn_m8 = bool(use_tc_attn_m8)
         self.use_dflash2_superfuse = bool(use_dflash2_superfuse)
+        self.use_turbo_o_qkv = bool(use_turbo_o_qkv)
         self.c2f_head: Optional[DFlash2C2FHead] = None
         if self.use_c2f_drafter and self.drafter_vocab_limit is None:
             self.c2f_head = DFlash2C2FHead(
@@ -311,6 +317,15 @@ class NanbeigeDFlash2Engine:
                         self._q_m8, self._k_m8, self._v_m8,
                         q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=H,
                     )
+                elif self.use_turbo_o_qkv:
+                    q4_1_fused_qkv_turbo_t8(
+                        lw.wq_q4, lw.wq_sc, lw.wq_mn,
+                        lw.wk_q4, lw.wk_sc, lw.wk_mn,
+                        lw.wv_q4, lw.wv_sc, lw.wv_mn,
+                        self._x_q8_3072_m8,
+                        self._q_m8, self._k_m8, self._v_m8,
+                        q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=H,
+                    )
                 else:
                     q4_1_fused_qkv_t8(
                         lw.wq_q4, lw.wq_sc, lw.wq_mn,
@@ -373,20 +388,25 @@ class NanbeigeDFlash2Engine:
                     n_head_q=eng.n_head_q, n_head_kv=eng.n_head_kv, n_splits=8,
                 )
 
-                # 1-Read T=8 O_proj + Residual Add
+                # 1-Read T=8 O_proj + Residual Add + Post-Attention RMSNorm + Q8_1
                 if getattr(lw, "is_q3_attn", False):
                     q3_1_g64_gemv_add_res_t8(
                         lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn,
                         self._x_q8_6144_m8, self._h_m8, N=H, K=eng.q_dim,
+                    )
+                    rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
+                elif self.use_turbo_o_qkv:
+                    q4_1_o_proj_res_rmsnorm_q8_t8(
+                        lw.wo_q4, lw.wo_sc, lw.wo_mn,
+                        self._x_q8_6144_m8, self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8,
+                        N=H, K=eng.q_dim, eps=eng.eps,
                     )
                 else:
                     q4_1_gemv_add_res_t8(
                         lw.wo_q4, lw.wo_sc, lw.wo_mn,
                         self._x_q8_6144_m8, self._h_m8, N=H, K=eng.q_dim,
                     )
-
-                # Post-Attention RMSNorm + Q8_1 for all 8 rows (1 launch!)
-                rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
+                    rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
 
                 # 1-Read T=8 Fused Gate+Up+SwiGLU+Q8_1 + Down Proj + Residual Add
                 if getattr(lw, "is_q3_mlp", False):

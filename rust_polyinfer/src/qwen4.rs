@@ -19,6 +19,9 @@ use crate::cuda_driver::{
     CU_STREAM_CAPTURE_MODE_RELAXED, CU_STREAM_NON_BLOCKING,
 };
 
+#[path = "qwen4_mtp.rs"]
+pub mod mtp;
+
 const Q8_1_BLOCK_BYTES: usize = 36;
 const GGML_TYPE_F32: i32 = 0;
 const GGML_TYPE_Q4_K: i32 = 12;
@@ -145,6 +148,7 @@ struct Q4Kernels {
     argmax_f32_i32_stage2: CUfunction,
     gemv_f32_bf16_small: CUfunction,
     seed_qsa_128k: CUfunction,
+    embed_lookup_hc4_and_record: Option<CUfunction>,
 }
 
 impl Q4Kernels {
@@ -215,6 +219,9 @@ impl Q4Kernels {
             argmax_f32_i32_stage2: drv.module_get_function(m_aux, "argmax_f32_i32_stage2_kernel")?,
             gemv_f32_bf16_small: drv.module_get_function(m_aux, "gemv_f32_bf16_small_kernel")?,
             seed_qsa_128k: drv.module_get_function(m_aux, "seed_qsa_128k_kernel")?,
+            embed_lookup_hc4_and_record: drv
+                .module_get_function(m_aux, "embed_lookup_hc4_and_record_kernel")
+                .ok(),
         })
     }
 }
@@ -360,6 +367,8 @@ struct Q4Scratch {
     argmax_vals: CUdeviceptr,    // [128] FP32
     argmax_idxs: CUdeviceptr,    // [128] int32
     argmax_out: CUdeviceptr,     // [1] int32
+    out_ring: CUdeviceptr,       // [4096] int32 (autonomous U=4 zero-sync ring)
+    d_ring_idx: CUdeviceptr,     // [1] int32
     all_allocs: Vec<CUdeviceptr>,
 }
 
@@ -372,6 +381,30 @@ pub struct Qwen4Stats {
     pub k_avg: f64,
     pub vram_experts_per_layer: usize,
     pub host_us_per_token: f64,
+}
+
+struct C2fLmHeadState {
+    rank: i32,
+    n_cand: i32,
+    n_hot: i32,
+    n_total: i32,
+    v_64: CUdeviceptr,
+    u_qweight: CUdeviceptr,
+    u_scales: CUdeviceptr,
+    u_zeros: CUdeviceptr,
+    perm_ids: CUdeviceptr,
+    hot_ids: CUdeviceptr,
+    hot_rows_vram: CUdeviceptr,
+    z_buf: CUdeviceptr,
+    x_q8_buf: CUdeviceptr,
+    cand_ids: CUdeviceptr,
+    stage2_tok_ids: CUdeviceptr,
+    stage2_logits: CUdeviceptr,
+    top1_val: CUdeviceptr,
+    f_proj: CUfunction,
+    f_stage1: CUfunction,
+    f_stage2_pinned: CUfunction,
+    f_argmax: CUfunction,
 }
 
 pub struct Qwen4RustEngine {
@@ -395,14 +428,18 @@ pub struct Qwen4RustEngine {
     output_hc_down: HcW4,
     output_hc_up: HcW4,
     lm_head: GgmlW,
+    c2f: Option<C2fLmHeadState>,
     layers: Vec<Qwen4LayerW>,
     ple1: Option<PleLayer1W>,
     gdn_states: Vec<GdnState>,
     qsa_states: Vec<QsaState>,
     sc: Q4Scratch,
     emb_file: Option<File>,
+    emb_stage_host: *mut c_void,
+    emb_stage_dptr: CUdeviceptr,
     g_l0: Option<(CUgraph, CUgraphExec)>,
     g_l1_to_39: Option<(CUgraph, CUgraphExec)>,
+    g_step: Option<(CUgraph, CUgraphExec)>,
     cur_pos: usize,
     debug_sync: bool,
 }
@@ -453,6 +490,7 @@ impl Qwen4RustEngine {
         vram_expert_budget_gb: f64,
         max_ctx_override: Option<usize>,
         cold_prune_tau_override: Option<f32>,
+        use_c2f: bool,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let drv = CudaDriver::load()?;
@@ -475,7 +513,7 @@ impl Qwen4RustEngine {
         let m_w10 = load_mod("qwen4_wave10.ptx")?;
         let m_qsa = load_mod("qwen4_qsa_fast.ptx")?;
         let m_aux = load_mod("qwen4_aux.ptx")?;
-        let mods = vec![m_dp4a, m_ops, m_arch, m_moe, m_w10, m_qsa, m_aux];
+        let mut mods = vec![m_dp4a, m_ops, m_arch, m_moe, m_w10, m_qsa, m_aux];
         let k = Q4Kernels::load(&drv, m_dp4a, m_ops, m_arch, m_moe, m_w10, m_qsa, m_aux)?;
 
         let (kv_map, tensors) = parse_manifest(&model_dir.join("manifest.txt"))?;
@@ -490,37 +528,85 @@ impl Qwen4RustEngine {
         cfg.eps = kv_f32(&kv_map, "eps", 1e-6);
 
         // 1. Stream backbone.bin into ONE contiguous GPU allocation
+        //    In `--c2f` mode, carve out `lm_head` (333.4 MiB Q5_K) into CUDA Mapped Pinned RAM!
         let bb_path = model_dir.join("backbone.bin");
         let bb_bytes = std::fs::metadata(&bb_path)
             .map_err(|e| format!("Failed to stat {}: {}", bb_path.display(), e))?
             .len() as usize;
-        let backbone_base = drv.mem_alloc(bb_bytes)?;
+
+        let mut pinned_exps_host: Vec<*mut c_void> = Vec::new();
+        let (lm_off, lm_len, lm_tid) = *tensors
+            .get("lm_head")
+            .ok_or_else(|| "Missing `lm_head` in manifest.txt".to_string())?;
+        let lm_skip_end = if use_c2f {
+            tensors
+                .values()
+                .filter(|&&(o, _, _)| o > lm_off)
+                .map(|&(o, _, _)| o)
+                .min()
+                .unwrap_or(bb_bytes)
+        } else {
+            lm_off
+        };
+        let lm_carved_bytes = lm_skip_end - lm_off;
+        let vram_bb_bytes = bb_bytes - lm_carved_bytes;
+        let backbone_base = drv.mem_alloc(vram_bb_bytes)?;
+
+        let mut lm_pinned_host: *mut c_void = std::ptr::null_mut();
+        let mut lm_pinned_dptr: CUdeviceptr = 0;
         {
             let file = File::open(&bb_path)
                 .map_err(|e| format!("Failed to open {}: {}", bb_path.display(), e))?;
             let mut reader = BufReader::new(file);
             let mut buf = vec![0u8; (64 * 1024 * 1024).min(bb_bytes.max(1))];
-            let mut off = 0usize;
-            while off < bb_bytes {
-                let n = (bb_bytes - off).min(buf.len());
-                reader.read_exact(&mut buf[..n]).map_err(|e| format!("backbone.bin read: {}", e))?;
-                drv.memcpy_htod(backbone_base + off as u64, &buf[..n])?;
-                off += n;
+            let stream_to_gpu = |rdr: &mut BufReader<File>, dst_base: CUdeviceptr, total: usize, b: &mut [u8]| -> Result<(), String> {
+                let mut done = 0usize;
+                while done < total {
+                    let n = (total - done).min(b.len());
+                    rdr.read_exact(&mut b[..n]).map_err(|e| format!("backbone.bin read: {}", e))?;
+                    drv.memcpy_htod(dst_base + done as u64, &b[..n])?;
+                    done += n;
+                }
+                Ok(())
+            };
+            if use_c2f {
+                stream_to_gpu(&mut reader, backbone_base, lm_off, &mut buf)?;
+                let (hp, dp) = drv.mem_host_alloc_mapped(lm_len)?;
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(hp as *mut u8, lm_len) };
+                reader.read_exact(dst_slice).map_err(|e| format!("backbone.bin lm_head read: {}", e))?;
+                lm_pinned_host = hp;
+                lm_pinned_dptr = dp;
+                pinned_exps_host.push(hp);
+                let pad_after = lm_skip_end - (lm_off + lm_len);
+                if pad_after > 0 {
+                    let mut skip = vec![0u8; pad_after];
+                    reader.read_exact(&mut skip).map_err(|e| format!("backbone.bin pad read: {}", e))?;
+                }
+                stream_to_gpu(&mut reader, backbone_base + lm_off as u64, bb_bytes - lm_skip_end, &mut buf)?;
+            } else {
+                stream_to_gpu(&mut reader, backbone_base, bb_bytes, &mut buf)?;
             }
         }
 
+        let map_off = |off: usize| -> CUdeviceptr {
+            if use_c2f && off >= lm_skip_end {
+                backbone_base + (off - lm_carved_bytes) as u64
+            } else {
+                backbone_base + off as u64
+            }
+        };
         let ptr_of = |name: &str| -> Result<CUdeviceptr, String> {
             let &(off, _, _) = tensors
                 .get(name)
                 .ok_or_else(|| format!("Missing backbone tensor `{}`", name))?;
-            Ok(backbone_base + off as u64)
+            Ok(map_off(off))
         };
         let ggml_of = |name: &str| -> Result<GgmlW, String> {
             let &(off, _, tid) = tensors
                 .get(name)
                 .ok_or_else(|| format!("Missing ggml tensor `{}`", name))?;
             Ok(GgmlW {
-                ptr: backbone_base + off as u64,
+                ptr: map_off(off),
                 tid,
             })
         };
@@ -539,11 +625,94 @@ impl Qwen4RustEngine {
             q4: ptr_of("output_hc_up.q4")?,
             sc: ptr_of("output_hc_up.sc")?,
         };
-        let lm_head = ggml_of("lm_head")?;
+        let lm_head = if use_c2f {
+            GgmlW { ptr: lm_pinned_dptr, tid: lm_tid }
+        } else {
+            ggml_of("lm_head")?
+        };
         cfg.lm_head_ggml_type = lm_head.tid;
 
         // 2. Allocate scratch & KV states BEFORE expert budget sizing
         let mut sc = Self::alloc_scratch(&drv, &cfg)?;
+
+        // 2b. Optional C2F-128 LM Head (17.55 MiB + 1.44 MiB Hot-1024 VRAM cache)
+        let c2f = if use_c2f {
+            let m_c2f = load_mod("qwen4_c2f.ptx")?;
+            mods.push(m_c2f);
+            let (c2f_kv, c2f_tensors) = parse_manifest(&model_dir.join("c2f_manifest.txt"))?;
+            let rank = kv_i32(&c2f_kv, "rank", 128);
+            let n_hot = kv_i32(&c2f_kv, "n_hot", 1024);
+            let s1_per_blk = kv_i32(&c2f_kv, "stage1_per_block", 2);
+            let n_cand = 256 * s1_per_blk;
+            let n_total = n_cand + n_hot;
+
+            let c2f_bin = std::fs::read(model_dir.join("c2f_lm_head.bin"))
+                .map_err(|e| format!("Failed to read c2f_lm_head.bin: {}", e))?;
+            let c2f_base = drv.mem_alloc(c2f_bin.len())?;
+            drv.memcpy_htod(c2f_base, &c2f_bin)?;
+            sc.all_allocs.push(c2f_base);
+
+            let cptr = |name: &str| -> Result<CUdeviceptr, String> {
+                let &(off, _, _) = c2f_tensors
+                    .get(name)
+                    .ok_or_else(|| format!("Missing c2f tensor `{}`", name))?;
+                Ok(c2f_base + off as u64)
+            };
+
+            // Build Hot-1024 Q5_K row cache (~1.44 MiB) in VRAM directly from pinned lm_head!
+            let &(hot_off, hot_len, _) = c2f_tensors
+                .get("hot_ids")
+                .ok_or_else(|| "Missing `hot_ids` in c2f_manifest.txt".to_string())?;
+            let hot_slice = &c2f_bin[hot_off..hot_off + hot_len];
+            let row_bytes = lm_len / (cfg.vocab_size as usize);
+            let mut hot_rows_cpu = vec![0u8; (n_hot as usize) * row_bytes];
+            let lm_src = unsafe { std::slice::from_raw_parts(lm_pinned_host as *const u8, lm_len) };
+            for hi in 0..(n_hot as usize) {
+                let tok_id = i32::from_le_bytes([
+                    hot_slice[hi * 4],
+                    hot_slice[hi * 4 + 1],
+                    hot_slice[hi * 4 + 2],
+                    hot_slice[hi * 4 + 3],
+                ]) as usize;
+                let src_off = tok_id * row_bytes;
+                hot_rows_cpu[hi * row_bytes..(hi + 1) * row_bytes]
+                    .copy_from_slice(&lm_src[src_off..src_off + row_bytes]);
+            }
+            let hot_rows_vram = drv.mem_alloc(hot_rows_cpu.len())?;
+            drv.memcpy_htod(hot_rows_vram, &hot_rows_cpu)?;
+            sc.all_allocs.push(hot_rows_vram);
+
+            let s1_name = if s1_per_blk == 4 {
+                "c2f_stage1_int4_top1024_kernel"
+            } else {
+                "c2f_stage1_int4_top512_kernel"
+            };
+            Some(C2fLmHeadState {
+                rank,
+                n_cand,
+                n_hot,
+                n_total,
+                v_64: cptr("V_64")?,
+                u_qweight: cptr("U_qweight")?,
+                u_scales: cptr("U_scales")?,
+                u_zeros: cptr("U_zeros")?,
+                perm_ids: cptr("perm_ids")?,
+                hot_ids: cptr("hot_ids")?,
+                hot_rows_vram,
+                z_buf: Self::alloc_zero(&drv, (rank as usize) * 4, &mut sc.all_allocs)?,
+                x_q8_buf: Self::alloc_zero(&drv, ((cfg.n_embd as usize) / 32) * Q8_1_BLOCK_BYTES, &mut sc.all_allocs)?,
+                cand_ids: Self::alloc_zero(&drv, (n_cand as usize) * 4, &mut sc.all_allocs)?,
+                stage2_tok_ids: Self::alloc_zero(&drv, (n_total as usize) * 4, &mut sc.all_allocs)?,
+                stage2_logits: Self::alloc_zero(&drv, (n_total as usize) * 4, &mut sc.all_allocs)?,
+                top1_val: Self::alloc_zero(&drv, 4, &mut sc.all_allocs)?,
+                f_proj: drv.module_get_function(m_c2f, "c2f_project_z_q8_kernel")?,
+                f_stage1: drv.module_get_function(m_c2f, s1_name)?,
+                f_stage2_pinned: drv.module_get_function(m_c2f, "c2f_stage2_q5_k_dp4a_pinned_kernel")?,
+                f_argmax: drv.module_get_function(m_c2f, "c2f_argmax_kernel")?,
+            })
+        } else {
+            None
+        };
         let mut gdn_states = Vec::new();
         let mut qsa_states = Vec::new();
         let max_blocks = (cfg.max_ctx + 3) / 4;
@@ -577,7 +746,6 @@ impl Qwen4RustEngine {
         let max_vram_e_per_layer = (budget_bytes / (cfg.n_layers * exp_bytes_per_e)).min(cfg.n_experts);
 
         let mut vram_exps_allocs = Vec::new();
-        let mut pinned_exps_host = Vec::new();
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut gdn_i = 0usize;
         let mut qsa_i = 0usize;
@@ -743,7 +911,11 @@ impl Qwen4RustEngine {
             None
         };
 
-        let emb_file = File::open(model_dir.join("token_embd.bin")).ok();
+        let emb_path = model_dir.join("token_embd.bin");
+        let emb_file = File::open(&emb_path).ok();
+        // Tiny 16 KB Mapped Pinned staging buffer (0 MB extra RAM!) for fast async token embedding upload
+        let (emb_stage_host, emb_stage_dptr) = drv.mem_host_alloc_mapped(16 * 1024)?;
+        pinned_exps_host.push(emb_stage_host);
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let vram_str = if let Some((free_b, total_b)) = drv.mem_get_info() {
@@ -756,11 +928,12 @@ impl Qwen4RustEngine {
             "N/A".to_string()
         };
         println!(
-            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B Wave 11D Gold on {} | max_ctx={} | VRAM experts={}/256/L | tau={} | VRAM={} | {:.1} ms",
+            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B Wave 11D Gold on {} | max_ctx={} | VRAM experts={}/256/L | tau={} | lm_head={} | VRAM={} | {:.1} ms",
             device_name,
             cfg.max_ctx,
             max_vram_e_per_layer,
             cfg.cold_prune_tau,
+            if c2f.is_some() { "C2F-128+PinnedQ5_K" } else { "FullQ5_K" },
             vram_str,
             load_ms,
         );
@@ -786,14 +959,18 @@ impl Qwen4RustEngine {
             output_hc_down,
             output_hc_up,
             lm_head,
+            c2f,
             layers,
             ple1,
             gdn_states,
             qsa_states,
             sc,
             emb_file,
+            emb_stage_host,
+            emb_stage_dptr,
             g_l0: None,
             g_l1_to_39: None,
+            g_step: None,
             cur_pos: 0,
             debug_sync: false,
         })
@@ -867,6 +1044,8 @@ impl Qwen4RustEngine {
             argmax_vals: Self::alloc_zero(drv, 128 * 4, &mut all)?,
             argmax_idxs: Self::alloc_zero(drv, 128 * 4, &mut all)?,
             argmax_out: Self::alloc_zero(drv, 4, &mut all)?,
+            out_ring: Self::alloc_zero(drv, 4096 * 4, &mut all)?,
+            d_ring_idx: Self::alloc_zero(drv, 4, &mut all)?,
             all_allocs: all,
         })
     }
@@ -1490,18 +1669,70 @@ impl Qwen4RustEngine {
                 this.drv.launch_kernel(this.k.advance_d_pos, (1, 1, 1), (1, 1, 1), 0, s, &mut pa)?;
             }
             this.enqueue_hc_pre(this.output_hc_down, this.output_hc_up, false)?;
-            this.launch_dp4a_gemv(this.lm_head, this.sc.x_q8_2048, this.sc.logits, this.config.vocab_size, d, 0)?;
-            {
-                let mut p_log = this.sc.logits;
-                let mut p_bv = this.sc.argmax_vals;
-                let mut p_bi = this.sc.argmax_idxs;
+            if let Some(ref c2f) = this.c2f {
+                let mut p_v64 = c2f.v_64;
+                let mut p_x = this.sc.cur;
+                let mut p_z = c2f.z_buf;
+                let mut p_q8 = c2f.x_q8_buf;
+                let mut rank = c2f.rank;
+                let mut x_is_bf16: i32 = 1;
+                let g_proj = (rank.max(d / 32)) as u32;
+                let mut p1 = [
+                    arg_ptr(&mut p_v64), arg_ptr(&mut p_x), arg_ptr(&mut p_z), arg_ptr(&mut p_q8),
+                    arg_ptr(&mut rank), arg_ptr(&mut d), arg_ptr(&mut x_is_bf16),
+                ];
+                this.drv.launch_kernel(c2f.f_proj, (g_proj, 1, 1), (128, 1, 1), 0, s, &mut p1)?;
+
+                let mut p_uq = c2f.u_qweight;
+                let mut p_us = c2f.u_scales;
+                let mut p_uz = c2f.u_zeros;
+                let mut p_perm = c2f.perm_ids;
+                let mut p_cand = c2f.cand_ids;
                 let mut v = this.config.vocab_size;
-                let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_bv), arg_ptr(&mut p_bi), arg_ptr(&mut v)];
-                this.drv.launch_kernel(this.k.argmax_f32_i32_stage1, (128, 1, 1), (256, 1, 1), 0, s, &mut p1)?;
-                let mut p_out = this.sc.argmax_out;
-                let mut nb: i32 = 128;
-                let mut p2 = [arg_ptr(&mut p_bv), arg_ptr(&mut p_bi), arg_ptr(&mut p_out), arg_ptr(&mut nb)];
-                this.drv.launch_kernel(this.k.argmax_f32_i32_stage2, (1, 1, 1), (128, 1, 1), 0, s, &mut p2)?;
+                let mut p2 = [
+                    arg_ptr(&mut p_uq), arg_ptr(&mut p_us), arg_ptr(&mut p_uz), arg_ptr(&mut p_perm),
+                    arg_ptr(&mut p_z), arg_ptr(&mut p_cand), arg_ptr(&mut v), arg_ptr(&mut rank),
+                ];
+                this.drv.launch_kernel(c2f.f_stage1, (256, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
+
+                let mut p_wlm = this.lm_head.ptr;
+                let mut p_hot_vram = c2f.hot_rows_vram;
+                let mut p_hot_ids = c2f.hot_ids;
+                let mut p_s2_ids = c2f.stage2_tok_ids;
+                let mut p_s2_log = c2f.stage2_logits;
+                let mut n_cand = c2f.n_cand;
+                let mut n_hot = c2f.n_hot;
+                let g_s2 = (((c2f.n_total as u32) + 3) / 4) as u32;
+                let mut p3 = [
+                    arg_ptr(&mut p_wlm), arg_ptr(&mut p_hot_vram), arg_ptr(&mut p_q8),
+                    arg_ptr(&mut p_cand), arg_ptr(&mut p_hot_ids),
+                    arg_ptr(&mut p_s2_ids), arg_ptr(&mut p_s2_log),
+                    arg_ptr(&mut d), arg_ptr(&mut n_cand), arg_ptr(&mut n_hot),
+                ];
+                this.drv.launch_kernel(c2f.f_stage2_pinned, (g_s2, 1, 1), (128, 1, 1), 0, s, &mut p3)?;
+
+                let mut p_top1_id = this.sc.argmax_out;
+                let mut p_top1_val = c2f.top1_val;
+                let mut n_total = c2f.n_total;
+                let mut p4 = [
+                    arg_ptr(&mut p_s2_ids), arg_ptr(&mut p_s2_log),
+                    arg_ptr(&mut p_top1_id), arg_ptr(&mut p_top1_val), arg_ptr(&mut n_total),
+                ];
+                this.drv.launch_kernel(c2f.f_argmax, (1, 1, 1), (256, 1, 1), 0, s, &mut p4)?;
+            } else {
+                this.launch_dp4a_gemv(this.lm_head, this.sc.x_q8_2048, this.sc.logits, this.config.vocab_size, d, 0)?;
+                {
+                    let mut p_log = this.sc.logits;
+                    let mut p_bv = this.sc.argmax_vals;
+                    let mut p_bi = this.sc.argmax_idxs;
+                    let mut v = this.config.vocab_size;
+                    let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_bv), arg_ptr(&mut p_bi), arg_ptr(&mut v)];
+                    this.drv.launch_kernel(this.k.argmax_f32_i32_stage1, (128, 1, 1), (256, 1, 1), 0, s, &mut p1)?;
+                    let mut p_out = this.sc.argmax_out;
+                    let mut nb: i32 = 128;
+                    let mut p2 = [arg_ptr(&mut p_bv), arg_ptr(&mut p_bi), arg_ptr(&mut p_out), arg_ptr(&mut nb)];
+                    this.drv.launch_kernel(this.k.argmax_f32_i32_stage2, (1, 1, 1), (128, 1, 1), 0, s, &mut p2)?;
+                }
             }
             this.sync_dbg(dbg, "final_lm_head_argmax")?;
             Ok(())
@@ -1530,10 +1761,19 @@ impl Qwen4RustEngine {
         let g1 = self.drv.stream_end_capture(s)?;
         let e1 = self.drv.graph_instantiate(g1)?;
 
+        // Capture single fused 1-token CUDAGraph (L0 + L1..39 + LM Head = ~800 nodes, fits cleanly in 1 WDDM buffer!)
+        self.reset_state()?;
+        self.drv.stream_begin_capture(s, CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        run_l0(self, false)?;
+        run_l1_39(self, false)?;
+        let gs = self.drv.stream_end_capture(s)?;
+        let es = self.drv.graph_instantiate(gs)?;
+
         self.drv.stream_synchronize(s)?;
         self.reset_state()?;
         self.g_l0 = Some((g0, e0));
         self.g_l1_to_39 = Some((g1, e1));
+        self.g_step = Some((gs, es));
         Ok(())
     }
 
@@ -1593,22 +1833,23 @@ impl Qwen4RustEngine {
 
     fn upload_token_embed(&mut self, token_id: i32) -> Result<(), String> {
         let row_bytes = (self.config.n_embd as usize) * 2;
-        let mut row = vec![0u8; row_bytes];
+        let hc = self.config.hc as usize;
+        let stage = unsafe { std::slice::from_raw_parts_mut(self.emb_stage_host as *mut u8, row_bytes * hc) };
         if let Some(ref mut f) = self.emb_file {
-            let off = (token_id as u64) * (row_bytes as u64);
-            let _ = f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut row));
+            let off = (token_id.max(0) as u64) * (row_bytes as u64);
+            let _ = f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut stage[..row_bytes]));
+        } else {
+            stage[..row_bytes].fill(0);
         }
-        let mut hc_buf = Vec::with_capacity(row_bytes * (self.config.hc as usize));
-        for _ in 0..self.config.hc {
-            hc_buf.extend_from_slice(&row);
+        for c in 1..hc {
+            stage.copy_within(0..row_bytes, c * row_bytes);
         }
-        self.drv.memcpy_htod_async(self.sc.res_hc, &hc_buf, self.stream)
+        self.drv.memcpy_dtod_async(self.sc.res_hc, self.emb_stage_dptr, row_bytes * hc, self.stream)
     }
 
     pub fn bench_decode_steps(&mut self, start_tok: i32, n_steps: usize) -> Result<(Vec<i32>, Qwen4Stats), String> {
         self.capture_graphs()?;
-        let e0 = self.g_l0.as_ref().unwrap().1;
-        let e1 = self.g_l1_to_39.as_ref().unwrap().1;
+        let e_step = self.g_step.as_ref().unwrap().1;
         self.drv.memset_d8(self.sc.d_k_accum, 0, 4)?;
 
         let ev0 = self.drv.event_create()?;
@@ -1625,10 +1866,10 @@ impl Qwen4RustEngine {
         for _ in 0..n_steps {
             self.upload_token_embed(tok)?;
             let ts = Instant::now();
-            self.drv.graph_launch(e0, self.stream)?;
-            self.drv.graph_launch(e1, self.stream)?;
+            self.drv.graph_launch(e_step, self.stream)?;
             host_sub_ns += ts.elapsed().as_nanos();
-            self.drv.memcpy_dtoh(&mut id_bytes, self.sc.argmax_out)?;
+            self.drv.memcpy_dtoh_async(&mut id_bytes, self.sc.argmax_out, self.stream)?;
+            self.drv.stream_synchronize(self.stream)?;
             tok = i32::from_le_bytes(id_bytes);
             out.push(tok);
             self.cur_pos += 1;
@@ -1670,6 +1911,10 @@ impl Drop for Qwen4RustEngine {
             let _ = self.drv.graph_destroy(g);
         }
         if let Some((g, e)) = self.g_l1_to_39.take() {
+            let _ = self.drv.graph_exec_destroy(e);
+            let _ = self.drv.graph_destroy(g);
+        }
+        if let Some((g, e)) = self.g_step.take() {
             let _ = self.drv.graph_exec_destroy(e);
             let _ = self.drv.graph_destroy(g);
         }

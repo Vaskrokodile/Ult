@@ -112,6 +112,8 @@ def main() -> None:
     parser.add_argument("--use-c2f-drafter", action="store_true", default=True)
     parser.add_argument("--no-c2f-drafter", dest="use_c2f_drafter", action="store_false")
     parser.add_argument("--superfuse", action="store_true", help="Use cuBLAS-free BF16 TC DFlash2 superfuse")
+    parser.add_argument("--turbo-o-qkv", action="store_true", default=True, help="Use high-occupancy Turbo Q4_1 QKV + O_proj+Res+1-pass RMSNorm (default ON)")
+    parser.add_argument("--no-turbo-o-qkv", dest="turbo_o_qkv", action="store_false")
     parser.add_argument("--sweep", type=int, nargs="+", default=[0, 8, 12, 16], help="Middle MLP layers to repack to Q3_1")
     parser.add_argument("--q3-attn-layers", type=int, nargs="+", default=[0], help="Middle Attention layers to repack to Q3_1 (e.g. 0 12 16; keeps L0..L2, L19..L21 & LM in Q4_1)")
     parser.add_argument("--drafter-vocab-limit", type=int, nargs="+", default=[166144], help="DFlash2 T=7 exact BPE shortlist vocab limits to sweep (e.g. 16384 32768 65536 166144)")
@@ -125,7 +127,7 @@ def main() -> None:
         f"=== Track 4 Wave 8/10: Hybrid Middle-MLP/Attn Q3_1 + DFlash2 Vocab Shortlist Sweep ===\n"
         f"    mlp_sweep={sweep_counts} | attn_sweep={attn_counts} | vocab_limits={vocab_limits} | "
         f"max_ctx={args.max_ctx} | max_draft_ctx={args.max_draft_ctx} | quest_top_p={args.quest_top_p} | "
-        f"u4=True | tc_attn=True | superfuse={args.superfuse} | c2f_drafter={args.use_c2f_drafter}",
+        f"u4=True | tc_attn=True | superfuse={args.superfuse} | turbo_o_qkv={args.turbo_o_qkv} | c2f_drafter={args.use_c2f_drafter}",
         flush=True,
     )
 
@@ -155,6 +157,7 @@ def main() -> None:
         use_fused_lm_argmax=True,
         use_tc_attn_m8=True,
         use_dflash2_superfuse=args.superfuse,
+        use_turbo_o_qkv=args.turbo_o_qkv,
         verbose=True,
     )
 

@@ -1,0 +1,199 @@
+{
+  "block_size": 12,
+  "mlp_q3": 16,
+  "df_vlim": 32768,
+  "all_exact": false,
+  "fib_tau_b12": 7.529,
+  "chat_tau_b12": 2.286,
+  "prompts": {
+    "Direct_FibDP": {
+      "exact_vs_m8": false,
+      "m8_u4": {
+        "prompt": "def fibonacci_dp(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number using dynamic programming.\"\"\"\n",
+        "generated_text": "   \n    \n    raise NotImplementedError\n\n\n```\n\n```python\n\ndef fibonacci_dp(n: int) -> int:\n    \"\"\"\n    Return the n-th Fibonacci number using dynamic programming.\n    \"\"\"\n\n```\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+        "prompt_tokens": 28,
+        "generated_tokens": 128,
+        "cycles": 36,
+        "u_cycles": 4,
+        "tau": 3.556,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.565,
+        "decode_s": 0.83,
+        "tok_s": 152.97,
+        "ms_tok": 6.54
+      },
+      "block12": {
+        "prompt": "def fibonacci_dp(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number using dynamic programming.\"\"\"\n",
+        "generated_text": "   \n    \n    \n\n    \n\n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n    \n",
+        "cycles": 17,
+        "tau": 7.529,
+        "tok_s": 160.78,
+        "ms_tok": 6.22
+      }
+    },
+    "Direct_HashTable": {
+      "exact_vs_m8": false,
+      "m8_u4": {
+        "prompt": "class HashTable:\n    \"\"\"Open-addressing hash table with linear probing and dynamic resizing.\"\"\"\n    def __init__(self, capacity: int = 16):\n",
+        "generated_text": "       self._capacity = capacity\n        self._buckets = [None] * self._capacity\n        self.size = 0\n\n    def _resize(self):\n        new_capacity = self._capacity\n        while new_capacity * 2 > self.size * 2:\n            new_capacity *= 2\n\n    def _insert(self, key):\n        if self._resize():\n            self._resize()\n\n    def _get(self, key):\n        for i in range(self._capacity):\n            if self._buckets[i] is not None",
+        "prompt_tokens": 37,
+        "generated_tokens": 128,
+        "cycles": 40,
+        "u_cycles": 4,
+        "tau": 3.225,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.617,
+        "decode_s": 0.912,
+        "tok_s": 139.2,
+        "ms_tok": 7.18
+      },
+      "block12": {
+        "prompt": "class HashTable:\n    \"\"\"Open-addressing hash table with linear probing and dynamic resizing.\"\"\"\n    def __init__(self, capacity: int = 16):\n",
+        "generated_text": "       self._capacity = capacity\n        self._buckets = [None] * self._capacity\n        self.size = 0\n\n    def _resize(self):\n        new_capacity = self._capacity\n        while new_capacity * 2 > self.size and new_capacity > self._capacity:\n            new_capacity *= 2\n        self._capacity = new_capacity\n        self._buckets = [None] * self._capacity\n\n    def _hash(self, key):\n        return hash(key) % self._capacity\n\n    def insert(self, key",
+        "cycles": 35,
+        "tau": 3.714,
+        "tok_s": 91.1,
+        "ms_tok": 10.98
+      }
+    },
+    "Chat_Prose": {
+      "exact_vs_m8": false,
+      "m8_u4": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need explain how hash table handles collisions. Need likely general explanation. Need clarify collision definition, methods: open addressing (linear probing, quadratic, double hashing) and closed addressing / separate chaining. Also mention resizing, hash function design, collision handling tradeoffs. User asks \"Explain how a hash table handles collisions:\" Could be educational. Need maybe include examples. Desired oververbosity 5, moderate. Need not too long but sufficiently detailed. Let'\nWe need craft final answer. Since no explicit context, provide comprehensive explanation.\n\nLet's outline:\n\n1. Definition: In hash table, collision occurs",
+        "prompt_tokens": 39,
+        "generated_tokens": 128,
+        "cycles": 48,
+        "u_cycles": 4,
+        "tau": 2.688,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.635,
+        "decode_s": 1.11,
+        "tok_s": 114.39,
+        "ms_tok": 8.74
+      },
+      "block12": {
+        "prompt": "Explain how a hash table handles collisions:",
+        "generated_text": "We need answer. Need explain how hash table handles collisions. Need likely general explanation. Need clarify collision definition, methods: open addressing (linear probing, quadratic, double hashing, Brent? maybe), closed addressing with separate chaining. Also mention resizing, load factor, time/space tradeoffs, practical considerations. User asks \"Explain how a hash table handles collisions:\" Could be broad. Need provide clear explanation. We can structure:\n\n1. Collision in hash table: two or more distinct keys/items map to same hash index/bucket under chosen hash function.\n2. Handling approaches:\n   - Separate chaining (closed addressing): each",
+        "cycles": 57,
+        "tau": 2.281,
+        "tok_s": 58.24,
+        "ms_tok": 17.17
+      }
+    },
+    "Chat_Code": {
+      "exact_vs_m8": false,
+      "m8_u4": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants write Python function compute Fibonacci numbers. Need clarify ambiguous: Fibonacci numbers could be nth Fibonacci number, or sequence? We need provide function. Since prompt minimal: \"Write a Python function to compute Fibonacci numbers:\" We can give robust explanation and code. Need decide desired oververbosity 5. We can present function with parameter n, maybe iterative efficient, plus maybe recursive? Need answer likely educational. We can include:\n- Fibonacci sequence definition: F(0)=0, F(1)=1, F(n)=F(n-1)+F(n-2).\n- Python function compute_",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "cycles": 45,
+        "u_cycles": 4,
+        "tau": 2.822,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.724,
+        "decode_s": 1.015,
+        "tok_s": 125.16,
+        "ms_tok": 7.99
+      },
+      "block12": {
+        "prompt": "Write a Python function to compute Fibonacci numbers:",
+        "generated_text": "We need answer likely wants write Python function compute Fibonacci numbers. Need clarify ambiguous: Fibonacci numbers could be nth Fibonacci number, or sequence? We need provide function. Since prompt minimal: \"Write a Python function to compute Fibonacci numbers:\" We can give robust explanation and code. Need maybe include multiple approaches? Desired oververbosity 5. We can present function with parameter n and maybe sequence generation. Need ensure correctness and handle edge cases.\n\nWe need decide final answer. Could say: Fibonacci sequence typically defined F(0)=0, F(1)=1. Provide function `fibonacci(n)` returning nth Fibonacci number. Include",
+        "cycles": 54,
+        "tau": 2.352,
+        "tok_s": 61.55,
+        "ms_tok": 16.25
+      }
+    },
+    "Chat_Math": {
+      "exact_vs_m8": false,
+      "m8_u4": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer prove infinitely many primes. Need likely present proof. User asks \"Prove that there are infinitely many prime numbers:\" Could be classic Euclid proof. Need provide clear proof. We can include multiple perspectives maybe. Desired oververbosity 7. Need prove. We can state using Euclid's argument: assume finite list; construct N product of primes plus 1; show N has a prime divisor not in list, contradiction. Need be careful if list includes all primes? Let's formulate.\n\nWe need prove infinitely many prime numbers. Standard proof by contradiction. Let P be any finite set of primes? Actually to prove",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "cycles": 57,
+        "u_cycles": 4,
+        "tau": 2.246,
+        "ms_draft": null,
+        "ms_verify_m8": null,
+        "ms_ctx": null,
+        "prefill_s": 0.689,
+        "decode_s": 1.283,
+        "tok_s": 98.99,
+        "ms_tok": 10.1
+      },
+      "block12": {
+        "prompt": "Prove that there are infinitely many prime numbers:",
+        "generated_text": "We need answer prove infinitely many primes. Need likely present proof. User simply asks \"Prove that there are infinitely many prime numbers:\" We need provide proof. Could use Euclid-style: assume finite primes, construct number n+1 etc. Need be careful: standard proof by contradiction. Need maybe mention prime definition. We can present concise but sufficiently explanatory. Since desired oververbosity 5, maybe include proof and maybe alternative using Euclid's theorem? The request singular. We can give a clear proof.\n\nNeed ensure correctness. Let's formulate:\n\nProof by contradiction. Suppose there are finitely many primes; call them",
+        "cycles": 58,
+        "tau": 2.224,
+        "tok_s": 56.88,
+        "ms_tok": 17.58
+      }
+    }
+  },
+  "context_bench": {
+    "512": {
+      "m8_u4": {
+        "ctx": 512,
+        "u_cycles": 4,
+        "ms_u4": 95.61,
+        "ms_draft": 0.0,
+        "ms_verify_m8": 0.0,
+        "ms_ctx": 0.0,
+        "ms_cycle": 23.9,
+        "tau_avg": 3.556,
+        "ms_tok_effective": 6.72,
+        "tok_s_effective": 148.78,
+        "vram_gib": 9.128
+      },
+      "block12": {
+        "ctx": 512,
+        "ms_draft": 10.43,
+        "ms_verify": 26.95,
+        "ms_ctx": 0.45,
+        "ms_cycle": 37.84,
+        "tau_ref": 7.529,
+        "tok_s_effective": 198.99,
+        "vram_gib": 9.128,
+        "chat_avg_tok_s": 60.4
+      }
+    },
+    "131072": {
+      "m8_u4": {
+        "ctx": 131072,
+        "u_cycles": 4,
+        "ms_u4": 103.01,
+        "ms_draft": 0.0,
+        "ms_verify_m8": 0.0,
+        "ms_ctx": 0.0,
+        "ms_cycle": 25.75,
+        "tau_avg": 3.556,
+        "ms_tok_effective": 7.24,
+        "tok_s_effective": 138.09,
+        "vram_gib": 9.128
+      },
+      "block12": {
+        "ctx": 131072,
+        "ms_draft": 11.72,
+        "ms_verify": 29.36,
+        "ms_ctx": 0.45,
+        "ms_cycle": 41.53,
+        "tau_ref": 7.529,
+        "tok_s_effective": 181.29,
+        "vram_gib": 9.128,
+        "chat_avg_tok_s": 55.04
+      }
+    }
+  }
+}

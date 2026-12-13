@@ -211,6 +211,37 @@ extern "C" __global__ void seed_qsa_128k_kernel(
         k_super_i8[t * 128] = (signed char)((t * 17) & 127);
     }
 }
+
+// Autonomous GPU token embedding lookup from Mapped Pinned RAM BF16 table -> res_hc [4, 2048] + record into out_ring!
+// Grid: (1, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void embed_lookup_hc4_and_record_kernel(
+    const unsigned short* __restrict__ emb_pinned, // [vocab_size, 2048] BF16 in Mapped Pinned RAM (or NULL)
+    const int* __restrict__ d_tok_in,              // [1] INT32 (argmax_out from previous token)
+    unsigned short* __restrict__ res_hc,           // [4, 2048] BF16
+    int* __restrict__ out_ring,                    // [ring_cap] INT32
+    int* __restrict__ d_ring_idx,                  // [1] INT32
+    int vocab_size,
+    int d
+) {
+    int tid = threadIdx.x;
+    int tok = d_tok_in[0];
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    if (tid == 0) {
+        int idx = d_ring_idx[0];
+        out_ring[idx] = tok;
+        d_ring_idx[0] = idx + 1;
+    }
+    if (emb_pinned != 0) {
+        const unsigned short* src = emb_pinned + (long long)tok * d;
+        for (int i = tid; i < d; i += 256) {
+            unsigned short v = __ldg(src + i);
+            res_hc[0 * d + i] = v;
+            res_hc[1 * d + i] = v;
+            res_hc[2 * d + i] = v;
+            res_hc[3 * d + i] = v;
+        }
+    }
+}
 """
 
 

@@ -32,6 +32,7 @@ import torch
 
 import cuda_runtime
 import nanbeige_attn_tc_m8 as nb_attn_tc
+import nanbeige_dflash2_superfuse as nb_sf
 import nanbeige_fused_cycle_kernel as nb_fc
 import nanbeige_kernels as nb_base
 import nanbeige_lm_argmax_t8 as nb_lm
@@ -40,6 +41,11 @@ import nanbeige_wave4_kernels as nb_w4
 from c2f_lm_head_nanbeige import DEFAULT_MODEL_DIR
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine
 from nanbeige_dflash2_engine import NanbeigeDFlash2Engine
+from nanbeige_hybrid_sensitivity import (
+    _middle_layer_indices,
+    _repack_attn_layers_to_q3,
+    _repack_mlp_layers_to_q3,
+)
 from quant_dflash2 import DEFAULT_DFLASH2_Q3_OUT
 
 DEFAULT_OUT_DIR = Path(r"E:\models\nanbeige_dflash2_rust_bin")
@@ -218,6 +224,50 @@ extern "C" __global__ void argmax_bf16_i32_stage2_kernel(
     if (tid == 0) out_idx[0] = s_idx[0];
 }
 
+// 1-warp-per-row merge of two Top-16 slices: [lo: 0..16] U [hi: 0..16 + hi_offset] -> top-16 in-place into (ids_lo, vals_lo)
+// Grid: (7, 1, 1), Block: (32, 1, 1)
+extern "C" __global__ void merge_2slice_topk16_kernel(
+    int* __restrict__ ids_lo,         // [R, 16] INT32 (in/out)
+    float* __restrict__ vals_lo,      // [R, 16] FP32 (in/out)
+    const int* __restrict__ ids_hi,   // [R, 16] INT32
+    const float* __restrict__ vals_hi,// [R, 16] FP32
+    int hi_offset
+) {
+    int r = blockIdx.x;
+    int lane = threadIdx.x; // 0..31
+    int base = r * 16;
+    float v = (lane < 16) ? vals_lo[base + lane] : vals_hi[base + (lane - 16)];
+    int id = (lane < 16) ? ids_lo[base + lane] : (ids_hi[base + (lane - 16)] + hi_offset);
+    int best_id_out = 0;
+    float best_v_out = -1e38f;
+    for (int k = 0; k < 16; ++k) {
+        float bv = v;
+        int bi = id;
+        int bl = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            int ol = __shfl_xor_sync(0xffffffffu, bl, off);
+            if (ov > bv || (ov == bv && ol < bl)) {
+                bv = ov; bi = oi; bl = ol;
+            }
+        }
+        if (lane == k) {
+            best_v_out = bv;
+            best_id_out = bi;
+        }
+        if (lane == bl) {
+            v = -1e38f;
+            id = -1;
+        }
+    }
+    if (lane < 16) {
+        ids_lo[base + lane] = best_id_out;
+        vals_lo[base + lane] = best_v_out;
+    }
+}
+
 extern "C" __global__ void fill_u16_pattern_kernel(
     unsigned short* __restrict__ dst,
     unsigned int val_u16,
@@ -268,16 +318,219 @@ class _BinaryPacker:
         return self.offset
 
 
-def _locate_ptx(source: str, name: str, cache_dir: str) -> Path:
+def _compile_or_copy_ptx(source: str, name: str, cache_dir: str, out_path: Path) -> int:
+    """100% CPU-only PTX export: copies from .ptx_cache if present, else compiles via NVRTC on CPU (zero GPU!)."""
     full_source = cuda_runtime.BF16_PREAMBLE + "\n" + source
     key_material = (
         f"{name}|{'|'.join(cuda_runtime.DEFAULT_NVRTC_OPTIONS)}|{full_source}"
     ).encode("utf-8")
     digest = hashlib.sha256(key_material).hexdigest()
-    ptx_path = Path(cache_dir) / f"{name}_{digest[:16]}.ptx"
-    if not ptx_path.is_file():
-        raise FileNotFoundError(f"Expected compiled PTX at {ptx_path}")
-    return ptx_path
+    cache_path = Path(cache_dir) / f"{name}_{digest[:16]}.ptx"
+    if cache_path.is_file():
+        shutil.copy2(cache_path, out_path)
+        return int(out_path.stat().st_size)
+    ptx_bytes = cuda_runtime.get_nvrtc().compile_to_ptx(full_source, name=f"{name}.cu")
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    cache_path.write_bytes(ptx_bytes)
+    out_path.write_bytes(ptx_bytes)
+    return len(ptx_bytes)
+
+
+def _export_cpu_only(args: argparse.Namespace, out_dir: Path) -> None:
+    """100% CPU-only Wave 8/9/10 exporter (ZERO GPU context, ZERO VRAM!)."""
+    print(
+        f"[export_rust_nanbeige_dflash2] CPU-ONLY Wave 8/9/10 Export | "
+        f"n_q3_mlp={args.n_q3_mlp} | n_q3_attn={args.n_q3_attn} | "
+        f"drafter_vocab_limit={args.drafter_vocab_limit} + [{args.shortlist_hi_off}..{args.shortlist_hi_off + args.shortlist_hi_len})",
+        flush=True,
+    )
+
+    # 1. Export all 8 PTX modules on CPU via cache / NVRTC DLL
+    ptx_map = [
+        (nb_base._NANBEIGE_CUDA_SRC, "nanbeige_wave1_kernels_v3", "nanbeige_kernels.ptx"),
+        (nb_w4._WAVE4_CUDA_SRC, "nanbeige_wave4_kernels_v7", "nanbeige_wave4_kernels.ptx"),
+        (nb_m8._M8_CUDA_SRC, "nanbeige_m8_kernels_v6_tc", "nanbeige_m8_kernels.ptx"),
+        (nb_fc._FUSED_CYCLE_CUDA_SRC, "nanbeige_fused_cycle_v1", "nanbeige_fused_cycle.ptx"),
+        (nb_lm._LM_ARGMAX_CUDA_SRC, "nanbeige_lm_argmax_t8_v1", "nanbeige_lm_argmax_t8.ptx"),
+        (nb_attn_tc._CUDA_SOURCE, "nanbeige_attn_tc_m8_v1", "nanbeige_attn_tc_m8.ptx"),
+        (nb_sf._CUDA_SOURCE, "nanbeige_dflash2_superfuse_v1", "nanbeige_dflash2_superfuse.ptx"),
+    ]
+    for src, cname, out_name in ptx_map:
+        _compile_or_copy_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE, out_dir / out_name)
+
+    aux_ptx = cuda_runtime.get_nvrtc().compile_to_ptx(
+        cuda_runtime.BF16_PREAMBLE + "\n" + _AUX_CUDA_SRC, name="nanbeige_dflash2_aux.cu"
+    )
+    (out_dir / "nanbeige_dflash2_aux.ptx").write_bytes(aux_ptx)
+    print(f"[export_rust_nanbeige_dflash2] Exported all 8 PTX modules (incl. superfuse!) to {out_dir}", flush=True)
+
+    # 2. Load Q4_1 target + DFlash2 Q3_1 checkpoints strictly on CPU
+    ckpt = torch.load(args.q4_ckpt, map_location="cpu", weights_only=True)
+    cfg = ckpt.get("config", {})
+    num_layers = int(ckpt.get("num_layers", cfg.get("num_hidden_layers", 22)))
+    num_loops = int(cfg.get("num_loops", 2))
+    hidden_size = int(cfg.get("hidden_size", 3072))
+    intermediate_size = int(cfg.get("intermediate_size", 10752))
+    n_head_q = int(cfg.get("num_attention_heads", 48))
+    n_head_kv = int(cfg.get("num_key_value_heads", 8))
+    head_dim = int(cfg.get("head_dim", 128))
+    q_dim = n_head_q * head_dim
+    kv_dim = n_head_kv * head_dim
+    vocab_size = int(cfg.get("vocab_size", 166144))
+    eps = float(cfg.get("rms_norm_eps", 1e-5))
+    rope_theta = float(cfg.get("rope_theta", 120000000.0))
+    eos_token_id = int(cfg.get("eos_token_id", 166101))
+
+    q3_mlp_set = set(_middle_layer_indices(args.n_q3_mlp, num_layers))
+    q3_attn_set = set(_middle_layer_indices(args.n_q3_attn, num_layers))
+
+    # Precompute 128K RoPE tables on CPU
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / float(head_dim)))
+    freqs = torch.outer(torch.arange(args.max_ctx, dtype=torch.float32), inv_freq)
+    rope_cos_full = torch.cos(freqs).contiguous()
+    rope_sin_full = torch.sin(freqs).contiguous()
+
+    packer = _BinaryPacker(out_dir / "weights.bin")
+    emb = ckpt["embed_tokens_q4"]
+    packer.add("emb.q4", emb["q4"])
+    packer.add("emb.sc", emb["sc"])
+    packer.add("emb.mn", emb["mn"])
+    packer.add("final_norm", ckpt["norm"].to(torch.bfloat16))
+    lm = ckpt["lm_head"]
+    packer.add("lm.q4", lm["q4"])
+    packer.add("lm.sc", lm["sc"])
+    packer.add("lm.mn", lm["mn"])
+    packer.add("rope_cos", rope_cos_full)
+    packer.add("rope_sin", rope_sin_full)
+
+    for il, ld in enumerate(ckpt["layers"]):
+        p = f"l{il}"
+        packer.add(f"{p}.input_layernorm", ld["input_layernorm"].to(torch.bfloat16))
+        packer.add(f"{p}.post_attn_layernorm", ld["post_attention_layernorm"].to(torch.bfloat16))
+
+        qkv_q4, qkv_sc, qkv_mn = ld["qkv_proj.q4"], ld["qkv_proj.sc"], ld["qkv_proj.mn"]
+        attn_mats = {
+            "wq": (qkv_q4[:q_dim], qkv_sc[:q_dim], qkv_mn[:q_dim]),
+            "wk": (qkv_q4[q_dim : q_dim + kv_dim], qkv_sc[q_dim : q_dim + kv_dim], qkv_mn[q_dim : q_dim + kv_dim]),
+            "wv": (qkv_q4[q_dim + kv_dim :], qkv_sc[q_dim + kv_dim :], qkv_mn[q_dim + kv_dim :]),
+            "wo": (ld["o_proj.q4"], ld["o_proj.sc"], ld["o_proj.mn"]),
+        }
+        if il in q3_attn_set:
+            for nm, (tq, ts, tm) in attn_mats.items():
+                lo2, hi1, sc3, mn3 = nb_w4.repack_q4_1_to_q3_1_g64(tq, ts, tm)
+                packer.add(f"{p}.{nm}.lo2", lo2)
+                packer.add(f"{p}.{nm}.hi1", hi1)
+                packer.add(f"{p}.{nm}.sc", sc3)
+                packer.add(f"{p}.{nm}.mn", mn3)
+        else:
+            for nm, (tq, ts, tm) in attn_mats.items():
+                packer.add(f"{p}.{nm}.q4", tq)
+                packer.add(f"{p}.{nm}.sc", ts)
+                packer.add(f"{p}.{nm}.mn", tm)
+
+        mlp_mats = {
+            "wg": (ld["gate_proj.q4"], ld["gate_proj.sc"], ld["gate_proj.mn"]),
+            "wu": (ld["up_proj.q4"], ld["up_proj.sc"], ld["up_proj.mn"]),
+            "wd": (ld["down_proj.q4"], ld["down_proj.sc"], ld["down_proj.mn"]),
+        }
+        if il in q3_mlp_set:
+            for nm, (tq, ts, tm) in mlp_mats.items():
+                lo2, hi1, sc3, mn3 = nb_w4.repack_q4_1_to_q3_1_g64(tq, ts, tm)
+                packer.add(f"{p}.{nm}.lo2", lo2)
+                packer.add(f"{p}.{nm}.hi1", hi1)
+                packer.add(f"{p}.{nm}.sc", sc3)
+                packer.add(f"{p}.{nm}.mn", mn3)
+        else:
+            for nm, (tq, ts, tm) in mlp_mats.items():
+                packer.add(f"{p}.{nm}.q4", tq)
+                packer.add(f"{p}.{nm}.sc", ts)
+                packer.add(f"{p}.{nm}.mn", tm)
+    del ckpt
+
+    # Pack DFlash2 drafter weights on CPU
+    df_ckpt = torch.load(args.dflash2_ckpt, map_location="cpu", weights_only=True)
+    df_cfg = df_ckpt.get("config", {})
+    df_dcfg = df_cfg.get("dflash_config", {})
+    df_num_layers = len(df_ckpt["layers"])
+    mask_token_id = int(df_dcfg.get("mask_token_id", 166143))
+    selector_rank = int(df_dcfg.get("selector_rank", 256))
+    selector_top_k = int(df_dcfg.get("selector_top_k", 16))
+    is_q3_df = bool(df_ckpt.get("is_q3_layers", False) or (df_num_layers > 0 and "wq.lo2" in df_ckpt["layers"][0]))
+
+    fc = df_ckpt["fc"]
+    packer.add("df.fc.q4", fc["q4"])
+    packer.add("df.fc.sc", fc["sc"])
+    packer.add("df.fc.mn", fc["mn"])
+    packer.add("df.hidden_norm", df_ckpt["hidden_norm"].to(torch.bfloat16))
+    packer.add("df.final_norm", df_ckpt["norm"].to(torch.bfloat16))
+    sel = df_ckpt["candidate_selector"]
+    packer.add("df.sel.hidden_proj", sel["hidden_projection"].to(torch.bfloat16))
+    packer.add("df.sel.pred_cb_i8", sel["predecessor_codebook_i8"])
+    packer.add("df.sel.pred_cb_sc", sel["predecessor_codebook_sc"])
+    packer.add("df.sel.succ_cb_i8", sel["successor_codebook_i8"])
+    packer.add("df.sel.succ_cb_sc", sel["successor_codebook_sc"])
+    sc_is_f16 = 1 if sel["predecessor_codebook_sc"].dtype == torch.float16 else 0
+
+    for l, ld in enumerate(df_ckpt["layers"]):
+        p = f"df.l{l}"
+        packer.add(f"{p}.input_layernorm", ld["input_layernorm"].to(torch.bfloat16))
+        packer.add(f"{p}.post_attn_layernorm", ld["post_attention_layernorm"].to(torch.bfloat16))
+        packer.add(f"{p}.q_norm", ld["q_norm"].to(torch.bfloat16))
+        packer.add(f"{p}.k_norm", ld["k_norm"].to(torch.bfloat16))
+        packer.add(f"{p}.attn_conv_base", ld["attention_conv.base_kernel"].to(torch.bfloat16))
+        packer.add(f"{p}.attn_conv_proj", ld["attention_conv.kernel_projection"].to(torch.bfloat16))
+        packer.add(f"{p}.mlp_conv_base", ld["mlp_conv.base_kernel"].to(torch.bfloat16))
+        packer.add(f"{p}.mlp_conv_proj", ld["mlp_conv.kernel_projection"].to(torch.bfloat16))
+        if is_q3_df:
+            for nm in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                packer.add(f"{p}.{nm}.lo2", ld[f"{nm}.lo2"])
+                packer.add(f"{p}.{nm}.hi1", ld[f"{nm}.hi1"])
+                packer.add(f"{p}.{nm}.sc", ld[f"{nm}.sc"])
+                packer.add(f"{p}.{nm}.mn", ld[f"{nm}.mn"])
+        else:
+            for nm in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                packer.add(f"{p}.{nm}.q4", ld[f"{nm}.q4"])
+                packer.add(f"{p}.{nm}.sc", ld[f"{nm}.sc"])
+                packer.add(f"{p}.{nm}.mn", ld[f"{nm}.mn"])
+    del df_ckpt
+
+    total_w = packer.close()
+    manifest = [
+        f"num_layers={num_layers}",
+        f"num_loops={num_loops}",
+        f"hidden_size={hidden_size}",
+        f"intermediate_size={intermediate_size}",
+        f"n_head_q={n_head_q}",
+        f"n_head_kv={n_head_kv}",
+        f"head_dim={head_dim}",
+        f"vocab_size={vocab_size}",
+        f"max_ctx={args.max_ctx}",
+        f"max_draft_ctx={args.max_draft_ctx}",
+        f"eps={eps}",
+        f"quest_top_p={args.quest_top_p}",
+        f"quest_sink_pages=2",
+        f"quest_local_pages={args.quest_local_pages}",
+        f"df_num_layers={df_num_layers}",
+        f"mask_token_id={mask_token_id}",
+        f"eos_token_id={eos_token_id}",
+        f"selector_rank={selector_rank}",
+        f"selector_top_k={selector_top_k}",
+        f"sc_is_f16={sc_is_f16}",
+        f"n_q3_mlp={args.n_q3_mlp}",
+        f"n_q3_attn={args.n_q3_attn}",
+        f"use_dflash2_superfuse=1",
+        f"drafter_vocab_limit={args.drafter_vocab_limit}",
+        f"drafter_shortlist_hi_off={args.shortlist_hi_off}",
+        f"drafter_shortlist_hi_len={args.shortlist_hi_len}",
+    ]
+    for name, off, nbytes in packer.entries:
+        manifest.append(f"tensor {name} {off} {nbytes}")
+    (out_dir / "manifest.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+    print(
+        f"[export_rust_nanbeige_dflash2] CPU-ONLY DONE: weights.bin ({total_w / (1024**3):.3f} GiB, "
+        f"{len(packer.entries)} tensors) + manifest.txt + 8 PTX modules -> {out_dir}",
+        flush=True,
+    )
 
 
 @torch.inference_mode()
@@ -292,15 +545,29 @@ def main() -> None:
     parser.add_argument("--ref-tokens", type=int, default=128)
     parser.add_argument("--quest-top-p", type=int, default=32, help="40pg Quest: 32 top + 2 sink + 6 local")
     parser.add_argument("--quest-local-pages", type=int, default=6)
-    parser.add_argument("--wave5a-target", action="store_true", help="Use Wave 5A Q3_1 target instead of Pure Q4_1")
+    parser.add_argument("--n-q3-mlp", type=int, default=16, help="Wave 8/10: symmetric middle MLP layers in Q3_1 G64 (default 16 = L3..L18)")
+    parser.add_argument("--n-q3-attn", type=int, default=0, help="Wave 10: symmetric middle Attention layers in Q3_1 G64 (default 0 = Pure Q4_1 Attn)")
+    parser.add_argument("--drafter-vocab-limit", type=int, default=32768, help="Wave 10: 2-Slice BPE shortlist N_lo (0 or 166144 = full vocab)")
+    parser.add_argument("--shortlist-hi-off", type=int, default=151552, help="Wave 10: ASCII/punct/digit bank start offset")
+    parser.add_argument("--shortlist-hi-len", type=int, default=2048, help="Wave 10: ASCII/punct/digit bank length")
+    parser.add_argument("--cpu-only", action="store_true", help="100% CPU-only export (zero GPU context/VRAM; exports weights.bin + manifest.txt + all 8 PTX modules)")
+    parser.add_argument("--wave5a-target", action="store_true", help="Use Wave 5A Q3_1 target instead of Hybrid/Pure Q4_1")
     args = parser.parse_args()
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.cpu_only:
+        _export_cpu_only(args, out_dir)
+        return
+
     use_w5 = bool(args.wave5a_target)
     export_kv_ctx = max(1024, args.ref_tokens + 256)
-    print(f"[export_rust_nanbeige_dflash2] Loading Wave 6C (q4_target={not use_w5}, dflash2={args.dflash2_ckpt})...")
+    print(
+        f"[export_rust_nanbeige_dflash2] Loading Wave 8/9/10 "
+        f"(q4_target={not use_w5}, n_q3_mlp={args.n_q3_mlp}, n_q3_attn={args.n_q3_attn}, "
+        f"drafter_vlim={args.drafter_vocab_limit}, dflash2={args.dflash2_ckpt})..."
+    )
     eng = NanbeigeEngine(
         q4_ckpt_path=args.q4_ckpt,
         c2f_path=None,
@@ -315,6 +582,12 @@ def main() -> None:
         quest_local_pages=args.quest_local_pages,
         verbose=True,
     )
+    if not use_w5:
+        if args.n_q3_mlp > 0:
+            _repack_mlp_layers_to_q3(eng, _middle_layer_indices(args.n_q3_mlp, eng.num_layers))
+        if args.n_q3_attn > 0:
+            _repack_attn_layers_to_q3(eng, _middle_layer_indices(args.n_q3_attn, eng.num_layers))
+    df_vlim = args.drafter_vocab_limit if (0 < args.drafter_vocab_limit < eng.vocab_size) else None
     df_eng = NanbeigeDFlash2Engine(
         engine=eng,
         dflash2_ckpt_path=args.dflash2_ckpt,
@@ -322,18 +595,14 @@ def main() -> None:
         use_wave5_max=use_w5,
         use_wave4_turbo=use_w5,
         use_c2f_drafter=False,
+        drafter_vocab_limit=df_vlim,
         use_fused_lm_argmax=True,
+        use_tc_attn_m8=True,
+        use_dflash2_superfuse=True,
         verbose=True,
     )
 
-    # 1. Copy all 5 compiled PTX modules + compile nanbeige_dflash2_aux.ptx
-    _ = nb_base._get_nb_module()
-    _ = nb_w4._get_w4_module()
-    _ = nb_m8._get_m8_module()
-    _ = nb_fc._get_fc_module()
-    _ = nb_lm._get_lm_module()
-    _ = nb_attn_tc._get_mod()
-
+    # 1. Export all 8 compiled PTX modules (incl. superfuse!)
     ptx_map = [
         (nb_base._NANBEIGE_CUDA_SRC, "nanbeige_wave1_kernels_v3", "nanbeige_kernels.ptx"),
         (nb_w4._WAVE4_CUDA_SRC, "nanbeige_wave4_kernels_v7", "nanbeige_wave4_kernels.ptx"),
@@ -341,16 +610,16 @@ def main() -> None:
         (nb_fc._FUSED_CYCLE_CUDA_SRC, "nanbeige_fused_cycle_v1", "nanbeige_fused_cycle.ptx"),
         (nb_lm._LM_ARGMAX_CUDA_SRC, "nanbeige_lm_argmax_t8_v1", "nanbeige_lm_argmax_t8.ptx"),
         (nb_attn_tc._CUDA_SOURCE, "nanbeige_attn_tc_m8_v1", "nanbeige_attn_tc_m8.ptx"),
+        (nb_sf._CUDA_SOURCE, "nanbeige_dflash2_superfuse_v1", "nanbeige_dflash2_superfuse.ptx"),
     ]
     for src, cname, out_name in ptx_map:
-        p = _locate_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE)
-        shutil.copy2(p, out_dir / out_name)
+        _compile_or_copy_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE, out_dir / out_name)
 
     aux_ptx = cuda_runtime.get_nvrtc().compile_to_ptx(
         cuda_runtime.BF16_PREAMBLE + "\n" + _AUX_CUDA_SRC, name="nanbeige_dflash2_aux.cu"
     )
     (out_dir / "nanbeige_dflash2_aux.ptx").write_bytes(aux_ptx)
-    print(f"[export_rust_nanbeige_dflash2] Exported all 6 PTX modules to {out_dir}")
+    print(f"[export_rust_nanbeige_dflash2] Exported all 8 PTX modules to {out_dir}")
 
     # 2. Precompute full 128K RoPE tables on CPU
     inv_freq = 1.0 / (
@@ -463,6 +732,12 @@ def main() -> None:
         f"selector_rank={df.selector_rank}",
         f"selector_top_k={df.selector_top_k}",
         f"sc_is_f16={1 if df.pred_cb_sc.dtype == torch.float16 else 0}",
+        f"n_q3_mlp={args.n_q3_mlp if not use_w5 else 18}",
+        f"n_q3_attn={args.n_q3_attn if not use_w5 else 16}",
+        f"use_dflash2_superfuse=1",
+        f"drafter_vocab_limit={args.drafter_vocab_limit}",
+        f"drafter_shortlist_hi_off={args.shortlist_hi_off}",
+        f"drafter_shortlist_hi_len={args.shortlist_hi_len}",
     ]
     for name, off, nbytes in packer.entries:
         manifest.append(f"tensor {name} {off} {nbytes}")
