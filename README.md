@@ -41,6 +41,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 | Exp 2 + 5: `alien_v7_w3_cascaded` (`U=16`, W3A16 MLPs) | 325.4 | 3.07 | 1,918.6 | `cos=0.8875` (88.8%) | 49.3x | 1.98x |
 | **Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1` + Fused Non-MLP)** | **370.1** *(idle)* | **2.70** | 2,003.6 | **`cos=0.9411` (94.1%)**, coherent | **56.1x** | **2.26x** |
 | **Exp 9: `rust_polyinfer.exe` (Pure Rust `rustc 1.95` + Direct `nvcuda.dll`, ZERO Python/PyTorch, `alien_v8` `U=16`)** | **`410.2`** *(GPU)* / **`408.6`** *(Wall)* | **`2.44`** | **`1,388` wt** | **`cos=0.9411` (`+11.7%` vs Python!)** | **`62.2x`** | **`2.50x`** |
+| **Round 15: `rust_polyinfer.exe --suffix-m5` (Pure Rust Zero-VRAM `<2 µs` Suffix-Trie `M=5`, Structured JSON)** | **`428.3`** *(JSON, `3.37×` vs B=1!)* | **`2.33`** | **`1,388` wt** | **`v_tau=4.61`, `alpha=90.2%`, `1.38 µs` match!** | **`64.9x`** | **`2.61x`** |
 
 *High-concurrency batched throughput (`B = 64`, Wave 1 BF16-Megakernel): **3,202.7 tok/s**.*
 
@@ -87,6 +88,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** (`Full Exact Q4_1 LM He
 | **Wave 8 Overnight Champion** (Hybrid `12L/16L` Middle-MLP `Q3_1` + Pure `Q4_1` Attn/LM + `DFlash2 Q3_1` + `U=4` + **`4.69×` INT8 TC `M=8` Attention**) | **`106.67–114.74`** *(Chat)* / **`237.68`** *(Direct Code, `τ=6.00`, **`23.65×` BF16!**)* | **`96.85`** | **`89.81`** | — | **`87.70`** | **`95.32`** *(Chat)* / **`220.18`** *(Code, **`27.25 ms/cyc`!**)* | **`9.163 GiB`** | **ALL Attn/LM Pure `Q4_1`, 100% Fluent @ `128K`!** ✅ |
 | **Wave 10 Champion** (Wave 8+9 BF16 TC Superfuse + **2-Slice Zero-VRAM BPE Shortlist** `[0..16K/32K) ∪ [151552..153600)`) | **`107.01`** *(Mean Chat `32K`)* / **`257.02`** *(Direct Code `16K`, **`25.57×` BF16!**)* | **`257.02`** *(Code)* | — | — | — | **`94.72`** *(Chat `32K`)* / **`236.22`** *(Code `16K`, **`25.40 ms/cyc`!**)* | **`9.116 GiB`** | **`100% EXACT=True` (Full `166K` Verifier LM Head!)** ✅ |
 | **Wave 13 Champion** (Wave 10 + **32-Row/CTA High-Occupancy `Q4_1` QKV + Zero-Fence `O_proj+Res+1-Pass RMSNorm`**, `+4.25 ms/cyc`!) | **`112.85`** *(Mean Chat, `125.16` Code)* / **`269.79`** *(Direct Code, **`26.84×` BF16!**)* | **`269.79`** *(Code, `23.90 ms/c`)* | — | — | — | **`228.88`** *(Code)* / **`25.75 ms/cyc`** | **`9.132 GiB`** | **`100% EXACT=True`, `cos = 1.0000000`!** ✅ |
+| **Wave 15/16 Champion** (Wave 13 + **`1.30×` `DFlash2 O_proj` Turbo + `1.08×` Shortlist Turbo**, `16K+2K` BPE Shortlist) | **`116.76`** *(Chat Code)* / **`278.65`** *(Direct Code, `τ=6.70`, **`27.73×` BF16!**)* | **`278.65`** *(Code)* | — | — | — | **`250.47`** *(Direct Code AT `128K`!!)* | **`9.109 GiB`** | **`100% EXACT=True`, SMASHED `250 tok/s` @ `128K`!** ✅ |
 
 ---
 

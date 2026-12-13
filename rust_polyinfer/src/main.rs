@@ -30,7 +30,9 @@ struct CliArgs {
     quest_stride: Option<usize>,
     vram_budget_gb: f64,
     cold_prune_tau: Option<f32>,
+    top6_mass: f32,
     u4: bool,
+    hybrid_suffix: bool,
     c2f: bool,
     w2_cold: bool,
     mtp: bool,
@@ -38,6 +40,7 @@ struct CliArgs {
     ampere_conv: bool,
     v9_conv_sparse: bool,
     w3_conv: bool,
+    suffix_m5: bool,
     superfuse: bool,
     no_shortlist: bool,
     debug_sync: bool,
@@ -57,7 +60,9 @@ fn parse_args() -> CliArgs {
     let mut quest_stride: Option<usize> = None;
     let mut vram_budget_gb: f64 = 7.50;
     let mut cold_prune_tau: Option<f32> = None;
+    let mut top6_mass: f32 = 0.0;
     let mut u4 = false;
+    let mut hybrid_suffix = false;
     let mut c2f = false;
     let mut w2_cold = false;
     let mut mtp = false;
@@ -65,6 +70,7 @@ fn parse_args() -> CliArgs {
     let mut ampere_conv = false;
     let mut v9_conv_sparse = false;
     let mut w3_conv = false;
+    let mut suffix_m5 = false;
     let mut superfuse = false;
     let mut no_shortlist = false;
     let mut debug_sync = false;
@@ -116,8 +122,16 @@ fn parse_args() -> CliArgs {
                 cold_prune_tau = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--top6-mass" if i + 1 < args.len() => {
+                top6_mass = args[i + 1].parse().unwrap_or(0.0);
+                i += 2;
+            }
             "--u4" => {
                 u4 = true;
+                i += 1;
+            }
+            "--hybrid-suffix" => {
+                hybrid_suffix = true;
                 i += 1;
             }
             "--c2f" => {
@@ -147,6 +161,10 @@ fn parse_args() -> CliArgs {
             "--w3-conv" => {
                 w3_conv = true;
                 v9_conv_sparse = true;
+                i += 1;
+            }
+            "--suffix-m5" => {
+                suffix_m5 = true;
                 i += 1;
             }
             "--superfuse" => {
@@ -226,7 +244,9 @@ fn parse_args() -> CliArgs {
         quest_stride,
         vram_budget_gb,
         cold_prune_tau,
+        top6_mass,
         u4,
+        hybrid_suffix,
         c2f,
         w2_cold,
         mtp,
@@ -234,6 +254,7 @@ fn parse_args() -> CliArgs {
         ampere_conv,
         v9_conv_sparse,
         w3_conv,
+        suffix_m5,
         superfuse,
         no_shortlist,
         debug_sync,
@@ -253,6 +274,74 @@ fn run_lfm3(cli: &CliArgs) -> Result<(), String> {
 
     engine.capture_unrolled_graph(cli.unroll)?;
     engine.capture_unrolled_graph(1)?;
+
+    if cli.suffix_m5 {
+        let mut runner = crate::lfm3::suffix_m5::Lfm3SuffixM5Runner::load(&engine, &model_dir)?;
+        runner.capture_graph(&mut engine)?;
+        let prompts_path = model_dir.join("suffix_prompts.txt");
+        let prompts = if prompts_path.is_file() {
+            crate::lfm3::suffix_m5::load_suffix_prompts(&prompts_path)?
+        } else {
+            vec![(
+                "Custom".to_string(),
+                cli.prompt_ids.clone().unwrap_or_else(|| vec![124894]),
+            )]
+        };
+
+        println!(
+            "\n=== Pure Rust LFM3-1.7B Zero-VRAM Suffix-Trie M=5 (EXACT=True, {} new tokens) ===",
+            cli.tokens
+        );
+        println!(
+            "{:<22} | {:>10} | {:>10} | {:>7} | {:>6} | {:>6} | {:>7} | {:>11} | {:>8}",
+            "Prompt", "B=1 tok/s", "M=5 tok/s", "Speedup", "v_tau", "o_tau", "alpha", "EXACT", "match us"
+        );
+        println!("{}", "-".repeat(108));
+
+        let mut all_exact = true;
+        for (name, pids) in &prompts {
+            // 1. Exact B=1 baseline on the SAME engine instance
+            let first_b1 = engine.prefill_prompt_ids(pids)?;
+            let decode_steps = cli.tokens.saturating_sub(1);
+            let (b1_steps, b1_st) = engine.decode_steps_zero_sync_bench(decode_steps, cli.unroll)?;
+            let mut b1_gen = Vec::with_capacity(cli.tokens);
+            b1_gen.push(first_b1);
+            b1_gen.extend_from_slice(&b1_steps);
+
+            // 2. Suffix-Trie M=5 speculative decode (warmup + measured)
+            let _ = runner.generate_suffix_m5(&mut engine, pids, cli.tokens.min(32))?;
+            let (spec_gen, st) = runner.generate_suffix_m5(&mut engine, pids, cli.tokens)?;
+
+            let cmp_n = b1_gen.len().min(spec_gen.len());
+            let exact_cnt = b1_gen
+                .iter()
+                .zip(&spec_gen)
+                .take(cmp_n)
+                .filter(|(a, b)| a == b)
+                .count();
+            let is_exact = exact_cnt == cmp_n;
+            if !is_exact {
+                all_exact = false;
+            }
+            let speedup = st.tok_per_sec / b1_st.tok_per_sec_wall.max(1e-9);
+            println!(
+                "{:<22} | {:>10.1} | {:>10.1} | {:>6.2}x | {:>6.2} | {:>6.2} | {:>6.1}% | {:>5}/{:<5} | {:>8.2}",
+                name,
+                b1_st.tok_per_sec_wall,
+                st.tok_per_sec,
+                speedup,
+                st.tau_verify,
+                st.tau_overall,
+                st.alpha * 100.0,
+                exact_cnt,
+                cmp_n,
+                st.avg_match_us,
+            );
+        }
+        println!("\n[Suffix-Trie M=5 Overall Parity] EXACT={}", all_exact);
+        runner.destroy(&engine);
+        return Ok(());
+    }
 
     if cli.verify_ref {
         let ref_info = engine.load_ref_state(&model_dir)?;
@@ -572,29 +661,59 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
         let mut best_host_us = f64::MAX;
         for r in 0..cli.runs {
             let (anc, spos, _, _) = eng.load_and_restore_ref_state(&model_dir)?;
-            let st = eng.generate_cycles(anc, spos, cli.tokens, true, u_cyc)?;
-            println!(
-                "  [Run {}/{}] U_cyc={} | tokens={} | cycles={} | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s) | HostSubmit={:.2} us/launch",
-                r + 1,
-                cli.runs,
-                u_cyc,
-                st.generated_ids.len(),
-                st.cycles,
-                st.tau,
-                st.gpu_ms,
-                st.tok_s_gpu,
-                st.wall_ms,
-                st.tok_s_wall,
-                st.host_us_per_cycle,
-            );
-            if st.tok_s_gpu > best_gpu {
-                best_gpu = st.tok_s_gpu;
-            }
-            if st.tok_s_wall > best_wall {
-                best_wall = st.tok_s_wall;
-            }
-            if st.host_us_per_cycle < best_host_us {
-                best_host_us = st.host_us_per_cycle;
+            if cli.hybrid_suffix {
+                let hs = eng.generate_cycles_hybrid_suffix(anc, spos, cli.tokens, true, &[])?;
+                let st = &hs.gen;
+                let hit_pct = 100.0 * (hs.suffix_hits as f64) / (st.cycles.max(1) as f64);
+                println!(
+                    "  [HybridSuffix Run {}/{}] tokens={} | cycles={} (suf={} / df={}, {:.1}%) | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s)",
+                    r + 1,
+                    cli.runs,
+                    st.generated_ids.len(),
+                    st.cycles,
+                    hs.suffix_hits,
+                    hs.dflash_hits,
+                    hit_pct,
+                    st.tau,
+                    st.gpu_ms,
+                    st.tok_s_gpu,
+                    st.wall_ms,
+                    st.tok_s_wall,
+                );
+                if st.tok_s_gpu > best_gpu {
+                    best_gpu = st.tok_s_gpu;
+                }
+                if st.tok_s_wall > best_wall {
+                    best_wall = st.tok_s_wall;
+                }
+                if st.host_us_per_cycle < best_host_us {
+                    best_host_us = st.host_us_per_cycle;
+                }
+            } else {
+                let st = eng.generate_cycles(anc, spos, cli.tokens, true, u_cyc)?;
+                println!(
+                    "  [Run {}/{}] U_cyc={} | tokens={} | cycles={} | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s) | HostSubmit={:.2} us/launch",
+                    r + 1,
+                    cli.runs,
+                    u_cyc,
+                    st.generated_ids.len(),
+                    st.cycles,
+                    st.tau,
+                    st.gpu_ms,
+                    st.tok_s_gpu,
+                    st.wall_ms,
+                    st.tok_s_wall,
+                    st.host_us_per_cycle,
+                );
+                if st.tok_s_gpu > best_gpu {
+                    best_gpu = st.tok_s_gpu;
+                }
+                if st.tok_s_wall > best_wall {
+                    best_wall = st.tok_s_wall;
+                }
+                if st.host_us_per_cycle < best_host_us {
+                    best_host_us = st.host_us_per_cycle;
+                }
             }
         }
         println!(
@@ -637,6 +756,7 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
         cli.vram_budget_gb,
         cli.max_ctx,
         cli.cold_prune_tau,
+        cli.top6_mass,
         cli.c2f,
         cli.w2_cold,
     )?;

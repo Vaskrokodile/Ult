@@ -539,7 +539,86 @@ pub struct NanbeigeDFlash2RustEngine {
     sc: DfScratch,
     kv: DfKvCache,
     cycle_graphs: HashMap<usize, (CUgraph, CUgraphExec)>,
+    verify_commit_graph: Option<(CUgraph, CUgraphExec)>,
     ring_cap: usize,
+}
+
+/// `< 2 us` Native Rust Suffix-Trie (`n = 8..3`) for Hybrid Suffix + DFlash2 speculative drafting.
+struct DFlash2SuffixTrie {
+    min_n: usize,
+    max_n: usize,
+    tables: Vec<HashMap<u64, usize>>,
+}
+
+impl DFlash2SuffixTrie {
+    fn new(min_n: usize, max_n: usize) -> Self {
+        let mut tables = Vec::with_capacity(max_n + 1);
+        for _ in 0..=max_n {
+            tables.push(HashMap::with_capacity(1024));
+        }
+        Self { min_n, max_n, tables }
+    }
+
+    #[inline]
+    fn hash_slice(s: &[i32]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &v in s {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    #[inline]
+    fn index_at(&mut self, seq: &[i32], end_idx: usize) {
+        for n in self.min_n..=self.max_n {
+            if end_idx >= n {
+                let h = Self::hash_slice(&seq[end_idx - n..end_idx]);
+                self.tables[n].insert(h, end_idx);
+            }
+        }
+    }
+
+    fn index_prefix(&mut self, seq: &[i32]) {
+        for end_idx in self.min_n..=seq.len() {
+            self.index_at(seq, end_idx);
+        }
+    }
+
+    /// Returns `[d1..d7]` if a suffix match (`n = max_n..min_n`) yields `>= 3` continuation tokens.
+    #[inline]
+    fn match_draft7(&self, seq: &[i32], mask_id: i32) -> Option<[i32; BLOCK_SIZE - 1]> {
+        let cur_len = seq.len();
+        for n in (self.min_n..=self.max_n).rev() {
+            if cur_len < n {
+                continue;
+            }
+            let h = Self::hash_slice(&seq[cur_len - n..cur_len]);
+            if let Some(&hit_end) = self.tables[n].get(&h) {
+                if hit_end >= cur_len || hit_end < n {
+                    continue;
+                }
+                if seq[hit_end - n..hit_end] != seq[cur_len - n..cur_len] {
+                    continue;
+                }
+                let avail = cur_len - hit_end;
+                if avail >= 3 {
+                    let mut out = [mask_id; BLOCK_SIZE - 1];
+                    for i in 0..(BLOCK_SIZE - 1) {
+                        out[i] = seq[hit_end + (i % avail)];
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub struct HybridSuffixStats {
+    pub gen: DFlash2GenResult,
+    pub suffix_hits: usize,
+    pub dflash_hits: usize,
 }
 
 #[inline]
@@ -828,6 +907,7 @@ impl NanbeigeDFlash2RustEngine {
             sc,
             kv,
             cycle_graphs: HashMap::new(),
+            verify_commit_graph: None,
             ring_cap,
         })
     }
@@ -1925,6 +2005,149 @@ impl NanbeigeDFlash2RustEngine {
         Ok(())
     }
 
+    /// Capture Verify+CtxAppend+Commit ONLY graph (skips `graph_draft_block8` = `-3.6 ms/cycle` on Suffix-Trie hit!).
+    pub fn capture_verify_commit_graph(&mut self) -> Result<(), String> {
+        if self.verify_commit_graph.is_some() {
+            return Ok(());
+        }
+        self.reset_state()?;
+        for _ in 0..2 {
+            self.reset_state()?;
+            self.enqueue_verify_m8()?;
+            self.enqueue_ctx_append_and_commit()?;
+            self.drv.stream_synchronize(self.stream)?;
+        }
+        self.reset_state()?;
+        self.drv.stream_synchronize(self.stream)?;
+        self.drv
+            .stream_begin_capture(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        self.enqueue_verify_m8()?;
+        self.enqueue_ctx_append_and_commit()?;
+        let graph = self.drv.stream_end_capture(self.stream)?;
+        let exec = self.drv.graph_instantiate(graph)?;
+        self.drv.stream_synchronize(self.stream)?;
+        self.reset_state()?;
+        self.verify_commit_graph = Some((graph, exec));
+        Ok(())
+    }
+
+    /// Hybrid `< 2 us` Suffix-Trie (`n=8..3`) + DFlash2 speculative decode:
+    /// on suffix hit (`>= 3` continuation tokens), skips `graph_draft_block8` (`-3.6 ms/cyc`)
+    /// and replays `verify_commit_graph` directly!
+    pub fn generate_cycles_hybrid_suffix(
+        &mut self,
+        start_anchor: i32,
+        start_pos: i32,
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        seed_history: &[i32],
+    ) -> Result<HybridSuffixStats, String> {
+        self.capture_cycle_graph(1)?;
+        self.capture_verify_commit_graph()?;
+        let exec_full = self.cycle_graphs[&1].1;
+        let exec_vc = self.verify_commit_graph.ok_or("verify_commit_graph missing")?.1;
+
+        let mut init_df = [self.config.mask_token_id; BLOCK_SIZE];
+        init_df[0] = start_anchor;
+        self.write_i32_slice(self.sc.df_ids_8, &init_df)?;
+        self.write_i32_slice(self.sc.d_pos, &[start_pos])?;
+        self.write_i32_slice(self.sc.d_out_count, &[0])?;
+        self.write_i32_slice(self.sc.d_commit_meta, &[0, 0, 0])?;
+        self.drv.stream_synchronize(self.stream)?;
+
+        let mut history: Vec<i32> = Vec::with_capacity(seed_history.len() + max_new_tokens + 8);
+        history.extend_from_slice(seed_history);
+        history.push(start_anchor);
+        let mut trie = DFlash2SuffixTrie::new(3, 8);
+        if history.len() > 1 {
+            trie.index_prefix(&history[..history.len() - 1]);
+        }
+
+        let target_spec = max_new_tokens.saturating_sub(1).min(self.ring_cap - 32);
+        let ev0 = self.drv.event_create()?;
+        let ev1 = self.drv.event_create()?;
+        let t_wall0 = Instant::now();
+        self.drv.event_record(ev0, self.stream)?;
+
+        let mut cycles = 0usize;
+        let mut suffix_hits = 0usize;
+        let mut dflash_hits = 0usize;
+        let mut host_submit_ns = 0u128;
+        let mut out_cnt = 0usize;
+        let mut cur_anchor = start_anchor;
+        let mut df_buf = [self.config.mask_token_id; BLOCK_SIZE];
+
+        while out_cnt < target_spec {
+            let ts = Instant::now();
+            if let Some(d7) = trie.match_draft7(&history, self.config.mask_token_id) {
+                df_buf[0] = cur_anchor;
+                for i in 0..(BLOCK_SIZE - 1) {
+                    df_buf[i + 1] = d7[i];
+                }
+                self.write_i32_slice(self.sc.df_ids_8, &df_buf)?;
+                self.drv.graph_launch(exec_vc, self.stream)?;
+                suffix_hits += 1;
+            } else {
+                self.drv.graph_launch(exec_full, self.stream)?;
+                dflash_hits += 1;
+            }
+            host_submit_ns += ts.elapsed().as_nanos();
+            cycles += 1;
+
+            let meta = self.read_i32_vec(self.sc.d_commit_meta, 3)?;
+            let cnt_v = self.read_i32_vec(self.sc.d_out_count, 1)?;
+            let new_cnt = cnt_v[0] as usize;
+            if new_cnt > out_cnt {
+                let delta = new_cnt - out_cnt;
+                let emitted = self.read_i32_vec(self.sc.d_out_ring + (out_cnt * 4) as u64, delta)?;
+                for &tok in &emitted {
+                    trie.index_at(&history, history.len());
+                    history.push(tok);
+                    cur_anchor = tok;
+                }
+                out_cnt = new_cnt;
+            }
+            if stop_on_eos && meta[2] != 0 {
+                break;
+            }
+            if (start_pos as usize) + out_cnt + BLOCK_SIZE >= self.config.max_ctx {
+                break;
+            }
+        }
+
+        self.drv.event_record(ev1, self.stream)?;
+        self.drv.event_synchronize(ev1)?;
+        let wall_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = self.drv.event_elapsed_ms(ev0, ev1)? as f64;
+        self.drv.event_destroy(ev0)?;
+        self.drv.event_destroy(ev1)?;
+
+        let raw_emitted = self.read_i32_vec(self.sc.d_out_ring, out_cnt)?;
+        let mut gen_ids = Vec::with_capacity(1 + out_cnt);
+        gen_ids.push(start_anchor);
+        for &t in &raw_emitted {
+            gen_ids.push(t);
+            if gen_ids.len() >= max_new_tokens || (stop_on_eos && t == self.config.eos_token_id) {
+                break;
+            }
+        }
+        let spec_toks = gen_ids.len().saturating_sub(1).max(1);
+        Ok(HybridSuffixStats {
+            gen: DFlash2GenResult {
+                generated_ids: gen_ids,
+                cycles,
+                tau: (out_cnt as f64) / (cycles.max(1) as f64),
+                gpu_ms,
+                wall_ms,
+                tok_s_gpu: (spec_toks as f64) / (gpu_ms / 1000.0).max(1e-9),
+                tok_s_wall: (spec_toks as f64) / (wall_ms / 1000.0).max(1e-9),
+                host_us_per_cycle: (host_submit_ns as f64 / 1000.0) / (cycles.max(1) as f64),
+            },
+            suffix_hits,
+            dflash_hits,
+        })
+    }
+
     /// Run `max_new_tokens` speculative decode using `U=unroll_cycles` (1 or 4) autonomous CUDAGraph!
     pub fn generate_cycles(
         &mut self,
@@ -2130,6 +2353,10 @@ impl Drop for NanbeigeDFlash2RustEngine {
     fn drop(&mut self) {
         let _ = self.drv.stream_synchronize(self.stream);
         for (_, (g, e)) in self.cycle_graphs.drain() {
+            let _ = self.drv.graph_exec_destroy(e);
+            let _ = self.drv.graph_destroy(g);
+        }
+        if let Some((g, e)) = self.verify_commit_graph.take() {
             let _ = self.drv.graph_exec_destroy(e);
             let _ = self.drv.graph_destroy(g);
         }

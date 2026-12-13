@@ -57,6 +57,7 @@ pub struct Qwen4Config {
     pub max_ctx: usize,
     pub eps: f32,
     pub cold_prune_tau: f32,
+    pub top6_mass: f32,
     pub keep_exact_top: i32,
     pub qsa_top_k: i32,
     pub ple_ngram: i32,
@@ -92,6 +93,7 @@ impl Default for Qwen4Config {
             max_ctx: 131072,
             eps: 1e-6,
             cold_prune_tau: 0.14,
+            top6_mass: 0.0,
             keep_exact_top: 1,
             qsa_top_k: 2048,
             ple_ngram: 3,
@@ -601,6 +603,7 @@ impl Qwen4RustEngine {
         vram_expert_budget_gb: f64,
         max_ctx_override: Option<usize>,
         cold_prune_tau_override: Option<f32>,
+        top6_mass: f32,
         use_c2f: bool,
         use_w2_cold: bool,
     ) -> Result<Self, String> {
@@ -636,6 +639,7 @@ impl Qwen4RustEngine {
         let exp_max_ctx = kv_i32(&kv_map, "max_ctx", 131072) as usize;
         cfg.max_ctx = max_ctx_override.map(|m| m.min(exp_max_ctx)).unwrap_or(exp_max_ctx);
         cfg.cold_prune_tau = cold_prune_tau_override.unwrap_or_else(|| kv_f32(&kv_map, "cold_prune_tau", 0.14));
+        cfg.top6_mass = top6_mass;
         cfg.keep_exact_top = kv_i32(&kv_map, "keep_exact_top", 1);
         cfg.eps = kv_f32(&kv_map, "eps", 1e-6);
 
@@ -1228,12 +1232,13 @@ impl Qwen4RustEngine {
             format!("{}/256/L", max_vram_e_per_layer)
         };
         println!(
-            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B {} on {} | max_ctx={} | VRAM experts={} | tau={} | lm_head={} | VRAM={} | {:.1} ms",
+            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B {} on {} | max_ctx={} | VRAM experts={} | tau={} | top6_mass={} | lm_head={} | VRAM={} | {:.1} ms",
             if w2_cold.is_some() { "Wave 17 W2-Cold" } else { "Wave 11D Gold" },
             device_name,
             cfg.max_ctx,
             tier_str,
             cfg.cold_prune_tau,
+            cfg.top6_mass,
             if c2f.is_some() { "C2F-128+PinnedQ5_K" } else { "FullQ5_K" },
             vram_str,
             load_ms,
@@ -1749,8 +1754,8 @@ impl Qwen4RustEngine {
             let mut p_dk = sc.d_k_active;
             let mut p_acc = sc.d_k_accum;
             let mut tk = cfg.top_k;
-            let mut min_k: i32 = 1;
-            let mut tau_cum: f32 = 1.0;
+            let mut min_k: i32 = if cfg.top6_mass > 0.0 { 6 } else { 1 };
+            let mut tau_cum: f32 = if cfg.top6_mass > 0.0 { cfg.top6_mass } else { 1.0 };
             let mut vram_tail: i32 = 0;
             let mut keep1: i32 = 1;
             let mut vbonus: f32 = 0.0;

@@ -62,3 +62,9 @@
   - **`top6=0.90` `Full Q5_K`**: **`68.94 tok/s` AT `128K`** (`71.33 @ 64K`, `51.83` Prose / `52.75` Code), 100% flawless English & Python!
   - **`top6=0.90` `C2F-128`**: **`73.23 tok/s` AT `128K`** (`76.57 @ 32K`, `62.35` Code / `54.38` Prose)!
 - **LFM3-1.7B Zero-VRAM `Suffix-Trie M=5` (`lfm3_suffix_spec_bench.py`)**: Verified **100% `EXACT=True` (`128/128` on all 4 prompts)** with **`1.20×–1.55×` speedup** (`verify_tau = 2.96–3.80`); Pure Rust port (`--suffix-m5`) actively compiling!
+
+
+## Round 15 Verified Update (`02:40 AM` Local Time) — TRIPLE WORLD RECORDS!
+- **Nanbeige4.3-3B Wave 15/16 (`EXACT=True`, `9.109 GiB` @ `128K`)**: **`278.65 tok/s` Direct Code** (`3.59 ms/tok`, `τ=6.70`, **`27.73×` HF BF16!**) & **`250.47 tok/s` Direct Code AT `131,072` (`128K`)**!
+- **Pure Rust `LFM3-1.7B --suffix-m5` (`1.07 MB` exe)**: **`428.3 tok/s`** on `Structured_JSON_Prose` (`3.37×` vs `B=1`, `v_tau=4.61`, `alpha=90.2%`, `1.38 µs` Rust Trie match)!
+- **Qwen4 `W2_G128 v2` (`qwen4_cold_w2_kernels.py`)**: **`3.28×` faster** cold-expert MLP (`196 -> 59.7 µs`: `29.04 µs` Fused Gate+Up+SwiGLU+Q8_1 @ `153.5 GB/s` + `30.65 µs` 8-lane sub-warp `down_proj`), currently wiring into Wave 18 v2!

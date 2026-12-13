@@ -18,6 +18,9 @@ use crate::cuda_driver::{
     CU_STREAM_CAPTURE_MODE_RELAXED, CU_STREAM_NON_BLOCKING,
 };
 
+#[path = "lfm3_suffix_m5.rs"]
+pub mod suffix_m5;
+
 pub const NUM_LAYERS: usize = 24;
 pub const NUM_CONV_LAYERS: usize = 13;
 pub const NUM_FULL_LAYERS: usize = 6;

@@ -39,6 +39,10 @@ from dflash2_drafter import DFlash2Drafter, TARGET_LAYER_IDS_DEFAULT  # noqa: E4
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine  # noqa: E402
 from nanbeige_attn_tc_m8 import gqa6_int4_verify_m8_tc_mma_dpos  # noqa: E402
 from nanbeige_dflash2_superfuse import fused_dflash2_rmsnorm_convproj_gconv_q8  # noqa: E402
+from nanbeige_dflash2_turbo_t8 import (  # noqa: E402
+    q3_1_g64_dflash2_o_proj_turbo_t8,
+    q4_1_lm_head_shortlist_turbo_t8,
+)
 from nanbeige_fused_cycle_kernel import (  # noqa: E402
     dflash2_accept_commit_gpu,
     embed_q4_1_lookup_t8,
@@ -50,9 +54,13 @@ from nanbeige_lm_argmax_t8 import (  # noqa: E402
     q4_1_lm_head_argmax_t8,
 )
 from nanbeige_m8_turbo_down_qkv import (  # noqa: E402
+    q3_1_g64_down_res_rmsnorm_q8_t8,
+    q4_1_down_o_turbo_add_res_t8,
     q4_1_fused_qkv_turbo_t8,
     q4_1_o_proj_res_rmsnorm_q8_t8,
+    rmsnorm_q8_1_from_ss_t8,
 )
+from nanbeige_wave14_down_fusion import q3_1_g64_down_v6_res_ss_t8  # noqa: E402
 from nanbeige_kernels import (  # noqa: E402
     Q8_1_BLOCK_BYTES,
     advance_d_pos,
@@ -114,6 +122,8 @@ class NanbeigeDFlash2Engine:
         use_tc_attn_m8: bool = False,
         use_dflash2_superfuse: bool = False,
         use_turbo_o_qkv: bool = True,
+        use_wave14_down_fusion: bool = False,
+        loop0_down_skip_thresh: float = 0.0,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -172,6 +182,9 @@ class NanbeigeDFlash2Engine:
         self.use_tc_attn_m8 = bool(use_tc_attn_m8)
         self.use_dflash2_superfuse = bool(use_dflash2_superfuse)
         self.use_turbo_o_qkv = bool(use_turbo_o_qkv)
+        self.use_wave14_down_fusion = bool(use_wave14_down_fusion)
+        self.loop0_down_skip_thresh = float(loop0_down_skip_thresh)
+        self._d_ss_down_m8 = torch.zeros((8,), device=dev, dtype=torch.float32)
         self.c2f_head: Optional[DFlash2C2FHead] = None
         if self.use_c2f_drafter and self.drafter_vocab_limit is None:
             self.c2f_head = DFlash2C2FHead(
@@ -304,8 +317,16 @@ class NanbeigeDFlash2Engine:
                 lw = eng.layers[il]
                 kv_l = kv_base + il
 
-                # Pre-Attention RMSNorm + Q8_1 for all 8 rows (1 launch!)
-                rmsnorm_q8_1_vec4(self._h_m8, lw.input_layernorm, self._x_q8_3072_m8, eps=eng.eps)
+                # Pre-Attention RMSNorm + Q8_1 for all 8 rows (1-pass from previous W_down d_ss when enabled!)
+                has_prev_down_ss = self.use_wave14_down_fusion and (
+                    (il > 0) or (loop_idx > 0 and eng.skip_loop_final_norm)
+                )
+                if has_prev_down_ss:
+                    rmsnorm_q8_1_from_ss_t8(
+                        self._h_m8, lw.input_layernorm, self._d_ss_down_m8, self._x_q8_3072_m8, eps=eng.eps
+                    )
+                else:
+                    rmsnorm_q8_1_vec4(self._h_m8, lw.input_layernorm, self._x_q8_3072_m8, eps=eng.eps)
 
                 # 1-Read T=8 Fused QKV GEMV
                 if getattr(lw, "is_q3_attn", False):
@@ -389,12 +410,19 @@ class NanbeigeDFlash2Engine:
                 )
 
                 # 1-Read T=8 O_proj + Residual Add + Post-Attention RMSNorm + Q8_1
-                if getattr(lw, "is_q3_attn", False):
-                    q3_1_g64_gemv_add_res_t8(
-                        lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn,
-                        self._x_q8_6144_m8, self._h_m8, N=H, K=eng.q_dim,
-                    )
-                    rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
+                if getattr(lw, "is_q3_attn", False) or getattr(lw, "is_q3_oproj", False):
+                    if self.use_turbo_o_qkv:
+                        q3_1_g64_down_res_rmsnorm_q8_t8(
+                            lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn,
+                            self._x_q8_6144_m8, self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8,
+                            N=H, K=eng.q_dim, eps=eng.eps,
+                        )
+                    else:
+                        q3_1_g64_gemv_add_res_t8(
+                            lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn,
+                            self._x_q8_6144_m8, self._h_m8, N=H, K=eng.q_dim,
+                        )
+                        rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
                 elif self.use_turbo_o_qkv:
                     q4_1_o_proj_res_rmsnorm_q8_t8(
                         lw.wo_q4, lw.wo_sc, lw.wo_mn,
@@ -408,7 +436,13 @@ class NanbeigeDFlash2Engine:
                     )
                     rmsnorm_q8_1_vec4(self._h_m8, lw.post_attn_layernorm, self._x_q8_3072_m8, eps=eng.eps)
 
-                # 1-Read T=8 Fused Gate+Up+SwiGLU+Q8_1 + Down Proj + Residual Add
+                # 1-Read T=8 Fused Gate+Up+SwiGLU+Q8_1 + Down Proj + Residual Add (+ Wave 14 zero-fence d_ss!)
+                need_next_down_ss = self.use_wave14_down_fusion and (
+                    (il < eng.num_layers - 1) or (loop_idx < eng.num_loops - 1 and eng.skip_loop_final_norm)
+                )
+                d_ss_arg = self._d_ss_down_m8 if need_next_down_ss else None
+                skip_t = self.loop0_down_skip_thresh if loop_idx == 0 else 0.0
+
                 if getattr(lw, "is_q3_mlp", False):
                     q3_1_g64_fused_gate_up_swiglu_q8_1_t8(
                         lw.wg_lo2, lw.wg_hi1, lw.wg_q3_sc, lw.wg_q3_mn,
@@ -416,10 +450,17 @@ class NanbeigeDFlash2Engine:
                         self._x_q8_3072_m8, out_q8=self._mlp_q8_m8,
                         N=eng.intermediate_size, K=H,
                     )
-                    q3_1_g64_gemv_add_res_t8(
-                        lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn,
-                        self._mlp_q8_m8, self._h_m8, N=H, K=eng.intermediate_size,
-                    )
+                    if self.use_wave14_down_fusion:
+                        q3_1_g64_down_v6_res_ss_t8(
+                            lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn,
+                            self._mlp_q8_m8, self._h_m8,
+                            N=H, K=eng.intermediate_size, d_ss=d_ss_arg, skip_thresh=skip_t,
+                        )
+                    else:
+                        q3_1_g64_gemv_add_res_t8(
+                            lw.wd_lo2, lw.wd_hi1, lw.wd_q3_sc, lw.wd_q3_mn,
+                            self._mlp_q8_m8, self._h_m8, N=H, K=eng.intermediate_size,
+                        )
                 else:
                     q4_1_fused_gate_up_swiglu_q8_1_t8(
                         lw.wg_q4, lw.wg_sc, lw.wg_mn,
@@ -427,10 +468,17 @@ class NanbeigeDFlash2Engine:
                         self._x_q8_3072_m8, out_q8=self._mlp_q8_m8,
                         N=eng.intermediate_size, K=H,
                     )
-                    q4_1_gemv_add_res_t8(
-                        lw.wd_q4, lw.wd_sc, lw.wd_mn,
-                        self._mlp_q8_m8, self._h_m8, N=H, K=eng.intermediate_size,
-                    )
+                    if self.use_wave14_down_fusion:
+                        q4_1_down_o_turbo_add_res_t8(
+                            lw.wd_q4, lw.wd_sc, lw.wd_mn,
+                            self._mlp_q8_m8, self._h_m8,
+                            N=H, K=eng.intermediate_size, d_ss=d_ss_arg,
+                        )
+                    else:
+                        q4_1_gemv_add_res_t8(
+                            lw.wd_q4, lw.wd_sc, lw.wd_mn,
+                            self._mlp_q8_m8, self._h_m8, N=H, K=eng.intermediate_size,
+                        )
 
                 # Capture 5 target layer hidden states for DFlash2 context KV!
                 slot = self._target_layer_slot.get(kv_l, -1)
@@ -761,7 +809,10 @@ class NanbeigeDFlash2Engine:
 
             quantize_x_q8_1(self._df_attn_raw_8.view(B, Q), self._df_x_q8_6144_8)
             if df.is_q3_layers:
-                q3_1_g64_dp4a_gemv_t8(lw.wo_lo2, lw.wo_hi1, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
+                if self.use_turbo_o_qkv:
+                    q3_1_g64_dflash2_o_proj_turbo_t8(lw.wo_lo2, lw.wo_hi1, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
+                else:
+                    q3_1_g64_dp4a_gemv_t8(lw.wo_lo2, lw.wo_hi1, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
             else:
                 q4_1_dp4a_gemv_t8(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
 
@@ -787,7 +838,10 @@ class NanbeigeDFlash2Engine:
                     self._df_x_q8_3072_8, out_q8=self._df_mlp_q8_8,
                     N=I, K=H,
                 )
-                q3_1_g64_dp4a_gemv_t8(lw.wd_lo2, lw.wd_hi1, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
+                if self.use_turbo_o_qkv:
+                    q3_1_g64_dflash2_o_proj_turbo_t8(lw.wd_lo2, lw.wd_hi1, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
+                else:
+                    q3_1_g64_dp4a_gemv_t8(lw.wd_lo2, lw.wd_hi1, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
             else:
                 q4_1_fused_gate_up_swiglu_q8_1_t8(
                     lw.wg_q4, lw.wg_sc, lw.wg_mn,
@@ -821,8 +875,9 @@ class NanbeigeDFlash2Engine:
                         x_q8_7, logits_hi, N=N_hi, K=H,
                     )
                 else:
-                    q4_1_dp4a_gemv_t8(eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7, logits_lo, N=N_lo, K=H)
-                    q4_1_dp4a_gemv_t8(
+                    _sl_fn = q4_1_lm_head_shortlist_turbo_t8 if self.use_turbo_o_qkv else q4_1_dp4a_gemv_t8
+                    _sl_fn(eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7, logits_lo, N=N_lo, K=H)
+                    _sl_fn(
                         eng.lm_q4[HI_OFF:], eng.lm_sc[HI_OFF:], eng.lm_mn[HI_OFF:],
                         x_q8_7, logits_hi, N=N_hi, K=H,
                     )
@@ -962,7 +1017,7 @@ class NanbeigeDFlash2Engine:
                     sel_pages, d_n_pages, eng._d_pos, eng._x_q8_6144, scratch=eng._attn_scratch,
                     n_head_q=eng.n_head_q, n_head_kv=eng.n_head_kv, n_splits=16,
                 )
-                if getattr(lw, "is_q3_attn", False):
+                if getattr(lw, "is_q3_attn", False) or getattr(lw, "is_q3_oproj", False):
                     q3_1_g64_gemv_add_res(lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn, eng._x_q8_6144, eng._h, N=H, K=eng.q_dim)
                 else:
                     from nanbeige_kernels import q4_1_gemv_add_res
