@@ -6,13 +6,13 @@
 
 ---
 
-## Final Overnight Executive Summary (`00:20` → `04:30`, RTX 3060 12 GB `sm_86`)
+## Final Overnight Executive Summary (`00:20` → `04:05`, RTX 3060 12 GB `sm_86`)
 
-| Model | Starting Baseline (`00:20`) | Final Verified Champion (`03:46`) | Peak Short / Code (`tok/s`) | `128K` (`131,072`) `tok/s` | Memory (`VRAM / Pinned RAM`) | Total Gain vs HF BF16 / Start |
+| Model | Starting Baseline (`00:20`) | Final Verified Champion (`04:00`) | Peak Short / Code (`tok/s`) | `128K` (`131,072`) `tok/s` | Memory (`VRAM / Pinned RAM`) | Total Gain vs HF BF16 / Start |
 |---|---|---|---:|---:|---:|---|
-| **`LiquidAI/LFM3-1.7B`** | `370.1 tok/s` Python `alien_v8` (`6.6` HF BF16) | **Pure Rust `rust_polyinfer.exe --suffix-m5`** (`1.09 MB` exe, 1-Read `M=5` BitPlane-LOP3 FFN + 1-Launch `c2f_proj_m5`, `0 MB` extra wt) + **`v8 U=16` (`410.2 tok/s` B=1)** | **`677.1`** (`HashTable`), **`618.7`** (`QSort`), **`560.9`** (`Fib`), **`467.3`** (`JSON`) / **`410.2`** (`B=1` non-spec) | N/A (`4K`) | **`1.39 GiB` wt** (`0 MB` RAM) | **`102.6×` HF BF16** (`+83%` over `370.1`, `+11.7%` B=1!) |
-| **`Qwen4-35B-A3B`** (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) | `50.74 tok/s` Full `Q5_K` / `54.09` `C2F` @ `128K` (`0.17` Wave 1) | **Wave 22 (`194/256` VRAM `W2_G128 v2`, `min_k=4, mass=0.80`)** + **Wave 21 (`Full Q5_K` @ `128K`)** + **Pure Rust `rust_polyinfer.exe --model qwen4`** (`1.09 MB` exe) | **`87.59`** (`C2F @ 512`) / **`82.40`** (`Full Q5_K @ 512`) / **`71.77`** (`Real Code Full Q5_K`) / **`81.74`** (Pure Rust) | **`85.70`** (`C2F`, `11.67 ms`!) / **`76.58`** (`Full Q5_K`, `13.06 ms`!) / **`76.39`** (Pure Rust) | **`9.58 GiB` VRAM / `2.59 GiB` Pinned RAM** (`2.08 GiB` in Wave 20!) | **`504×` vs Wave 1** (`+58.4%` C2F & `+50.9%` Full `Q5_K` @ `128K` vs `00:20`!) |
-| **`Nanbeige4.3-3B`** (44L Looped, `V=166,144`) | `136.24` Direct Code / `67.60` non-spec @ `128K` (`10.05` HF BF16, `3.90 @ 8K`, OOM @ `16K`) | **Wave 15/16 + Wave 21** (Hybrid `16L` Middle-MLP `Q3_1` + Pure `Q4_1` Attn/LM + `2.39×` Fused 2-Slice Top-16 Shortlist + `DFlash2` `U=4`) + **Pure Rust `rust_polyinfer.exe`** | **`278.65`** Direct Code (`τ=6.70`), **`125.16`** Chat Code, **`112.85`** Mean Chat / **`79.10`** Pure Rust non-spec | **`250.47`** Direct Code (`24.25 ms/cyc` Py / **`24.75 ms/cyc` Pure Rust**, `22.71 ms/cyc @ 512` Rust!) / **`72.17`** Pure Rust non-spec | **`9.11 GiB` VRAM** (`0 MB` RAM) | **`27.73×` HF BF16** (`64.2×` vs BF16 `8K` @ `16×` ctx, **`100% EXACT=True`**!) |
+| **`LiquidAI/LFM3-1.7B`** | `370.1 tok/s` Python `alien_v8` (`6.6` HF BF16) | **Pure Rust `rust_polyinfer.exe --suffix-m5`** (`1.09 MB` exe, 1-Read `M=5` BitPlane-LOP3 FFN + 1-Read `coarse_lm_head_r128_top2_m5` + Fused Next-Layer RMSNorm, `0 MB` extra wt) + **`v8 U=16` (`410.2 tok/s` B=1)** | **`710.0`** (`QuickSort`), **`677.1`** (`HashTable`), **`560.9`** (`Fib`), **`507.1`** (`JSON`) / **`410.2`** (`B=1` non-spec) | N/A (`4K`) | **`1.39 GiB` wt** (`0 MB` RAM) | **`107.6×` HF BF16** (`+91.8%` over `370.1`, `+11.7%` B=1!) |
+| **`Qwen4-35B-A3B`** (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) | `50.74 tok/s` Full `Q5_K` / `54.09` `C2F` @ `128K` (`0.17` Wave 1) | **Wave 23 (`0-ULP Fused Split-Reduce`, `194/256` VRAM `W2_G128 v2`, `min_k=4, mass=0.78/0.80`)** + **Pure Rust `rust_polyinfer.exe --model qwen4`** (`1.09 MB` exe) | **`90.50`** (`C2F @ 512`) / **`82.40`** (`Full Q5_K @ 512`) / **`75.77`** (`Real Code Full Q5_K`) / **`82.41`** (Pure Rust `@ 32K`) | **`85.70`** (`C2F`, `11.67 ms`!) / **`80.97`** (`Full Q5_K`, `12.35 ms`!) / **`76.91`** (Pure Rust) | **`9.58 GiB` VRAM / `2.59 GiB` Pinned RAM** (`2.08 GiB` in Wave 20!) | **`532×` vs Wave 1** (`+59.6%` Full `Q5_K` & `+58.4%` C2F @ `128K` vs `00:20`!) |
+| **`Nanbeige4.3-3B`** (44L Looped, `V=166,144`) | `136.24` Direct Code / `67.60` non-spec @ `128K` (`10.05` HF BF16, `3.90 @ 8K`, OOM @ `16K`) | **Wave 15/16 + Wave 21–22** (Hybrid `16L` Middle-MLP `Q3_1` + Pure `Q4_1` Attn/LM + `2.39×` Fused 2-Slice Top-16 Shortlist + Fixed `stride=2` `DFlash2` `U=4/8`) + **Pure Rust `rust_polyinfer.exe`** | **`278.65`** Direct Code (`τ=6.70`), **`178.77`** HashTable, **`126.25`** Chat Code, **`112.85`** Mean Chat / **`79.10`** Pure Rust non-spec | **`250.47`** Direct Code (`22.68 ms/c @ 512`, `24.25 ms/c @ 128K` Py / **`22.71–24.75 ms/c` Pure Rust**, `151.54` HashTable!) / **`72.17`** Pure Rust non-spec | **`9.11 GiB` VRAM** (`0 MB` RAM) | **`27.73×` HF BF16** (`64.2×` vs BF16 `8K` @ `16×` ctx, **`100% EXACT=True`**!) |
 
 ---
 
@@ -127,3 +127,15 @@
   - **Python**: **`23.35 ms/cyc @ 512`**, **`24.25 ms/cyc` AT `131,072` (`128K`)** (`+0.90 ms` across `256×` context!, `91.74` Mean Chat @ `128K`, `107.81` Chat Math!).
   - **Pure Rust (`rust_polyinfer.exe --model nanbeige-dflash2 --u4 --quest-stride 2`, `1.09 MB` exe)**: **`22.71 ms/cyc @ 512`** (NEW ALL-TIME FASTEST!), **`24.19 @ 4K`**, **`24.15 @ 16K`**, **`24.34 @ 32K`**, **`24.69 @ 64K`**, **`24.75 ms/cyc` AT `131,072` (`128K`)** (NEW PURE RUST `128K` RECORD!).
 - **LFM3-1.7B `--suffix-m8` Honest Ablation**: `380.3` `HashTable` / `407.5` `QuickSort` (slower than `--suffix-m5`'s **`677.1 / 618.7 tok/s`** due to splitting `bp_w1+bp_w3` and lower `57%` `alpha`) -> `--suffix-m5` confirmed undisputed Pareto champion!
+
+
+## Round 23 Grand Finale Update (`04:01 AM` Local Time) — **4 FOR 4 ALL-TIME WORLD RECORDS!!**
+- **Pure Rust `LFM3-1.7B --suffix-m5` (`1.09 MB` exe, 1-Read `coarse_lm_head_r128_top2_m5` + Fused Next-Layer/Final RMSNorm inside `w2_epi_m5`)**:
+  - **`QuickSort`**: **`710.0 tok/s`** (**`1.41 ms/tok`, `107.6×` HF BF16!!**, `v_tau=4.88`, `alpha=97.0%`, **`0.34 µs` Rust Trie match!!**)
+  - **`Structured_JSON_Prose`**: **`507.1 tok/s`** (`1.47×`, **`76.8×` BF16!**) | **`HashTable`**: `572.8 tok/s` (`3.25×` vs `B=1`)
+- **Qwen4-35B-A3B Wave 23 (`0-ULP Fused Split-Reduce` `max_abs=0.000000`, `-40 launches/tok`, `194/256` VRAM `W2_G128 v2`, `2.59 GB` Pinned RAM)**:
+  - **`C2F-128`**: **`90.50 tok/s @ 512`** (**`11.05 ms/tok` — SMASHED `90+ tok/s` ON A 35B MoE ON AN RTX 3060 12 GB!!**), **`87.69 @ 32K`**!
+  - **`Full Q5_K` Exact LM Head**: **`80.97 tok/s` (`12.35 ms/tok`) AT `131,072` (`128K`)** (**SMASHED `80+ tok/s` AT `128K` WITH FULL EXACT `Q5_K`!!**), **`75.77 tok/s` Real Code** (`13.20 ms/tok`, 100% flawless docstring Python!), **`69.98 tok/s` Real Prose**!
+  - **Pure Rust `qwen4 --vram-budget-gb 7.45 --min-k 4 --top6-mass 0.80`**: **`82.41 tok/s @ 32K`**, **`82.34 tok/s @ 64K`**, **`76.91 tok/s` AT `131,072` (`128K`)** (NEW Pure Rust `Qwen4` records!).
+- **Nanbeige4.3-3B Wave 22 (Fixed `quest_cycle_stride=2` for `ctx>=1024`, `EXACT=True`, `9.109 GiB`)**:
+  - **`22.68 ms/cyc @ 512`** (NEW ALL-TIME FASTEST!), **`126.25 tok/s` `Chat_Code`** (`U=4`, NEW RECORD!), **`178.77 tok/s` `Direct_HashTable` (`151.54 tok/s @ 128K`, `U=8`, NEW RECORD!)**, `Direct_FibDP` fixed!

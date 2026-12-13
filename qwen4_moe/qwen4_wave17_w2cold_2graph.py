@@ -23,6 +23,7 @@ Architecture:
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import os
 import sys
@@ -172,6 +173,194 @@ extern "C" __global__ void moe_merge_native_w2_down_kernel(
         moe_down[(long long)dst_slot * n_u4_per_row + col] = w2_down[(long long)idx * n_u4_per_row + col];
     }
 }
+
+struct __align__(4) BlockQ8_1 {
+    unsigned short d_f16;
+    unsigned short s_f16;
+    int qs[8];
+};
+
+__device__ __forceinline__ float w17_bf16_to_f32(unsigned short h) {
+    return __uint_as_float(((unsigned int)h) << 16);
+}
+
+__device__ __forceinline__ unsigned short w17_f32_to_bf16(float f) {
+    unsigned short out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
+    return out;
+}
+
+__device__ __forceinline__ unsigned short w17_f32_to_f16(float f) {
+    unsigned short out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(f));
+    return out;
+}
+
+__device__ __forceinline__ float w17_fast_sigmoid(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float w17_warp_sum_down(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float w17_block_reduce_sum_256(float v, float* smem) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    v = w17_warp_sum_down(v);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    float tot = (tid < 8) ? smem[tid] : 0.0f;
+    if (warp == 0) {
+        tot = w17_warp_sum_down(tot);
+        if (lane == 0) smem[0] = tot;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ void w17_warp_quantize_q8_1(float v, int lane, BlockQ8_1* dst) {
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    float d_sc = amax * (1.0f / 127.0f);
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    int q_sum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        q_sum += __shfl_xor_sync(0xffffffffu, q_sum, off);
+    }
+    ((signed char*)dst->qs)[lane] = (signed char)q;
+    if (lane == 0) {
+        dst->d_f16 = w17_f32_to_f16(d_sc);
+        dst->s_f16 = w17_f32_to_f16(d_sc * (float)q_sum);
+    }
+}
+
+// ============================================================================
+// Wave 23 Zero-Loss Fused Split-Reduce: reads nat_down & w2_down directly!
+// Eliminates 40x moe_merge_native_w2_down_kernel + 40x [8, 2048] HBM round-trips!
+// Grid: (hc,), Block: (256,)
+// ============================================================================
+extern "C" __global__ void moe_reduce_split_nat_w2_hc_rmsnorm_q8_1_kernel(
+    const unsigned short* __restrict__ nat_down,     // [top_k, n_embd] BF16
+    const int* __restrict__ nat_slot_map,            // [top_k] INT32
+    const int* __restrict__ d_n_nat,                 // [1] INT32
+    const unsigned short* __restrict__ w2_down,      // [top_k, n_embd] BF16
+    const int* __restrict__ w2_slot_map,             // [top_k] INT32
+    const int* __restrict__ d_n_w2,                  // [1] INT32
+    const float* __restrict__ topk_weights,          // [top_k] FP32
+    const unsigned short* __restrict__ sh_down,      // [n_embd] BF16
+    const float* __restrict__ sh_gate_w,             // [n_embd] FP32
+    const unsigned short* __restrict__ cur_bf16,     // [n_embd] BF16
+    unsigned short* __restrict__ res_hc,             // [hc, n_embd] BF16 (in-place!)
+    const float* __restrict__ ffn_inject,            // [hc] FP32
+    const unsigned short* __restrict__ next_w_norm,  // [hc, n_embd] BF16 (nullable)
+    unsigned short* __restrict__ out_xn,             // [hc, n_embd] BF16 (nullable)
+    BlockQ8_1* __restrict__ out_xn_q8_1,             // [hc * (n_embd/32)] BlockQ8_1 (nullable)
+    int top_k,
+    int n_embd,
+    float eps
+) {
+    const int s = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n_groups = n_embd >> 5;
+
+    __shared__ float smem[8];
+    __shared__ float sm_w_nat[16];
+    __shared__ float sm_w_w2[16];
+
+    // 1. sh_gate = sigmoid(dot(sh_gate_w, cur_bf16))
+    float gate_dot = 0.0f;
+    for (int g = warp; g < n_groups; g += 8) {
+        int j = (g << 5) + lane;
+        gate_dot = fmaf(__ldg(sh_gate_w + j), w17_bf16_to_f32(__ldg(cur_bf16 + j)), gate_dot);
+    }
+    float sh_gate = w17_fast_sigmoid(w17_block_reduce_sum_256(gate_dot, smem));
+
+    // 2. Load n_nat, n_w2 and mapped weights into SMEM
+    int n_nat = __ldg(d_n_nat);
+    int n_w2 = __ldg(d_n_w2);
+    if (n_nat < 0) n_nat = 0;
+    if (n_nat > top_k) n_nat = top_k;
+    if (n_w2 < 0) n_w2 = 0;
+    if (n_w2 > top_k) n_w2 = top_k;
+
+    if (tid < n_nat && tid < 16) {
+        sm_w_nat[tid] = __ldg(topk_weights + __ldg(nat_slot_map + tid));
+    }
+    if (tid < n_w2 && tid < 16) {
+        sm_w_w2[tid] = __ldg(topk_weights + __ldg(w2_slot_map + tid));
+    }
+    __syncthreads();
+
+    const float w_inj = 2.0f * w17_fast_sigmoid(__ldg(ffn_inject + s));
+    const long long row_off = (long long)s * n_embd;
+    unsigned short* r_row = res_hc + row_off;
+
+    // 3. Pass 1: Direct Split MoE Reduce (nat_down + w2_down) + HC Combine in-place + sum_sq
+    float r_cache[8];
+    float sum_sq = 0.0f;
+    int idx_cache = 0;
+
+    for (int g = warp; g < n_groups; g += 8) {
+        int j = (g << 5) + lane;
+        float blk_j = sh_gate * w17_bf16_to_f32(__ldg(sh_down + j));
+        for (int i = 0; i < n_nat; ++i) {
+            blk_j = fmaf(sm_w_nat[i], w17_bf16_to_f32(__ldg(nat_down + (long long)i * n_embd + j)), blk_j);
+        }
+        for (int i = 0; i < n_w2; ++i) {
+            blk_j = fmaf(sm_w_w2[i], w17_bf16_to_f32(__ldg(w2_down + (long long)i * n_embd + j)), blk_j);
+        }
+        blk_j = w17_bf16_to_f32(w17_f32_to_bf16(blk_j));
+        float r_old = w17_bf16_to_f32(r_row[j]);
+        unsigned short r_bf16 = w17_f32_to_bf16(r_old + blk_j * w_inj);
+        r_row[j] = r_bf16;
+
+        if (next_w_norm != 0) {
+            float rf = w17_bf16_to_f32(r_bf16);
+            if (idx_cache < 8) r_cache[idx_cache] = rf;
+            idx_cache++;
+            sum_sq = fmaf(rf, rf, sum_sq);
+        }
+    }
+
+    if (next_w_norm == 0) return;
+
+    // 4. Pass 2: RMSNorm + BF16 out_xn + warp-level BlockQ8_1 quantize
+    float total_sq = w17_block_reduce_sum_256(sum_sq, smem);
+    float inv_rms = rsqrtf(total_sq / (float)n_embd + eps);
+
+    const unsigned short* w_row = next_w_norm + row_off;
+    unsigned short* o_row = (out_xn != 0) ? (out_xn + row_off) : 0;
+    BlockQ8_1* q_row = (out_xn_q8_1 != 0) ? (out_xn_q8_1 + (long long)s * n_groups) : 0;
+
+    idx_cache = 0;
+    for (int g = warp; g < n_groups; g += 8) {
+        int j = (g << 5) + lane;
+        float rf = (idx_cache < 8) ? r_cache[idx_cache] : w17_bf16_to_f32(r_row[j]);
+        idx_cache++;
+        float xn_f = rf * inv_rms * w17_bf16_to_f32(__ldg(w_row + j));
+        unsigned short xn_bf16 = w17_f32_to_bf16(xn_f);
+        if (o_row != 0) o_row[j] = xn_bf16;
+        if (q_row != 0) {
+            w17_warp_quantize_q8_1(w17_bf16_to_f32(xn_bf16), lane, q_row + g);
+        }
+    }
+}
 """
 
 _W17_MOD: Optional[CudaModule] = None
@@ -183,10 +372,61 @@ def _get_w17_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_QWEN4, exist_ok=True)
         _W17_MOD = compile_and_load(
             _W17_DISPATCH_CUDA_SRC,
-            name="qwen4_wave17_dispatch_sm86_v1",
+            name="qwen4_wave17_dispatch_sm86_v2",
             cache_dir=PTX_CACHE_DIR_QWEN4,
         )
     return _W17_MOD
+
+
+def moe_reduce_split_nat_w2_hc_rmsnorm_q8_1(
+    nat_down: torch.Tensor,
+    nat_slot_map: torch.Tensor,
+    d_n_nat: torch.Tensor,
+    w2_down: torch.Tensor,
+    w2_slot_map: torch.Tensor,
+    d_n_w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    sh_down: torch.Tensor,
+    sh_gate_w: torch.Tensor,
+    cur_bf16: torch.Tensor,
+    res_hc: torch.Tensor,
+    ffn_inject: torch.Tensor,
+    next_w_norm: Optional[torch.Tensor],
+    out_xn: Optional[torch.Tensor],
+    out_xn_q8_1: Optional[torch.Tensor],
+    eps: float = 1e-6,
+) -> None:
+    """Zero-loss fused split-reduce (nat_down + w2_down) + sh_gate + HC combine + RMSNorm + BlockQ8_1."""
+    top_k, n_embd = int(nat_down.shape[0]), int(nat_down.shape[1])
+    hc = int(res_hc.shape[0])
+    nw_arg = next_w_norm if next_w_norm is not None else ctypes.c_uint64(0)
+    ox_arg = out_xn if (next_w_norm is not None and out_xn is not None) else ctypes.c_uint64(0)
+    oq_arg = out_xn_q8_1 if (next_w_norm is not None and out_xn_q8_1 is not None) else ctypes.c_uint64(0)
+
+    _get_w17_module().get_kernel("moe_reduce_split_nat_w2_hc_rmsnorm_q8_1_kernel").launch(
+        (hc,),
+        (256,),
+        (
+            nat_down,
+            nat_slot_map,
+            d_n_nat,
+            w2_down,
+            w2_slot_map,
+            d_n_w2,
+            topk_weights,
+            sh_down,
+            sh_gate_w,
+            cur_bf16,
+            res_hc,
+            ffn_inject,
+            nw_arg,
+            ox_arg,
+            oq_arg,
+            int(top_k),
+            int(n_embd),
+            float(eps),
+        ),
+    )
 
 
 class Qwen4Wave17W2ColdEngine:
@@ -203,6 +443,7 @@ class Qwen4Wave17W2ColdEngine:
         top6_mass: float = 0.0,
         min_k: int = 6,
         qsa_top_k: int = 2048,
+        use_fused_split_reduce: bool = True,
         c2f_lm_head_path: str = C2F_128_PATH,
         freqs_path: Optional[str] = None,
         device: str = "cuda:0",
@@ -216,6 +457,7 @@ class Qwen4Wave17W2ColdEngine:
         self.w2_bin_path = w2_bin_path
         self.vram_expert_budget_gb = float(vram_expert_budget_gb)
         self.max_ctx = int(max_ctx)
+        self.use_fused_split_reduce = bool(use_fused_split_reduce)
         self.verbose = bool(verbose)
         has_c2f = os.path.exists(c2f_lm_head_path)
 
@@ -518,22 +760,23 @@ class Qwen4Wave17W2ColdEngine:
             x_is_per_slot=True, d_k_active=self._d_n_w2,
         )
 
-        # 3C. 1-launch scatter-merge -> eng._moe_down[:k_max]
-        n_u4 = (eng.n_embd * 2) // 16  # 256 uint4 per 2048 BF16 row
-        mod.get_kernel("moe_merge_native_w2_down_kernel").launch(
-            ((n_u4 + 31) // 32, k_max),
-            (32,),
-            (
-                self._nat_down,
-                self._nat_slot_map,
-                self._d_n_nat,
-                self._w2_down,
-                self._w2_slot_map,
-                self._d_n_w2,
-                eng._moe_down[:k_max],
-                int(n_u4),
-            ),
-        )
+        # 3C. Optional unfused scatter-merge fallback (skipped when use_fused_split_reduce=True -> -40 launches + -40 HBM trips!)
+        if not getattr(self, "use_fused_split_reduce", True):
+            n_u4 = (eng.n_embd * 2) // 16  # 256 uint4 per 2048 BF16 row
+            mod.get_kernel("moe_merge_native_w2_down_kernel").launch(
+                ((n_u4 + 31) // 32, k_max),
+                (32,),
+                (
+                    self._nat_down,
+                    self._nat_slot_map,
+                    self._d_n_nat,
+                    self._w2_down,
+                    self._w2_slot_map,
+                    self._d_n_w2,
+                    eng._moe_down[:k_max],
+                    int(n_u4),
+                ),
+            )
 
         # 4. Shared Expert (Wave 10A Native Q5_K Dual Gate+Up+SwiGLU+Q8_1!)
         t_gsh = bb["ffn_gate_shexp.weight"]
@@ -550,21 +793,41 @@ class Qwen4Wave17W2ColdEngine:
             quantize_x_q8_1(eng._sh_act, eng._x_q8_512)
         eng._gemv_backbone_w45(il, "ffn_down_shexp.weight", eng._sh_act, eng._x_q8_512, eng._sh_down, eng.n_embd, eng.n_ff_shexp)
 
-        # 5. Fused Reduce + HC Combine + Next-Layer RMSNorm + BlockQ8_1
-        moe_reduce_and_hc_combine_rmsnorm_q8_1(
-            moe_down=eng._moe_down[:k_max],
-            topk_weights=topk_weights,
-            sh_down=eng._sh_down,
-            sh_gate_w=bb["ffn_gate_inp_shexp.weight"].data,
-            cur_bf16=cur,
-            res_hc=eng._res_hc,
-            ffn_inject=ffn_inject,
-            next_w_norm=next_w_norm,
-            out_xn=(eng._hc_xn if next_w_norm is not None else None),
-            out_xn_q8_1=(eng._x_q8_8192 if next_w_norm is not None else None),
-            d_k_active=dk_arg,
-            eps=eng.eps,
-        )
+        # 5. Fused Split-Reduce (Wave 23, ZERO-LOSS!) OR legacy Reduce + HC Combine + RMSNorm + Q8_1
+        if getattr(self, "use_fused_split_reduce", True):
+            moe_reduce_split_nat_w2_hc_rmsnorm_q8_1(
+                nat_down=self._nat_down,
+                nat_slot_map=self._nat_slot_map,
+                d_n_nat=self._d_n_nat,
+                w2_down=self._w2_down,
+                w2_slot_map=self._w2_slot_map,
+                d_n_w2=self._d_n_w2,
+                topk_weights=topk_weights,
+                sh_down=eng._sh_down,
+                sh_gate_w=bb["ffn_gate_inp_shexp.weight"].data,
+                cur_bf16=cur,
+                res_hc=eng._res_hc,
+                ffn_inject=ffn_inject,
+                next_w_norm=next_w_norm,
+                out_xn=(eng._hc_xn if next_w_norm is not None else None),
+                out_xn_q8_1=(eng._x_q8_8192 if next_w_norm is not None else None),
+                eps=eng.eps,
+            )
+        else:
+            moe_reduce_and_hc_combine_rmsnorm_q8_1(
+                moe_down=eng._moe_down[:k_max],
+                topk_weights=topk_weights,
+                sh_down=eng._sh_down,
+                sh_gate_w=bb["ffn_gate_inp_shexp.weight"].data,
+                cur_bf16=cur,
+                res_hc=eng._res_hc,
+                ffn_inject=ffn_inject,
+                next_w_norm=next_w_norm,
+                out_xn=(eng._hc_xn if next_w_norm is not None else None),
+                out_xn_q8_1=(eng._x_q8_8192 if next_w_norm is not None else None),
+                d_k_active=dk_arg,
+                eps=eng.eps,
+            )
 
     def _run_layer0(self) -> None:
         eng = self.engine
@@ -848,5 +1111,6 @@ class Qwen4Wave17W2ColdEngine:
 
 
 __all__ = [
+    "moe_reduce_split_nat_w2_hc_rmsnorm_q8_1",
     "Qwen4Wave17W2ColdEngine",
 ]

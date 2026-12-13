@@ -497,6 +497,8 @@ extern "C" __global__ void ktransposed_w2_m5_sandwich_epilogue_kernel(
     const float* __restrict__ partial_out_m5,         // [14, 5, 2048] FP32
     const unsigned short* __restrict__ post_ffn_norm, // [2048] BF16
     unsigned short* __restrict__ h_m5,                // [5, 2048] BF16 (in-place residual + out)
+    const unsigned short* __restrict__ next_op_norm,  // [2048] BF16 (nullable: 0 skips fused next norm)
+    unsigned short* __restrict__ out_h_norm_m5,       // [5, 2048] BF16 (nullable)
     int split_k,
     float eps
 ) {
@@ -534,11 +536,35 @@ extern "C" __global__ void ktransposed_w2_m5_sandwich_epilogue_kernel(
     unpack_uint4_bf16(((const uint4*)post_ffn_norm)[tid], pw);
     uint4* h_row = (uint4*)(h_m5 + (long long)t * 2048);
     unpack_uint4_bf16(h_row[tid], res);
+    float ss2 = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        out[j] = res[j] + vals[j] * inv_rms * pw[j];
+        float o = res[j] + vals[j] * inv_rms * pw[j];
+        out[j] = o;
+        ss2 = fmaf(o, o, ss2);
     }
     h_row[tid] = pack_uint4_bf16(out);
+
+    // Fused Next-Layer Pre-Operator (or Final) RMSNorm directly from registers (zero HBM round-trip!)
+    if (next_op_norm != 0 && out_h_norm_m5 != 0) {
+        ss2 = warp_reduce_sum(ss2);
+        if (lane == 0) sm_red[warp_id] = ss2;
+        __syncthreads();
+        if (warp_id == 0) {
+            float v = (lane < 8) ? sm_red[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) sm_red[0] = rsqrtf(v / 2048.0f + eps);
+        }
+        __syncthreads();
+        float inv_rms2 = sm_red[0];
+        float nw[8], nout[8];
+        unpack_uint4_bf16(((const uint4*)next_op_norm)[tid], nw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            nout[j] = out[j] * inv_rms2 * nw[j];
+        }
+        ((uint4*)(out_h_norm_m5 + (long long)t * 2048))[tid] = pack_uint4_bf16(nout);
+    }
 }
 
 // ============================================================================
@@ -890,6 +916,174 @@ extern "C" __global__ void c2f_proj_128_m5_kernel(
         }
         __syncthreads();
         if (tid == 0) done_cnt[0] = 0;
+    }
+}
+
+// ============================================================================
+// 6. 1-Read M=5 Coarse SVD LM Head Top-2 (5x fewer U_qweight HBM reads!)
+//    Grid: (256, 1, 1), Block: (256, 1, 1) — 0-ULP bit-exact with coarse_lm_head_r128_top2!
+// ============================================================================
+__device__ __forceinline__ void top2_insert_m5(
+    float val, int idx, float& v1, int& i1, float& v2, int& i2
+) {
+    if (val > v1 || (val == v1 && idx < i1)) {
+        v2 = v1; i2 = i1;
+        v1 = val; i1 = idx;
+    } else if (val > v2 || (val == v2 && idx < i2)) {
+        v2 = val; i2 = idx;
+    }
+}
+
+__device__ __forceinline__ void dot_word8_coarse_m5_h2(
+    unsigned int pk,
+    const uint4 sm_q[5][16],
+    int slot,
+    unsigned int acc[5]
+) {
+    const unsigned int MASK    = 0x000F000Fu;
+    const unsigned int BIAS    = 0x64006400u;
+    const unsigned int BIAS_M8 = 0x64086408u;
+    unsigned int h, q;
+    #define C5_STEP(SHIFT, COMP) do { \
+        asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(h) : "r"((SHIFT) == 0 ? pk : (pk >> (SHIFT))), "r"(MASK), "r"(BIAS)); \
+        asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(h), "r"(BIAS_M8)); \
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc[0]) : "r"(q), "r"(sm_q[0][slot].COMP), "r"(acc[0])); \
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc[1]) : "r"(q), "r"(sm_q[1][slot].COMP), "r"(acc[1])); \
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc[2]) : "r"(q), "r"(sm_q[2][slot].COMP), "r"(acc[2])); \
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc[3]) : "r"(q), "r"(sm_q[3][slot].COMP), "r"(acc[3])); \
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(acc[4]) : "r"(q), "r"(sm_q[4][slot].COMP), "r"(acc[4])); \
+    } while (0)
+    C5_STEP(0, x); C5_STEP(4, y); C5_STEP(8, z); C5_STEP(12, w);
+    #undef C5_STEP
+}
+
+extern "C" __global__ void coarse_lm_head_r128_top2_m5_kernel(
+    const unsigned short* __restrict__ q,          // (5, 128) BF16
+    const unsigned int* __restrict__ U_qweight,    // (V, 16) int32
+    const unsigned short* __restrict__ U_scales,   // (V, 1) BF16
+    const unsigned short* __restrict__ U_zeros,    // (V, 1) BF16
+    int* __restrict__ cand_ids,                    // (5, 512) int32
+    const int* __restrict__ perm_ids,              // optional (V,) int32 (may be NULL)
+    int V
+) {
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint4 sm_q[5][16];
+    __shared__ float sm_sumq[5];
+
+    if (tid < 16) {
+        #pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const uint4* q_vec = (const uint4*)(q + (long long)t * 128);
+            float xf[8];
+            unpack_uint4_bf16(q_vec[tid], xf);
+            sm_q[t][tid] = make_uint4(
+                pack_f32_to_h2(xf[0], xf[4]), pack_f32_to_h2(xf[1], xf[5]),
+                pack_f32_to_h2(xf[2], xf[6]), pack_f32_to_h2(xf[3], xf[7])
+            );
+            float sq = ((xf[0] + xf[1]) + (xf[2] + xf[3])) + ((xf[4] + xf[5]) + (xf[6] + xf[7]));
+            sq += __shfl_down_sync(0x0000FFFFu, sq, 8);
+            sq += __shfl_down_sync(0x0000FFFFu, sq, 4);
+            sq += __shfl_down_sync(0x0000FFFFu, sq, 2);
+            sq += __shfl_down_sync(0x0000FFFFu, sq, 1);
+            if (tid == 0) sm_sumq[t] = sq;
+        }
+    }
+    __syncthreads();
+
+    float sum_q[5];
+    #pragma unroll
+    for (int t = 0; t < 5; ++t) sum_q[t] = sm_sumq[t];
+
+    int rows_per_block = (V + gridDim.x - 1) / gridDim.x;
+    int v_start = blockIdx.x * rows_per_block;
+    int v_end = v_start + rows_per_block;
+    if (v_end > V) v_end = V;
+
+    float v1[5], v2[5];
+    int i1[5], i2[5];
+    #pragma unroll
+    for (int t = 0; t < 5; ++t) {
+        v1[t] = -3.402823466e+38f;
+        v2[t] = -3.402823466e+38f;
+        i1[t] = 0;
+        i2[t] = 0;
+    }
+
+    for (int v = v_start + tid; v < v_end; v += 256) {
+        const uint4* u_row = (const uint4*)(U_qweight + (long long)v * 16);
+        uint4 u0 = __ldg(u_row + 0);
+        uint4 u1 = __ldg(u_row + 1);
+        uint4 u2 = __ldg(u_row + 2);
+        uint4 u3 = __ldg(u_row + 3);
+        float s = bf16_to_f32(__ldg(U_scales + v));
+        float z = bf16_to_f32(__ldg(U_zeros + v));
+
+        unsigned int ah[5] = {0u, 0u, 0u, 0u, 0u};
+        dot_word8_coarse_m5_h2(u0.x, sm_q,  0, ah);
+        dot_word8_coarse_m5_h2(u0.y, sm_q,  1, ah);
+        dot_word8_coarse_m5_h2(u0.z, sm_q,  2, ah);
+        dot_word8_coarse_m5_h2(u0.w, sm_q,  3, ah);
+        dot_word8_coarse_m5_h2(u1.x, sm_q,  4, ah);
+        dot_word8_coarse_m5_h2(u1.y, sm_q,  5, ah);
+        dot_word8_coarse_m5_h2(u1.z, sm_q,  6, ah);
+        dot_word8_coarse_m5_h2(u1.w, sm_q,  7, ah);
+        dot_word8_coarse_m5_h2(u2.x, sm_q,  8, ah);
+        dot_word8_coarse_m5_h2(u2.y, sm_q,  9, ah);
+        dot_word8_coarse_m5_h2(u2.z, sm_q, 10, ah);
+        dot_word8_coarse_m5_h2(u2.w, sm_q, 11, ah);
+        dot_word8_coarse_m5_h2(u3.x, sm_q, 12, ah);
+        dot_word8_coarse_m5_h2(u3.y, sm_q, 13, ah);
+        dot_word8_coarse_m5_h2(u3.z, sm_q, 14, ah);
+        dot_word8_coarse_m5_h2(u3.w, sm_q, 15, ah);
+
+        float zm = 8.0f - z;
+        #pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            float score = s * fmaf(zm, sum_q[t], h2_sum_to_f32(ah[t]));
+            top2_insert_m5(score, v, v1[t], i1[t], v2[t], i2[t]);
+        }
+    }
+
+    __shared__ float sm_v1[8], sm_v2[8];
+    __shared__ int   sm_i1[8], sm_i2[8];
+
+    for (int t = 0; t < 5; ++t) {
+        float tv1 = v1[t], tv2 = v2[t];
+        int   ti1 = i1[t], ti2 = i2[t];
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov1 = __shfl_down_sync(0xffffffffu, tv1, offset);
+            int   oi1 = __shfl_down_sync(0xffffffffu, ti1, offset);
+            float ov2 = __shfl_down_sync(0xffffffffu, tv2, offset);
+            int   oi2 = __shfl_down_sync(0xffffffffu, ti2, offset);
+            top2_insert_m5(ov1, oi1, tv1, ti1, tv2, ti2);
+            top2_insert_m5(ov2, oi2, tv1, ti1, tv2, ti2);
+        }
+        if (lane == 0) {
+            sm_v1[warp_id] = tv1; sm_i1[warp_id] = ti1;
+            sm_v2[warp_id] = tv2; sm_i2[warp_id] = ti2;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv1 = sm_v1[0], bv2 = sm_v2[0];
+            int   bi1 = sm_i1[0], bi2 = sm_i2[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                top2_insert_m5(sm_v1[w], sm_i1[w], bv1, bi1, bv2, bi2);
+                top2_insert_m5(sm_v2[w], sm_i2[w], bv1, bi1, bv2, bi2);
+            }
+            if (perm_ids != 0) {
+                bi1 = perm_ids[bi1];
+                bi2 = perm_ids[bi2];
+            }
+            int out_base = (t * gridDim.x + blockIdx.x) * 2;
+            cand_ids[out_base + 0] = bi1;
+            cand_ids[out_base + 1] = bi2;
+        }
+        __syncthreads();
     }
 }
 """

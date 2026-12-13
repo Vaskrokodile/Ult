@@ -276,6 +276,7 @@ class NanbeigeDFlash2Engine:
         # Pre-allocated static U=4/U=8 Single-Graph Zero-CPU-Round-Trip buffers (< 1 KB!)
         self.u_cycles: int = 4
         self.quest_cycle_stride: int = 1
+        self.quest_stride_min_ctx: int = 1024
         self._d_u4_out_ring = torch.zeros((self.u_cycles * B,), device=dev, dtype=torch.int32)
         self._d_u4_out_count = torch.zeros((1,), device=dev, dtype=torch.int32)
         self._d_u4_commit_meta = torch.zeros((3,), device=dev, dtype=torch.int32)
@@ -286,6 +287,7 @@ class NanbeigeDFlash2Engine:
         self.graph_draft_block8: Optional[torch.cuda.CUDAGraph] = None
         self.graph_ctx_append_m8: Optional[torch.cuda.CUDAGraph] = None
         self.graph_spec_u4: Optional[torch.cuda.CUDAGraph] = None
+        self.graph_spec_u4_strided: Optional[torch.cuda.CUDAGraph] = None
         self._graphs_captured = False
         self._u4_graph_captured = False
 
@@ -611,12 +613,12 @@ class NanbeigeDFlash2Engine:
                 flush=True,
             )
 
-    def _run_spec_u4_in_graph(self) -> None:
+    def _run_spec_u4_in_graph(self, quest_cycle_stride: Optional[int] = None) -> None:
         """Single-Graph U-Cycle Unrolled `Draft -> Verify -> CtxAppend -> GPU Accept/Commit` (ZERO CPU syncs!)."""
         eng = self.engine
         df = self.drafter
         eos_id = int(eng.eos_token_id) if eng.eos_token_id is not None else -1
-        q_stride = max(1, int(self.quest_cycle_stride))
+        q_stride = max(1, int(self.quest_cycle_stride if quest_cycle_stride is None else quest_cycle_stride))
         for u_idx in range(self.u_cycles):
             self._run_draft_block8_in_graph()
             self._run_verify_m8_in_graph(skip_quest_select=(u_idx % q_stride != 0))
@@ -640,7 +642,13 @@ class NanbeigeDFlash2Engine:
 
     @torch.inference_mode()
     def capture_u4_graph(self, u_cycles: int = 4, quest_cycle_stride: int = 1) -> None:
-        """Capture Single-Graph `U`-cycle zero-CPU-sync speculative graph sharing `self._graph_pool`."""
+        """Capture Single-Graph `U`-cycle zero-CPU-sync speculative graph sharing `self._graph_pool`.
+
+        When `quest_cycle_stride > 1`, captures BOTH:
+          - `graph_spec_u4` (`stride=1`, exact for short contexts `< 1024` where new tail pages are actively allocated!)
+          - `graph_spec_u4_strided` (`stride=quest_cycle_stride`, for long contexts `>= 1024` up to `128K`!)
+        Both share `self._graph_pool` (`0 MB` extra VRAM).
+        """
         if not self._graphs_captured:
             self.capture_graphs()
         t0 = time.perf_counter()
@@ -667,7 +675,7 @@ class NanbeigeDFlash2Engine:
                 self._d_u4_out_count.zero_()
                 self._d_u4_commit_meta.zero_()
                 self._df_ids_8[0].fill_(1)
-                self._run_spec_u4_in_graph()
+                self._run_spec_u4_in_graph(quest_cycle_stride=1)
         torch.cuda.current_stream(dev).wait_stream(s)
         torch.cuda.synchronize(dev)
 
@@ -678,7 +686,19 @@ class NanbeigeDFlash2Engine:
         self._df_ids_8[0].fill_(1)
         self.graph_spec_u4 = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph_spec_u4, pool=self._graph_pool):
-            self._run_spec_u4_in_graph()
+            self._run_spec_u4_in_graph(quest_cycle_stride=1)
+
+        if self.quest_cycle_stride > 1:
+            eng._d_pos.zero_()
+            self._d_df_ctx_len.zero_()
+            self._d_u4_out_count.zero_()
+            self._d_u4_commit_meta.zero_()
+            self._df_ids_8[0].fill_(1)
+            self.graph_spec_u4_strided = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph_spec_u4_strided, pool=self._graph_pool):
+                self._run_spec_u4_in_graph(quest_cycle_stride=self.quest_cycle_stride)
+        else:
+            self.graph_spec_u4_strided = None
 
         torch.cuda.synchronize(dev)
         self._u4_graph_captured = True
@@ -688,7 +708,8 @@ class NanbeigeDFlash2Engine:
             dt = time.perf_counter() - t0
             vram_gib = torch.cuda.memory_allocated(dev) / (1024 ** 3)
             print(
-                f"[NanbeigeDFlash2Engine] Captured graph_spec_u4 (U={self.u_cycles}) "
+                f"[NanbeigeDFlash2Engine] Captured graph_spec_u4 (U={self.u_cycles}, "
+                f"q_stride={self.quest_cycle_stride} for ctx>={self.quest_stride_min_ctx}) "
                 f"in {dt:.2f}s | VRAM={vram_gib:.3f} GiB",
                 flush=True,
             )
@@ -1384,7 +1405,12 @@ class NanbeigeDFlash2Engine:
 
                 self._d_u4_out_count.zero_()
                 self._d_u4_commit_meta.zero_()
-                self.graph_spec_u4.replay()
+                use_strided = (
+                    self.quest_cycle_stride > 1
+                    and self.graph_spec_u4_strided is not None
+                    and eng.cur_pos >= self.quest_stride_min_ctx
+                )
+                (self.graph_spec_u4_strided if use_strided else self.graph_spec_u4).replay()
 
                 # ONE single GPU->CPU sync for all U=4 cycles (~12-20 exact tokens!)
                 n_emitted = int(self._d_u4_out_count.item())
@@ -1493,13 +1519,20 @@ class NanbeigeDFlash2Engine:
         df.draft_v[:, :df_ctx].normal_(0.0, 0.05)
         torch.cuda.synchronize(self.device)
 
+        use_strided = (
+            self.quest_cycle_stride > 1
+            and self.graph_spec_u4_strided is not None
+            and ctx_eff >= self.quest_stride_min_ctx
+        )
+        active_graph = self.graph_spec_u4_strided if use_strided else self.graph_spec_u4
+
         def _one_u4_replay() -> None:
             eng._d_pos.fill_(ctx_eff)
             self._d_df_ctx_len.fill_(df_ctx)
             self._d_u4_out_count.zero_()
             self._d_u4_commit_meta.zero_()
             self._df_ids_8[0].fill_(1)
-            self.graph_spec_u4.replay()
+            active_graph.replay()
 
         for _ in range(warmup_iters):
             _one_u4_replay()

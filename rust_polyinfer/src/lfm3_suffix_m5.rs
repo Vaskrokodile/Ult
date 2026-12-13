@@ -131,6 +131,7 @@ pub struct Lfm3SuffixM5Runner {
     f_ffn_w2_s1_m1: Option<CUfunction>,
     f_ffn_w2_epi_m1: Option<CUfunction>,
     f_c2f_proj_m5: Option<CUfunction>,
+    f_coarse_lm_m5: Option<CUfunction>,
     // 4 KB Pinned Host staging page (for 1-shot async DMA into fast VRAM v_meta_dev!)
     pinned_meta_host: *mut c_void,
     v_meta_dev: CUdeviceptr,
@@ -198,7 +199,7 @@ impl Lfm3SuffixM5Runner {
             .module_get_function(eng.module, "sandwich_norm_residual_bf16_vec8_kernel")?;
 
         let ffn_ptx_path = model_dir.join("lfm3_m5_ffn.ptx");
-        let (m_ffn_m5, f_ffn_w13_m5, f_ffn_w2_s1_m5, f_ffn_w2_epi_m5, f_ffn_w13_m1, f_ffn_w2_s1_m1, f_ffn_w2_epi_m1, f_c2f_proj_m5) =
+        let (m_ffn_m5, f_ffn_w13_m5, f_ffn_w2_s1_m5, f_ffn_w2_epi_m5, f_ffn_w13_m1, f_ffn_w2_s1_m1, f_ffn_w2_epi_m1, f_c2f_proj_m5, f_coarse_lm_m5) =
             if ffn_ptx_path.is_file() {
                 let bytes = std::fs::read(&ffn_ptx_path)
                     .map_err(|e| format!("Failed to read {}: {}", ffn_ptx_path.display(), e))?;
@@ -228,9 +229,13 @@ impl Lfm3SuffixM5Runner {
                     .drv
                     .module_get_function(mf, "c2f_proj_128_m5_kernel")
                     .ok();
-                (Some(mf), Some(fw13), Some(fw2s1), Some(fw2epi), fw13_1, fw2s1_1, fw2epi_1, fc2f5)
+                let fclm5 = eng
+                    .drv
+                    .module_get_function(mf, "coarse_lm_head_r128_top2_m5_kernel")
+                    .ok();
+                (Some(mf), Some(fw13), Some(fw2s1), Some(fw2epi), fw13_1, fw2s1_1, fw2epi_1, fc2f5, fclm5)
             } else {
-                (None, None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None, None, None)
             };
 
         let d = eng.config.hidden_size as usize;
@@ -305,6 +310,7 @@ impl Lfm3SuffixM5Runner {
             f_ffn_w2_s1_m1,
             f_ffn_w2_epi_m1,
             f_c2f_proj_m5,
+            f_coarse_lm_m5,
             pinned_meta_host,
             v_meta_dev,
             v_tok_ids,
@@ -704,10 +710,11 @@ impl Lfm3SuffixM5Runner {
             check_dbg("embed_rope_m5")?;
         }
 
-        // 1. 24-Layer Forward (1-Read M=5 Conv/Attn + Exact v8 BitPlane-LOP3 MLP!)
+        // 1. 24-Layer Forward (1-Read M=5 Conv/Attn + 1-Read M=5 BitPlane-LOP3 FFN w/ Fused Next-Layer RMSNorm!)
+        let mut h_norm_ready = false;
         for (layer_idx, layer) in eng.layers.iter().enumerate() {
-            // 1a. Pre-Operator RMSNorm [5, 2048]
-            {
+            // 1a. Pre-Operator RMSNorm [5, 2048] (skipped on layers 1..23 when fused into previous FFN epilogue!)
+            if !h_norm_ready {
                 let mut p_x = self.h_m5;
                 let mut p_w = layer.operator_norm;
                 let mut p_o = self.h_norm_m5;
@@ -727,6 +734,7 @@ impl Lfm3SuffixM5Runner {
                     &mut params,
                 )?;
             }
+            h_norm_ready = false;
 
             // 1b. Conv or Attention Operator
             match &layer.op {
@@ -1073,10 +1081,18 @@ impl Lfm3SuffixM5Runner {
                     let mut p_part = self.w2_partial_m5;
                     let mut p_pw = layer.post_ffn_norm;
                     let mut p_h = self.h_m5;
+                    let mut p_next_norm = if layer_idx + 1 < num_layers {
+                        eng.layers[layer_idx + 1].operator_norm
+                    } else {
+                        eng.embedding_norm
+                    };
+                    let mut p_out_hn = self.h_norm_m5;
                     let mut params = [
                         arg_ptr(&mut p_part),
                         arg_ptr(&mut p_pw),
                         arg_ptr(&mut p_h),
+                        arg_ptr(&mut p_next_norm),
+                        arg_ptr(&mut p_out_hn),
                         arg_ptr(&mut split_k),
                         arg_ptr(&mut eps),
                     ];
@@ -1088,6 +1104,7 @@ impl Lfm3SuffixM5Runner {
                         s,
                         &mut params,
                     )?;
+                    h_norm_ready = true;
                 }
             } else {
                 for t in 0..M_VERIFY {
@@ -1219,8 +1236,8 @@ impl Lfm3SuffixM5Runner {
             check_dbg(&format!("L{}_ffn", layer_idx))?;
         }
 
-        // 2. Final RMSNorm [5, 2048]
-        {
+        // 2. Final RMSNorm [5, 2048] (already fused into Layer 23 FFN epilogue when h_norm_ready!)
+        if !h_norm_ready {
             let mut p_x = self.h_m5;
             let mut p_w = eng.embedding_norm;
             let mut p_o = self.h_norm_m5;
@@ -1291,9 +1308,14 @@ impl Lfm3SuffixM5Runner {
                 arg_ptr(&mut p_perm),
                 arg_ptr(&mut vocab),
             ];
+            let (f_coarse, g_coarse) = if let Some(f5) = self.f_coarse_lm_m5 {
+                (f5, (256u32, 1u32, 1u32))
+            } else {
+                (k.coarse_lm_head_r128_top2, (256u32, M_VERIFY as u32, 1u32))
+            };
             eng.drv.launch_kernel(
-                k.coarse_lm_head_r128_top2,
-                (256, M_VERIFY as u32, 1),
+                f_coarse,
+                g_coarse,
                 (256, 1, 1),
                 0,
                 s,
