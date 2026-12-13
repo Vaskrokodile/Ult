@@ -105,6 +105,7 @@ class NanbeigeDFlash2Engine:
         use_c2f_drafter: bool = False,
         c2f_path: Optional[str] = None,
         c2f_top_c: int = 256,
+        drafter_vocab_limit: Optional[int] = None,
         use_fused_lm_argmax: bool = True,
         use_tc_attn_m8: bool = False,
         use_dflash2_superfuse: bool = False,
@@ -154,11 +155,19 @@ class NanbeigeDFlash2Engine:
         )
         self.use_c2f_drafter = bool(use_c2f_drafter)
         self.c2f_top_c = int(c2f_top_c)
+        if drafter_vocab_limit is not None:
+            v_lim = int(drafter_vocab_limit)
+            assert v_lim % 128 == 0 and 128 <= v_lim <= eng.vocab_size, (
+                f"drafter_vocab_limit must be multiple of 128 in [128, {eng.vocab_size}], got {v_lim}"
+            )
+            self.drafter_vocab_limit: Optional[int] = v_lim if v_lim < eng.vocab_size else None
+        else:
+            self.drafter_vocab_limit = None
         self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
         self.use_tc_attn_m8 = bool(use_tc_attn_m8)
         self.use_dflash2_superfuse = bool(use_dflash2_superfuse)
         self.c2f_head: Optional[DFlash2C2FHead] = None
-        if self.use_c2f_drafter:
+        if self.use_c2f_drafter and self.drafter_vocab_limit is None:
             self.c2f_head = DFlash2C2FHead(
                 c2f_path=c2f_path or DEFAULT_C2F_PATH,
                 top_c=self.c2f_top_c,
@@ -226,6 +235,8 @@ class NanbeigeDFlash2Engine:
         self._df_logits_7 = torch.empty((B - 1, V), device=dev, dtype=torch.bfloat16)
         self._df_cand_ids_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.int32)
         self._df_cand_vals_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.float32)
+        self._df_cand_ids_hi_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.int32)
+        self._df_cand_vals_hi_7 = torch.empty((B - 1, self.drafter.selector_top_k), device=dev, dtype=torch.float32)
         self._df_pred_h_7 = torch.empty((B - 1, H), device=dev, dtype=torch.bfloat16)
 
         # Single-step prefill feature capture buffer
@@ -773,7 +784,41 @@ class NanbeigeDFlash2Engine:
         rmsnorm_bf16(h, df.final_norm, h, eps=df.eps)
         self._df_pred_h_7.copy_(h[1:B])
 
-        if self.c2f_head is not None:
+        if self.drafter_vocab_limit is not None and self.drafter_vocab_limit < eng.vocab_size:
+            # 2-Slice Zero-VRAM BPE Shortlist: [0..N_lo) U [151552..153600) (Nanbeige ASCII/punct/digit bank!)
+            N_lo = int(self.drafter_vocab_limit)
+            HI_OFF = 151552
+            N_hi = 2048
+            x_q8_7 = self._df_x_q8_3072_8[: B - 1]
+            quantize_x_q8_1(self._df_pred_h_7, x_q8_7)
+            logits_lo = self._df_logits_7.view(-1)[: (B - 1) * N_lo].view(B - 1, N_lo)
+            if N_lo <= HI_OFF and (HI_OFF + N_hi) <= eng.vocab_size:
+                logits_hi = self._df_logits_7.view(-1)[(B - 1) * N_lo : (B - 1) * (N_lo + N_hi)].view(B - 1, N_hi)
+                if getattr(eng, "is_q3_lm", False):
+                    q3_1_g64_dp4a_gemv_t8(eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn, x_q8_7, logits_lo, N=N_lo, K=H)
+                    q3_1_g64_dp4a_gemv_t8(
+                        eng.lm_lo2[HI_OFF:], eng.lm_hi1[HI_OFF:], eng.lm_q3_sc[HI_OFF:], eng.lm_q3_mn[HI_OFF:],
+                        x_q8_7, logits_hi, N=N_hi, K=H,
+                    )
+                else:
+                    q4_1_dp4a_gemv_t8(eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7, logits_lo, N=N_lo, K=H)
+                    q4_1_dp4a_gemv_t8(
+                        eng.lm_q4[HI_OFF:], eng.lm_sc[HI_OFF:], eng.lm_mn[HI_OFF:],
+                        x_q8_7, logits_hi, N=N_hi, K=H,
+                    )
+                ids_lo, vals_lo = topk16_bf16_rows7(logits_lo, self._df_cand_ids_7, self._df_cand_vals_7)
+                ids_hi, vals_hi = topk16_bf16_rows7(logits_hi, self._df_cand_ids_hi_7, self._df_cand_vals_hi_7)
+                both_vals = torch.cat([vals_lo, vals_hi], dim=-1)
+                both_ids = torch.cat([ids_lo, ids_hi + HI_OFF], dim=-1)
+                vals, top_idx = torch.topk(both_vals, k=df.selector_top_k, dim=-1)
+                cand_ids = torch.gather(both_ids, 1, top_idx)
+            else:
+                if getattr(eng, "is_q3_lm", False):
+                    q3_1_g64_dp4a_gemv_t8(eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn, x_q8_7, logits_lo, N=N_lo, K=H)
+                else:
+                    q4_1_dp4a_gemv_t8(eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7, logits_lo, N=N_lo, K=H)
+                cand_ids, vals = topk16_bf16_rows7(logits_lo, self._df_cand_ids_7, self._df_cand_vals_7)
+        elif self.c2f_head is not None:
             if getattr(eng, "is_q3_lm", False):
                 lm_weights = (eng.lm_lo2, eng.lm_hi1, eng.lm_q3_sc, eng.lm_q3_mn)
             else:

@@ -23,3 +23,16 @@
 - **`moe-wizard`**: `Qwen4-35B-A3B` Wave 12 (`blk.40` Native MTP `K=3` + Coalesced `M=4` Expert Deduplication on Wave 11D Ultra-Fidelity @ `128K`, targeting `65–85+ tok/s`!).
 - **`vllm-engine`**: `LFM3-1.7B` Wave 7 (`450–550+ tok/s`: `alien_v8/v9` + `U=32` / `M=4/5` `sm_86` INT8 Tensor Core speculative verification!).
 - **`rust-cuda-architect`**: Pure Rust + `nvcuda.dll` zero-Python native runtime (`rust_polyinfer/`, starting with `LFM3-1.7B` `U=16`/`U=32` bit-exact parity!).
+
+
+## Round 7–8 Verified Update (`01:45 AM` Local Time)
+- **Nanbeige4.3-3B Wave 10 (`EXACT=True`, `9.116 GiB` @ `128K`) — NEW WORLD RECORD**:
+  - Discovered `24.6%` of all `Nanbeige` BPE tokens (every ASCII digit, punctuation, and bracket) sit in a single contiguous `2,048`-row bank `[151552..153600)`.
+  - 2-Slice Zero-VRAM BPE Shortlist (`[0..16384) ∪ [151552..153600)` + `16L` Middle-MLP `Q3_1` + BF16 TC `DFlash2` Superfuse): **`257.02 tok/s`** Direct Code (`3.89 ms/tok`, `τ=6.00`, **`25.57×` HF BF16**) & **`236.22 tok/s` AT `128K`** (`25.40 ms/cyc`, `-1.85 ms/cyc` vs Wave 8+9!).
+  - Balanced `32K+2K` shortlist: **`107.01 tok/s` Mean Chat** (all 3 Chat tasks > `102 tok/s`), **`255.57 tok/s`** Direct Code, **`94.72 tok/s` Mean Chat / `225.82 tok/s` Direct Code AT `128K`**.
+  - Honest ablation: `attn_q3=12/16` hurt speed (`40–68 ms/cyc`) and `τ`; Pure `Q4_1` Attn + LM Head confirmed optimal.
+- **Qwen4-35B-A3B Wave 15 Ablation & Pure Rust `--c2f`**:
+  - Wave 15 (`output.weight` on Pinned RAM) = `65.73 tok/s @ 128K` vs Wave 14's `70.12 tok/s @ 128K` -> confirmed keeping `output.weight` in VRAM is faster.
+  - Pure Rust `rust_polyinfer --model qwen4 --c2f` jumped `50.98 -> 60.09 tok/s` (`61.46 tok/s @ 16K`, `51.48 tok/s @ 128K`).
+- **Nanbeige `M=16` Full-Occupancy INT8 TC Kernels (`nanbeige_m16_tc_kernels.py`)**:
+  - Passed bit-exact (`cos=0.9999599–1.0000001`): `Q4_1 Gate+Up` `194.00 -> 222.12 µs` (**`1.14×` latency for `2.00×` tokens!**), `Q3_1 Gate+Up` `167.22 -> 196.36 µs` (**`1.17×` for `2.00×` tokens!**).

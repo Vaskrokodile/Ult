@@ -85,6 +85,7 @@ def main() -> None:
     parser.add_argument("--dflash2-q3", action="store_true", help="Use Q3_1 G64 DFlash2 checkpoint (dflash2_q3_1.pt)")
     parser.add_argument("--use-c2f-drafter", action="store_true", help="Use C2F-128 T=7 top-16 LM head inside DFlash2 drafter")
     parser.add_argument("--c2f-top-c", type=int, default=256, help="Stage-1 candidate count for DFlash2 C2F-128 head")
+    parser.add_argument("--drafter-vocab-limit", type=int, default=None, help="Exact BPE shortlist vocab limit for DFlash2 T=7 LM head (e.g. 16384, 32768, 65536; 0 extra VRAM, 100% EXACT=True!)")
     parser.add_argument("--q4-target", action="store_true", help="Use Pure Q4_1 target (cos=0.95, tau=3.84-5.04, <=9.38 GiB @ 128K with --dflash2-q3)")
     parser.add_argument("--quest-top-p", type=int, default=None, help="Quest top-P pages (default 32 => 40 total pages in --wave6c, or 32/64 engine default)")
     parser.add_argument("--u4", action="store_true", help="Wave 7: Single-Graph U=4 Zero-CPU-Round-Trip speculative loop (generate_dflash2_u4)")
@@ -156,8 +157,9 @@ def main() -> None:
         quest_top_p=args.quest_top_p,
         use_wave5_max=not args.q4_target,
         use_wave4_turbo=not args.q4_target,
-        use_c2f_drafter=args.use_c2f_drafter,
+        use_c2f_drafter=args.use_c2f_drafter and (args.drafter_vocab_limit is None),
         c2f_top_c=args.c2f_top_c,
+        drafter_vocab_limit=args.drafter_vocab_limit,
         use_tc_attn_m8=args.tc_attn,
         use_dflash2_superfuse=args.superfuse,
         verbose=True,
@@ -374,6 +376,7 @@ def main() -> None:
         "dflash2_q3": args.dflash2_q3,
         "use_c2f_drafter": args.use_c2f_drafter,
         "c2f_top_c": args.c2f_top_c,
+        "drafter_vocab_limit": args.drafter_vocab_limit,
         "q4_target": args.q4_target,
         "quest_top_p": eng.quest_top_p,
         "max_sel_pages": eng.max_sel_pages,

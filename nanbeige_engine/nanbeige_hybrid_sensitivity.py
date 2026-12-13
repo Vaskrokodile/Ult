@@ -75,6 +75,29 @@ def _repack_mlp_layers_to_q3(eng: NanbeigeEngine, layer_ids: Sequence[int]) -> L
     return repacked
 
 
+def _repack_attn_layers_to_q3(eng: NanbeigeEngine, layer_ids: Sequence[int]) -> List[int]:
+    """Incrementally repack specified Attention layers (Q/K/V/O) from Q4_1 -> Q3_1 G64 and free Q4_1 tensors."""
+    repacked: List[int] = []
+    for il in layer_ids:
+        lw = eng.layers[il]
+        if getattr(lw, "is_q3_attn", False):
+            continue
+        lw.wq_lo2, lw.wq_hi1, lw.wq_q3_sc, lw.wq_q3_mn = repack_q4_1_to_q3_1_g64(lw.wq_q4, lw.wq_sc, lw.wq_mn)
+        lw.wk_lo2, lw.wk_hi1, lw.wk_q3_sc, lw.wk_q3_mn = repack_q4_1_to_q3_1_g64(lw.wk_q4, lw.wk_sc, lw.wk_mn)
+        lw.wv_lo2, lw.wv_hi1, lw.wv_q3_sc, lw.wv_q3_mn = repack_q4_1_to_q3_1_g64(lw.wv_q4, lw.wv_sc, lw.wv_mn)
+        lw.wo_lo2, lw.wo_hi1, lw.wo_q3_sc, lw.wo_q3_mn = repack_q4_1_to_q3_1_g64(lw.wo_q4, lw.wo_sc, lw.wo_mn)
+        lw.wq_q4 = lw.wq_sc = lw.wq_mn = None  # type: ignore[assignment]
+        lw.wk_q4 = lw.wk_sc = lw.wk_mn = None  # type: ignore[assignment]
+        lw.wv_q4 = lw.wv_sc = lw.wv_mn = None  # type: ignore[assignment]
+        lw.wo_q4 = lw.wo_sc = lw.wo_mn = None  # type: ignore[assignment]
+        lw.is_q3_attn = True
+        repacked.append(il)
+    if repacked:
+        gc.collect()
+        torch.cuda.empty_cache()
+    return repacked
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Wave 8 Sensitivity-Guided Middle-MLP Q3_1 + Pure Q4_1 Attn/LM Sweep"
@@ -89,15 +112,20 @@ def main() -> None:
     parser.add_argument("--use-c2f-drafter", action="store_true", default=True)
     parser.add_argument("--no-c2f-drafter", dest="use_c2f_drafter", action="store_false")
     parser.add_argument("--superfuse", action="store_true", help="Use cuBLAS-free BF16 TC DFlash2 superfuse")
-    parser.add_argument("--sweep", type=int, nargs="+", default=[0, 8, 12, 16])
+    parser.add_argument("--sweep", type=int, nargs="+", default=[0, 8, 12, 16], help="Middle MLP layers to repack to Q3_1")
+    parser.add_argument("--q3-attn-layers", type=int, nargs="+", default=[0], help="Middle Attention layers to repack to Q3_1 (e.g. 0 12 16; keeps L0..L2, L19..L21 & LM in Q4_1)")
+    parser.add_argument("--drafter-vocab-limit", type=int, nargs="+", default=[166144], help="DFlash2 T=7 exact BPE shortlist vocab limits to sweep (e.g. 16384 32768 65536 166144)")
     parser.add_argument("--out", type=str, default=DEFAULT_OUT_JSON)
     args = parser.parse_args()
 
     sweep_counts = sorted(set(int(x) for x in args.sweep))
+    attn_counts = sorted(set(int(x) for x in args.q3_attn_layers))
+    vocab_limits = [int(x) for x in args.drafter_vocab_limit]
     print(
-        f"=== Track 4 Wave 8: Hybrid Middle-MLP Q3_1 + Pure Q4_1 Attn/LM Sweep ===\n"
-        f"    sweep={sweep_counts} | max_ctx={args.max_ctx} | max_draft_ctx={args.max_draft_ctx} | "
-        f"quest_top_p={args.quest_top_p} | u4=True | tc_attn=True | c2f_drafter={args.use_c2f_drafter}",
+        f"=== Track 4 Wave 8/10: Hybrid Middle-MLP/Attn Q3_1 + DFlash2 Vocab Shortlist Sweep ===\n"
+        f"    mlp_sweep={sweep_counts} | attn_sweep={attn_counts} | vocab_limits={vocab_limits} | "
+        f"max_ctx={args.max_ctx} | max_draft_ctx={args.max_draft_ctx} | quest_top_p={args.quest_top_p} | "
+        f"u4=True | tc_attn=True | superfuse={args.superfuse} | c2f_drafter={args.use_c2f_drafter}",
         flush=True,
     )
 
@@ -138,89 +166,100 @@ def main() -> None:
     rows: List[Dict[str, Any]] = []
     for n_q3 in sweep_counts:
         q3_layers = _middle_layer_indices(n_q3, eng.num_layers)
-        newly = _repack_mlp_layers_to_q3(eng, q3_layers)
+        newly_mlp = _repack_mlp_layers_to_q3(eng, q3_layers)
 
-        # Re-capture Wave 7B graphs so newly repacked Q3_1 MLP pointers are bound into CUDAGraph!
-        df_eng.capture_graphs()
-        df_eng.capture_u4_graph(u_cycles=4)
+        for n_q3_attn in attn_counts:
+            q3_attn_layers = _middle_layer_indices(n_q3_attn, eng.num_layers)
+            newly_attn = _repack_attn_layers_to_q3(eng, q3_attn_layers)
 
-        vram_gib = torch.cuda.memory_allocated(eng.device) / (1024 ** 3)
-        print(
-            f"\n--- [n_q3_mlps={n_q3:2d}] layers={q3_layers} (repacked={newly}) | VRAM={vram_gib:.3f} GiB ---",
-            flush=True,
-        )
+            for v_lim in vocab_limits:
+                df_eng.drafter_vocab_limit = int(v_lim) if int(v_lim) < eng.vocab_size else None
 
-        chat_res: Dict[str, Any] = {}
-        chat_taus: List[float] = []
-        chat_toks: List[float] = []
-        for label, prompt, p_ids in chat_prompts:
-            r = df_eng.generate_dflash2_u4(prompt, max_new_tokens=args.max_new, prompt_ids=p_ids, stop_on_eos=True)
-            chat_taus.append(float(r["tau"]))
-            chat_toks.append(float(r["tok_s"]))
-            chat_res[label] = {k: v for k, v in r.items() if k != "generated_ids"}
-            preview = r["generated_text"].replace("\n", " ")[:90]
-            print(
-                f"  [Chat {label:5s}] {r['tok_s']:6.2f} tok/s ({r['ms_tok']:5.2f} ms/tok) | "
-                f"tau={r['tau']:.2f} | {preview!r}",
-                flush=True,
-            )
+                # Re-capture Wave 7B graphs so newly repacked Q3_1 MLP/Attn pointers & vocab limit are bound!
+                df_eng.capture_graphs()
+                df_eng.capture_u4_graph(u_cycles=4)
 
-        r_fib = df_eng.generate_dflash2_u4(
-            fib_prompt, max_new_tokens=args.max_new, prompt_ids=fib_ids, stop_on_eos=True
-        )
-        print(
-            f"  [Direct Fib ] {r_fib['tok_s']:6.2f} tok/s ({r_fib['ms_tok']:5.2f} ms/tok) | "
-            f"tau={r_fib['tau']:.2f}",
-            flush=True,
-        )
+                vram_gib = torch.cuda.memory_allocated(eng.device) / (1024 ** 3)
+                print(
+                    f"\n--- [mlp_q3={n_q3:2d} | attn_q3={n_q3_attn:2d} | df_vlim={v_lim}] "
+                    f"repacked_mlp={newly_mlp} repacked_attn={newly_attn} | VRAM={vram_gib:.3f} GiB ---",
+                    flush=True,
+                )
 
-        chat_tau_avg = sum(chat_taus) / max(1, len(chat_taus))
-        chat_tok_avg = sum(chat_toks) / max(1, len(chat_toks))
+                chat_res: Dict[str, Any] = {}
+                chat_taus: List[float] = []
+                chat_toks: List[float] = []
+                for label, prompt, p_ids in chat_prompts:
+                    r = df_eng.generate_dflash2_u4(prompt, max_new_tokens=args.max_new, prompt_ids=p_ids, stop_on_eos=True)
+                    chat_taus.append(float(r["tau"]))
+                    chat_toks.append(float(r["tok_s"]))
+                    chat_res[label] = {k: v for k, v in r.items() if k != "generated_ids"}
+                    preview = r["generated_text"].replace("\n", " ")[:90]
+                    print(
+                        f"  [Chat {label:5s}] {r['tok_s']:6.2f} tok/s ({r['ms_tok']:5.2f} ms/tok) | "
+                        f"tau={r['tau']:.2f} | {preview!r}",
+                        flush=True,
+                    )
 
-        # Benchmark 128K U=4 cycle latency!
-        c128 = df_eng.bench_context_latencies_u4(
-            args.max_ctx, tau_avg=chat_tau_avg, warmup_iters=2, bench_iters=8, u_cycles=4
-        )
-        ms_cycle_128k = float(c128["ms_cycle"])
-        tok_s_128k_chat = round((chat_tau_avg * 1000.0) / max(ms_cycle_128k, 1e-9), 2)
-        tok_s_128k_direct = round((float(r_fib["tau"]) * 1000.0) / max(ms_cycle_128k, 1e-9), 2)
-        print(
-            f"  [128K U=4   ] ms_cycle={ms_cycle_128k:.2f} ms | "
-            f"Chat_avg@128K={tok_s_128k_chat:.2f} tok/s | Direct_Fib@128K={tok_s_128k_direct:.2f} tok/s | "
-            f"VRAM={c128['vram_gib']:.3f} GiB",
-            flush=True,
-        )
+                r_fib = df_eng.generate_dflash2_u4(
+                    fib_prompt, max_new_tokens=args.max_new, prompt_ids=fib_ids, stop_on_eos=True
+                )
+                print(
+                    f"  [Direct Fib ] {r_fib['tok_s']:6.2f} tok/s ({r_fib['ms_tok']:5.2f} ms/tok) | "
+                    f"tau={r_fib['tau']:.2f}",
+                    flush=True,
+                )
 
-        rows.append(
-            {
-                "n_q3_mlps": n_q3,
-                "q3_mlp_layers": q3_layers,
-                "vram_gib": round(vram_gib, 3),
-                "chat_tau_avg": round(chat_tau_avg, 3),
-                "chat_tok_s_avg": round(chat_tok_avg, 2),
-                "chat_code_tok_s": chat_res["Code"]["tok_s"],
-                "chat_code_tau": chat_res["Code"]["tau"],
-                "direct_fib_tok_s": r_fib["tok_s"],
-                "direct_fib_tau": r_fib["tau"],
-                "ms_cycle_128k": ms_cycle_128k,
-                "tok_s_128k_chat": tok_s_128k_chat,
-                "tok_s_128k_direct": tok_s_128k_direct,
-                "chat_prompts": chat_res,
-                "direct_fib": {k: v for k, v in r_fib.items() if k != "generated_ids"},
-            }
-        )
+                chat_tau_avg = sum(chat_taus) / max(1, len(chat_taus))
+                chat_tok_avg = sum(chat_toks) / max(1, len(chat_toks))
 
-    print("\n=== Wave 8 Hybrid Middle-MLP Q3_1 Summary ===", flush=True)
+                # Benchmark 128K U=4 cycle latency!
+                c128 = df_eng.bench_context_latencies_u4(
+                    args.max_ctx, tau_avg=chat_tau_avg, warmup_iters=2, bench_iters=8, u_cycles=4
+                )
+                ms_cycle_128k = float(c128["ms_cycle"])
+                tok_s_128k_chat = round((chat_tau_avg * 1000.0) / max(ms_cycle_128k, 1e-9), 2)
+                tok_s_128k_direct = round((float(r_fib["tau"]) * 1000.0) / max(ms_cycle_128k, 1e-9), 2)
+                print(
+                    f"  [128K U=4   ] ms_cycle={ms_cycle_128k:.2f} ms | "
+                    f"Chat_avg@128K={tok_s_128k_chat:.2f} tok/s | Direct_Fib@128K={tok_s_128k_direct:.2f} tok/s | "
+                    f"VRAM={c128['vram_gib']:.3f} GiB",
+                    flush=True,
+                )
+
+                rows.append(
+                    {
+                        "n_q3_mlps": n_q3,
+                        "n_q3_attn": n_q3_attn,
+                        "drafter_vocab_limit": int(v_lim),
+                        "q3_mlp_layers": q3_layers,
+                        "q3_attn_layers": q3_attn_layers,
+                        "vram_gib": round(vram_gib, 3),
+                        "chat_tau_avg": round(chat_tau_avg, 3),
+                        "chat_tok_s_avg": round(chat_tok_avg, 2),
+                        "chat_code_tok_s": chat_res["Code"]["tok_s"],
+                        "chat_code_tau": chat_res["Code"]["tau"],
+                        "direct_fib_tok_s": r_fib["tok_s"],
+                        "direct_fib_tau": r_fib["tau"],
+                        "ms_cycle_128k": ms_cycle_128k,
+                        "tok_s_128k_chat": tok_s_128k_chat,
+                        "tok_s_128k_direct": tok_s_128k_direct,
+                        "chat_prompts": chat_res,
+                        "direct_fib": {k: v for k, v in r_fib.items() if k != "generated_ids"},
+                    }
+                )
+
+    print("\n=== Wave 8/10 Hybrid Middle-MLP/Attn Q3_1 + Vocab Shortlist Summary ===", flush=True)
     print(
-        f"{'n_q3':>4} | {'VRAM':>6} | {'Chat tau':>8} | {'Chat Code':>9} | "
+        f"{'mlp':>3} | {'atn':>3} | {'vlim':>6} | {'VRAM':>6} | {'Chat tau':>8} | {'Chat Code':>9} | "
         f"{'Fib tau':>7} | {'Direct Fib':>10} | {'128K ms/c':>9} | {'128K Chat':>9} | {'128K Fib':>8}",
         flush=True,
     )
-    print("-" * 92, flush=True)
+    print("-" * 108, flush=True)
     for r in rows:
         print(
-            f"{r['n_q3_mlps']:>4d} | {r['vram_gib']:>5.3f}G | {r['chat_tau_avg']:>8.3f} | "
-            f"{r['chat_code_tok_s']:>9.2f} | {r['direct_fib_tau']:>7.2f} | "
+            f"{r['n_q3_mlps']:>3d} | {r['n_q3_attn']:>3d} | {r['drafter_vocab_limit']:>6d} | {r['vram_gib']:>5.3f}G | "
+            f"{r['chat_tau_avg']:>8.3f} | {r['chat_code_tok_s']:>9.2f} | {r['direct_fib_tau']:>7.2f} | "
             f"{r['direct_fib_tok_s']:>10.2f} | {r['ms_cycle_128k']:>9.2f} | "
             f"{r['tok_s_128k_chat']:>9.2f} | {r['tok_s_128k_direct']:>8.2f}",
             flush=True,
