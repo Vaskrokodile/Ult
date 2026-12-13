@@ -59,9 +59,13 @@ from fused_native_wave10_kernels import (  # noqa: E402
     shexp_q5k_dual_gate_up_swiglu_q8_1,
 )
 from ggml_gemv_kernels import (  # noqa: E402
+    GGML_TYPE_Q4_K,
     GGML_TYPE_Q5_K,
     moe_batched_gemv_gguf_q8_1,
     quantize_x_q8_1,
+)
+from qwen4_native_down_turbo import (  # noqa: E402
+    moe_native_down_k512_turbo,
 )
 from gguf_loader import (  # noqa: E402
     Qwen4HybridLoader,
@@ -488,11 +492,18 @@ class Qwen4Wave17W2ColdEngine:
             self._nat_ptrs_g, self._nat_ptrs_u, eng._x_q8_2048, eng._moe_act_q8[:k_max],
             ht_g.ggml_type_id, N_out=ht_g.N_out, K=ht_g.K, top_k=k_max, d_k_active=self._d_n_nat,
         )
-        moe_batched_gemv_gguf_q8_1(
-            None, eng._moe_act_q8[:k_max], None, self._nat_down,
-            ht_d.ggml_type_id, ht_d.N_out, ht_d.K, k_max, 0,
-            ptr_table=self._nat_ptrs_d, d_k_active=self._d_n_nat,
-        )
+        if ht_d.ggml_type_id == GGML_TYPE_Q4_K and ht_d.K == 512:
+            moe_native_down_k512_turbo(
+                None, eng._moe_act_q8[:k_max], None, self._nat_down,
+                ht_d.ggml_type_id, ht_d.N_out, ht_d.K, k_max, 0,
+                ptr_table=self._nat_ptrs_d, d_k_active=self._d_n_nat,
+            )
+        else:
+            moe_batched_gemv_gguf_q8_1(
+                None, eng._moe_act_q8[:k_max], None, self._nat_down,
+                ht_d.ggml_type_id, ht_d.N_out, ht_d.K, k_max, 0,
+                ptr_table=self._nat_ptrs_d, d_k_active=self._d_n_nat,
+            )
 
         # 3B. W2_G128 experts: 1-Launch Fused Gate+Up+SwiGLU+Q8_1 (29 us, -120 launches/tok!) + 30.65 us Down!
         moe_batched_fused_gate_up_swiglu_w2_dp4a(

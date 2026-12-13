@@ -52,6 +52,7 @@ pub struct DFlash2Config {
     pub drafter_vocab_limit: i32,
     pub drafter_shortlist_hi_off: i32,
     pub drafter_shortlist_hi_len: i32,
+    pub quest_stride: usize,
     pub target_layer_ids: [usize; N_TARGET_FEATS],
 }
 
@@ -83,6 +84,7 @@ impl Default for DFlash2Config {
             drafter_vocab_limit: 0,
             drafter_shortlist_hi_off: 0,
             drafter_shortlist_hi_len: 0,
+            quest_stride: 1,
             target_layer_ids: [1, 10, 22, 32, 40],
         }
     }
@@ -176,6 +178,8 @@ struct DfKernels {
     turbo_q4_down_o_res: Option<CUfunction>,
     turbo_q3_down_res: Option<CUfunction>,
     turbo_rmsnorm_from_ss: Option<CUfunction>,
+    // Optional nanbeige_dflash2_turbo_t8.ptx (1.30x DFlash2 O_proj turbo!)
+    df_turbo_o_proj: Option<CUfunction>,
     // aux (nanbeige_dflash2_aux.ptx)
     bf16_gemm_t8_split2: CUfunction,
     bf16_gemm_t7_f32: CUfunction,
@@ -198,6 +202,7 @@ impl DfKernels {
         m_attn_tc: Option<CUmodule>,
         m_superfuse: Option<CUmodule>,
         m_turbo: Option<CUmodule>,
+        m_df_turbo: Option<CUmodule>,
         m_aux: CUmodule,
     ) -> Result<Self, String> {
         Ok(Self {
@@ -316,6 +321,10 @@ impl DfKernels {
             },
             turbo_rmsnorm_from_ss: match m_turbo {
                 Some(m) => Some(drv.module_get_function(m, "rmsnorm_q8_1_from_ss_t8_kernel")?),
+                None => None,
+            },
+            df_turbo_o_proj: match m_df_turbo {
+                Some(m) => drv.module_get_function(m, "q3_1_g64_dflash2_o_proj_turbo_t8_kernel").ok(),
                 None => None,
             },
 
@@ -512,6 +521,7 @@ pub struct NanbeigeDFlash2RustEngine {
     m_attn_tc: Option<CUmodule>,
     m_superfuse: Option<CUmodule>,
     m_turbo: Option<CUmodule>,
+    m_df_turbo: Option<CUmodule>,
     m_aux: CUmodule,
     stream: CUstream,
     pub config: DFlash2Config,
@@ -665,6 +675,7 @@ impl NanbeigeDFlash2RustEngine {
         model_dir: &Path,
         max_ctx_override: Option<usize>,
         max_draft_ctx_override: Option<usize>,
+        quest_stride_override: Option<usize>,
         enable_superfuse: bool,
         disable_shortlist: bool,
     ) -> Result<Self, String> {
@@ -702,8 +713,13 @@ impl NanbeigeDFlash2RustEngine {
         } else {
             None
         };
+        let m_df_turbo = if model_dir.join("nanbeige_dflash2_turbo_t8.ptx").is_file() {
+            Some(load_mod("nanbeige_dflash2_turbo_t8.ptx")?)
+        } else {
+            None
+        };
         let m_aux = load_mod("nanbeige_dflash2_aux.ptx")?;
-        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_attn_tc, m_superfuse, m_turbo, m_aux)?;
+        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_attn_tc, m_superfuse, m_turbo, m_df_turbo, m_aux)?;
 
         let (kv_map, tensors) = parse_manifest(&model_dir.join("manifest.txt"))?;
         let mut cfg = DFlash2Config::default();
@@ -721,6 +737,7 @@ impl NanbeigeDFlash2RustEngine {
             .unwrap_or_else(|| kv_i32(&kv_map, "max_draft_ctx", 1024) as usize);
         cfg.eps = kv_f32(&kv_map, "eps", 1e-5);
         cfg.quest_top_p = kv_i32(&kv_map, "quest_top_p", 32);
+        cfg.quest_stride = quest_stride_override.unwrap_or(1).max(1);
         cfg.quest_sink_pages = kv_i32(&kv_map, "quest_sink_pages", 2);
         cfg.quest_local_pages = kv_i32(&kv_map, "quest_local_pages", 6);
         cfg.df_num_layers = kv_i32(&kv_map, "df_num_layers", 5) as usize;
@@ -883,6 +900,7 @@ impl NanbeigeDFlash2RustEngine {
             m_attn_tc,
             m_superfuse,
             m_turbo,
+            m_df_turbo,
             m_aux,
             stream,
             config: cfg,
@@ -1407,7 +1425,22 @@ impl NanbeigeDFlash2RustEngine {
                 let mut params = [arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut n_blks), arg_ptr(&mut is_bf16)];
                 self.drv.launch_kernel(self.k.quantize_x_q8_1_nb, (((n_blks as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut params)?;
             }
-            self.launch_gemv_tc_t8(lw.wo, sc.df_x_q8_6144_8, sc.df_attn_out_8, h, cfg.q_dim(), 8, false)?;
+            if let (QuantW::Q3(q), Some(f_df_o)) = (lw.wo, self.k.df_turbo_o_proj) {
+                let (mut a, mut b, mut c, mut d_mn) = (q.lo2, q.hi1, q.sc, q.mn);
+                let mut p_x = sc.df_x_q8_6144_8;
+                let mut p_o = sc.df_attn_out_8;
+                let mut n_v = h;
+                let mut k_v = cfg.q_dim();
+                let mut t_v: i32 = 8;
+                let mut params = [
+                    arg_ptr(&mut a), arg_ptr(&mut b), arg_ptr(&mut c), arg_ptr(&mut d_mn),
+                    arg_ptr(&mut p_x), arg_ptr(&mut p_o),
+                    arg_ptr(&mut n_v), arg_ptr(&mut k_v), arg_ptr(&mut t_v),
+                ];
+                self.drv.launch_kernel(f_df_o, (((h as u32) + 31) / 32, 1, 1), (64, 1, 1), 0, s, &mut params)?;
+            } else {
+                self.launch_gemv_tc_t8(lw.wo, sc.df_x_q8_6144_8, sc.df_attn_out_8, h, cfg.q_dim(), 8, false)?;
+            }
             {
                 let mut p_x = sc.df_attn_out_8;
                 let mut p_d = sc.df_proj_1;
@@ -1594,7 +1627,7 @@ impl NanbeigeDFlash2RustEngine {
     }
 
     /// Stage B: 1-Read M=8 Full 44-Layer Target Verification + 5L Feature Capture + Fused TC LM-Argmax
-    fn enqueue_verify_m8(&self) -> Result<(), String> {
+    fn enqueue_verify_m8(&self, refresh_quest: bool) -> Result<(), String> {
         let s = self.stream;
         let cfg = &self.config;
         let sc = &self.sc;
@@ -1691,10 +1724,10 @@ impl NanbeigeDFlash2RustEngine {
                     self.drv.launch_kernel(self.k.quest_update_t8_chronological, (n_kv as u32, 1, 1), (128, 1, 1), 0, s, &mut params)?;
                 }
 
-                // Loop-0 Fast Quest Page Selection (using q_rot_m8[0])
+                // Loop-0 Fast Quest Page Selection (using q_rot_m8[0]; skipped on odd cycles when quest_stride > 1!)
                 let sel_pages = sc.sel_pages_loop0[il];
                 let d_n_pages = sc.d_n_pages_loop0[il];
-                if loop_idx == 0 {
+                if loop_idx == 0 && refresh_quest {
                     let mut p_qr = sc.q_rot_m8;
                     let mut p_pmn = pmin_ptr;
                     let mut p_pmx = pmax_ptr;
@@ -1983,7 +2016,7 @@ impl NanbeigeDFlash2RustEngine {
         for _ in 0..2 {
             self.reset_state()?;
             self.enqueue_draft_block8()?;
-            self.enqueue_verify_m8()?;
+            self.enqueue_verify_m8(true)?;
             self.enqueue_ctx_append_and_commit()?;
             self.drv.stream_synchronize(self.stream)?;
         }
@@ -1992,9 +2025,10 @@ impl NanbeigeDFlash2RustEngine {
         self.drv.stream_synchronize(self.stream)?;
         self.drv
             .stream_begin_capture(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
-        for _ in 0..u {
+        let q_stride = self.config.quest_stride.max(1);
+        for c_idx in 0..u {
             self.enqueue_draft_block8()?;
-            self.enqueue_verify_m8()?;
+            self.enqueue_verify_m8(c_idx % q_stride == 0)?;
             self.enqueue_ctx_append_and_commit()?;
         }
         let graph = self.drv.stream_end_capture(self.stream)?;
@@ -2013,7 +2047,7 @@ impl NanbeigeDFlash2RustEngine {
         self.reset_state()?;
         for _ in 0..2 {
             self.reset_state()?;
-            self.enqueue_verify_m8()?;
+            self.enqueue_verify_m8(true)?;
             self.enqueue_ctx_append_and_commit()?;
             self.drv.stream_synchronize(self.stream)?;
         }
@@ -2021,7 +2055,7 @@ impl NanbeigeDFlash2RustEngine {
         self.drv.stream_synchronize(self.stream)?;
         self.drv
             .stream_begin_capture(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
-        self.enqueue_verify_m8()?;
+        self.enqueue_verify_m8(true)?;
         self.enqueue_ctx_append_and_commit()?;
         let graph = self.drv.stream_end_capture(self.stream)?;
         let exec = self.drv.graph_instantiate(graph)?;
@@ -2368,6 +2402,9 @@ impl Drop for NanbeigeDFlash2RustEngine {
         }
         let _ = self.drv.mem_free(self.weights_base);
         let _ = self.drv.module_unload(self.m_aux);
+        if let Some(m) = self.m_df_turbo {
+            let _ = self.drv.module_unload(m);
+        }
         if let Some(m) = self.m_turbo {
             let _ = self.drv.module_unload(m);
         }

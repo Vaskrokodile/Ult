@@ -8,6 +8,7 @@
 //! - O(1) zero-replay `conv_state` + KV `cur_len` rollback on partial acceptance!
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::path::Path;
 use std::time::Instant;
 
@@ -126,12 +127,15 @@ pub struct Lfm3SuffixM5Runner {
     f_ffn_w13_m5: Option<CUfunction>,
     f_ffn_w2_s1_m5: Option<CUfunction>,
     f_ffn_w2_epi_m5: Option<CUfunction>,
-    // Static M=5 scratch buffers (< 4 MiB VRAM total)
-    v_tok_ids: CUdeviceptr,     // [5] i64
-    v_positions: CUdeviceptr,   // [5] i32
-    v_seq_lens: CUdeviceptr,    // [5] i32
-    v_full_slots: CUdeviceptr,  // [5] i32
-    v_slid_slots: CUdeviceptr,  // [5] i32
+    // 4 KB Pinned Host staging page (for 1-shot async DMA into fast VRAM v_meta_dev!)
+    pinned_meta_host: *mut c_void,
+    v_meta_dev: CUdeviceptr,
+    // Static M=5 scratch buffers (< 4 MiB VRAM total — all in fast VRAM/L2!)
+    v_tok_ids: CUdeviceptr,     // [5] i64 (VRAM v_meta_dev + 0)
+    v_positions: CUdeviceptr,   // [5] i32 (VRAM v_meta_dev + 64)
+    v_seq_lens: CUdeviceptr,    // [5] i32 (VRAM v_meta_dev + 128)
+    v_full_slots: CUdeviceptr,  // [5] i32 (VRAM v_meta_dev + 192)
+    v_slid_slots: CUdeviceptr,  // [5] i32 (VRAM v_meta_dev + 256)
     v_full_bt: CUdeviceptr,     // [5, max_blocks] i32
     v_slid_bt: CUdeviceptr,     // [5, max_blocks] i32
     fcos_m5: CUdeviceptr,       // [5, 128] f32
@@ -151,7 +155,7 @@ pub struct Lfm3SuffixM5Runner {
     c2f_q_m5: CUdeviceptr,      // [5, 128] bf16
     c2f_cand_ids: CUdeviceptr,  // [5, 512] i32
     c2f_cand_sc: CUdeviceptr,   // [5, 768] f32
-    v_next_toks: CUdeviceptr,   // [5] i64
+    v_next_toks: CUdeviceptr,   // [5] i64 (mapped pinned +320)
     all_allocs: Vec<CUdeviceptr>,
     graph_m5: Option<(CUgraph, CUgraphExec)>,
 }
@@ -213,12 +217,20 @@ impl Lfm3SuffixM5Runner {
         let l_c = eng.config.conv_l_cache as usize;
         let max_blks = eng.cache.max_blocks_per_seq;
 
+        let (pinned_meta_host, _unused_dptr) = eng.drv.mem_host_alloc_mapped(4096)?;
+        unsafe {
+            std::ptr::write_bytes(pinned_meta_host as *mut u8, 0, 4096);
+        }
+
         let mut all = Vec::new();
-        let v_tok_ids = Self::alloc_zero(eng, M_VERIFY * 8, &mut all)?;
-        let v_positions = Self::alloc_zero(eng, M_VERIFY * 4, &mut all)?;
-        let v_seq_lens = Self::alloc_zero(eng, M_VERIFY * 4, &mut all)?;
-        let v_full_slots = Self::alloc_zero(eng, M_VERIFY * 4, &mut all)?;
-        let v_slid_slots = Self::alloc_zero(eng, M_VERIFY * 4, &mut all)?;
+        // Contiguous 384-byte VRAM metadata block (fast GPU L2/VRAM reads + 1-shot pinned async DMA!)
+        let v_meta_dev = Self::alloc_zero(eng, 384, &mut all)?;
+        let v_tok_ids = v_meta_dev + 0;
+        let v_positions = v_meta_dev + 64;
+        let v_seq_lens = v_meta_dev + 128;
+        let v_full_slots = v_meta_dev + 192;
+        let v_slid_slots = v_meta_dev + 256;
+        let v_next_toks = v_meta_dev + 320;
         let v_full_bt = Self::alloc_zero(eng, M_VERIFY * max_blks * 4, &mut all)?;
         let v_slid_bt = Self::alloc_zero(eng, M_VERIFY * max_blks * 4, &mut all)?;
         let fcos_m5 = Self::alloc_zero(eng, M_VERIFY * hd * 4, &mut all)?;
@@ -241,7 +253,6 @@ impl Lfm3SuffixM5Runner {
         let c2f_q_m5 = Self::alloc_zero(eng, M_VERIFY * 128 * 2, &mut all)?;
         let c2f_cand_ids = Self::alloc_zero(eng, M_VERIFY * 512 * 4, &mut all)?;
         let c2f_cand_sc = Self::alloc_zero(eng, M_VERIFY * 768 * 4, &mut all)?;
-        let v_next_toks = Self::alloc_zero(eng, M_VERIFY * 8, &mut all)?;
 
         // Pre-populate static block tables [5, max_blocks] matching reset_for_fresh_sequence()
         let mut fbt_5 = vec![0i32; M_VERIFY * max_blks];
@@ -266,6 +277,8 @@ impl Lfm3SuffixM5Runner {
             f_ffn_w13_m5,
             f_ffn_w2_s1_m5,
             f_ffn_w2_epi_m5,
+            pinned_meta_host,
+            v_meta_dev,
             v_tok_ids,
             v_positions,
             v_seq_lens,
@@ -1047,12 +1060,16 @@ impl Lfm3SuffixM5Runner {
         let mut total_emitted_verify = 0usize;
         let mut match_ns: u128 = 0;
 
-        let mut v_tok_buf = [0i64; M_VERIFY];
-        let mut v_pos_buf = [0i32; M_VERIFY];
-        let mut v_sl_buf = [0i32; M_VERIFY];
-        let mut v_fs_buf = [0i32; M_VERIFY];
-        let mut v_ss_buf = [0i32; M_VERIFY];
-        let mut preds = [0i64; M_VERIFY];
+        // Direct pointers into the 4 KB Pinned Host staging page (1-shot async DMA -> fast VRAM!)
+        let hp = self.pinned_meta_host as *mut u8;
+        let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
+        let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
+        let h_positions = unsafe { std::slice::from_raw_parts_mut(hp.add(64) as *mut i32, M_VERIFY) };
+        let h_seq_lens = unsafe { std::slice::from_raw_parts_mut(hp.add(128) as *mut i32, M_VERIFY) };
+        let h_full_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(192) as *mut i32, M_VERIFY) };
+        let h_slid_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(256) as *mut i32, M_VERIFY) };
+        let h_next_toks_bytes = unsafe { std::slice::from_raw_parts_mut(hp.add(320), M_VERIFY * 8) };
+        let h_b1_out = unsafe { std::slice::from_raw_parts_mut(hp.add(384), 8) };
 
         eng.drv.stream_synchronize(eng.stream)?;
         let t_dec0 = Instant::now();
@@ -1070,31 +1087,29 @@ impl Lfm3SuffixM5Runner {
 
             if let Some(draft) = draft_opt {
                 let base_len = cur_len;
-                v_tok_buf[0] = *seq.last().unwrap();
+                h_tok_ids[0] = *seq.last().unwrap();
                 for j in 0..DRAFT_K {
-                    v_tok_buf[j + 1] = draft[j];
+                    h_tok_ids[j + 1] = draft[j];
                 }
                 for m in 0..M_VERIFY {
                     let pos = (base_len + m) as i32;
-                    v_pos_buf[m] = pos;
-                    v_sl_buf[m] = pos + 1;
-                    v_fs_buf[m] = pos;
-                    v_ss_buf[m] = pos % slid_cap;
+                    h_positions[m] = pos;
+                    h_seq_lens[m] = pos + 1;
+                    h_full_slots[m] = pos;
+                    h_slid_slots[m] = pos % slid_cap;
                 }
-                eng.write_i64_slice(self.v_tok_ids, &v_tok_buf)?;
-                eng.write_i32_slice(self.v_positions, &v_pos_buf)?;
-                eng.write_i32_slice(self.v_seq_lens, &v_sl_buf)?;
-                eng.write_i32_slice(self.v_full_slots, &v_fs_buf)?;
-                eng.write_i32_slice(self.v_slid_slots, &v_ss_buf)?;
 
-                eng.drv.graph_launch(exec_m5, eng.stream)?;
-                let pred_bytes = unsafe {
-                    std::slice::from_raw_parts_mut(preds.as_mut_ptr() as *mut u8, M_VERIFY * 8)
-                };
+                // 1-shot pinned async DMA (280 bytes) -> fast VRAM -> M=5 CUDAGraph -> 1-shot pinned async DMA back!
                 eng.drv
-                    .memcpy_dtoh_async(pred_bytes, self.v_next_toks, eng.stream)?;
+                    .memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
+                eng.drv.graph_launch(exec_m5, eng.stream)?;
+                eng.drv
+                    .memcpy_dtoh_async(h_next_toks_bytes, self.v_next_toks, eng.stream)?;
                 eng.drv.stream_synchronize(eng.stream)?;
 
+                let preds = unsafe {
+                    std::slice::from_raw_parts(hp.add(320) as *const i64, M_VERIFY)
+                };
                 let mut n_accept = 0usize;
                 for j in 0..DRAFT_K {
                     if preds[j] == draft[j] {
@@ -1144,16 +1159,16 @@ impl Lfm3SuffixM5Runner {
                 eng.write_i32_slice(eng.cache.full_slot_mapping, &[pos])?;
                 eng.write_i32_slice(eng.cache.sliding_slot_mapping, &[pos % slid_cap])?;
                 eng.drv.graph_launch(exec_b1, eng.stream)?;
-                let mut next_tok = [0i64; 1];
-                let nb = unsafe {
-                    std::slice::from_raw_parts_mut(next_tok.as_mut_ptr() as *mut u8, 8)
-                };
                 eng.drv
-                    .memcpy_dtoh_async(nb, eng.scratch.g_out_tokens, eng.stream)?;
+                    .memcpy_dtoh_async(h_b1_out, eng.scratch.g_out_tokens, eng.stream)?;
                 eng.drv.stream_synchronize(eng.stream)?;
+                let next_tok = i64::from_le_bytes([
+                    h_b1_out[0], h_b1_out[1], h_b1_out[2], h_b1_out[3],
+                    h_b1_out[4], h_b1_out[5], h_b1_out[6], h_b1_out[7],
+                ]);
 
                 matcher.index_at(&seq, seq.len());
-                seq.push(next_tok[0]);
+                seq.push(next_tok);
                 cur_len += 1;
                 b1_fallbacks += 1;
             }
@@ -1194,6 +1209,10 @@ impl Lfm3SuffixM5Runner {
             let _ = eng.drv.mem_free(p);
         }
         self.all_allocs.clear();
+        if !self.pinned_meta_host.is_null() {
+            let _ = eng.drv.mem_free_host(self.pinned_meta_host);
+            self.pinned_meta_host = std::ptr::null_mut();
+        }
         if let Some(mf) = self.m_ffn_m5.take() {
             let _ = eng.drv.module_unload(mf);
         }

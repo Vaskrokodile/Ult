@@ -87,3 +87,11 @@
   - **`Direct_Fib`**: **`560.9 tok/s`** (`1.78 ms/tok`, **`1.58×`**, `v_tau=4.33`, `alpha=83.3%`, `1.42 µs` match!)
   - **`QuickSort`**: **`520.5 tok/s`** (`1.92 ms/tok`, **`1.42×`**, `v_tau=4.19`, `alpha=79.6%`, `1.65 µs` match!)
 - **`qwen4_native_down_turbo.py`**: Verified bit-exact (`cos=0.9999999`) **`1.41×` speedup** on `Q4_K K=512 down_proj` (`42.14 -> 29.99 µs`, `157.3 GB/s`, `+0.49 ms/tok`); `IQ2_S/IQ3_*` kept on original fast kernel (`41.5 µs`).
+
+
+## Round 18 Verified Update (`03:16 AM` Local Time) — **QWEN4 WAVE 20: `85.83 tok/s` PEAK, `70.47 tok/s` REAL CODE (`Full Q5_K`), `2.08 GB` PINNED RAM!**
+- **Python Qwen4 Wave 20 (`64` Native + `142` `W2_G128 v2` = `206/256` VRAM, `99.84%` Hit Rate, `2.084 GiB` Pinned RAM)**:
+  - **`top6=0.90` `C2F-128`**: **`85.83 tok/s` (`11.65 ms/tok`) @ `512`** (NEW ALL-TIME PEAK!), **`80.92 tok/s` AT `128K`**, **`70.37 tok/s` Real Code**, **`61.51 tok/s` Real Prose**!
+  - **`top6=0.90` `Full Q5_K`**: **`70.47 tok/s` Real Code** (`+30.8%` vs Wave 18 v2, 100% flawless docstring Python!), **`67.80 tok/s` Real Prose**, **`76.64 tok/s @ 512`**!
+- **Pure Rust `Qwen4` Wave 20 (`207/256` VRAM, `--w2-bin ...208.bin`, `top6=0.90`)**: **`81.16 tok/s` warmup**, **`78.69 tok/s @ 4K`**, **`76.82 tok/s @ 32K`**, **`73.76 tok/s @ 128K`**!
+- **Pure Rust `Nanbeige4.3-3B`** (`--u4 --quest-stride 2` + `1.30×` `DFlash2 O_proj` Turbo): **`25.06 ms/cyc` AT `128K`** (NEW fastest `128K` cycle time!).

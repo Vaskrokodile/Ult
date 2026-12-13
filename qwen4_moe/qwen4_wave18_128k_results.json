@@ -1,33 +1,33 @@
 {
   "gpu": "NVIDIA GeForce RTX 3060",
-  "budget_gb": 4.18,
-  "n_w2_per_layer": 94,
+  "budget_gb": 2.68,
+  "n_w2_per_layer": 142,
   "max_ctx": 131072,
   "cold_prune_tau": 0.14,
   "w2_tier_stats": {
     "w2_group_size": 128,
-    "native_vram_per_layer": 100,
-    "w2_vram_per_layer": 94.0,
-    "total_vram_per_layer": 194.0,
-    "w2_vram_gb": 2.926,
-    "combined_vram_hit_rate": 0.995456
+    "native_vram_per_layer": 64,
+    "w2_vram_per_layer": 142.0,
+    "total_vram_per_layer": 206.0,
+    "w2_vram_gb": 4.42,
+    "combined_vram_hit_rate": 0.998382
   },
   "results_by_top6_mass": [
     {
       "top6_mass": 0.85,
       "cos_vs_w17": {
-        "Prose": 0.912797,
-        "Code": 0.939004
+        "Prose": 0.892231,
+        "Code": 0.921676
       },
       "memory": {
-        "vram_allocated_gb": 9.572,
-        "vram_reserved_gb": 9.893,
+        "vram_allocated_gb": 9.595,
+        "vram_reserved_gb": 9.752,
         "vram_within_9_55_gb": false,
         "vram_within_9_65_gb": true,
-        "pinned_ram_gb": 2.585
+        "pinned_ram_gb": 2.084
       },
       "capture": {
-        "capture_time_s": 0.45,
+        "capture_time_s": 0.76,
         "n_graphs": 3,
         "vram_delta_mb": 8.1
       },
@@ -37,57 +37,57 @@
           "prompts": [
             {
               "label": "Prose",
-              "tok_s": 57.11,
-              "ms_tok": 17.51,
-              "cos_vs_w17": 0.912797,
-              "k_avg": 6.7,
-              "w2_hits_per_layer": 1.37,
+              "tok_s": 37.83,
+              "ms_tok": 26.43,
+              "cos_vs_w17": 0.892231,
+              "k_avg": 6.8,
+              "w2_hits_per_layer": 2.32,
               "generated_tokens": 128,
-              "generated_text": "# Hash Table Collision\n\n## The Core Idea\n\nA hash function maps keys to bucket indices. Collisions are **inevitable** (the Pidgeonhole Principle guarantees it), so we need a strategy to deal with it.\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or other container) of entries. Colliding keys are appended to the list.\n\n| Bucket | Chain |\n|--------|--------|\n| 0 | \u2192 (key1, val1) \u2192 (key4, val4) \u2192 NULL |\n| 1 | \u2192 NULL |\n| "
+              "generated_text": "# Hash Table Collision\n\nA hash function maps a key to an index in a fixed number of slots. A collision occurs when the hash function produces the *same* index for *different* keys.\n\n## 1. Chaining\n\n- **How it works:**\n  Each index in the array holds a reference to a linked list (or another dynamic container).\n  - **Insertion** \u2013 The new entry is appended to the linked list at the computed index.\n  - **Lookup** \u2013 The hash index is computed, and the linked list at that index is traversed to find the matching key.\n  -"
             },
             {
               "label": "Code",
-              "tok_s": 52.76,
-              "ms_tok": 18.95,
-              "cos_vs_w17": 0.939004,
-              "k_avg": 6.43,
-              "w2_hits_per_layer": 1.83,
+              "tok_s": 32.75,
+              "ms_tok": 30.53,
+              "cos_vs_w17": 0.921676,
+              "k_avg": 6.45,
+              "w2_hits_per_layer": 3.14,
               "generated_tokens": 128,
-              "generated_text": "# Fibonacci Number Comptation in Python\n\n## Basic Iterative Function\n\nThis is the **standard and efficient** iterative solution:\n\n```python\ndef fibonacci_1(n: int) -> int:\n    if n <= 0:\n        return n\n    a, b = 0, 1\n    for _ in 1, n - 1:\n        a, b = b, a + b\n    return b\n    # Returns the n-th number in the sequence: 0, 1, 1, 2, 3, 5, 8, ...\n   "
+              "generated_text": "# Fibonacci Number Comumation in Python\n\n## Basic Implementation\n\nI can offer you a simple implementation of the function to calculate the number of the sequence.\n\nHere is a simple implementation of the function to calculate the number of the sequence.\n\ndef fibonacci(n: int) -> int:\n    if n <= 0:\n        return 0\n    if n == 1:\n        return 1\n    return (\n        (\n            (\n                (\n                    (\n                        (\n                            (\n                            )\n                        )\n                    )\n                )\n            )\n        )\n    )\n\n"
             }
           ],
           "ctx_sweep": [
             {
               "ctx": 512,
-              "tok_s": 83.59,
-              "ms_tok": 11.96,
-              "k_avg": 6.76,
-              "w2_hits_per_layer": 1.08,
-              "vram_gb": 9.572
+              "tok_s": 32.75,
+              "ms_tok": 30.54,
+              "k_avg": 6.78,
+              "w2_hits_per_layer": 2.24,
+              "vram_gb": 9.595
             },
             {
               "ctx": 32768,
-              "tok_s": 82.32,
-              "ms_tok": 12.15,
-              "k_avg": 6.76,
-              "w2_hits_per_layer": 1.09,
-              "vram_gb": 9.572
+              "tok_s": 32.26,
+              "ms_tok": 31.0,
+              "k_avg": 6.77,
+              "w2_hits_per_layer": 2.26,
+              "vram_gb": 9.595
             },
             {
               "ctx": 65536,
-              "tok_s": 82.73,
-              "ms_tok": 12.09,
-              "k_avg": 6.76,
-              "w2_hits_per_layer": 1.09,
-              "vram_gb": 9.572
+              "tok_s": 30.16,
+              "ms_tok": 33.15,
+              "k_avg": 6.77,
+              "w2_hits_per_layer": 2.28,
+              "vram_gb": 9.595
             },
             {
               "ctx": 131072,
-              "tok_s": 83.07,
-              "ms_tok": 12.04,
-              "k_avg": 6.75,
-              "w2_hits_per_layer": 1.09,
-              "vram_gb": 9.572
+              "tok_s": 31.48,
+              "ms_tok": 31.77,
+              "k_avg": 6.78,
+              "w2_hits_per_layer": 2.26,
+              "vram_gb": 9.595
             }
           ]
         },
@@ -96,57 +96,57 @@
           "prompts": [
             {
               "label": "Prose",
-              "tok_s": 48.08,
-              "ms_tok": 20.8,
-              "cos_vs_w17": 0.912797,
-              "k_avg": 6.62,
-              "w2_hits_per_layer": 1.48,
+              "tok_s": 56.41,
+              "ms_tok": 17.73,
+              "cos_vs_w17": 0.892231,
+              "k_avg": 6.69,
+              "w2_hits_per_layer": 2.78,
               "generated_tokens": 128,
-              "generated_text": "# Hash Table Collision Handling\n\nWhen two keys hash to the same index (bucket), a **collision** occurs. Here are the main strategies to resolve it:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of entries that hash to the same index.\n\n```\nIndex 0 \u2192 [null]\nIndex 1 \u2192 [key: \"apple\", value: 3] \u2192 [key: \"banana\", value: 5] \u2192 null\nIndex 2 \u2192 [null]\nIndex 3 \u2192 [key: \"ch"
+              "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index (bucket). Since this is inevitable (the hash space is smaller than the key space), hash tables must have strategies to resolve it.\n\n---\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or another structure) of all entries that hash to the same index.\n\n```\nIndex   0   1    2    3    4    5\n       |     |    |    |    |    |\n       NULL  NULL  NULL  NULL "
             },
             {
               "label": "Code",
-              "tok_s": 53.88,
-              "ms_tok": 18.56,
-              "cos_vs_w17": 0.939004,
-              "k_avg": 6.56,
-              "w2_hits_per_layer": 1.43,
+              "tok_s": 56.1,
+              "ms_tok": 17.83,
+              "cos_vs_w17": 0.921676,
+              "k_avg": 6.63,
+              "w2_hits_per_layer": 2.57,
               "generated_tokens": 128,
-              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The index in the Fibonacci sequence (0-indexed).\n    \n    Returns:\n        The nth Fibonacci number.\n    \n    Raises:\n        ValueError: If n is negative.\n    \"\"\"\n    if n < 0:\n        raise ValueError(\"Fibonacci number index must be non-negative\")\n    if n <= 1:\n"
+              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers, from simple to efficient:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence (0-indexed)\n    \n    Returns:\n        The nth Fibonacci number\n    \n    Example:\n        fibonacci(0) -> 0\n        fibonacci(1) -> 1\n        fibonacci(10) -> 55\n    \"\"\"\n    if n < 0:"
             }
           ],
           "ctx_sweep": [
             {
               "ctx": 512,
-              "tok_s": 75.13,
-              "ms_tok": 13.31,
-              "k_avg": 6.73,
-              "w2_hits_per_layer": 0.95,
-              "vram_gb": 9.572
+              "tok_s": 77.77,
+              "ms_tok": 12.86,
+              "k_avg": 6.79,
+              "w2_hits_per_layer": 2.39,
+              "vram_gb": 9.595
             },
             {
               "ctx": 32768,
-              "tok_s": 76.17,
-              "ms_tok": 13.13,
-              "k_avg": 6.73,
-              "w2_hits_per_layer": 0.93,
-              "vram_gb": 9.572
+              "tok_s": 76.27,
+              "ms_tok": 13.11,
+              "k_avg": 6.79,
+              "w2_hits_per_layer": 2.36,
+              "vram_gb": 9.595
             },
             {
               "ctx": 65536,
-              "tok_s": 73.96,
-              "ms_tok": 13.52,
-              "k_avg": 6.73,
-              "w2_hits_per_layer": 0.94,
-              "vram_gb": 9.572
+              "tok_s": 73.68,
+              "ms_tok": 13.57,
+              "k_avg": 6.78,
+              "w2_hits_per_layer": 2.38,
+              "vram_gb": 9.595
             },
             {
               "ctx": 131072,
-              "tok_s": 75.32,
-              "ms_tok": 13.28,
-              "k_avg": 6.75,
-              "w2_hits_per_layer": 0.95,
-              "vram_gb": 9.572
+              "tok_s": 75.12,
+              "ms_tok": 13.31,
+              "k_avg": 6.79,
+              "w2_hits_per_layer": 2.39,
+              "vram_gb": 9.595
             }
           ]
         }
@@ -155,18 +155,18 @@
     {
       "top6_mass": 0.9,
       "cos_vs_w17": {
-        "Prose": 0.921121,
-        "Code": 0.959703
+        "Prose": 0.903415,
+        "Code": 0.945127
       },
       "memory": {
-        "vram_allocated_gb": 9.58,
-        "vram_reserved_gb": 9.912,
+        "vram_allocated_gb": 9.603,
+        "vram_reserved_gb": 9.771,
         "vram_within_9_55_gb": false,
         "vram_within_9_65_gb": true,
-        "pinned_ram_gb": 2.585
+        "pinned_ram_gb": 2.084
       },
       "capture": {
-        "capture_time_s": 0.5,
+        "capture_time_s": 0.46,
         "n_graphs": 3,
         "vram_delta_mb": 8.1
       },
@@ -176,57 +176,57 @@
           "prompts": [
             {
               "label": "Prose",
-              "tok_s": 49.21,
-              "ms_tok": 20.32,
-              "cos_vs_w17": 0.921121,
+              "tok_s": 61.51,
+              "ms_tok": 16.26,
+              "cos_vs_w17": 0.903415,
               "k_avg": 7.1,
-              "w2_hits_per_layer": 1.23,
+              "w2_hits_per_layer": 2.67,
               "generated_tokens": 128,
-              "generated_text": "# Hash Table Collision\n\nA **collision** occurs when two different keys hash to the **same index** in the underlying data structure.\n\n## Common Collisions\n\n1. **Separate Chaining**\n   - The bucket at a given index holds a **data container** (e.g., a linked list).\n   - All keys that hash to the index are stored in that container.\n   - **Lookup** \u2192 hash to the bucket, then search the container.\n   - **Insertion** \u2192 hash to the bucket, then append to the container.\n   - **Deletion** \u2192 hash to the bucket"
+              "generated_text": "# Hash Table Collision\n\n## The Core Idea\n\nA hash function maps keys to bucket indices. Collisions occur when **distinct keys hash to the index** (e.g., 1000 % 10 = 0 and 2000 % 10 = 0).\n\n## Primary: Chaining\n\nEach bucket holds a **linked list** (or dynamic array) of entries.\n\n- **Insertion** \u2192 append to the bucket's list\n- **Lookup** \u2192 hash to bucket, then **linearly scan** the list comparing keys\n- **Deletion** \u2192 find and unhook"
             },
             {
               "label": "Code",
-              "tok_s": 52.14,
-              "ms_tok": 19.18,
-              "cos_vs_w17": 0.959703,
-              "k_avg": 6.7,
-              "w2_hits_per_layer": 1.99,
+              "tok_s": 70.37,
+              "ms_tok": 14.21,
+              "cos_vs_w17": 0.945127,
+              "k_avg": 7.03,
+              "w2_hits_per_layer": 2.67,
               "generated_tokens": 128,
-              "generated_text": "# Fibonacci Function in Python\n\n## Iterative Method (Most Common)\n\nThis is the efficient, preferred version:\n\n```python\ndef fibonacci(number: int) -> int:\n    if number < 0:\n        raise ValueError(\"Input number has to be a non-negative integer\")\n\n    a, b = 0, 1\n    for _ in number:\n        a, b = b, a + b\n\n    return a\n# Example usage\nprint(fibonacci(10)  # 55\nprint(fibonacci(0)   # 0\nprint(fibonacci("
+              "generated_text": "# Fibonacci Number Comptation in Python\n\n## Basic Iterative Function\n\nThis is the **preferred** iterative (non-recursive) solution:\n\ndef fibonacci(n: int) -> int:\n    \"\"\"Compute the n-th number in the Fibonacci sequence.\n\n    Args:\n        n: The position in the sequence (0-based).\n\n    Returns:\n        The n-th Fibonacci number.\n\n    Args:\n        n: The index of the desired Fibonacci number.\n\n    Returns:\n        The n-th Fibonacci number.\n\n    Example:\n        0, 1"
             }
           ],
           "ctx_sweep": [
             {
               "ctx": 512,
-              "tok_s": 84.21,
-              "ms_tok": 11.88,
-              "k_avg": 7.08,
-              "w2_hits_per_layer": 1.02,
-              "vram_gb": 9.58
+              "tok_s": 85.83,
+              "ms_tok": 11.65,
+              "k_avg": 7.09,
+              "w2_hits_per_layer": 2.23,
+              "vram_gb": 9.603
             },
             {
               "ctx": 32768,
-              "tok_s": 81.63,
-              "ms_tok": 12.25,
-              "k_avg": 7.07,
-              "w2_hits_per_layer": 1.03,
-              "vram_gb": 9.58
+              "tok_s": 80.83,
+              "ms_tok": 12.37,
+              "k_avg": 7.09,
+              "w2_hits_per_layer": 2.23,
+              "vram_gb": 9.603
             },
             {
               "ctx": 65536,
-              "tok_s": 82.34,
-              "ms_tok": 12.15,
-              "k_avg": 7.07,
-              "w2_hits_per_layer": 1.04,
-              "vram_gb": 9.58
+              "tok_s": 80.88,
+              "ms_tok": 12.36,
+              "k_avg": 7.1,
+              "w2_hits_per_layer": 2.24,
+              "vram_gb": 9.603
             },
             {
               "ctx": 131072,
-              "tok_s": 77.39,
-              "ms_tok": 12.92,
-              "k_avg": 7.07,
-              "w2_hits_per_layer": 1.01,
-              "vram_gb": 9.58
+              "tok_s": 80.92,
+              "ms_tok": 12.36,
+              "k_avg": 7.1,
+              "w2_hits_per_layer": 2.26,
+              "vram_gb": 9.603
             }
           ]
         },
@@ -235,57 +235,57 @@
           "prompts": [
             {
               "label": "Prose",
-              "tok_s": 70.65,
-              "ms_tok": 14.15,
-              "cos_vs_w17": 0.921121,
-              "k_avg": 6.96,
-              "w2_hits_per_layer": 1.63,
+              "tok_s": 67.8,
+              "ms_tok": 14.75,
+              "cos_vs_w17": 0.903415,
+              "k_avg": 7.03,
+              "w2_hits_per_layer": 2.83,
               "generated_tokens": 128,
-              "generated_text": "# Hash Table Collision Handling\n\nWhen two keys hash to the same index (bucket), a **collision** occurs. Here are the main strategies to resolve it:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of entries that hash to the same index.\n\n```\nIndex 0 \u2192 [null]\nIndex 1 \u2192 [key:42, val:\"apple\"] \u2192 [key:15, val:\"banana\"] \u2192 null\nIndex 2 \u2192 [null]\nIndex 3 \u2192 [key:7, val:\""
+              "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index (bucket). Since this is inevitable (especially with the pigeonhole principle), hash tables use several strategies to resolve it.\n\n---\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or another structure) of all entries that hash to the same index.\n\n```\nIndex:   0    1    2    3    4\n        [ ]  [ ]  [A\u2192B] [ ]  [C\u2192D]\n```\n\n- **Insertion"
             },
             {
               "label": "Code",
-              "tok_s": 49.51,
-              "ms_tok": 20.2,
-              "cos_vs_w17": 0.959703,
-              "k_avg": 6.86,
-              "w2_hits_per_layer": 1.53,
+              "tok_s": 70.47,
+              "ms_tok": 14.19,
+              "cos_vs_w17": 0.945127,
+              "k_avg": 6.97,
+              "w2_hits_per_layer": 2.79,
               "generated_tokens": 128,
-              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers, from simple to more advanced:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence (0-indexed).\n    \n    Returns:\n        The nth Fibonacci number.\n    \"\"\"\n    if n <= 0:\n        raise ValueError(\"n must be a positive integer\")\n    if n == 1:\n        return 0\n    if n == "
+              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence (0-indexed)\n    \n    Returns:\n        The nth Fibonacci number\n    \n    Examples:\n        >>> fibonacci(0)   # 0\n        >>> fibonacci(1)   # 1\n        >>> fibonacci(10)  # 55\n    \"\"\"\n   "
             }
           ],
           "ctx_sweep": [
             {
               "ctx": 512,
-              "tok_s": 75.27,
-              "ms_tok": 13.29,
-              "k_avg": 7.05,
-              "w2_hits_per_layer": 1.01,
-              "vram_gb": 9.58
+              "tok_s": 76.64,
+              "ms_tok": 13.05,
+              "k_avg": 7.12,
+              "w2_hits_per_layer": 2.46,
+              "vram_gb": 9.603
             },
             {
               "ctx": 32768,
-              "tok_s": 70.88,
-              "ms_tok": 14.11,
-              "k_avg": 7.04,
-              "w2_hits_per_layer": 0.99,
-              "vram_gb": 9.58
+              "tok_s": 75.81,
+              "ms_tok": 13.19,
+              "k_avg": 7.12,
+              "w2_hits_per_layer": 2.46,
+              "vram_gb": 9.603
             },
             {
               "ctx": 65536,
-              "tok_s": 75.04,
-              "ms_tok": 13.33,
-              "k_avg": 7.04,
-              "w2_hits_per_layer": 1.01,
-              "vram_gb": 9.58
+              "tok_s": 70.38,
+              "ms_tok": 14.21,
+              "k_avg": 7.11,
+              "w2_hits_per_layer": 2.47,
+              "vram_gb": 9.603
             },
             {
               "ctx": 131072,
-              "tok_s": 73.32,
-              "ms_tok": 13.64,
-              "k_avg": 7.05,
-              "w2_hits_per_layer": 1.02,
-              "vram_gb": 9.58
+              "tok_s": 69.8,
+              "ms_tok": 14.33,
+              "k_avg": 7.1,
+              "w2_hits_per_layer": 2.48,
+              "vram_gb": 9.603
             }
           ]
         }

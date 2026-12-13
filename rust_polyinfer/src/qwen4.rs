@@ -520,6 +520,133 @@ fn parse_w2_cold_manifest(path: &Path) -> Result<W2Manifest, String> {
     })
 }
 
+/// Zero-crate parser for the embedded JSON header inside `cold_experts_w2*.bin`
+/// (`magic[8] + u32_le hdr_len + utf8 JSON`, payload starts at `12 + hdr_len`).
+fn parse_w2_cold_bin_header(bin_path: &Path) -> Result<W2Manifest, String> {
+    let mut f = File::open(bin_path)
+        .map_err(|e| format!("Failed to open W2 bin {}: {}", bin_path.display(), e))?;
+    let mut prefix = [0u8; 12];
+    f.read_exact(&mut prefix)
+        .map_err(|e| format!("Failed to read W2 header prefix: {}", e))?;
+    let hdr_len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
+    let payload_base = (12 + hdr_len) as u64;
+    let mut hdr_bytes = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr_bytes)
+        .map_err(|e| format!("Failed to read W2 JSON header: {}", e))?;
+    let json = String::from_utf8(hdr_bytes)
+        .map_err(|e| format!("Invalid UTF-8 in W2 header: {}", e))?;
+
+    let find_int = |s: &str, key: &str, default: i64| -> i64 {
+        let pat = format!("\"{}\"", key);
+        if let Some(pos) = s.find(&pat) {
+            let rest = &s[pos + pat.len()..];
+            if let Some(colon) = rest.find(':') {
+                let tail = rest[colon + 1..].trim_start();
+                let num_s: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if let Ok(v) = num_s.parse::<i64>() {
+                    return v;
+                }
+            }
+        }
+        default
+    };
+
+    let group_size = find_int(&json, "group_size", 128) as i32;
+    let start_rank = find_int(&json, "start_rank", 100) as usize;
+    let n_cold = find_int(&json, "n_cold", 96) as usize;
+
+    // Parse "cold_ids_by_layer": [[...], [...], ...]
+    let mut cids_by_layer: Vec<Vec<usize>> = Vec::new();
+    if let Some(p0) = json.find("\"cold_ids_by_layer\"") {
+        let after = &json[p0..];
+        if let Some(b0) = after.find('[') {
+            let slice = &after[b0 + 1..];
+            let mut depth = 1i32;
+            let mut cur_start: Option<usize> = None;
+            for (idx, ch) in slice.char_indices() {
+                match ch {
+                    '[' => {
+                        depth += 1;
+                        if depth == 2 {
+                            cur_start = Some(idx + 1);
+                        }
+                    }
+                    ']' => {
+                        if depth == 2 {
+                            if let Some(st) = cur_start.take() {
+                                let nums: Vec<usize> = slice[st..idx]
+                                    .split(',')
+                                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                                    .collect();
+                                cids_by_layer.push(nums);
+                            }
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Parse "entries": [{ "layer": ..., "proj": "...", "w2_stride_bytes": ..., "offset_bytes": ... }, ...]
+    let mut entries: HashMap<(usize, String), (u64, usize)> = HashMap::new();
+    if let Some(p0) = json.find("\"entries\"") {
+        let after = &json[p0..];
+        if let Some(b0) = after.find('[') {
+            let slice = &after[b0 + 1..];
+            let mut obj_start: Option<usize> = None;
+            for (idx, ch) in slice.char_indices() {
+                match ch {
+                    '{' => obj_start = Some(idx),
+                    '}' => {
+                        if let Some(st) = obj_start.take() {
+                            let obj = &slice[st..=idx];
+                            let il = find_int(obj, "layer", -1);
+                            let stride = find_int(obj, "w2_stride_bytes", 0) as usize;
+                            let off_rel = find_int(obj, "offset_bytes", 0) as u64;
+                            let proj = if let Some(pp) = obj.find("\"proj\"") {
+                                let r = &obj[pp + 6..];
+                                if let Some(q1) = r.find('"') {
+                                    let r2 = &r[q1 + 1..];
+                                    r2.find('"').map(|q2| r2[..q2].to_string()).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if il >= 0 && !proj.is_empty() && stride > 0 {
+                                entries.insert((il as usize, proj), (payload_base + off_rel, stride));
+                            }
+                        }
+                    }
+                    ']' if obj_start.is_none() => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if cids_by_layer.is_empty() || entries.is_empty() {
+        return Err(format!("Failed to parse W2 JSON header from {}", bin_path.display()));
+    }
+    Ok(W2Manifest {
+        bin_path: bin_path.to_string_lossy().to_string(),
+        group_size,
+        start_rank,
+        n_cold,
+        cids_by_layer,
+        entries,
+    })
+}
+
 pub struct Qwen4RustEngine {
     pub drv: CudaDriver,
     pub device_name: String,
@@ -607,6 +734,7 @@ impl Qwen4RustEngine {
         top6_mass: f32,
         use_c2f: bool,
         use_w2_cold: bool,
+        w2_bin_override: Option<&Path>,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let drv = CudaDriver::load()?;
@@ -873,7 +1001,16 @@ impl Qwen4RustEngine {
         let mut total_w2_loaded = 0usize;
 
         let max_vram_e_per_layer = if use_w2_cold {
-            let man = parse_w2_cold_manifest(&model_dir.join("w2_cold_manifest.txt"))?;
+            let man = if let Some(wp) = w2_bin_override {
+                parse_w2_cold_bin_header(wp)?
+            } else {
+                let man_path = model_dir.join("w2_cold_manifest.txt");
+                if man_path.is_file() {
+                    parse_w2_cold_manifest(&man_path)?
+                } else {
+                    parse_w2_cold_bin_header(Path::new(r"E:\models\Qwen4-35B-A3B-UD-IQ2_S\cold_experts_w2.bin"))?
+                }
+            };
             let m_w2 = load_mod("qwen4_cold_w2.ptx")?;
             let m_w2d = load_mod("qwen4_w2_dispatch.ptx")?;
             mods.push(m_w2);

@@ -35,6 +35,7 @@ struct CliArgs {
     hybrid_suffix: bool,
     c2f: bool,
     w2_cold: bool,
+    w2_bin: Option<PathBuf>,
     mtp: bool,
     bp_1pass: bool,
     ampere_conv: bool,
@@ -65,6 +66,7 @@ fn parse_args() -> CliArgs {
     let mut hybrid_suffix = false;
     let mut c2f = false;
     let mut w2_cold = false;
+    let mut w2_bin: Option<PathBuf> = None;
     let mut mtp = false;
     let mut bp_1pass = false;
     let mut ampere_conv = false;
@@ -141,6 +143,11 @@ fn parse_args() -> CliArgs {
             "--w2-cold" => {
                 w2_cold = true;
                 i += 1;
+            }
+            "--w2-bin" if i + 1 < args.len() => {
+                w2_bin = Some(PathBuf::from(&args[i + 1]));
+                w2_cold = true;
+                i += 2;
             }
             "--mtp" => {
                 mtp = true;
@@ -249,6 +256,7 @@ fn parse_args() -> CliArgs {
         hybrid_suffix,
         c2f,
         w2_cold,
+        w2_bin,
         mtp,
         bp_1pass,
         ampere_conv,
@@ -609,6 +617,7 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
         &model_dir,
         cli.max_ctx,
         cli.max_draft_ctx,
+        cli.quest_stride,
         cli.superfuse,
         cli.no_shortlist,
     )?;
@@ -759,6 +768,7 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
         cli.top6_mass,
         cli.c2f,
         cli.w2_cold,
+        cli.w2_bin.as_deref(),
     )?;
     eng.set_debug_sync(cli.debug_sync);
     if cli.mtp {
