@@ -201,6 +201,7 @@ class Qwen4Wave17W2ColdEngine:
         cold_prune_tau: float = 0.14,
         keep_exact_top: int = 1,
         top6_mass: float = 0.0,
+        min_k: int = 6,
         qsa_top_k: int = 2048,
         c2f_lm_head_path: str = C2F_128_PATH,
         freqs_path: Optional[str] = None,
@@ -256,7 +257,7 @@ class Qwen4Wave17W2ColdEngine:
             cold_prune_tau=float(cold_prune_tau),
             keep_exact_top=int(keep_exact_top),
             adaptive_topk_tau=(float(top6_mass) if float(top6_mass) > 0.0 else 1.0),
-            adaptive_topk_min_k=6,
+            adaptive_topk_min_k=int(min_k),
             qsa_top_k=int(qsa_top_k),
             use_c2f_lm_head=has_c2f,
             c2f_lm_head_path=c2f_lm_head_path,
@@ -705,13 +706,15 @@ class Qwen4Wave17W2ColdEngine:
             "pinned_ram_gb": round(pinned_gb, 3),
         }
 
-    def set_top6_mass(self, top6_mass: float) -> None:
-        """Configure confidence-gated K_active = 8 -> 6 (0.0 disables, e.g. 0.85/0.88/0.90 enables).
-        Call `capture_graphs()` after changing this value.
+    def set_top6_mass(self, top6_mass: float, min_k: int = 6, qsa_top_k: Optional[int] = None) -> None:
+        """Configure confidence-gated K_active = 8 -> min_k (0.0 disables) and optional QSA top_k.
+        Call `capture_graphs()` after changing these values.
         """
         m = float(top6_mass)
-        self.engine.adaptive_topk_min_k = 6
+        self.engine.adaptive_topk_min_k = int(min_k)
         self.engine.adaptive_topk_tau = m if m > 0.0 else 1.0
+        if qsa_top_k is not None:
+            self.engine.qsa_top_k = int(qsa_top_k)
 
     def seed_kv_context(self, target_ctx: int) -> None:
         self.engine.seed_kv_context(target_ctx)

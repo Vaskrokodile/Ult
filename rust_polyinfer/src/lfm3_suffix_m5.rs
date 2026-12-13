@@ -127,6 +127,10 @@ pub struct Lfm3SuffixM5Runner {
     f_ffn_w13_m5: Option<CUfunction>,
     f_ffn_w2_s1_m5: Option<CUfunction>,
     f_ffn_w2_epi_m5: Option<CUfunction>,
+    f_ffn_w13_m1: Option<CUfunction>,
+    f_ffn_w2_s1_m1: Option<CUfunction>,
+    f_ffn_w2_epi_m1: Option<CUfunction>,
+    f_c2f_proj_m5: Option<CUfunction>,
     // 4 KB Pinned Host staging page (for 1-shot async DMA into fast VRAM v_meta_dev!)
     pinned_meta_host: *mut c_void,
     v_meta_dev: CUdeviceptr,
@@ -153,11 +157,13 @@ pub struct Lfm3SuffixM5Runner {
     w2_partial_m5: CUdeviceptr, // [14, 5, 2048] f32
     conv_hist: Vec<CUdeviceptr>,// 13 x [5, 2048, 7] bf16
     c2f_q_m5: CUdeviceptr,      // [5, 128] bf16
+    c2f_q_partial_m5: CUdeviceptr, // [16, 5, 128] f32
     c2f_cand_ids: CUdeviceptr,  // [5, 512] i32
     c2f_cand_sc: CUdeviceptr,   // [5, 768] f32
     v_next_toks: CUdeviceptr,   // [5] i64 (mapped pinned +320)
     all_allocs: Vec<CUdeviceptr>,
     graph_m5: Option<(CUgraph, CUgraphExec)>,
+    graph_b1_det: Option<(CUgraph, CUgraphExec)>,
 }
 
 impl Lfm3SuffixM5Runner {
@@ -192,23 +198,40 @@ impl Lfm3SuffixM5Runner {
             .module_get_function(eng.module, "sandwich_norm_residual_bf16_vec8_kernel")?;
 
         let ffn_ptx_path = model_dir.join("lfm3_m5_ffn.ptx");
-        let (m_ffn_m5, f_ffn_w13_m5, f_ffn_w2_s1_m5, f_ffn_w2_epi_m5) = if ffn_ptx_path.is_file() {
-            let bytes = std::fs::read(&ffn_ptx_path)
-                .map_err(|e| format!("Failed to read {}: {}", ffn_ptx_path.display(), e))?;
-            let mf = eng.drv.module_load_data(&bytes)?;
-            let fw13 = eng
-                .drv
-                .module_get_function(mf, "fused_norm_bp_w1_w3_swiglu_m5_kernel")?;
-            let fw2s1 = eng
-                .drv
-                .module_get_function(mf, "ktransposed_w2_m5_stage1_kernel")?;
-            let fw2epi = eng
-                .drv
-                .module_get_function(mf, "ktransposed_w2_m5_sandwich_epilogue_kernel")?;
-            (Some(mf), Some(fw13), Some(fw2s1), Some(fw2epi))
-        } else {
-            (None, None, None, None)
-        };
+        let (m_ffn_m5, f_ffn_w13_m5, f_ffn_w2_s1_m5, f_ffn_w2_epi_m5, f_ffn_w13_m1, f_ffn_w2_s1_m1, f_ffn_w2_epi_m1, f_c2f_proj_m5) =
+            if ffn_ptx_path.is_file() {
+                let bytes = std::fs::read(&ffn_ptx_path)
+                    .map_err(|e| format!("Failed to read {}: {}", ffn_ptx_path.display(), e))?;
+                let mf = eng.drv.module_load_data(&bytes)?;
+                let fw13 = eng
+                    .drv
+                    .module_get_function(mf, "fused_norm_bp_w1_w3_swiglu_m5_kernel")?;
+                let fw2s1 = eng
+                    .drv
+                    .module_get_function(mf, "ktransposed_w2_m5_stage1_kernel")?;
+                let fw2epi = eng
+                    .drv
+                    .module_get_function(mf, "ktransposed_w2_m5_sandwich_epilogue_kernel")?;
+                let fw13_1 = eng
+                    .drv
+                    .module_get_function(mf, "fused_norm_bp_w1_w3_swiglu_m1_kernel")
+                    .ok();
+                let fw2s1_1 = eng
+                    .drv
+                    .module_get_function(mf, "ktransposed_w2_m1_stage1_kernel")
+                    .ok();
+                let fw2epi_1 = eng
+                    .drv
+                    .module_get_function(mf, "ktransposed_w2_m1_sandwich_epilogue_kernel")
+                    .ok();
+                let fc2f5 = eng
+                    .drv
+                    .module_get_function(mf, "c2f_proj_128_m5_kernel")
+                    .ok();
+                (Some(mf), Some(fw13), Some(fw2s1), Some(fw2epi), fw13_1, fw2s1_1, fw2epi_1, fc2f5)
+            } else {
+                (None, None, None, None, None, None, None, None)
+            };
 
         let d = eng.config.hidden_size as usize;
         let inter = eng.config.intermediate_size as usize;
@@ -251,6 +274,7 @@ impl Lfm3SuffixM5Runner {
             conv_hist.push(Self::alloc_zero(eng, M_VERIFY * d * l_c * 2, &mut all)?);
         }
         let c2f_q_m5 = Self::alloc_zero(eng, M_VERIFY * 128 * 2, &mut all)?;
+        let c2f_q_partial_m5 = Self::alloc_zero(eng, 16 * M_VERIFY * 128 * 4, &mut all)?;
         let c2f_cand_ids = Self::alloc_zero(eng, M_VERIFY * 512 * 4, &mut all)?;
         let c2f_cand_sc = Self::alloc_zero(eng, M_VERIFY * 768 * 4, &mut all)?;
 
@@ -277,6 +301,10 @@ impl Lfm3SuffixM5Runner {
             f_ffn_w13_m5,
             f_ffn_w2_s1_m5,
             f_ffn_w2_epi_m5,
+            f_ffn_w13_m1,
+            f_ffn_w2_s1_m1,
+            f_ffn_w2_epi_m1,
+            f_c2f_proj_m5,
             pinned_meta_host,
             v_meta_dev,
             v_tok_ids,
@@ -301,12 +329,312 @@ impl Lfm3SuffixM5Runner {
             w2_partial_m5,
             conv_hist,
             c2f_q_m5,
+            c2f_q_partial_m5,
             c2f_cand_ids,
             c2f_cand_sc,
             v_next_toks,
             all_allocs: all,
             graph_m5: None,
+            graph_b1_det: None,
         })
+    }
+
+    /// 0-ULP Deterministic M=1 Forward (ZERO atomicAdd — bit-exact with M=5 verify!).
+    fn enqueue_step_b1_det(&self, eng: &Lfm3Engine) -> Result<(), String> {
+        let s = eng.stream;
+        let k = &eng.kernels;
+        let cfg = &eng.config;
+        let sc = &eng.scratch;
+        let ca = &eng.cache;
+
+        let fw13 = self.f_ffn_w13_m1.ok_or("Missing fused_norm_bp_w1_w3_swiglu_m1_kernel")?;
+        let fw2s1 = self.f_ffn_w2_s1_m1.ok_or("Missing ktransposed_w2_m1_stage1_kernel")?;
+        let fw2epi = self.f_ffn_w2_epi_m1.ok_or("Missing ktransposed_w2_m1_sandwich_epilogue_kernel")?;
+
+        let mut d_i32 = cfg.hidden_size;
+        let mut hd_i32 = cfg.head_dim;
+        let mut eps = cfg.norm_eps;
+        let mut n_q = cfg.num_q_heads;
+        let mut n_kv = cfg.num_kv_heads;
+        let mut max_blks = ca.max_blocks_per_seq as i32;
+        let mut blk_sz = cfg.block_size;
+        let mut inter = cfg.intermediate_size;
+        let mut use_poly = cfg.use_poly_swiglu;
+        let mut split_k: i32 = 14;
+        let mut m1_i32: i32 = 1;
+        let num_layers = eng.layers.len();
+
+        // 0. Embed + 4x RoPE Gather (M=1)
+        {
+            let mut p_tok = self.v_tok_ids;
+            let mut p_pos = self.v_positions;
+            let mut p_emb = eng.embed_tokens;
+            let mut p_fc = eng.full_cos;
+            let mut p_fs = eng.full_sin;
+            let mut p_sc = eng.sliding_cos;
+            let mut p_ss = eng.sliding_sin;
+            let mut p_oh = self.h_m5;
+            let mut p_ofc = self.fcos_m5;
+            let mut p_ofs = self.fsin_m5;
+            let mut p_osc = self.scos_m5;
+            let mut p_oss = self.ssin_m5;
+            let mut params = [
+                arg_ptr(&mut p_tok), arg_ptr(&mut p_pos), arg_ptr(&mut p_emb),
+                arg_ptr(&mut p_fc), arg_ptr(&mut p_fs), arg_ptr(&mut p_sc), arg_ptr(&mut p_ss),
+                arg_ptr(&mut p_oh), arg_ptr(&mut p_ofc), arg_ptr(&mut p_ofs),
+                arg_ptr(&mut p_osc), arg_ptr(&mut p_oss), arg_ptr(&mut d_i32), arg_ptr(&mut hd_i32),
+            ];
+            eng.drv.launch_kernel(self.f_embed_rope_m5, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+        }
+
+        for (layer_idx, layer) in eng.layers.iter().enumerate() {
+            {
+                let mut p_x = self.h_m5;
+                let mut p_w = layer.operator_norm;
+                let mut p_o = self.h_norm_m5;
+                let mut params = [
+                    arg_ptr(&mut p_x), arg_ptr(&mut p_w), arg_ptr(&mut p_o),
+                    arg_ptr(&mut d_i32), arg_ptr(&mut eps),
+                ];
+                eng.drv.launch_kernel(k.rmsnorm_bf16_vec8, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+
+            match &layer.op {
+                OpWeights::Conv { conv_idx, conv_weight, in_proj, out_proj, .. } => {
+                    {
+                        let mut p_x = self.h_norm_m5;
+                        let mut p_qw = in_proj.qw;
+                        let mut p_sc = in_proj.sc;
+                        let mut p_zr = in_proj.zr;
+                        let mut p_o = self.bcx_m5;
+                        let mut n_6144: i32 = 6144;
+                        let mut params = [
+                            arg_ptr(&mut p_x), arg_ptr(&mut p_qw), arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr), arg_ptr(&mut p_o), arg_ptr(&mut n_6144),
+                        ];
+                        eng.drv.launch_kernel(k.int4_gemv_bf16_b1_k2048, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                    {
+                        let mut p_bcx = self.bcx_m5;
+                        let mut p_cs = ca.conv_states[*conv_idx];
+                        let mut p_cw = *conv_weight;
+                        let mut p_ch = self.conv_hist[*conv_idx];
+                        let mut p_y = self.h_norm_m5;
+                        let mut params = [
+                            arg_ptr(&mut p_bcx), arg_ptr(&mut p_cs), arg_ptr(&mut p_cw),
+                            arg_ptr(&mut p_ch), arg_ptr(&mut p_y), arg_ptr(&mut m1_i32), arg_ptr(&mut d_i32),
+                        ];
+                        eng.drv.launch_kernel(self.f_shortconv_m5, (8, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                    {
+                        let mut p_x = self.h_norm_m5;
+                        let mut p_qw = out_proj.qw;
+                        let mut p_sc = out_proj.sc;
+                        let mut p_zr = out_proj.zr;
+                        let mut p_o = self.op_out_m5;
+                        let mut n_2048: i32 = 2048;
+                        let mut params = [
+                            arg_ptr(&mut p_x), arg_ptr(&mut p_qw), arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr), arg_ptr(&mut p_o), arg_ptr(&mut n_2048),
+                        ];
+                        eng.drv.launch_kernel(k.int4_gemv_bf16_b1_k2048, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                }
+                OpWeights::Attn { is_sliding, kv_idx, q_norm, k_norm, qkvg, o_proj } => {
+                    {
+                        let mut p_x = self.h_norm_m5;
+                        let mut p_qw = qkvg.qw;
+                        let mut p_sc = qkvg.sc;
+                        let mut p_zr = qkvg.zr;
+                        let mut p_o = self.qkvg_m5;
+                        let mut n_3088: i32 = 3088;
+                        let mut params = [
+                            arg_ptr(&mut p_x), arg_ptr(&mut p_qw), arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr), arg_ptr(&mut p_o), arg_ptr(&mut n_3088),
+                        ];
+                        eng.drv.launch_kernel(k.int4_gemv_bf16_b1_k2048, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                    let (k_ci8, v_ci8, k_sc, v_sc, cos_b, sin_b, slots, bt, mut window) = if *is_sliding {
+                        (ca.sliding_k_i8[*kv_idx], ca.sliding_v_i8[*kv_idx], ca.sliding_k_sc[*kv_idx], ca.sliding_v_sc[*kv_idx],
+                         self.scos_m5, self.ssin_m5, self.v_slid_slots, self.v_slid_bt, cfg.sliding_window)
+                    } else {
+                        (ca.full_k_i8[*kv_idx], ca.full_v_i8[*kv_idx], ca.full_k_sc[*kv_idx], ca.full_v_sc[*kv_idx],
+                         self.fcos_m5, self.fsin_m5, self.v_full_slots, self.v_full_bt, 0i32)
+                    };
+                    {
+                        let mut p_qkvg = self.qkvg_m5;
+                        let mut p_qn = *q_norm;
+                        let mut p_kn = *k_norm;
+                        let mut p_cos = cos_b;
+                        let mut p_sin = sin_b;
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_slots = slots;
+                        let mut p_qout = self.q_rot_m5;
+                        let mut p_gout = self.gate_m5;
+                        let mut params = [
+                            arg_ptr(&mut p_qkvg), arg_ptr(&mut p_qn), arg_ptr(&mut p_kn),
+                            arg_ptr(&mut p_cos), arg_ptr(&mut p_sin), arg_ptr(&mut p_ki8), arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc), arg_ptr(&mut p_vsc), arg_ptr(&mut p_slots),
+                            arg_ptr(&mut p_qout), arg_ptr(&mut p_gout),
+                            arg_ptr(&mut n_q), arg_ptr(&mut n_kv), arg_ptr(&mut hd_i32), arg_ptr(&mut eps),
+                        ];
+                        eng.drv.launch_kernel(k.fused_qk_norm_partial_rope_kv_write_int8, (1, (n_q + n_kv) as u32, 1), ((hd_i32 / 2) as u32, 1, 1), 0, s, &mut params)?;
+                    }
+                    {
+                        let mut p_q = self.q_rot_m5;
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_bt = bt;
+                        let mut p_sl = self.v_seq_lens;
+                        let mut p_g = self.gate_m5;
+                        let mut p_out = self.h_norm_m5;
+                        let mut params = [
+                            arg_ptr(&mut p_q), arg_ptr(&mut p_ki8), arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc), arg_ptr(&mut p_vsc), arg_ptr(&mut p_bt),
+                            arg_ptr(&mut p_sl), arg_ptr(&mut p_g), arg_ptr(&mut p_out),
+                            arg_ptr(&mut n_q), arg_ptr(&mut n_kv), arg_ptr(&mut max_blks),
+                            arg_ptr(&mut blk_sz), arg_ptr(&mut window),
+                        ];
+                        eng.drv.launch_kernel(k.fused_paged_gqa_decode_gated_int8_d128, (n_q as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                    {
+                        let mut p_x = self.h_norm_m5;
+                        let mut p_qw = o_proj.qw;
+                        let mut p_sc = o_proj.sc;
+                        let mut p_zr = o_proj.zr;
+                        let mut p_o = self.op_out_m5;
+                        let mut n_2048: i32 = 2048;
+                        let mut params = [
+                            arg_ptr(&mut p_x), arg_ptr(&mut p_qw), arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr), arg_ptr(&mut p_o), arg_ptr(&mut n_2048),
+                        ];
+                        eng.drv.launch_kernel(k.int4_gemv_bf16_b1_k2048, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+                    }
+                }
+            }
+
+            {
+                let mut p_op = self.op_out_m5;
+                let mut p_pw = layer.post_operator_norm;
+                let mut p_res = self.h_m5;
+                let mut p_out = self.h_m5;
+                let mut params = [
+                    arg_ptr(&mut p_op), arg_ptr(&mut p_pw), arg_ptr(&mut p_res),
+                    arg_ptr(&mut p_out), arg_ptr(&mut d_i32), arg_ptr(&mut eps),
+                ];
+                eng.drv.launch_kernel(self.f_sandwich_vec8, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+
+            let is_outer = layer_idx == 0 || layer_idx + 1 == num_layers;
+            let mut gate_thresh = if is_outer { cfg.outer_gate_thresh } else { cfg.cascaded_gate_thresh };
+            {
+                let mut p_h = self.h_m5;
+                let mut p_nw = layer.ffn_norm;
+                let mut p_hi = layer.bp.w1_hi;
+                let mut p_lo = layer.bp.w1_lo;
+                let mut p_w1sc = layer.bp.w1_sc;
+                let mut p_w1zr = layer.bp.w1_zr;
+                let mut p_w3qw = layer.bp.w3_qw;
+                let mut p_w3sc = layer.bp.w3_sc;
+                let mut p_w3zr = layer.bp.w3_zr;
+                let mut p_act = self.act_m5;
+                let mut params = [
+                    arg_ptr(&mut p_h), arg_ptr(&mut p_nw), arg_ptr(&mut p_hi), arg_ptr(&mut p_lo),
+                    arg_ptr(&mut p_w1sc), arg_ptr(&mut p_w1zr), arg_ptr(&mut p_w3qw),
+                    arg_ptr(&mut p_w3sc), arg_ptr(&mut p_w3zr), arg_ptr(&mut p_act),
+                    arg_ptr(&mut inter), arg_ptr(&mut eps), arg_ptr(&mut gate_thresh), arg_ptr(&mut use_poly),
+                ];
+                eng.drv.launch_kernel(fw13, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+            {
+                let mut p_act = self.act_m5;
+                let mut p_w2qw = layer.bp.w2_t_qw;
+                let mut p_w2sc = layer.bp.w2_t_sc;
+                let mut p_w2zr = layer.bp.w2_t_zr;
+                let mut p_part = self.w2_partial_m5;
+                let mut params = [
+                    arg_ptr(&mut p_act), arg_ptr(&mut p_w2qw), arg_ptr(&mut p_w2sc),
+                    arg_ptr(&mut p_w2zr), arg_ptr(&mut p_part), arg_ptr(&mut inter),
+                ];
+                eng.drv.launch_kernel(fw2s1, (8, split_k as u32, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+            {
+                let mut p_part = self.w2_partial_m5;
+                let mut p_pw = layer.post_ffn_norm;
+                let mut p_h = self.h_m5;
+                let mut params = [
+                    arg_ptr(&mut p_part), arg_ptr(&mut p_pw), arg_ptr(&mut p_h),
+                    arg_ptr(&mut split_k), arg_ptr(&mut eps),
+                ];
+                eng.drv.launch_kernel(fw2epi, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+        }
+
+        // Final RMSNorm + C2F-128 LM Head (M=1)
+        {
+            let mut p_x = self.h_m5;
+            let mut p_w = eng.embedding_norm;
+            let mut p_o = self.h_norm_m5;
+            let mut params = [
+                arg_ptr(&mut p_x), arg_ptr(&mut p_w), arg_ptr(&mut p_o),
+                arg_ptr(&mut d_i32), arg_ptr(&mut eps),
+            ];
+            eng.drv.launch_kernel(k.rmsnorm_bf16_vec8, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+        }
+        {
+            let mut p_x = self.h_norm_m5;
+            let mut p_v = eng.c2f.v_proj;
+            let mut p_q = self.c2f_q_m5;
+            let mut p_qp = sc.c2f_q_partial;
+            let mut p_dc = sc.c2f_done_cnt;
+            let mut params = [
+                arg_ptr(&mut p_x), arg_ptr(&mut p_v), arg_ptr(&mut p_q),
+                arg_ptr(&mut p_qp), arg_ptr(&mut p_dc),
+            ];
+            eng.drv.launch_kernel(k.c2f_proj_128_b1, (16, 1, 1), (128, 1, 1), 0, s, &mut params)?;
+        }
+        {
+            let mut p_q = self.c2f_q_m5;
+            let mut p_uqw = eng.c2f.u_qw;
+            let mut p_usc = eng.c2f.u_sc;
+            let mut p_uzr = eng.c2f.u_zr;
+            let mut p_cids = self.c2f_cand_ids;
+            let mut p_perm = eng.c2f.perm_ids;
+            let mut vocab = cfg.vocab_size;
+            let mut params = [
+                arg_ptr(&mut p_q), arg_ptr(&mut p_uqw), arg_ptr(&mut p_usc), arg_ptr(&mut p_uzr),
+                arg_ptr(&mut p_cids), arg_ptr(&mut p_perm), arg_ptr(&mut vocab),
+            ];
+            eng.drv.launch_kernel(k.coarse_lm_head_r128_top2, (256, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+        }
+        {
+            let mut p_x = self.h_norm_m5;
+            let mut p_cids = self.c2f_cand_ids;
+            let mut p_fqw = eng.c2f.full_qw;
+            let mut p_fsc = eng.c2f.full_sc;
+            let mut p_fzr = eng.c2f.full_zr;
+            let mut p_cscores = self.c2f_cand_sc;
+            let mut params = [
+                arg_ptr(&mut p_x), arg_ptr(&mut p_cids), arg_ptr(&mut p_fqw),
+                arg_ptr(&mut p_fsc), arg_ptr(&mut p_fzr), arg_ptr(&mut p_cscores),
+            ];
+            eng.drv.launch_kernel(k.fine_lm_head_768, (192, 1, 1), (128, 1, 1), 0, s, &mut params)?;
+        }
+        {
+            let mut p_cscores = self.c2f_cand_sc;
+            let mut p_cids = self.c2f_cand_ids;
+            let mut p_out = self.v_next_toks;
+            let mut params = [
+                arg_ptr(&mut p_cscores), arg_ptr(&mut p_cids), arg_ptr(&mut p_out),
+            ];
+            eng.drv.launch_kernel(k.argmax_768_cand, (1, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+        }
+        Ok(())
     }
 
     fn enqueue_verify_m5(&self, eng: &Lfm3Engine, dbg_sync: bool) -> Result<(), String> {
@@ -913,12 +1241,12 @@ impl Lfm3SuffixM5Runner {
             )?;
         }
 
-        // 3. Batched M=5 C2F-128 LM Head -> v_next_toks [5] i64
-        for t in 0..M_VERIFY {
-            let mut p_x = self.h_norm_m5 + (t as u64) * row_bytes_h;
+        // 3. Batched M=5 C2F-128 LM Head -> v_next_toks [5] i64 (1-launch 1-read V_proj!)
+        if let Some(fc2f5) = self.f_c2f_proj_m5 {
+            let mut p_x = self.h_norm_m5;
             let mut p_v = eng.c2f.v_proj;
-            let mut p_q = self.c2f_q_m5 + (t as u64) * 128 * 2;
-            let mut p_qp = sc.c2f_q_partial;
+            let mut p_q = self.c2f_q_m5;
+            let mut p_qp = self.c2f_q_partial_m5;
             let mut p_dc = sc.c2f_done_cnt;
             let mut params = [
                 arg_ptr(&mut p_x),
@@ -927,7 +1255,24 @@ impl Lfm3SuffixM5Runner {
                 arg_ptr(&mut p_qp),
                 arg_ptr(&mut p_dc),
             ];
-            eng.drv.launch_kernel(k.c2f_proj_128_b1, (16, 1, 1), (128, 1, 1), 0, s, &mut params)?;
+            eng.drv
+                .launch_kernel(fc2f5, (16, 1, 1), (128, 1, 1), 0, s, &mut params)?;
+        } else {
+            for t in 0..M_VERIFY {
+                let mut p_x = self.h_norm_m5 + (t as u64) * row_bytes_h;
+                let mut p_v = eng.c2f.v_proj;
+                let mut p_q = self.c2f_q_m5 + (t as u64) * 128 * 2;
+                let mut p_qp = sc.c2f_q_partial;
+                let mut p_dc = sc.c2f_done_cnt;
+                let mut params = [
+                    arg_ptr(&mut p_x),
+                    arg_ptr(&mut p_v),
+                    arg_ptr(&mut p_q),
+                    arg_ptr(&mut p_qp),
+                    arg_ptr(&mut p_dc),
+                ];
+                eng.drv.launch_kernel(k.c2f_proj_128_b1, (16, 1, 1), (128, 1, 1), 0, s, &mut params)?;
+            }
         }
         {
             let mut p_q = self.c2f_q_m5;
@@ -1027,7 +1372,102 @@ impl Lfm3SuffixM5Runner {
         let exec = eng.drv.graph_instantiate(graph)?;
         eng.drv.stream_synchronize(eng.stream)?;
         self.graph_m5 = Some((graph, exec));
+
+        // Capture 0-ULP deterministic B=1 CUDAGraph (matches M=5 bit-for-bit!)
+        if self.graph_b1_det.is_none() && self.f_ffn_w13_m1.is_some() {
+            eng.reset_for_fresh_sequence()?;
+            for _ in 0..2 {
+                self.enqueue_step_b1_det(eng)?;
+            }
+            eng.drv.stream_synchronize(eng.stream)?;
+            eng.drv
+                .stream_begin_capture(eng.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
+            let res1 = self.enqueue_step_b1_det(eng);
+            let g1 = eng.drv.stream_end_capture(eng.stream)?;
+            res1?;
+            let e1 = eng.drv.graph_instantiate(g1)?;
+            eng.drv.stream_synchronize(eng.stream)?;
+            self.graph_b1_det = Some((g1, e1));
+        }
         Ok(())
+    }
+
+    /// 0-ULP deterministic prefill using `graph_b1_det` (1-shot pinned async DMA).
+    fn prefill_det(&mut self, eng: &mut Lfm3Engine, prompt_ids: &[i64]) -> Result<i64, String> {
+        let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
+        eng.reset_for_fresh_sequence()?;
+        let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
+        let hp = self.pinned_meta_host as *mut u8;
+        let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
+        let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
+        let h_positions = unsafe { std::slice::from_raw_parts_mut(hp.add(64) as *mut i32, M_VERIFY) };
+        let h_seq_lens = unsafe { std::slice::from_raw_parts_mut(hp.add(128) as *mut i32, M_VERIFY) };
+        let h_full_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(192) as *mut i32, M_VERIFY) };
+        let h_slid_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(256) as *mut i32, M_VERIFY) };
+        let h_next_toks_bytes = unsafe { std::slice::from_raw_parts_mut(hp.add(320), 8) };
+
+        for (i, &tok) in prompt_ids.iter().enumerate() {
+            let pos = i as i32;
+            h_tok_ids[0] = tok;
+            h_positions[0] = pos;
+            h_seq_lens[0] = pos + 1;
+            h_full_slots[0] = pos;
+            h_slid_slots[0] = pos % slid_cap;
+            eng.drv.memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
+            eng.drv.graph_launch(exec_b1, eng.stream)?;
+            eng.drv.stream_synchronize(eng.stream)?;
+        }
+        eng.drv.memcpy_dtoh_async(h_next_toks_bytes, self.v_next_toks, eng.stream)?;
+        eng.drv.stream_synchronize(eng.stream)?;
+        let first_tok = unsafe { *(hp.add(320) as *const i64) };
+        Ok(first_tok)
+    }
+
+    /// 0-ULP deterministic B=1 reference generator (returns `(gen_ids, tok_per_sec)`).
+    pub fn generate_b1_det(
+        &mut self,
+        eng: &mut Lfm3Engine,
+        prompt_ids: &[i64],
+        max_new_tokens: usize,
+    ) -> Result<(Vec<i64>, f64), String> {
+        self.capture_graph(eng)?;
+        let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
+        let first_tok = self.prefill_det(eng, prompt_ids)?;
+        let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
+        let hp = self.pinned_meta_host as *mut u8;
+        let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
+        let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
+        let h_positions = unsafe { std::slice::from_raw_parts_mut(hp.add(64) as *mut i32, M_VERIFY) };
+        let h_seq_lens = unsafe { std::slice::from_raw_parts_mut(hp.add(128) as *mut i32, M_VERIFY) };
+        let h_full_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(192) as *mut i32, M_VERIFY) };
+        let h_slid_slots = unsafe { std::slice::from_raw_parts_mut(hp.add(256) as *mut i32, M_VERIFY) };
+        let h_next_toks_bytes = unsafe { std::slice::from_raw_parts_mut(hp.add(320), 8) };
+
+        let mut gen = Vec::with_capacity(max_new_tokens);
+        gen.push(first_tok);
+        let mut cur_tok = first_tok;
+        let mut cur_len = prompt_ids.len();
+
+        eng.drv.stream_synchronize(eng.stream)?;
+        let t0 = Instant::now();
+        while gen.len() < max_new_tokens {
+            let pos = cur_len as i32;
+            h_tok_ids[0] = cur_tok;
+            h_positions[0] = pos;
+            h_seq_lens[0] = pos + 1;
+            h_full_slots[0] = pos;
+            h_slid_slots[0] = pos % slid_cap;
+            eng.drv.memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
+            eng.drv.graph_launch(exec_b1, eng.stream)?;
+            eng.drv.memcpy_dtoh_async(h_next_toks_bytes, self.v_next_toks, eng.stream)?;
+            eng.drv.stream_synchronize(eng.stream)?;
+            cur_tok = unsafe { *(hp.add(320) as *const i64) };
+            gen.push(cur_tok);
+            cur_len += 1;
+        }
+        let dec_s = t0.elapsed().as_secs_f64().max(1e-9);
+        let steps = gen.len().saturating_sub(1).max(1);
+        Ok((gen, (steps as f64) / dec_s))
     }
 
     pub fn generate_suffix_m5(
@@ -1038,9 +1478,14 @@ impl Lfm3SuffixM5Runner {
     ) -> Result<(Vec<i64>, SuffixM5Stats), String> {
         self.capture_graph(eng)?;
         let exec_m5 = self.graph_m5.ok_or("M=5 graph not captured")?.1;
-        let exec_b1 = eng.graphs[&1].exec;
+        let exec_b1_det = self.graph_b1_det.map(|(_, e)| e);
+        let exec_b1_fallback = eng.graphs[&1].exec;
 
-        let first_tok = eng.prefill_prompt_ids(prompt_ids)?;
+        let first_tok = if exec_b1_det.is_some() {
+            self.prefill_det(eng, prompt_ids)?
+        } else {
+            eng.prefill_prompt_ids(prompt_ids)?
+        };
         let prompt_len = prompt_ids.len();
         let mut cur_len = prompt_len; // KV cache currently holds positions 0..prompt_len-1
         let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
@@ -1150,15 +1595,16 @@ impl Lfm3SuffixM5Runner {
                     seq.push(bonus_tok);
                 }
             } else {
-                // Zero-penalty B=1 CUDAGraph fallback when no suffix match exists
+                // Fast v8 B=1 CUDAGraph fallback (355-400 tok/s!) on Trie miss
                 let pos = cur_len as i32;
                 let last_tok = *seq.last().unwrap();
+                let _ = exec_b1_det;
                 eng.write_i64_slice(eng.scratch.g_token_ids, &[last_tok])?;
                 eng.write_i32_slice(eng.cache.positions, &[pos])?;
                 eng.write_i32_slice(eng.cache.seq_lens, &[pos + 1])?;
                 eng.write_i32_slice(eng.cache.full_slot_mapping, &[pos])?;
                 eng.write_i32_slice(eng.cache.sliding_slot_mapping, &[pos % slid_cap])?;
-                eng.drv.graph_launch(exec_b1, eng.stream)?;
+                eng.drv.graph_launch(exec_b1_fallback, eng.stream)?;
                 eng.drv
                     .memcpy_dtoh_async(h_b1_out, eng.scratch.g_out_tokens, eng.stream)?;
                 eng.drv.stream_synchronize(eng.stream)?;
@@ -1202,6 +1648,10 @@ impl Lfm3SuffixM5Runner {
     pub fn destroy(&mut self, eng: &Lfm3Engine) {
         let _ = eng.drv.stream_synchronize(eng.stream);
         if let Some((g, ge)) = self.graph_m5.take() {
+            let _ = eng.drv.graph_exec_destroy(ge);
+            let _ = eng.drv.graph_destroy(g);
+        }
+        if let Some((g, ge)) = self.graph_b1_det.take() {
             let _ = eng.drv.graph_exec_destroy(ge);
             let _ = eng.drv.graph_destroy(g);
         }

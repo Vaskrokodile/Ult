@@ -58,6 +58,7 @@ pub struct Qwen4Config {
     pub eps: f32,
     pub cold_prune_tau: f32,
     pub top6_mass: f32,
+    pub top6_min_k: i32,
     pub keep_exact_top: i32,
     pub qsa_top_k: i32,
     pub ple_ngram: i32,
@@ -94,6 +95,7 @@ impl Default for Qwen4Config {
             eps: 1e-6,
             cold_prune_tau: 0.14,
             top6_mass: 0.0,
+            top6_min_k: 6,
             keep_exact_top: 1,
             qsa_top_k: 2048,
             ple_ngram: 3,
@@ -732,6 +734,7 @@ impl Qwen4RustEngine {
         max_ctx_override: Option<usize>,
         cold_prune_tau_override: Option<f32>,
         top6_mass: f32,
+        top6_min_k: i32,
         use_c2f: bool,
         use_w2_cold: bool,
         w2_bin_override: Option<&Path>,
@@ -769,6 +772,7 @@ impl Qwen4RustEngine {
         cfg.max_ctx = max_ctx_override.map(|m| m.min(exp_max_ctx)).unwrap_or(exp_max_ctx);
         cfg.cold_prune_tau = cold_prune_tau_override.unwrap_or_else(|| kv_f32(&kv_map, "cold_prune_tau", 0.14));
         cfg.top6_mass = top6_mass;
+        cfg.top6_min_k = top6_min_k.clamp(1, cfg.top_k);
         cfg.keep_exact_top = kv_i32(&kv_map, "keep_exact_top", 1);
         cfg.eps = kv_f32(&kv_map, "eps", 1e-6);
 
@@ -1374,13 +1378,14 @@ impl Qwen4RustEngine {
             format!("{}/256/L", max_vram_e_per_layer)
         };
         println!(
-            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B {} on {} | max_ctx={} | VRAM experts={} | tau={} | top6_mass={} | lm_head={} | VRAM={} | {:.1} ms",
+            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B {} on {} | max_ctx={} | VRAM experts={} | tau={} | top6_mass={} (min_k={}) | lm_head={} | VRAM={} | {:.1} ms",
             if w2_cold.is_some() { "Wave 17 W2-Cold" } else { "Wave 11D Gold" },
             device_name,
             cfg.max_ctx,
             tier_str,
             cfg.cold_prune_tau,
             cfg.top6_mass,
+            cfg.top6_min_k,
             if c2f.is_some() { "C2F-128+PinnedQ5_K" } else { "FullQ5_K" },
             vram_str,
             load_ms,
@@ -1896,7 +1901,7 @@ impl Qwen4RustEngine {
             let mut p_dk = sc.d_k_active;
             let mut p_acc = sc.d_k_accum;
             let mut tk = cfg.top_k;
-            let mut min_k: i32 = if cfg.top6_mass > 0.0 { 6 } else { 1 };
+            let mut min_k: i32 = if cfg.top6_mass > 0.0 { cfg.top6_min_k } else { 1 };
             let mut tau_cum: f32 = if cfg.top6_mass > 0.0 { cfg.top6_mass } else { 1.0 };
             let mut vram_tail: i32 = 0;
             let mut keep1: i32 = 1;

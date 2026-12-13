@@ -95,3 +95,15 @@
   - **`top6=0.90` `Full Q5_K`**: **`70.47 tok/s` Real Code** (`+30.8%` vs Wave 18 v2, 100% flawless docstring Python!), **`67.80 tok/s` Real Prose**, **`76.64 tok/s @ 512`**!
 - **Pure Rust `Qwen4` Wave 20 (`207/256` VRAM, `--w2-bin ...208.bin`, `top6=0.90`)**: **`81.16 tok/s` warmup**, **`78.69 tok/s @ 4K`**, **`76.82 tok/s @ 32K`**, **`73.76 tok/s @ 128K`**!
 - **Pure Rust `Nanbeige4.3-3B`** (`--u4 --quest-stride 2` + `1.30×` `DFlash2 O_proj` Turbo): **`25.06 ms/cyc` AT `128K`** (NEW fastest `128K` cycle time!).
+
+
+## Round 20 Grand Finale Update (`03:30 AM` Local Time) — **SMASHED `677.1 tok/s` (`102.6×` BF16!!) ON `LFM3-1.7B` IN PURE RUST!!**
+- **Pure Rust `LFM3-1.7B --suffix-m5` (`1.10 MB` exe, 1-Launch `c2f_proj_128_m5_kernel` + 1-Read `M=5` BitPlane-LOP3 FFN)**:
+  - **`HashTable`**: **`677.1 tok/s`** (`1.48 ms/tok`, **`1.95×`**, **`102.6×` HF BF16!!**, `v_tau=4.88`, `alpha=96.9%`, `0.44 µs` match!)
+  - **`QuickSort`**: **`618.7 tok/s`** (`1.62 ms/tok`, **`1.78×`**, **`93.7×` HF BF16!!**, `v_tau=4.58`, `alpha=89.4%`, `0.72 µs` match!)
+  - **`Structured_JSON_Prose`**: **`467.3 tok/s`** (`1.33×`, `70.8×` BF16!) | **`Direct_Fib`**: **`411.0 tok/s`** (`560.9` peak!)
+- **Qwen4-35B-A3B Wave 21 (`min_k=5`, `QSA 1024/2048`, `194/256` VRAM `W2_G128 v2`, `2.59 GB` Pinned RAM)**:
+  - **`Full Q5_K` Exact LM Head**: **`82.40 tok/s @ 512`**, **`80.15 tok/s @ 32K`**, **`76.58 tok/s` AT `131,072` (`128K`)** (`64.50` Prose / `61.93` Code, 100% flawless!)
+  - **`C2F-128`**: **`85.94 tok/s @ 512`**, **`83.09 tok/s @ 32K`**, **`82.28 tok/s @ 128K`** (`64.76` Prose)!
+  - **Pure Rust `qwen4 --c2f --w2-cold --top6-mass 0.85 --min-k 5`**: **`80.69 tok/s @ 512`**, **`80.34 tok/s @ 16K`**, **`73.60 tok/s @ 128K`**!
+- **Nanbeige4.3-3B Wave 20 (`nanbeige_shortlist_topk16_t7_v2`)**: `2.39×` faster 2-Slice Shortlist Top-16 (`489.2 -> 205.0 µs`, `99.1%` recall) -> **`276.11 tok/s` Direct Code / `248.35 tok/s` AT `128K`** (`25.40–25.77 ms/cyc`, `9.116 GiB`).

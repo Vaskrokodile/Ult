@@ -43,6 +43,8 @@ from nanbeige_dflash2_turbo_t8 import (  # noqa: E402
     q3_1_g64_dflash2_o_proj_turbo_t8,
     q4_1_lm_head_shortlist_turbo_t8,
 )
+from nanbeige_shortlist_argmax_t7 import q4_1_shortlist_argmax_t7  # noqa: E402
+from nanbeige_shortlist_topk16_t7 import q4_1_shortlist_topk16_t7  # noqa: E402
 from nanbeige_fused_cycle_kernel import (  # noqa: E402
     dflash2_accept_commit_gpu,
     embed_q4_1_lookup_t8,
@@ -118,6 +120,8 @@ class NanbeigeDFlash2Engine:
         c2f_path: Optional[str] = None,
         c2f_top_c: int = 256,
         drafter_vocab_limit: Optional[int] = None,
+        use_fused_shortlist_argmax: bool = False,
+        use_fused_shortlist_topk16: bool = True,
         use_fused_lm_argmax: bool = True,
         use_tc_attn_m8: bool = False,
         use_dflash2_superfuse: bool = False,
@@ -178,6 +182,8 @@ class NanbeigeDFlash2Engine:
             self.drafter_vocab_limit: Optional[int] = v_lim if v_lim < eng.vocab_size else None
         else:
             self.drafter_vocab_limit = None
+        self.use_fused_shortlist_argmax = bool(use_fused_shortlist_argmax)
+        self.use_fused_shortlist_topk16 = bool(use_fused_shortlist_topk16)
         self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
         self.use_tc_attn_m8 = bool(use_tc_attn_m8)
         self.use_dflash2_superfuse = bool(use_dflash2_superfuse)
@@ -862,7 +868,39 @@ class NanbeigeDFlash2Engine:
         rmsnorm_bf16(h, df.final_norm, h, eps=df.eps)
         self._df_pred_h_7.copy_(h[1:B])
 
-        if self.drafter_vocab_limit is not None and self.drafter_vocab_limit < eng.vocab_size:
+        if (
+            self.use_fused_shortlist_argmax
+            and self.drafter_vocab_limit is not None
+            and self.drafter_vocab_limit <= 151552
+            and (not getattr(eng, "is_q3_lm", False))
+        ):
+            # Round 19 Grand Finale: 2-launch fused 2-Slice Shortlist Q4_1 + online FP32 argmax
+            # (ZERO BF16 logit HBM writes, skips topk16 + merge + CandidateSelector -> -0.4-0.6 ms/cycle!)
+            x_q8_7 = self._df_x_q8_3072_8[: B - 1]
+            quantize_x_q8_1(self._df_pred_h_7, x_q8_7)
+            q4_1_shortlist_argmax_t7(
+                eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7, self._d_block_ids_8,
+                N_lo=int(self.drafter_vocab_limit), hi_off=151552, N_hi=2048, K=H,
+                anchor_tok_dev=self._df_ids_8[:1],
+            )
+            return
+
+        if (
+            self.use_fused_shortlist_topk16
+            and self.drafter_vocab_limit is not None
+            and self.drafter_vocab_limit <= 47104
+            and (not getattr(eng, "is_q3_lm", False))
+        ):
+            # Round 20 Grand Finale: 2-launch fused 2-Slice Shortlist Q4_1 + online Top-16
+            # (ZERO BF16 logit HBM writes, preserves 100% of CandidateSelector tau = 6.70!)
+            x_q8_7 = self._df_x_q8_3072_8[: B - 1]
+            quantize_x_q8_1(self._df_pred_h_7, x_q8_7)
+            cand_ids, vals = q4_1_shortlist_topk16_t7(
+                eng.lm_q4, eng.lm_sc, eng.lm_mn, x_q8_7,
+                self._df_cand_ids_7, self._df_cand_vals_7,
+                N_lo=int(self.drafter_vocab_limit), hi_off=151552, N_hi=2048, K=H,
+            )
+        elif self.drafter_vocab_limit is not None and self.drafter_vocab_limit < eng.vocab_size:
             # 2-Slice Zero-VRAM BPE Shortlist: [0..N_lo) U [151552..153600) (Nanbeige ASCII/punct/digit bank!)
             N_lo = int(self.drafter_vocab_limit)
             HI_OFF = 151552
