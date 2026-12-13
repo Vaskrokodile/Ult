@@ -89,6 +89,7 @@ def main() -> None:
     parser.add_argument("--quest-top-p", type=int, default=None, help="Quest top-P pages (default 32 => 40 total pages in --wave6c, or 32/64 engine default)")
     parser.add_argument("--u4", action="store_true", help="Wave 7: Single-Graph U=4 Zero-CPU-Round-Trip speculative loop (generate_dflash2_u4)")
     parser.add_argument("--tc-attn", action="store_true", help="Use INT8 Tensor Core m16n8k32 M=8 sparse verify attention (gqa6_int4_verify_m8_tc_mma_dpos)")
+    parser.add_argument("--superfuse", action="store_true", help="Use cuBLAS-free BF16 TC DFlash2 superfuse (fused_dflash2_rmsnorm_convproj_gconv_q8)")
     parser.add_argument("--direct-code", action="store_true", help="Also benchmark 3 direct Code/Math continuations (fibonacci_dp, HashTable, Euclid primes)")
     parser.add_argument("--wave6c", action="store_true", help="Wave 6C preset: enables --dflash2-q3 + --use-c2f-drafter + --direct-code + 40pg Quest")
     parser.add_argument("--model-dir", type=str, default=DEFAULT_MODEL_DIR)
@@ -158,6 +159,7 @@ def main() -> None:
         use_c2f_drafter=args.use_c2f_drafter,
         c2f_top_c=args.c2f_top_c,
         use_tc_attn_m8=args.tc_attn,
+        use_dflash2_superfuse=args.superfuse,
         verbose=True,
     )
     df_eng.capture_graphs()
@@ -377,6 +379,7 @@ def main() -> None:
         "max_sel_pages": eng.max_sel_pages,
         "u4": args.u4,
         "tc_attn": args.tc_attn,
+        "superfuse": args.superfuse,
         "all_exact": all_exact,
         "avg_tau": round(tau_avg, 3),
         "avg_tau_256": round(tau_avg_256, 3) if tau_list_256 else None,

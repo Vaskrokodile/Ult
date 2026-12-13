@@ -1,19 +1,23 @@
 """Export Qwen4-35B-A3B Wave 11D Gold (100% Exact Native Backbone + Multi-Domain Zipfian
-Sorted Routed Experts + 128K RoPE + Full Q5_K LM Head) + all 7 compiled PTX modules
-for Pure Native Rust (`rust_polyinfer.exe --model qwen4`).
+Sorted Routed Experts + 128K RoPE + Full Q5_K LM Head + Optional SSD BF16 Token Embeddings)
++ all 7 compiled PTX modules for Pure Native Rust (`rust_polyinfer.exe --model qwen4`).
 
-Writes all heavy binary artifacts to `E:\\models\\qwen4_rust_bin\\` (NEVER into git or C:).
+100% CPU-ONLY GGUF MMAP EXPORTER:
+  - 0 MB GPU VRAM (NEVER creates a CUDA context!)
+  - 0 MB CUDA Pinned Host RAM (streams directly from read-only GGUF shard mmap!)
+  - Writes all heavy binary artifacts to `E:\\models\\qwen4_rust_bin\\` (NEVER into git or C:).
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import mmap
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 os.environ["TMP"] = r"E:\tmp"
 os.environ["TEMP"] = r"E:\tmp"
@@ -26,16 +30,14 @@ for p in (str(_THIS_DIR), str(_INF_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import gguf
+import gguf.quants as gq
+import numpy as np
 import torch
 
 import cuda_runtime
-import fused_arch_kernels as q_arch
-import fused_moe_w4_kernels as q_moe
-import fused_native_wave10_kernels as q_w10
 import ggml_gemv_kernels as q_dp4a
-import qsa_fast_int4_kernels as q_qsa
-import qwen4_ops_kernels as q_ops
-from engine_qwen4 import Qwen4MoEEngine
+from gguf_loader import DEFAULT_MODEL_DIR, SHARD1_NAME
 
 DEFAULT_OUT_DIR = Path(r"E:\models\qwen4_rust_bin")
 MULTIDOMAIN_FREQS_PT = _THIS_DIR / "expert_freqs_multidomain.pt"
@@ -218,15 +220,30 @@ class _BinaryPacker:
         self.offset = 0
         self.entries: List[Tuple[str, int, int, int]] = []
 
-    def add(self, name: str, t: torch.Tensor, tid: int = 0) -> None:
+    def _align(self) -> None:
         pad = (ALIGN - (self.offset % ALIGN)) % ALIGN
         if pad:
             self.fp.write(b"\x00" * pad)
             self.offset += pad
+
+    def add_tensor(self, name: str, t: torch.Tensor, tid: int = 0) -> None:
+        self._align()
         raw = t.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes()
         self.fp.write(raw)
         self.entries.append((name, self.offset, len(raw), int(tid)))
         self.offset += len(raw)
+
+    def add_mmap_slice(self, name: str, mm: mmap.mmap, file_off: int, n_bytes: int, tid: int = 0) -> None:
+        self._align()
+        chunk = 32 * 1024 * 1024
+        pos = 0
+        start_off = self.offset
+        while pos < n_bytes:
+            sz = min(chunk, n_bytes - pos)
+            self.fp.write(memoryview(mm)[file_off + pos : file_off + pos + sz])
+            pos += sz
+        self.entries.append((name, start_off, n_bytes, int(tid)))
+        self.offset += n_bytes
 
     def close(self) -> int:
         self.fp.close()
@@ -241,44 +258,138 @@ def _copy_latest_ptx(prefix: str, dst: Path) -> None:
     shutil.copy2(cands[0], dst)
 
 
+def _extract_cfg(reader: gguf.GGUFReader) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {}
+    for k, field in reader.fields.items():
+        if k.startswith("tokenizer.ggml.") and k not in (
+            "tokenizer.ggml.model",
+            "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.padding_token_id",
+        ):
+            continue
+        try:
+            val = field.contents()
+            if isinstance(val, np.ndarray):
+                cfg[k] = val.tolist()
+            elif isinstance(val, np.generic):
+                cfg[k] = val.item()
+            else:
+                cfg[k] = val
+        except Exception:
+            pass
+    return cfg
+
+
+def _read_u8(mm: mmap.mmap, t: Any) -> torch.Tensor:
+    arr = np.frombuffer(mm, dtype=np.uint8, count=int(t.n_bytes), offset=int(t.data_offset)).copy()
+    return torch.from_numpy(arr)
+
+
+def _read_f32(mm: mmap.mmap, t: Any) -> torch.Tensor:
+    ttype = t.tensor_type.name
+    pt_shape = tuple(reversed(tuple(int(x) for x in t.shape)))
+    u8 = _read_u8(mm, t)
+    if ttype == "F32":
+        return u8.view(torch.float32).reshape(pt_shape).contiguous()
+    if ttype == "F16":
+        return u8.view(torch.float16).reshape(pt_shape).float().contiguous()
+    if ttype == "BF16":
+        return u8.view(torch.bfloat16).reshape(pt_shape).float().contiguous()
+    deq = gq.dequantize(u8.numpy(), t.tensor_type).astype(np.float32, copy=False)
+    return torch.from_numpy(np.ascontiguousarray(deq)).reshape(pt_shape).contiguous()
+
+
+def _dequant_q8_0_cpu(raw_u8: torch.Tensor, M: int, K: int) -> torch.Tensor:
+    blks = raw_u8.view(M, K // 32, 34)
+    d = blks[..., :2].contiguous().view(torch.float16).float()
+    qs = blks[..., 2:].view(torch.int8).float()
+    return (qs * d).reshape(M, K)
+
+
+def _quantize_hc_to_w4_cpu(mm: mmap.mmap, t: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    K, M = int(t.shape[0]), int(t.shape[1])
+    raw_u8 = _read_u8(mm, t)
+    if t.tensor_type.name == "Q8_0":
+        w_f32 = _dequant_q8_0_cpu(raw_u8, M, K)
+    else:
+        deq = gq.dequantize(raw_u8.numpy(), t.tensor_type).astype(np.float32, copy=False)
+        w_f32 = torch.from_numpy(np.ascontiguousarray(deq)).reshape(M, K)
+    return q_dp4a.quantize_w4_g32(w_f32)
+
+
+def _export_token_embd_bf16_cpu(mm: mmap.mmap, t: Any, dst_path: Path) -> int:
+    """Stream-dequantize token_embd.weight [K, vocab] -> BF16 [vocab, K] on SSD (peak RAM < 32 MB)."""
+    K, vocab = int(t.shape[0]), int(t.shape[1])
+    row_bytes = int(t.n_bytes) // vocab
+    chunk_rows = 4096
+    total_written = 0
+    with open(dst_path, "wb") as f:
+        for start in range(0, vocab, chunk_rows):
+            n_rows = min(chunk_rows, vocab - start)
+            off = int(t.data_offset) + start * row_bytes
+            raw_np = np.frombuffer(mm, dtype=np.uint8, count=n_rows * row_bytes, offset=off).reshape(n_rows, row_bytes)
+            if t.tensor_type.name == "BF16":
+                out_bytes = raw_np.tobytes()
+            elif t.tensor_type.name == "F16":
+                w = torch.from_numpy(raw_np.view(np.float16).copy()).to(torch.bfloat16)
+                out_bytes = w.view(torch.uint8).numpy().tobytes()
+            elif t.tensor_type.name == "F32":
+                w = torch.from_numpy(raw_np.view(np.float32).copy()).to(torch.bfloat16)
+                out_bytes = w.view(torch.uint8).numpy().tobytes()
+            else:
+                deq = gq.dequantize(raw_np, t.tensor_type).astype(np.float32, copy=False)
+                w = torch.from_numpy(np.ascontiguousarray(deq)).to(torch.bfloat16)
+                out_bytes = w.view(torch.uint8).numpy().tobytes()
+            f.write(out_bytes)
+            total_written += len(out_bytes)
+    return total_written
+
+
 @torch.inference_mode()
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export Qwen4-35B-A3B Wave 11D Gold for rust_polyinfer.exe")
+    parser = argparse.ArgumentParser(
+        description="100% CPU-only GGUF mmap exporter for Qwen4-35B-A3B Wave 11D Gold (0 MB VRAM, 0 MB Pinned RAM)"
+    )
+    parser.add_argument("--shard1-path", type=Path, default=Path(DEFAULT_MODEL_DIR) / SHARD1_NAME)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--max-ctx", type=int, default=131072)
     parser.add_argument("--cold-prune-tau", type=float, default=0.14)
+    parser.add_argument("--skip-token-embd", action="store_true", help="Skip exporting token_embd.bin")
     args = parser.parse_args()
 
+    t0 = time.perf_counter()
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("[export_rust_qwen4] Loading Qwen4MoEEngine (Wave 11D Gold config, small export KV)...")
-    eng = Qwen4MoEEngine(
-        vram_expert_budget_gb=2.0,  # small VRAM during export; all experts exported in Zipf order!
-        max_ctx=2048,
-        load_mtp=False,
-        token_embd_on_cpu=True,
-        output_weight_on_pinned=False,
-        kv_mode="int4",
-        use_dp4a=True,
-        compress_hc_w4=True,
-        compress_backbone_w4=False,
-        use_wave8_ultra=True,
-        use_wave10_fusions=True,
-        vram_router_mode="exact",
-        qsa_top_k=2048,
-        use_c2f_lm_head=False,
-        verbose=True,
+    if not args.shard1_path.is_file():
+        raise FileNotFoundError(f"Shard 1 GGUF not found: {args.shard1_path}")
+
+    print(f"[export_rust_qwen4] Opening GGUF directly on CPU (0 MB VRAM, 0 MB Pinned RAM): {args.shard1_path}")
+    reader = gguf.GGUFReader(str(args.shard1_path), "r")
+    cfg = _extract_cfg(reader)
+    n_layers = int(cfg.get("qwen4exp.block_count", 41)) - int(cfg.get("qwen4exp.nextn_predict_layers", 1))
+    n_embd = int(cfg.get("qwen4exp.embedding_length", 2048))
+    hc = int(cfg.get("qwen4exp.hyper_connection.count", 4))
+    hc_dim = hc * n_embd
+    eps = float(cfg.get("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6))
+    rope_dim = int(cfg.get("qwen4exp.rope.dimension_count", 64))
+    rope_freq_base = float(cfg.get("qwen4exp.rope.freq_base", 10000000.0))
+    n_experts = int(cfg.get("qwen4exp.expert_count", 256))
+    ssm_conv_kernel = int(cfg.get("qwen4exp.ssm.conv_kernel", 4))
+    ssm_head_dim = int(cfg.get("qwen4exp.ssm.state_size", 128))
+    ssm_num_k_heads = int(cfg.get("qwen4exp.ssm.group_count", 16))
+    ssm_num_v_heads = int(cfg.get("qwen4exp.ssm.time_step_rank", 32))
+    ssm_conv_dim = (2 * ssm_num_k_heads + ssm_num_v_heads) * ssm_head_dim
+    ple_conv_kernel = int(cfg.get("qwen4exp.ple.conv_kernel", 4))
+
+    tensors_by_name: Dict[str, Any] = {t.name: t for t in reader.tensors}
+    vocab_size = int(tensors_by_name["output.weight"].shape[1])
+    print(
+        f"[export_rust_qwen4] Config: n_layers={n_layers}, n_embd={n_embd}, vocab={vocab_size}, "
+        f"n_experts={n_experts}, max_ctx={args.max_ctx}"
     )
 
-    # 1. Trigger & copy all 6 compiled PTX modules + compile qwen4_aux.ptx
-    _ = q_dp4a._get_dp4a_module()
-    _ = q_ops._get_module()
-    _ = q_arch._get_module()
-    _ = q_moe._get_fused_moe_module()
-    _ = q_w10._get_w10_module()
-    _ = q_qsa._get_qsa_fast_module()
-
+    # 1. Copy all 6 pre-compiled PTX modules from .ptx_cache + compile qwen4_aux.ptx on CPU via NVRTC
     _copy_latest_ptx("qwen4_ggml_dp4a_kernels_v2", out_dir / "qwen4_dp4a.ptx")
     _copy_latest_ptx("qwen4_ops_kernels", out_dir / "qwen4_ops.ptx")
     _copy_latest_ptx("qwen4_fused_arch_sm86_v2", out_dir / "qwen4_fused_arch.ptx")
@@ -292,123 +403,193 @@ def main() -> None:
     (out_dir / "qwen4_aux.ptx").write_bytes(aux_ptx)
     print(f"[export_rust_qwen4] Exported all 7 PTX modules to {out_dir}")
 
-    # 2. Export backbone.bin + manifest.txt (including 128K RoPE + IQ LUTs + Q5_K LM head)
-    iq2s_lut, iq3xxs_lut, iq3s_lut = q_dp4a._get_iq_dp4a_luts(eng.device)
-    inv_freq = 1.0 / (eng.rope_theta ** (torch.arange(0, eng.rope_dim, 2, dtype=torch.float32) / float(eng.rope_dim)))
-    freqs = torch.outer(torch.arange(args.max_ctx, dtype=torch.float32), inv_freq)
-    rope_cos_128k = torch.cos(freqs).contiguous()
-    rope_sin_128k = torch.sin(freqs).contiguous()
+    # 2. Compute IQ LUTs + 128K RoPE on CPU, then stream backbone.bin + experts_zipf.bin from GGUF mmap
+    iq2s_lut, iq3xxs_lut, iq3s_lut = q_dp4a._get_iq_dp4a_luts(torch.device("cpu"))
+    inv_freq = 1.0 / (rope_freq_base ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / float(rope_dim)))
+    freqs_rope = torch.outer(torch.arange(args.max_ctx, dtype=torch.float32), inv_freq)
+    rope_cos_128k = torch.cos(freqs_rope).contiguous()
+    rope_sin_128k = torch.sin(freqs_rope).contiguous()
 
-    bp = _BinaryPacker(out_dir / "backbone.bin")
-    bp.add("lut.iq2_s", iq2s_lut)
-    bp.add("lut.iq3_xxs", iq3xxs_lut)
-    bp.add("lut.iq3_s", iq3s_lut)
-    bp.add("rope_cos", rope_cos_128k)
-    bp.add("rope_sin", rope_sin_128k)
-    bp.add("output_hc_norm", eng.output_hc_norm_bf16)
-    bp.add("output_hc_down.q4", eng.output_hc_down_w4[0])
-    bp.add("output_hc_down.sc", eng.output_hc_down_w4[1])
-    bp.add("output_hc_up.q4", eng.output_hc_up_w4[0])
-    bp.add("output_hc_up.sc", eng.output_hc_up_w4[1])
-    bp.add("lm_head", eng._lm_head.data, tid=eng._lm_head.ggml_type_id)
+    with open(args.shard1_path, "rb") as shard_fp:
+        mm = mmap.mmap(shard_fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            bp = _BinaryPacker(out_dir / "backbone.bin")
+            bp.add_tensor("lut.iq2_s", iq2s_lut)
+            bp.add_tensor("lut.iq3_xxs", iq3xxs_lut)
+            bp.add_tensor("lut.iq3_s", iq3s_lut)
+            bp.add_tensor("rope_cos", rope_cos_128k)
+            bp.add_tensor("rope_sin", rope_sin_128k)
 
-    for il in range(eng.n_layers):
-        p = f"l{il}"
-        lw = eng.loader.layers[il]
-        bb = lw.backbone
-        bp.add(f"{p}.hc_attn_norm", eng.hc_attn_norm_bf16[il])
-        bp.add(f"{p}.hc_attn_down.q4", eng._w4_hc[(il, "hc_attn_down_inject.weight")][0])
-        bp.add(f"{p}.hc_attn_down.sc", eng._w4_hc[(il, "hc_attn_down_inject.weight")][1])
-        bp.add(f"{p}.hc_attn_up.q4", eng._w4_hc[(il, "hc_attn_up.weight")][0])
-        bp.add(f"{p}.hc_attn_up.sc", eng._w4_hc[(il, "hc_attn_up.weight")][1])
-        bp.add(f"{p}.hc_ffn_norm", eng.hc_ffn_norm_bf16[il])
-        bp.add(f"{p}.hc_ffn_down.q4", eng._w4_hc[(il, "hc_ffn_down_inject.weight")][0])
-        bp.add(f"{p}.hc_ffn_down.sc", eng._w4_hc[(il, "hc_ffn_down_inject.weight")][1])
-        bp.add(f"{p}.hc_ffn_up.q4", eng._w4_hc[(il, "hc_ffn_up.weight")][0])
-        bp.add(f"{p}.hc_ffn_up.sc", eng._w4_hc[(il, "hc_ffn_up.weight")][1])
+            # Global output HC + Q5_K LM head
+            bp.add_tensor(
+                "output_hc_norm",
+                _read_f32(mm, tensors_by_name["output_hc_norm.weight"]).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+            )
+            q4, sc = _quantize_hc_to_w4_cpu(mm, tensors_by_name["output_hc_down.weight"])
+            bp.add_tensor("output_hc_down.q4", q4)
+            bp.add_tensor("output_hc_down.sc", sc)
+            q4, sc = _quantize_hc_to_w4_cpu(mm, tensors_by_name["output_hc_up.weight"])
+            bp.add_tensor("output_hc_up.q4", q4)
+            bp.add_tensor("output_hc_up.sc", sc)
 
-        if lw.kind == "DeltaNet":
-            bp.add(f"{p}.attn_qkv_gate", bb["attn_qkv_gate.weight"].data, tid=bb["attn_qkv_gate.weight"].ggml_type_id)
-            bp.add(f"{p}.ssm_beta_alpha", bb["ssm_beta_alpha.weight"].data.float())
-            bp.add(f"{p}.ssm_dt_bias", bb["ssm_dt.bias"].data.float())
-            bp.add(f"{p}.ssm_a", bb["ssm_a"].data.float())
-            bp.add(f"{p}.ssm_conv_w", eng.ssm_conv_w_f32[il])
-            bp.add(f"{p}.ssm_norm", bb["ssm_norm.weight"].data.float())
-            bp.add(f"{p}.ssm_out", bb["ssm_out.weight"].data, tid=bb["ssm_out.weight"].ggml_type_id)
-        else:
-            bp.add(f"{p}.idx_k_proj", bb["indexer.k_proj.weight"].data, tid=bb["indexer.k_proj.weight"].ggml_type_id)
-            bp.add(f"{p}.idx_q_proj", bb["indexer.q_proj.weight"].data, tid=bb["indexer.q_proj.weight"].ggml_type_id)
-            bp.add(f"{p}.idx_k_norm", bb["indexer.k_norm.weight"].data.float())
-            bp.add(f"{p}.idx_q_norm", bb["indexer.q_norm.weight"].data.float())
-            bp.add(f"{p}.attn_q", bb["attn_q.weight"].data, tid=bb["attn_q.weight"].ggml_type_id)
-            bp.add(f"{p}.attn_k", bb["attn_k.weight"].data, tid=bb["attn_k.weight"].ggml_type_id)
-            bp.add(f"{p}.attn_v", bb["attn_v.weight"].data, tid=bb["attn_v.weight"].ggml_type_id)
-            bp.add(f"{p}.attn_q_norm", bb["attn_q_norm.weight"].data.float())
-            bp.add(f"{p}.attn_k_norm", bb["attn_k_norm.weight"].data.float())
-            bp.add(f"{p}.attn_output", bb["attn_output.weight"].data, tid=bb["attn_output.weight"].ggml_type_id)
+            t_lm = tensors_by_name["output.weight"]
+            bp.add_mmap_slice("lm_head", mm, int(t_lm.data_offset), int(t_lm.n_bytes), tid=int(t_lm.tensor_type))
 
-        bp.add(f"{p}.router_w_bf16", eng.router_w_bf16[il])
-        bp.add(f"{p}.sh_gate_w", bb["ffn_gate_inp_shexp.weight"].data.float())
-        bp.add(f"{p}.sh_gate_exp", bb["ffn_gate_shexp.weight"].data, tid=bb["ffn_gate_shexp.weight"].ggml_type_id)
-        bp.add(f"{p}.sh_up_exp", bb["ffn_up_shexp.weight"].data, tid=bb["ffn_up_shexp.weight"].ggml_type_id)
-        bp.add(f"{p}.sh_down_exp", bb["ffn_down_shexp.weight"].data, tid=bb["ffn_down_shexp.weight"].ggml_type_id)
+            # Per-layer trunk backbone (40 layers)
+            for il in range(n_layers):
+                p = f"l{il}"
+                bp_key = lambda suf: tensors_by_name[f"blk.{il}.{suf}"]
 
-        if il == 1 and 1 in eng.ple_layers:
-            bp.add("l1.ple_key", bb["ple_key.weight"].data.float())
-            bp.add("l1.ple_value", bb["ple_value.weight"].data.float())
-            bp.add("l1.ple_norm_key", eng.ple_norm_key_bf16[1])
-            bp.add("l1.ple_norm_query", eng.ple_norm_query_bf16[1])
-            bp.add("l1.ple_norm_conv", eng.ple_norm_conv_bf16[1])
-            bp.add("l1.ple_conv_w", eng.ple_conv_w_f32[1])
+                bp.add_tensor(
+                    f"{p}.hc_attn_norm",
+                    _read_f32(mm, bp_key("hc_attn_norm.weight")).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+                )
+                q4, sc = _quantize_hc_to_w4_cpu(mm, bp_key("hc_attn_down_inject.weight"))
+                bp.add_tensor(f"{p}.hc_attn_down.q4", q4)
+                bp.add_tensor(f"{p}.hc_attn_down.sc", sc)
+                q4, sc = _quantize_hc_to_w4_cpu(mm, bp_key("hc_attn_up.weight"))
+                bp.add_tensor(f"{p}.hc_attn_up.q4", q4)
+                bp.add_tensor(f"{p}.hc_attn_up.sc", sc)
 
-    bb_total = bp.close()
-    manifest = [
-        f"n_layers={eng.n_layers}",
-        f"n_embd={eng.n_embd}",
-        f"vocab_size={eng.vocab_size}",
-        f"max_ctx={args.max_ctx}",
-        f"cold_prune_tau={args.cold_prune_tau}",
-        f"keep_exact_top=1",
-        f"eps={eng.eps}",
-    ]
-    for name, off, nbytes, tid in bp.entries:
-        manifest.append(f"tensor {name} {off} {nbytes} {tid}")
-    (out_dir / "manifest.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    print(f"[export_rust_qwen4] Wrote backbone.bin ({bb_total / (1024**3):.3f} GiB, {len(bp.entries)} tensors)")
+                bp.add_tensor(
+                    f"{p}.hc_ffn_norm",
+                    _read_f32(mm, bp_key("hc_ffn_norm.weight")).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+                )
+                q4, sc = _quantize_hc_to_w4_cpu(mm, bp_key("hc_ffn_down_inject.weight"))
+                bp.add_tensor(f"{p}.hc_ffn_down.q4", q4)
+                bp.add_tensor(f"{p}.hc_ffn_down.sc", sc)
+                q4, sc = _quantize_hc_to_w4_cpu(mm, bp_key("hc_ffn_up.weight"))
+                bp.add_tensor(f"{p}.hc_ffn_up.q4", q4)
+                bp.add_tensor(f"{p}.hc_ffn_up.sc", sc)
 
-    # 3. Export Zipfian-sorted routed experts (experts_zipf.bin + experts_manifest.txt)
-    freqs_path = MULTIDOMAIN_FREQS_PT if MULTIDOMAIN_FREQS_PT.is_file() else FALLBACK_FREQS_PT
-    freqs = torch.load(str(freqs_path), map_location="cpu", weights_only=True)
-    exp_lines = []
-    triple_bytes_ref = 0
-    with open(out_dir / "experts_zipf.bin", "wb") as ef:
-        for il in range(eng.n_layers):
-            exps = eng.loader.layers[il].routed_experts
-            ht_g = exps["ffn_gate_exps.weight"]
-            ht_u = exps["ffn_up_exps.weight"]
-            ht_d = exps["ffn_down_exps.weight"]
-            order = torch.argsort(freqs[il].float(), descending=True).tolist()
-            g_stride = int(ht_g.expert_stride_bytes)
-            u_stride = int(ht_u.expert_stride_bytes)
-            d_stride = int(ht_d.expert_stride_bytes)
-            triple_bytes_ref = g_stride + u_stride + d_stride
+                is_qsa = f"blk.{il}.attn_q.weight" in tensors_by_name
+                if not is_qsa:
+                    t = bp_key("attn_qkv_gate.weight")
+                    bp.add_mmap_slice(f"{p}.attn_qkv_gate", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
+                    bp.add_tensor(f"{p}.ssm_beta_alpha", _read_f32(mm, bp_key("ssm_beta_alpha.weight")))
+                    bp.add_tensor(f"{p}.ssm_dt_bias", _read_f32(mm, bp_key("ssm_dt.bias")))
+                    bp.add_tensor(f"{p}.ssm_a", _read_f32(mm, bp_key("ssm_a")))
+                    w_conv = _read_f32(mm, bp_key("ssm_conv1d.weight"))
+                    if tuple(w_conv.shape) == (ssm_conv_dim, ssm_conv_kernel):
+                        w_conv = w_conv.t().contiguous()
+                    bp.add_tensor(f"{p}.ssm_conv_w", w_conv.float().contiguous())
+                    bp.add_tensor(f"{p}.ssm_norm", _read_f32(mm, bp_key("ssm_norm.weight")))
+                    t = bp_key("ssm_out.weight")
+                    bp.add_mmap_slice(f"{p}.ssm_out", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
+                else:
+                    for dst_name, src_suf in (
+                        ("idx_k_proj", "indexer.k_proj.weight"),
+                        ("idx_q_proj", "indexer.q_proj.weight"),
+                    ):
+                        t = bp_key(src_suf)
+                        bp.add_mmap_slice(f"{p}.{dst_name}", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
+                    bp.add_tensor(f"{p}.idx_k_norm", _read_f32(mm, bp_key("indexer.k_norm.weight")))
+                    bp.add_tensor(f"{p}.idx_q_norm", _read_f32(mm, bp_key("indexer.q_norm.weight")))
+                    for dst_name, src_suf in (
+                        ("attn_q", "attn_q.weight"),
+                        ("attn_k", "attn_k.weight"),
+                        ("attn_v", "attn_v.weight"),
+                    ):
+                        t = bp_key(src_suf)
+                        bp.add_mmap_slice(f"{p}.{dst_name}", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
+                    bp.add_tensor(f"{p}.attn_q_norm", _read_f32(mm, bp_key("attn_q_norm.weight")))
+                    bp.add_tensor(f"{p}.attn_k_norm", _read_f32(mm, bp_key("attn_k_norm.weight")))
+                    t = bp_key("attn_output.weight")
+                    bp.add_mmap_slice(f"{p}.attn_output", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
 
-            exp_lines.append(f"l{il}.gate_tid={ht_g.ggml_type_id}")
-            exp_lines.append(f"l{il}.down_tid={ht_d.ggml_type_id}")
-            exp_lines.append(f"l{il}.gate_stride={g_stride}")
-            exp_lines.append(f"l{il}.up_stride={u_stride}")
-            exp_lines.append(f"l{il}.down_stride={d_stride}")
-            exp_lines.append(f"l{il}.zipf_order={','.join(str(x) for x in order)}")
+                # Router + Shared Expert
+                bp.add_tensor(f"{p}.router_w_bf16", _read_f32(mm, bp_key("ffn_gate_inp.weight")).to(torch.bfloat16).contiguous())
+                bp.add_tensor(f"{p}.sh_gate_w", _read_f32(mm, bp_key("ffn_gate_inp_shexp.weight")))
+                for dst_name, src_suf in (
+                    ("sh_gate_exp", "ffn_gate_shexp.weight"),
+                    ("sh_up_exp", "ffn_up_shexp.weight"),
+                    ("sh_down_exp", "ffn_down_shexp.weight"),
+                ):
+                    t = bp_key(src_suf)
+                    bp.add_mmap_slice(f"{p}.{dst_name}", mm, int(t.data_offset), int(t.n_bytes), tid=int(t.tensor_type))
 
-            for eid in order:
-                ef.write(ht_g.get_expert_cpu_bytes(eid))
-                ef.write(ht_u.get_expert_cpu_bytes(eid))
-                ef.write(ht_d.get_expert_cpu_bytes(eid))
+                # Layer 1 PLE Engram weights
+                if il == 1 and "blk.1.ple_conv1d.weight" in tensors_by_name:
+                    bp.add_tensor("l1.ple_key", _read_f32(mm, bp_key("ple_key.weight")))
+                    bp.add_tensor("l1.ple_value", _read_f32(mm, bp_key("ple_value.weight")))
+                    bp.add_tensor(
+                        "l1.ple_norm_key",
+                        _read_f32(mm, bp_key("ple_norm_key.weight")).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+                    )
+                    bp.add_tensor(
+                        "l1.ple_norm_query",
+                        _read_f32(mm, bp_key("ple_norm_query.weight")).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+                    )
+                    bp.add_tensor(
+                        "l1.ple_norm_conv",
+                        _read_f32(mm, bp_key("ple_norm_conv.weight")).to(torch.bfloat16).reshape(hc, n_embd).contiguous(),
+                    )
+                    pc_f32 = _read_f32(mm, bp_key("ple_conv1d.weight")).reshape(hc_dim, ple_conv_kernel).t().float().contiguous()
+                    bp.add_tensor("l1.ple_conv_w", pc_f32)
 
-    exp_lines.insert(0, f"bytes_per_expert_triple={triple_bytes_ref}")
-    (out_dir / "experts_manifest.txt").write_text("\n".join(exp_lines) + "\n", encoding="utf-8")
-    print(f"[export_rust_qwen4] Wrote experts_zipf.bin + experts_manifest.txt (Zipfian hot-first!)")
-    print(f"[export_rust_qwen4] DONE! Ready for rust_polyinfer.exe --model qwen4 --vram-budget-gb 7.50 --max-ctx 131072 --sweep")
+            bb_total = bp.close()
+            manifest = [
+                f"n_layers={n_layers}",
+                f"n_embd={n_embd}",
+                f"vocab_size={vocab_size}",
+                f"max_ctx={args.max_ctx}",
+                f"cold_prune_tau={args.cold_prune_tau}",
+                f"keep_exact_top=1",
+                f"eps={eps}",
+            ]
+            for name, off, nbytes, tid in bp.entries:
+                manifest.append(f"tensor {name} {off} {nbytes} {tid}")
+            (out_dir / "manifest.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+            print(f"[export_rust_qwen4] Wrote backbone.bin ({bb_total / (1024**3):.3f} GiB, {len(bp.entries)} tensors)")
+
+            # 3. Stream Zipfian-sorted routed experts directly from GGUF mmap (0 MB VRAM, 0 MB Pinned RAM!)
+            freqs_path = MULTIDOMAIN_FREQS_PT if MULTIDOMAIN_FREQS_PT.is_file() else FALLBACK_FREQS_PT
+            freqs = torch.load(str(freqs_path), map_location="cpu", weights_only=True)
+            exp_lines: List[str] = []
+            triple_bytes_ref = 0
+            mv = memoryview(mm)
+            with open(out_dir / "experts_zipf.bin", "wb") as ef:
+                for il in range(n_layers):
+                    t_g = tensors_by_name[f"blk.{il}.ffn_gate_exps.weight"]
+                    t_u = tensors_by_name[f"blk.{il}.ffn_up_exps.weight"]
+                    t_d = tensors_by_name[f"blk.{il}.ffn_down_exps.weight"]
+                    order = torch.argsort(freqs[il].float(), descending=True).tolist()
+                    g_stride = int(t_g.n_bytes) // n_experts
+                    u_stride = int(t_u.n_bytes) // n_experts
+                    d_stride = int(t_d.n_bytes) // n_experts
+                    triple_bytes_ref = g_stride + u_stride + d_stride
+
+                    g_base = int(t_g.data_offset)
+                    u_base = int(t_u.data_offset)
+                    d_base = int(t_d.data_offset)
+
+                    exp_lines.append(f"l{il}.gate_tid={int(t_g.tensor_type)}")
+                    exp_lines.append(f"l{il}.down_tid={int(t_d.tensor_type)}")
+                    exp_lines.append(f"l{il}.gate_stride={g_stride}")
+                    exp_lines.append(f"l{il}.up_stride={u_stride}")
+                    exp_lines.append(f"l{il}.down_stride={d_stride}")
+                    exp_lines.append(f"l{il}.zipf_order=" + ",".join(str(x) for x in order))
+
+                    for eid in order:
+                        ef.write(mv[g_base + eid * g_stride : g_base + (eid + 1) * g_stride])
+                        ef.write(mv[u_base + eid * u_stride : u_base + (eid + 1) * u_stride])
+                        ef.write(mv[d_base + eid * d_stride : d_base + (eid + 1) * d_stride])
+            mv.release()
+
+            exp_lines.insert(0, f"bytes_per_expert_triple={triple_bytes_ref}")
+            (out_dir / "experts_manifest.txt").write_text("\n".join(exp_lines) + "\n", encoding="utf-8")
+            exp_gb = (out_dir / "experts_zipf.bin").stat().st_size / (1024 ** 3)
+            print(f"[export_rust_qwen4] Wrote experts_zipf.bin ({exp_gb:.3f} GiB) from {freqs_path.name}")
+
+            # 4. Optional BF16 token_embd.bin on SSD for 0-VRAM lookup
+            if not args.skip_token_embd and "token_embd.weight" in tensors_by_name:
+                emb_bytes = _export_token_embd_bf16_cpu(mm, tensors_by_name["token_embd.weight"], out_dir / "token_embd.bin")
+                print(f"[export_rust_qwen4] Wrote token_embd.bin ({emb_bytes / (1024**3):.3f} GiB BF16 on SSD)")
+        finally:
+            mm.close()
+
+    dt = time.perf_counter() - t0
+    print(f"[export_rust_qwen4] DONE in {dt:.1f}s (0 MB VRAM, 0 MB Pinned RAM)! Output: {out_dir}")
 
 
 if __name__ == "__main__":

@@ -88,6 +88,7 @@ def main() -> None:
     parser.add_argument("--quest-top-p", type=int, default=32, help="32 top + 2 sink + 6 local = 40pg Quest")
     parser.add_argument("--use-c2f-drafter", action="store_true", default=True)
     parser.add_argument("--no-c2f-drafter", dest="use_c2f_drafter", action="store_false")
+    parser.add_argument("--superfuse", action="store_true", help="Use cuBLAS-free BF16 TC DFlash2 superfuse")
     parser.add_argument("--sweep", type=int, nargs="+", default=[0, 8, 12, 16])
     parser.add_argument("--out", type=str, default=DEFAULT_OUT_JSON)
     args = parser.parse_args()
@@ -125,6 +126,7 @@ def main() -> None:
         use_c2f_drafter=args.use_c2f_drafter,
         use_fused_lm_argmax=True,
         use_tc_attn_m8=True,
+        use_dflash2_superfuse=args.superfuse,
         verbose=True,
     )
 
@@ -232,6 +234,7 @@ def main() -> None:
         "use_c2f_drafter": args.use_c2f_drafter,
         "u4": True,
         "tc_attn": True,
+        "superfuse": args.superfuse,
         "dflash2_ckpt": args.dflash2_ckpt,
         "sweep": rows,
     }

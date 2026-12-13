@@ -31,6 +31,7 @@ for p in (str(_THIS_DIR), str(_INF_DIR)):
 import torch
 
 import cuda_runtime
+import nanbeige_attn_tc_m8 as nb_attn_tc
 import nanbeige_fused_cycle_kernel as nb_fc
 import nanbeige_kernels as nb_base
 import nanbeige_lm_argmax_t8 as nb_lm
@@ -289,6 +290,8 @@ def main() -> None:
     parser.add_argument("--max-ctx", type=int, default=131072)
     parser.add_argument("--max-draft-ctx", type=int, default=1024)
     parser.add_argument("--ref-tokens", type=int, default=128)
+    parser.add_argument("--quest-top-p", type=int, default=32, help="40pg Quest: 32 top + 2 sink + 6 local")
+    parser.add_argument("--quest-local-pages", type=int, default=6)
     parser.add_argument("--wave5a-target", action="store_true", help="Use Wave 5A Q3_1 target instead of Pure Q4_1")
     args = parser.parse_args()
 
@@ -307,6 +310,9 @@ def main() -> None:
         use_c2f=False,
         use_wave5_max=use_w5,
         use_wave4_turbo=use_w5,
+        quest_top_p=args.quest_top_p,
+        quest_sink_pages=2,
+        quest_local_pages=args.quest_local_pages,
         verbose=True,
     )
     df_eng = NanbeigeDFlash2Engine(
@@ -326,6 +332,7 @@ def main() -> None:
     _ = nb_m8._get_m8_module()
     _ = nb_fc._get_fc_module()
     _ = nb_lm._get_lm_module()
+    _ = nb_attn_tc._get_mod()
 
     ptx_map = [
         (nb_base._NANBEIGE_CUDA_SRC, "nanbeige_wave1_kernels_v3", "nanbeige_kernels.ptx"),
@@ -333,6 +340,7 @@ def main() -> None:
         (nb_m8._M8_CUDA_SRC, "nanbeige_m8_kernels_v6_tc", "nanbeige_m8_kernels.ptx"),
         (nb_fc._FUSED_CYCLE_CUDA_SRC, "nanbeige_fused_cycle_v1", "nanbeige_fused_cycle.ptx"),
         (nb_lm._LM_ARGMAX_CUDA_SRC, "nanbeige_lm_argmax_t8_v1", "nanbeige_lm_argmax_t8.ptx"),
+        (nb_attn_tc._CUDA_SOURCE, "nanbeige_attn_tc_m8_v1", "nanbeige_attn_tc_m8.ptx"),
     ]
     for src, cname, out_name in ptx_map:
         p = _locate_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE)

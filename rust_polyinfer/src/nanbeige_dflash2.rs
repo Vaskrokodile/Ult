@@ -64,9 +64,9 @@ impl Default for DFlash2Config {
             max_ctx: 131072,
             max_draft_ctx: 1024,
             eps: 1e-5,
-            quest_top_p: 64,
+            quest_top_p: 32,
             quest_sink_pages: 2,
-            quest_local_pages: 8,
+            quest_local_pages: 6,
             df_num_layers: 5,
             mask_token_id: 166143,
             eos_token_id: 166101,
@@ -153,6 +153,9 @@ struct DfKernels {
     q4_1_lm_argmax_stage1: CUfunction,
     q3_1_g64_lm_argmax_stage1: CUfunction,
     lm_argmax_stage2: CUfunction,
+    // attn_tc_m8 (nanbeige_attn_tc_m8.ptx — Wave 7B 4.69x INT8 Tensor Core M=8 Attention!)
+    gqa6_int4_verify_m8_tc_split: Option<CUfunction>,
+    gqa6_int4_verify_m8_tc_combine_q8_1: Option<CUfunction>,
     // aux (nanbeige_dflash2_aux.ptx)
     bf16_gemm_t8_split2: CUfunction,
     bf16_gemm_t7_f32: CUfunction,
@@ -171,6 +174,7 @@ impl DfKernels {
         m_m8: CUmodule,
         m_fc: CUmodule,
         m_lm: CUmodule,
+        m_attn_tc: Option<CUmodule>,
         m_aux: CUmodule,
     ) -> Result<Self, String> {
         Ok(Self {
@@ -248,6 +252,17 @@ impl DfKernels {
             q3_1_g64_lm_argmax_stage1: drv
                 .module_get_function(m_lm, "q3_1_g64_lm_argmax_stage1_kernel")?,
             lm_argmax_stage2: drv.module_get_function(m_lm, "lm_argmax_stage2_kernel")?,
+
+            gqa6_int4_verify_m8_tc_split: match m_attn_tc {
+                Some(m) => Some(drv.module_get_function(m, "gqa6_int4_verify_m8_tc_split_kernel")?),
+                None => None,
+            },
+            gqa6_int4_verify_m8_tc_combine_q8_1: match m_attn_tc {
+                Some(m) => {
+                    Some(drv.module_get_function(m, "gqa6_int4_verify_m8_tc_combine_q8_1_kernel")?)
+                }
+                None => None,
+            },
 
             bf16_gemm_t8_split2: drv.module_get_function(m_aux, "bf16_gemm_t8_split2_kernel")?,
             bf16_gemm_t7_f32: drv.module_get_function(m_aux, "bf16_gemm_t7_f32_kernel")?,
@@ -435,6 +450,7 @@ pub struct NanbeigeDFlash2RustEngine {
     m_m8: CUmodule,
     m_fc: CUmodule,
     m_lm: CUmodule,
+    m_attn_tc: Option<CUmodule>,
     m_aux: CUmodule,
     stream: CUstream,
     pub config: DFlash2Config,
@@ -461,7 +477,7 @@ pub struct NanbeigeDFlash2RustEngine {
     // State
     sc: DfScratch,
     kv: DfKvCache,
-    cycle_graph: Option<(CUgraph, CUgraphExec)>,
+    cycle_graphs: HashMap<usize, (CUgraph, CUgraphExec)>,
     ring_cap: usize,
 }
 
@@ -529,8 +545,13 @@ impl NanbeigeDFlash2RustEngine {
         let m_m8 = load_mod("nanbeige_m8_kernels.ptx")?;
         let m_fc = load_mod("nanbeige_fused_cycle.ptx")?;
         let m_lm = load_mod("nanbeige_lm_argmax_t8.ptx")?;
+        let m_attn_tc = if model_dir.join("nanbeige_attn_tc_m8.ptx").is_file() {
+            Some(load_mod("nanbeige_attn_tc_m8.ptx")?)
+        } else {
+            None
+        };
         let m_aux = load_mod("nanbeige_dflash2_aux.ptx")?;
-        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_aux)?;
+        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_attn_tc, m_aux)?;
 
         let (kv_map, tensors) = parse_manifest(&model_dir.join("manifest.txt"))?;
         let mut cfg = DFlash2Config::default();
@@ -547,9 +568,9 @@ impl NanbeigeDFlash2RustEngine {
         cfg.max_draft_ctx = max_draft_ctx_override
             .unwrap_or_else(|| kv_i32(&kv_map, "max_draft_ctx", 1024) as usize);
         cfg.eps = kv_f32(&kv_map, "eps", 1e-5);
-        cfg.quest_top_p = kv_i32(&kv_map, "quest_top_p", 64);
+        cfg.quest_top_p = kv_i32(&kv_map, "quest_top_p", 32);
         cfg.quest_sink_pages = kv_i32(&kv_map, "quest_sink_pages", 2);
-        cfg.quest_local_pages = kv_i32(&kv_map, "quest_local_pages", 8);
+        cfg.quest_local_pages = kv_i32(&kv_map, "quest_local_pages", 6);
         cfg.df_num_layers = kv_i32(&kv_map, "df_num_layers", 5) as usize;
         cfg.mask_token_id = kv_i32(&kv_map, "mask_token_id", 166143);
         cfg.eos_token_id = kv_i32(&kv_map, "eos_token_id", 166101);
@@ -681,10 +702,12 @@ impl NanbeigeDFlash2RustEngine {
             "N/A".to_string()
         };
         println!(
-            "[rust_polyinfer::dflash2] Loaded Wave 6C on {} | max_ctx={} | draft_ctx={} | weights={:.2} GiB | VRAM={} | {:.1} ms",
+            "[rust_polyinfer::dflash2] Loaded Wave 7B on {} | max_ctx={} | draft_ctx={} | attn_tc={} | quest={}pg | weights={:.2} GiB | VRAM={} | {:.1} ms",
             device_name,
             cfg.max_ctx,
             cfg.max_draft_ctx,
+            m_attn_tc.is_some(),
+            cfg.max_sel_pages(),
             weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             vram_str,
             load_ms,
@@ -699,6 +722,7 @@ impl NanbeigeDFlash2RustEngine {
             m_m8,
             m_fc,
             m_lm,
+            m_attn_tc,
             m_aux,
             stream,
             config: cfg,
@@ -722,7 +746,7 @@ impl NanbeigeDFlash2RustEngine {
             df_succ_cb_sc,
             sc,
             kv,
-            cycle_graph: None,
+            cycle_graphs: HashMap::new(),
             ring_cap,
         })
     }
@@ -1412,8 +1436,36 @@ impl NanbeigeDFlash2RustEngine {
                     self.drv.launch_kernel(self.k.quest_page_merge_fast, (n_kv as u32, 1, 1), (32, 1, 1), 0, s, &mut p2)?;
                 }
 
-                // M=8 Causal Verification Attention -> x_q8_6144_m8
-                {
+                // M=8 Causal Verification Attention -> x_q8_6144_m8 (Wave 7B 4.69x INT8 Tensor Core MMA!)
+                if let (Some(f_tc_split), Some(f_tc_comb)) = (
+                    self.k.gqa6_int4_verify_m8_tc_split,
+                    self.k.gqa6_int4_verify_m8_tc_combine_q8_1,
+                ) {
+                    let mut p_qr = sc.q_rot_m8;
+                    let mut p_ki4 = k_i4_ptr;
+                    let mut p_vi4 = v_i4_ptr;
+                    let mut p_ksc = k_sc_ptr;
+                    let mut p_vsc = v_sc_ptr;
+                    let mut p_sp = sel_pages;
+                    let mut p_np = d_n_pages;
+                    let mut p_pos = sc.d_pos;
+                    let mut p_po = sc.v_partial_out;
+                    let mut p_pm = sc.v_partial_m;
+                    let mut p_pl = sc.v_partial_l;
+                    let mut ps = [
+                        arg_ptr(&mut p_qr),
+                        arg_ptr(&mut p_ki4), arg_ptr(&mut p_vi4), arg_ptr(&mut p_ksc), arg_ptr(&mut p_vsc),
+                        arg_ptr(&mut p_sp), arg_ptr(&mut p_np), arg_ptr(&mut p_pos),
+                        arg_ptr(&mut p_po), arg_ptr(&mut p_pm), arg_ptr(&mut p_pl),
+                        arg_ptr(&mut kq_scale), arg_ptr(&mut n_q), arg_ptr(&mut n_kv),
+                        arg_ptr(&mut max_sel), arg_ptr(&mut n_splits),
+                    ];
+                    self.drv.launch_kernel(f_tc_split, (n_kv as u32, n_splits as u32, 1), (96, 1, 1), 0, s, &mut ps)?;
+
+                    let mut p_oq8 = sc.x_q8_6144_m8;
+                    let mut pc = [arg_ptr(&mut p_po), arg_ptr(&mut p_pm), arg_ptr(&mut p_pl), arg_ptr(&mut p_oq8), arg_ptr(&mut n_q), arg_ptr(&mut n_splits)];
+                    self.drv.launch_kernel(f_tc_comb, (n_q as u32, 8, 1), (128, 1, 1), 0, s, &mut pc)?;
+                } else {
                     let mut p_qr = sc.q_rot_m8;
                     let mut p_qi8 = sc.v_q_i8_4;
                     let mut p_qs = sc.v_q_sum8;
@@ -1619,9 +1671,11 @@ impl NanbeigeDFlash2RustEngine {
         Ok(())
     }
 
-    /// Capture ONE SINGLE fused CUDAGraph (`graph_cycle_m8`) executing the ENTIRE speculative cycle!
-    pub fn capture_cycle_graph(&mut self) -> Result<(), String> {
-        if self.cycle_graph.is_some() {
+    /// Capture ONE SINGLE fused CUDAGraph (`graph_cycle_m8`) executing `unroll_cycles` (1 or 4)
+    /// consecutive autonomous speculative cycles (`Draft -> Verify M=8 TC -> CtxAppend -> Accept -> Commit`)!
+    pub fn capture_cycle_graph(&mut self, unroll_cycles: usize) -> Result<(), String> {
+        let u = unroll_cycles.max(1);
+        if self.cycle_graphs.contains_key(&u) {
             return Ok(());
         }
         self.reset_state()?;
@@ -1637,27 +1691,31 @@ impl NanbeigeDFlash2RustEngine {
         self.drv.stream_synchronize(self.stream)?;
         self.drv
             .stream_begin_capture(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED)?;
-        self.enqueue_draft_block8()?;
-        self.enqueue_verify_m8()?;
-        self.enqueue_ctx_append_and_commit()?;
+        for _ in 0..u {
+            self.enqueue_draft_block8()?;
+            self.enqueue_verify_m8()?;
+            self.enqueue_ctx_append_and_commit()?;
+        }
         let graph = self.drv.stream_end_capture(self.stream)?;
         let exec = self.drv.graph_instantiate(graph)?;
         self.drv.stream_synchronize(self.stream)?;
         self.reset_state()?;
-        self.cycle_graph = Some((graph, exec));
+        self.cycle_graphs.insert(u, (graph, exec));
         Ok(())
     }
 
-    /// Run `max_new_tokens` speculative decode from a pre-seeded or prefilled state using `graph_cycle_m8`!
+    /// Run `max_new_tokens` speculative decode using `U=unroll_cycles` (1 or 4) autonomous CUDAGraph!
     pub fn generate_cycles(
         &mut self,
         start_anchor: i32,
         start_pos: i32,
         max_new_tokens: usize,
         stop_on_eos: bool,
+        unroll_cycles: usize,
     ) -> Result<DFlash2GenResult, String> {
-        self.capture_cycle_graph()?;
-        let exec = self.cycle_graph.as_ref().unwrap().1;
+        let u = unroll_cycles.max(1);
+        self.capture_cycle_graph(u)?;
+        let exec = self.cycle_graphs[&u].1;
 
         let mut init_df = [self.config.mask_token_id; BLOCK_SIZE];
         init_df[0] = start_anchor;
@@ -1667,13 +1725,14 @@ impl NanbeigeDFlash2RustEngine {
         self.write_i32_slice(self.sc.d_commit_meta, &[0, 0, 0])?;
         self.drv.stream_synchronize(self.stream)?;
 
-        let target_spec = max_new_tokens.saturating_sub(1).min(self.ring_cap - 16);
+        let target_spec = max_new_tokens.saturating_sub(1).min(self.ring_cap - 32);
         let ev0 = self.drv.event_create()?;
         let ev1 = self.drv.event_create()?;
         let t_wall0 = Instant::now();
         self.drv.event_record(ev0, self.stream)?;
 
         let mut cycles = 0usize;
+        let mut launches = 0usize;
         let mut host_submit_ns = 0u128;
         let mut out_cnt = 0usize;
 
@@ -1681,7 +1740,8 @@ impl NanbeigeDFlash2RustEngine {
             let ts = Instant::now();
             self.drv.graph_launch(exec, self.stream)?;
             host_submit_ns += ts.elapsed().as_nanos();
-            cycles += 1;
+            launches += 1;
+            cycles += u;
 
             let meta = self.read_i32_vec(self.sc.d_commit_meta, 3)?;
             let cnt_v = self.read_i32_vec(self.sc.d_out_count, 1)?;
@@ -1689,7 +1749,7 @@ impl NanbeigeDFlash2RustEngine {
             if stop_on_eos && meta[2] != 0 {
                 break;
             }
-            if (start_pos as usize) + out_cnt + BLOCK_SIZE >= self.config.max_ctx {
+            if (start_pos as usize) + out_cnt + u * BLOCK_SIZE >= self.config.max_ctx {
                 break;
             }
         }
@@ -1719,7 +1779,7 @@ impl NanbeigeDFlash2RustEngine {
             wall_ms,
             tok_s_gpu: (spec_toks as f64) / (gpu_ms / 1000.0).max(1e-9),
             tok_s_wall: (spec_toks as f64) / (wall_ms / 1000.0).max(1e-9),
-            host_us_per_cycle: (host_submit_ns as f64 / 1000.0) / (cycles.max(1) as f64),
+            host_us_per_cycle: (host_submit_ns as f64 / 1000.0) / (launches.max(1) as f64),
         })
     }
 
@@ -1848,7 +1908,7 @@ impl NanbeigeDFlash2RustEngine {
 impl Drop for NanbeigeDFlash2RustEngine {
     fn drop(&mut self) {
         let _ = self.drv.stream_synchronize(self.stream);
-        if let Some((g, e)) = self.cycle_graph.take() {
+        for (_, (g, e)) in self.cycle_graphs.drain() {
             let _ = self.drv.graph_exec_destroy(e);
             let _ = self.drv.graph_destroy(g);
         }
@@ -1860,6 +1920,9 @@ impl Drop for NanbeigeDFlash2RustEngine {
         }
         let _ = self.drv.mem_free(self.weights_base);
         let _ = self.drv.module_unload(self.m_aux);
+        if let Some(m) = self.m_attn_tc {
+            let _ = self.drv.module_unload(m);
+        }
         let _ = self.drv.module_unload(self.m_lm);
         let _ = self.drv.module_unload(self.m_fc);
         let _ = self.drv.module_unload(self.m_m8);

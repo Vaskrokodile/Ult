@@ -38,6 +38,7 @@ from dflash2_c2f_head import DFlash2C2FHead  # noqa: E402
 from dflash2_drafter import DFlash2Drafter, TARGET_LAYER_IDS_DEFAULT  # noqa: E402
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine  # noqa: E402
 from nanbeige_attn_tc_m8 import gqa6_int4_verify_m8_tc_mma_dpos  # noqa: E402
+from nanbeige_dflash2_superfuse import fused_dflash2_rmsnorm_convproj_gconv_q8  # noqa: E402
 from nanbeige_fused_cycle_kernel import (  # noqa: E402
     dflash2_accept_commit_gpu,
     embed_q4_1_lookup_t8,
@@ -106,6 +107,7 @@ class NanbeigeDFlash2Engine:
         c2f_top_c: int = 256,
         use_fused_lm_argmax: bool = True,
         use_tc_attn_m8: bool = False,
+        use_dflash2_superfuse: bool = False,
         device: str = "cuda:0",
         verbose: bool = True,
     ) -> None:
@@ -154,6 +156,7 @@ class NanbeigeDFlash2Engine:
         self.c2f_top_c = int(c2f_top_c)
         self.use_fused_lm_argmax = bool(use_fused_lm_argmax)
         self.use_tc_attn_m8 = bool(use_tc_attn_m8)
+        self.use_dflash2_superfuse = bool(use_dflash2_superfuse)
         self.c2f_head: Optional[DFlash2C2FHead] = None
         if self.use_c2f_drafter:
             self.c2f_head = DFlash2C2FHead(
@@ -201,6 +204,8 @@ class NanbeigeDFlash2Engine:
         self._df_attn_raw_8 = torch.empty((B, eng.n_head_q, eng.head_dim), device=dev, dtype=torch.bfloat16)
         self._df_attn_out_8 = torch.empty((B, H), device=dev, dtype=torch.bfloat16)
         self._df_mlp_out_8 = torch.empty((B, H), device=dev, dtype=torch.bfloat16)
+        self._df_proj_fin_a = torch.empty((B, 2, self.drafter.num_groups), device=dev, dtype=torch.bfloat16)
+        self._df_proj_fin_m = torch.empty((B, 2, self.drafter.num_groups), device=dev, dtype=torch.bfloat16)
         self._df_x_q8_3072_8 = torch.empty((B, (H // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
         self._df_x_q8_6144_8 = torch.empty((B, (Q // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
         self._df_mlp_q8_8 = torch.empty((B, (I // 32) * Q8_1_BLOCK_BYTES), device=dev, dtype=torch.uint8)
@@ -678,9 +683,15 @@ class NanbeigeDFlash2Engine:
 
         for l, lw in enumerate(df.layers):
             res = h
-            h_in = F.rms_norm(h, (H,), lw.input_layernorm, df.eps)
-            proj_a = F.linear(h_in, lw.attn_conv_proj).view(B, 2, 2, df.num_groups)
-            dflash2_grouped_conv_q8(h_in, proj_a[:, 0].contiguous(), lw.attn_conv_base[0], self._df_x_q8_3072_8)
+            if self.use_dflash2_superfuse:
+                fused_dflash2_rmsnorm_convproj_gconv_q8(
+                    h, lw.input_layernorm, lw.attn_conv_proj, lw.attn_conv_base[0],
+                    self._df_proj_fin_a, self._df_x_q8_3072_8, eps=df.eps,
+                )
+            else:
+                h_in = F.rms_norm(h, (H,), lw.input_layernorm, df.eps)
+                proj_a = F.linear(h_in, lw.attn_conv_proj).view(B, 2, 2, df.num_groups)
+                dflash2_grouped_conv_q8(h_in, proj_a[:, 0].contiguous(), lw.attn_conv_base[0], self._df_x_q8_3072_8)
 
             if df.is_q3_layers:
                 q3_1_g64_fused_qkv_t8(
@@ -723,13 +734,20 @@ class NanbeigeDFlash2Engine:
             else:
                 q4_1_dp4a_gemv_t8(lw.wo_q4, lw.wo_sc, lw.wo_mn, self._df_x_q8_6144_8, self._df_attn_out_8, N=H, K=Q)
 
-            dflash2_grouped_conv_add_res(self._df_attn_out_8, proj_a[:, 1].contiguous(), lw.attn_conv_base[1], res, res)
+            proj_a_fin = self._df_proj_fin_a if self.use_dflash2_superfuse else proj_a[:, 1].contiguous()
+            dflash2_grouped_conv_add_res(self._df_attn_out_8, proj_a_fin, lw.attn_conv_base[1], res, res)
             h = res
 
             res = h
-            h_in = F.rms_norm(h, (H,), lw.post_attn_layernorm, df.eps)
-            proj_m = F.linear(h_in, lw.mlp_conv_proj).view(B, 2, 2, df.num_groups)
-            dflash2_grouped_conv_q8(h_in, proj_m[:, 0].contiguous(), lw.mlp_conv_base[0], self._df_x_q8_3072_8)
+            if self.use_dflash2_superfuse:
+                fused_dflash2_rmsnorm_convproj_gconv_q8(
+                    h, lw.post_attn_layernorm, lw.mlp_conv_proj, lw.mlp_conv_base[0],
+                    self._df_proj_fin_m, self._df_x_q8_3072_8, eps=df.eps,
+                )
+            else:
+                h_in = F.rms_norm(h, (H,), lw.post_attn_layernorm, df.eps)
+                proj_m = F.linear(h_in, lw.mlp_conv_proj).view(B, 2, 2, df.num_groups)
+                dflash2_grouped_conv_q8(h_in, proj_m[:, 0].contiguous(), lw.mlp_conv_base[0], self._df_x_q8_3072_8)
 
             if df.is_q3_layers:
                 q3_1_g64_fused_gate_up_swiglu_q8_1_t8(
@@ -748,7 +766,8 @@ class NanbeigeDFlash2Engine:
                 )
                 q4_1_dp4a_gemv_t8(lw.wd_q4, lw.wd_sc, lw.wd_mn, self._df_mlp_q8_8, self._df_mlp_out_8, N=H, K=I)
 
-            dflash2_grouped_conv_add_res(self._df_mlp_out_8, proj_m[:, 1].contiguous(), lw.mlp_conv_base[1], res, res)
+            proj_m_fin = self._df_proj_fin_m if self.use_dflash2_superfuse else proj_m[:, 1].contiguous()
+            dflash2_grouped_conv_add_res(self._df_mlp_out_8, proj_m_fin, lw.mlp_conv_base[1], res, res)
             h = res
 
         rmsnorm_bf16(h, df.final_norm, h, eps=df.eps)

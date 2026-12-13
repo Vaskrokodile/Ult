@@ -30,6 +30,7 @@ struct CliArgs {
     quest_stride: Option<usize>,
     vram_budget_gb: f64,
     cold_prune_tau: Option<f32>,
+    u4: bool,
     verify_ref: bool,
     sweep: bool,
     prompt_ids: Option<Vec<i64>>,
@@ -46,6 +47,7 @@ fn parse_args() -> CliArgs {
     let mut quest_stride: Option<usize> = None;
     let mut vram_budget_gb: f64 = 7.50;
     let mut cold_prune_tau: Option<f32> = None;
+    let mut u4 = false;
     let mut verify_ref = true;
     let mut sweep = false;
     let mut prompt_ids: Option<Vec<i64>> = None;
@@ -94,6 +96,10 @@ fn parse_args() -> CliArgs {
                 cold_prune_tau = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--u4" => {
+                u4 = true;
+                i += 1;
+            }
             "--verify-ref" => {
                 verify_ref = true;
                 i += 1;
@@ -127,6 +133,7 @@ fn parse_args() -> CliArgs {
                        --runs <R>              Benchmark repetitions (default: 5)\n  \
                        --max-ctx <C>           [nanbeige*|qwen4] KV context capacity (default: 131072)\n  \
                        --max-draft-ctx <D>     [nanbeige-dflash2] Drafter context KV (default: 1024)\n  \
+                       --u4                    [nanbeige-dflash2] Unroll 4 speculative cycles in ONE CUDAGraph!\n  \
                        --vram-budget-gb <GB>   [qwen4] VRAM budget for Zipfian hot experts (default: 7.50)\n  \
                        --cold-prune-tau <T>    [qwen4] Precision cold-tail prune threshold (default: 0.14)\n  \
                        --quest-stride <S>      [nanbeige] Quest refresh stride (default: 4)\n  \
@@ -154,6 +161,7 @@ fn parse_args() -> CliArgs {
         quest_stride,
         vram_budget_gb,
         cold_prune_tau,
+        u4,
         verify_ref,
         sweep,
         prompt_ids,
@@ -432,21 +440,22 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
         .model_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(r"E:\models\nanbeige_dflash2_rust_bin"));
+    let u_cyc = if cli.u4 { 4 } else { 1 };
     let mut eng = NanbeigeDFlash2RustEngine::load(&model_dir, cli.max_ctx, cli.max_draft_ctx)?;
-    eng.capture_cycle_graph()?;
+    eng.capture_cycle_graph(u_cyc)?;
 
     if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
         let used_gib = (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
         println!(
-            "[VRAM Post-Capture] Used = {:.3} GiB (max_ctx={}, max_draft_ctx={})",
-            used_gib, eng.config.max_ctx, eng.config.max_draft_ctx
+            "[VRAM Post-Capture] Used = {:.3} GiB (max_ctx={}, max_draft_ctx={}, U_cyc={})",
+            used_gib, eng.config.max_ctx, eng.config.max_draft_ctx, u_cyc
         );
     }
 
     if cli.verify_ref {
-        // Warmup + parity verification against Python Wave 6C Direct Code reference
+        // Warmup + parity verification against Python Wave 6C/7B Direct Code reference
         let (anchor, start_pos, ref_tokens, py_tok_s) = eng.load_and_restore_ref_state(&model_dir)?;
-        let res0 = eng.generate_cycles(anchor, start_pos, cli.tokens, true)?;
+        let res0 = eng.generate_cycles(anchor, start_pos, cli.tokens, true, u_cyc)?;
         let cmp_len = res0.generated_ids.len().min(ref_tokens.len());
         let mut diffs = 0usize;
         let mut first_diff: Option<(usize, i32, i32)> = None;
@@ -459,19 +468,20 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
             }
         }
         println!(
-            "[DFlash2 Parity] compared={} tokens | exact={}/{} | diffs={} | tau={:.3} | Python={} tok/s",
+            "[DFlash2 Parity] compared={} tokens | exact={}/{} | diffs={} | tau={:.3} | U_cyc={} | Python={} tok/s",
             cmp_len,
             cmp_len - diffs,
             cmp_len,
             diffs,
             res0.tau,
+            u_cyc,
             py_tok_s,
         );
         if let Some((idx, p, r)) = first_diff {
             println!("  First diff at idx {}: python={} vs rust={}", idx, p, r);
         } else {
             println!(
-                "  >>> 0-DIFF BIT-EXACT WAVE 6C DFLASH2 PARITY VERIFIED ({}/{})! <<<",
+                "  >>> 0-DIFF BIT-EXACT WAVE 7B DFLASH2 PARITY VERIFIED ({}/{})! <<<",
                 cmp_len, cmp_len
             );
         }
@@ -481,11 +491,12 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
         let mut best_host_us = f64::MAX;
         for r in 0..cli.runs {
             let (anc, spos, _, _) = eng.load_and_restore_ref_state(&model_dir)?;
-            let st = eng.generate_cycles(anc, spos, cli.tokens, true)?;
+            let st = eng.generate_cycles(anc, spos, cli.tokens, true, u_cyc)?;
             println!(
-                "  [Run {}/{}] tokens={} | cycles={} | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s) | HostSubmit={:.2} us/cycle",
+                "  [Run {}/{}] U_cyc={} | tokens={} | cycles={} | tau={:.3} | GPU={:>6.2} ms ({:>6.2} tok/s) | Wall={:>6.2} ms ({:>6.2} tok/s) | HostSubmit={:.2} us/launch",
                 r + 1,
                 cli.runs,
+                u_cyc,
                 st.generated_ids.len(),
                 st.cycles,
                 st.tau,
@@ -506,23 +517,23 @@ fn run_nanbeige_dflash2(cli: &CliArgs) -> Result<(), String> {
             }
         }
         println!(
-            "\n=== BEST RUST NATIVE WAVE 6C DFLASH2 RESULT ===\n  GPU Decode : {:.2} tok/s\n  Wall Decode: {:.2} tok/s\n  Host Submit: {:.2} us/cycle\n  Parity     : {}/{} exact (diffs={})",
-            best_gpu, best_wall, best_host_us, cmp_len - diffs, cmp_len, diffs,
+            "\n=== BEST RUST NATIVE WAVE 7B DFLASH2 RESULT (U_cyc={}) ===\n  GPU Decode : {:.2} tok/s\n  Wall Decode: {:.2} tok/s\n  Host Submit: {:.2} us/launch\n  Parity     : {}/{} exact (diffs={})",
+            u_cyc, best_gpu, best_wall, best_host_us, cmp_len - diffs, cmp_len, diffs,
         );
     }
 
     if cli.sweep {
         let sweep_ctxs = [512usize, 4096, 16384, 32768, 65536, 131072];
-        println!("\n=== Pure Rust Wave 6C DFlash2 Cycle Latency Sweep (512 -> 128K) ===");
-        println!("{:>10} | {:>10} | {:>10} | {:>12}", "Context", "ms/cycle", "GPU tok/s", "Host us/cyc");
+        println!("\n=== Pure Rust Wave 7B DFlash2 Cycle Latency Sweep (512 -> 128K, U_cyc={}) ===", u_cyc);
+        println!("{:>10} | {:>10} | {:>10} | {:>12}", "Context", "ms/cycle", "GPU tok/s", "Host us/lnc");
         println!("{}", "-".repeat(52));
         for &ctx in &sweep_ctxs {
             if ctx > eng.config.max_ctx {
                 continue;
             }
             eng.seed_kv_context(ctx)?;
-            let _ = eng.generate_cycles(1, ctx as i32, 16, false)?;
-            let st = eng.generate_cycles(1, (ctx + 16) as i32, 32, false)?;
+            let _ = eng.generate_cycles(1, ctx as i32, 16, false, u_cyc)?;
+            let st = eng.generate_cycles(1, (ctx + 16) as i32, 32, false, u_cyc)?;
             let ms_cyc = st.gpu_ms / (st.cycles.max(1) as f64);
             println!(
                 "{:>10} | {:>10.2} | {:>10.2} | {:>12.2}",
