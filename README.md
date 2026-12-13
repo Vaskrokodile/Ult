@@ -64,7 +64,8 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`) + i5-11400F + `15.88 GB` 
 | **Wave 9B** (`100% Exact K=8`, Exact Native Backbone, `C2F-128` `127 µs`, `QSA 2048`) | `30.00` | `28.54` | `45.04` | `44.93` | `41.90` | `44.48` (`22.5 ms`) | `9.47 / 3.75 GB` | `cos=1.0000000`, `47.09 tok/s` @ `4K` |
 | **Wave 10A** (`-600` Zero-Loss Native Fusions, `100% Exact K=8`, Exact Native Backbone) | **`38.05`** | **`38.31`** | `41.12` | **`48.21`** | **`46.97`** | **`46.06`** (`21.7 ms`) | **`9.48 / 3.75 GB`** | **`53.16 tok/s` @ `4K`, `100% Exact K=8`!** |
 | **Wave 11D Gold Recommended** (`-680` Native Fusions + 8-Domain Zipf `169/256` + Precision Cold-Tail Prune `tau=0.14`, **Full `Q5_K`**, `QSA 2048`) | **`47.07`** | **`46.36`** | **`55.00`** | **`50.03`** | **`49.56`** | **`50.74`** (**`19.7 ms`**) | **`9.52 / 3.63 GB`** | **`K_avg=7.76/8`, 100% FLAWLESS (ZERO TYPOS!)** ✅ |
-| **Wave 12 MTP** (Native `blk.40` `K=3/M=4` + Cold-Tail Prune before `moe_coalesce_m4`, `256/256` MTP experts in VRAM) | `37.72` | **`44.38`** (`+24%` vs 11D, `τ=3.37`, `α=0.789`!) | `39.60` | `34.69` | `37.81` | `32.56` | `9.61 / 4.09 GB` | **100% Flawless Prose & Python (`+24%` Code!)** ✅ |
+| **Wave 14 (`172/256` VRAM Experts, 2-Graph, Full `Q5_K` / `C2F-128`)** | **`64.77` / `70.87`** | `48.48` / **`55.24`** | **`67.87` / `74.71`** | **`68.51` / `69.55`** | `65.91` / **`69.97`** | **`67.29` / `70.12`** (**`14.26 ms`!**) | `9.69 / 3.50 GB` | **`cos=1.0000`, 100% FLAWLESS! Smashed `70 tok/s` @ `128K`!** ✅ |
+| **Pure Rust `rust_polyinfer.exe` (`--model qwen4`, ZERO Python/PyTorch!)** | — | — | `46.92` | **`51.55`** | `48.44` | **`50.98`** (`19.61 ms`) | `10.52 GiB` sys | **First 35B MoE @ `128K` in 887 KB Zero-Crate Rust (`Full Q5_K`)!** ✅ |
 
 ---
 
@@ -122,6 +123,7 @@ python -u inference/train_lfm3_eagle.py
 - [Qwen4 Exp 08: **Wave 9 Ultra-Fidelity — `42.59–44.48 tok/s` AT `128K` Context (`47.09 tok/s` @ `4K`) With `100%` Exact `K=8` + Exact Native Backbone (`cos=1.0000000`)**](experiments/qwen4_exp08_ultra_fidelity_128k.md)
 - [Qwen4 Exp 09: **Waves 10–11 Ultra-Fidelity (Recommended) — `50.74 tok/s` Full Exact `Q5_K` (100% Flawless!) & `54.09 tok/s` `C2F-128` AT `131,072` (`128K`) Context (`-680` Native Fusions + 8-Domain Zipf + Precision Cold-Tail Prune)**](experiments/qwen4_exp09_wave10_11_ultra_fidelity_128k.md)
 - [Qwen4 Exp 10: **Wave 12 Native `blk.40` MTP (`K=3/M=4`) on Wave 11D Gold (`44.38 tok/s` Full `Q5_K` Code, `+24%`, `τ=3.37`, `α=0.789`, `9.609 GiB` @ `128K`)**](experiments/qwen4_exp10_wave12_mtp_128k.md)
+- [Qwen4 Exp 11: **Wave 14 (`70.12 tok/s` `C2F-128` & `67.29 tok/s` Full `Q5_K` AT `131,072` `128K`!) + First Pure Native Rust `rust_polyinfer.exe` 35B MoE @ `128K` (`50.98 tok/s`, ZERO Python/PyTorch!)**](experiments/qwen4_exp11_wave14_70tps_and_pure_rust_128k.md)
 - [Nanbeige4.3-3B Exp 01: Official HF Eager BF16 Baseline (`3.90 tok/s` @ `8K`, OOM @ `16K`) + Loop-0/1 Anatomy (`16.8%` top-1)](experiments/nanbeige_exp01_base_eval.md)
 - [Nanbeige4.3-3B Exp 02: **Wave 1 — `52.45 tok/s` AT `131,072` (`128K`) Context in `8.893 GiB` VRAM** (`Q4_1` `__dp4a` + Full Exact `Q4_1` LM Head + Cross-Loop Shared Quest + `U=16` CUDAGraph)](experiments/nanbeige_exp02_w4a8_128k_cudagraph.md)
 - [Nanbeige4.3-3B Exp 03: Wave 2 Ablation — BitPlane-Split Cascaded `Q4_1` MLP (`77–83 tok/s` vs SwiGLU Negative-Lobe Discovery)](experiments/nanbeige_exp03_cascaded_mlp_ablation.md)

@@ -1,0 +1,181 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 7.18,
+  "trunk_vram_experts": 172,
+  "max_ctx": 131072,
+  "hc_mode": "w4",
+  "q5_1_stats": null,
+  "cold_prune_tau": 0.14,
+  "zero_thresh": 0.001,
+  "n_iq2s_down_layers": 0,
+  "freqs_file": "expert_freqs_multidomain.pt",
+  "load_time_s": 81.34,
+  "vram_allocated_gb": 9.694,
+  "vram_reserved_gb": 9.781,
+  "vram_within_9_65_gb": false,
+  "pinned_ram_gb": 3.502,
+  "zipf_repack": {
+    "elapsed_s": 3.4469764000023133,
+    "total_swaps": 2300.0,
+    "projected_hit_rate": 0.9839401533018868
+  },
+  "zero_split_capture": {
+    "capture_time_s": 0.97,
+    "n_graphs": 3,
+    "vram_delta_mb": 16.3
+  },
+  "wave14_capture": {
+    "capture_time_s": 0.42,
+    "n_graphs": 3,
+    "n_iq2s_down_layers": 0,
+    "vram_delta_mb": 8.1
+  },
+  "modes": {
+    "Wave14_W4_FullQ5K": {
+      "use_c2f": false,
+      "prompts": [
+        {
+          "label": "Prose",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 128,
+          "prefix_match": 128,
+          "total_tokens": 128,
+          "wave11d_tok_s": 64.77,
+          "wave11d_ms_tok": 15.44,
+          "wave14_tok_s": 47.34,
+          "wave14_ms_tok": 21.12,
+          "speedup": 0.731,
+          "k_avg": 7.66,
+          "generated_text": "# How Hash Tables Handle Collisions\n\n## What Is a Collision?\n\nA collision occurs when two different keys produce the **same hash index** (bucket). This is inevitable because the number of possible keys usually exceeds the number of available buckets.\n\n```\nhash(\"apple\") = 3\nhash(\"banana\") = 3  \u2190 Collision!\n```\n\n---\n\n## Strategy 1: Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of all entries that hash to the same index.\n\n```\nIndex 0: [null]\nIndex 1:"
+        },
+        {
+          "label": "Code",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 128,
+          "prefix_match": 128,
+          "total_tokens": 128,
+          "wave11d_tok_s": 48.48,
+          "wave11d_ms_tok": 20.63,
+          "wave14_tok_s": 37.09,
+          "wave14_ms_tok": 26.96,
+          "speedup": 0.765,
+          "k_avg": 7.07,
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    if n <= 1:\n        return n\n\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n    return b\n```\n\n## 2. Recursive Approach ("
+        }
+      ],
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "wave11d_tok_s": 65.2,
+          "wave11d_ms_tok": 15.34,
+          "wave14_tok_s": 67.87,
+          "wave14_ms_tok": 14.73,
+          "ms_saved": 0.61,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 32768,
+          "wave11d_tok_s": 67.53,
+          "wave11d_ms_tok": 14.81,
+          "wave14_tok_s": 68.51,
+          "wave14_ms_tok": 14.6,
+          "ms_saved": 0.21,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 65536,
+          "wave11d_tok_s": 65.91,
+          "wave11d_ms_tok": 15.17,
+          "wave14_tok_s": 65.77,
+          "wave14_ms_tok": 15.2,
+          "ms_saved": -0.03,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 131072,
+          "wave11d_tok_s": 66.94,
+          "wave11d_ms_tok": 14.94,
+          "wave14_tok_s": 67.29,
+          "wave14_ms_tok": 14.86,
+          "ms_saved": 0.08,
+          "vram_gb": 9.694
+        }
+      ]
+    },
+    "Wave14_W4_C2F128": {
+      "use_c2f": true,
+      "prompts": [
+        {
+          "label": "Prose",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 128,
+          "prefix_match": 128,
+          "total_tokens": 128,
+          "wave11d_tok_s": 70.87,
+          "wave11d_ms_tok": 14.11,
+          "wave14_tok_s": 50.51,
+          "wave14_ms_tok": 19.8,
+          "speedup": 0.713,
+          "k_avg": 7.75,
+          "generated_text": "# Hash Table Collision Resolution\n\n## The Core Problem\n\nA hash function maps a **key** to an **index** in a fixed-size **array** (the \"bucket array\" or \"table size\" *m*):\n\n> `index = hash(key) % m`\n\nSince there are potentially infinite keys but only *m* slots, **collisions** (key \u2192 index) are guaranteed by the Pigeonhole Theorem.\n\n## Two Main Resolutions\n\n1. **Separate Chaining**\n2. **Open Addressing**\n\n## 1. Separate Chaining\n\n- **Idea"
+        },
+        {
+          "label": "Code",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 128,
+          "prefix_match": 128,
+          "total_tokens": 128,
+          "wave11d_tok_s": 55.24,
+          "wave11d_ms_tok": 18.1,
+          "wave14_tok_s": 47.01,
+          "wave14_ms_tok": 21.27,
+          "speedup": 0.851,
+          "k_avg": 7.07,
+          "generated_text": "# Fibonacci Number Computation in Python\n\n## Iterative Method (Most Common)\n\nThis is the standard, efficient O(n) time and O(1) space solution:\n\n```python\ndef fibonacci_recursive(number: int) -> int:\n    if number <= 0:\n        return number\n    a, b = 0, 1\n    for _ in number - 1:\n        a, b = b, a + b\n    return a\n    # Returns the number-th number in the sequence\n    # e.g. fib(0) = 0, fib(1) = "
+        }
+      ],
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "wave11d_tok_s": 74.71,
+          "wave11d_ms_tok": 13.39,
+          "wave14_tok_s": 72.55,
+          "wave14_ms_tok": 13.78,
+          "ms_saved": -0.39,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 32768,
+          "wave11d_tok_s": 69.55,
+          "wave11d_ms_tok": 14.38,
+          "wave14_tok_s": 68.57,
+          "wave14_ms_tok": 14.58,
+          "ms_saved": -0.2,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 65536,
+          "wave11d_tok_s": 69.1,
+          "wave11d_ms_tok": 14.47,
+          "wave14_tok_s": 69.97,
+          "wave14_ms_tok": 14.29,
+          "ms_saved": 0.18,
+          "vram_gb": 9.694
+        },
+        {
+          "ctx": 131072,
+          "wave11d_tok_s": 69.91,
+          "wave11d_ms_tok": 14.31,
+          "wave14_tok_s": 70.12,
+          "wave14_ms_tok": 14.26,
+          "ms_saved": 0.05,
+          "vram_gb": 9.694
+        }
+      ]
+    }
+  }
+}

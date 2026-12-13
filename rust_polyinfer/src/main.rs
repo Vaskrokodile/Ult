@@ -31,6 +31,7 @@ struct CliArgs {
     vram_budget_gb: f64,
     cold_prune_tau: Option<f32>,
     u4: bool,
+    debug_sync: bool,
     verify_ref: bool,
     sweep: bool,
     prompt_ids: Option<Vec<i64>>,
@@ -48,6 +49,7 @@ fn parse_args() -> CliArgs {
     let mut vram_budget_gb: f64 = 7.50;
     let mut cold_prune_tau: Option<f32> = None;
     let mut u4 = false;
+    let mut debug_sync = false;
     let mut verify_ref = true;
     let mut sweep = false;
     let mut prompt_ids: Option<Vec<i64>> = None;
@@ -98,6 +100,10 @@ fn parse_args() -> CliArgs {
             }
             "--u4" => {
                 u4 = true;
+                i += 1;
+            }
+            "--debug-sync" => {
+                debug_sync = true;
                 i += 1;
             }
             "--verify-ref" => {
@@ -162,6 +168,7 @@ fn parse_args() -> CliArgs {
         vram_budget_gb,
         cold_prune_tau,
         u4,
+        debug_sync,
         verify_ref,
         sweep,
         prompt_ids,
@@ -556,6 +563,7 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
         cli.max_ctx,
         cli.cold_prune_tau,
     )?;
+    eng.set_debug_sync(cli.debug_sync);
     eng.capture_graphs()?;
 
     if let Some((free_b, total_b)) = eng.drv.mem_get_info() {

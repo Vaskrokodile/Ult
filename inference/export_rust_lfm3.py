@@ -107,11 +107,21 @@ def main() -> None:
         coarse_lm_rank=args.coarse_rank,
     )
 
-    # 1. Copy exact compiled PTX
+    # 1. Copy exact compiled PTX (+ optional 1-pass zero-fence bitplane PTX)
     ptx_src = _locate_compiled_ptx()
     ptx_dst = out_dir / "lfm3_megakernels.ptx"
     shutil.copy2(ptx_src, ptx_dst)
     print(f"[export_rust_lfm3] Copied PTX: {ptx_src.name} -> {ptx_dst} ({ptx_dst.stat().st_size:,} bytes)")
+
+    bp1_cands = sorted(
+        Path(cuda_runtime.PTX_CACHE_DIR).glob("lfm3_bitplane_1pass_v1_*.ptx"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if bp1_cands:
+        bp1_dst = out_dir / "lfm3_bitplane_1pass.ptx"
+        shutil.copy2(bp1_cands[0], bp1_dst)
+        print(f"[export_rust_lfm3] Copied 1-Pass BitPlane PTX: {bp1_cands[0].name} -> {bp1_dst} ({bp1_dst.stat().st_size:,} bytes)")
 
     # 2. Export all weights into 256-byte-aligned weights.bin
     cfg = engine.config

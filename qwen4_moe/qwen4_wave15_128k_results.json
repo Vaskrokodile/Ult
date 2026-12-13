@@ -1,0 +1,82 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 7.42,
+  "max_ctx": 131072,
+  "cold_prune_tau": 0.14,
+  "keep_exact_top": 1,
+  "output_weight_on_pinned": true,
+  "use_c2f_lm_head": true,
+  "freqs_file": "expert_freqs_multidomain.pt",
+  "load_time_s": 100.47,
+  "expert_placement": {
+    "global_knapsack": true,
+    "total_vram_experts": 7076,
+    "total_experts": 10240,
+    "mean_vram_experts_per_layer": 176.9,
+    "min_vram_experts_per_layer": 156,
+    "max_vram_experts_per_layer": 210,
+    "projected_hit_rate": 0.988735
+  },
+  "memory": {
+    "vram_allocated_gb": 9.523,
+    "vram_reserved_gb": 11.275,
+    "vram_within_9_60_gb": true,
+    "vram_within_9_65_gb": true,
+    "pinned_ram_gb": 3.619
+  },
+  "capture": {
+    "capture_time_s": 0.63,
+    "n_graphs": 2,
+    "vram_delta_mb": 8.1
+  },
+  "prompts": [
+    {
+      "label": "Prose",
+      "tok_s": 25.13,
+      "ms_tok": 39.8,
+      "cos_vs_exact_k8": 0.968428,
+      "k_avg": 7.83,
+      "generated_tokens": 128,
+      "generated_text": "# Hash Table Collisions\n\n## The Core Idea\n\nA hash function maps a key to an index in an underlying array. Collisions are *inevitable* (the Pileon/Pigeonhole Theorem guarantees it), so we need a strategy to deal with it.\n\n## The Main Resolutions\n\n**1. Chaining**\n- The array stores a linked list (or other container) at the index.\n- Colliding entries are simply appended to the list.\n- *Insertion* is O(1) average, but lookup can be O(n) worst case.\n\n**2. Proton"
+    },
+    {
+      "label": "Code",
+      "tok_s": 31.48,
+      "ms_tok": 31.77,
+      "cos_vs_exact_k8": 0.971339,
+      "k_avg": 7.75,
+      "generated_tokens": 128,
+      "generated_text": "# Fibonacci Number Generator\n\n## Iterative (Most Common)\n\nThis is the standard, production-ready version:\n\n- Time: O(n)\n- Memory: O(1)\n\n## Recursive (Naive)\n\nThis is the classic \"textbook\" version:\n\n- Time: O(2n)\n- Memory: O(n)\n\n## Generator (Memory-Efficient)\n\nThis is the best version for large ranges:\n\n- Time: O(1) per value\n- Memory: O(1)\n\n## Quick Comparison\n\n| Method | Time | Memory | Python Rec. |\n|--------|"
+    }
+  ],
+  "ctx_sweep": [
+    {
+      "ctx": 512,
+      "tok_s": 39.21,
+      "ms_tok": 25.5,
+      "k_avg": 7.87,
+      "vram_gb": 9.523
+    },
+    {
+      "ctx": 32768,
+      "tok_s": 36.97,
+      "ms_tok": 27.05,
+      "k_avg": 7.86,
+      "vram_gb": 9.523
+    },
+    {
+      "ctx": 65536,
+      "tok_s": 38.13,
+      "ms_tok": 26.23,
+      "k_avg": 7.86,
+      "vram_gb": 9.523
+    },
+    {
+      "ctx": 131072,
+      "tok_s": 38.68,
+      "ms_tok": 25.85,
+      "k_avg": 7.85,
+      "vram_gb": 9.523
+    }
+  ]
+}

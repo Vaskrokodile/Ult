@@ -20,6 +20,7 @@ use crate::cuda_driver::{
 };
 
 const Q8_1_BLOCK_BYTES: usize = 36;
+const GGML_TYPE_F32: i32 = 0;
 const GGML_TYPE_Q4_K: i32 = 12;
 const GGML_TYPE_Q5_K: i32 = 13;
 const GGML_TYPE_Q6_K: i32 = 14;
@@ -27,6 +28,7 @@ const GGML_TYPE_Q8_0: i32 = 8;
 const GGML_TYPE_IQ2_S: i32 = 22;
 const GGML_TYPE_IQ3_XXS: i32 = 18;
 const GGML_TYPE_IQ3_S: i32 = 21;
+const GGML_TYPE_BF16: i32 = 30;
 
 #[derive(Clone, Debug)]
 pub struct Qwen4Config {
@@ -402,6 +404,7 @@ pub struct Qwen4RustEngine {
     g_l0: Option<(CUgraph, CUgraphExec)>,
     g_l1_to_39: Option<(CUgraph, CUgraphExec)>,
     cur_pos: usize,
+    debug_sync: bool,
 }
 
 #[inline]
@@ -792,6 +795,7 @@ impl Qwen4RustEngine {
             g_l0: None,
             g_l1_to_39: None,
             cur_pos: 0,
+            debug_sync: false,
         })
     }
 
@@ -880,6 +884,54 @@ impl Qwen4RustEngine {
         }
     }
 
+    pub fn set_debug_sync(&mut self, enabled: bool) {
+        self.debug_sync = enabled;
+    }
+
+    #[inline]
+    fn sync_dbg(&self, active: bool, tag: &str) -> Result<(), String> {
+        if active {
+            self.drv
+                .stream_synchronize(self.stream)
+                .map_err(|e| format!("{} -> {}", tag, e))?;
+            eprintln!("[debug-sync] OK: {}", tag);
+        }
+        Ok(())
+    }
+
+    fn launch_gemv_auto(
+        &self,
+        w: GgmlW,
+        x_bf16: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out: CUdeviceptr,
+        m: i32,
+        k_dim: i32,
+        out_is_bf16: i32,
+    ) -> Result<(), String> {
+        if w.tid == GGML_TYPE_BF16 && out_is_bf16 == 0 {
+            let mut p_w = w.ptr;
+            let mut p_x = x_bf16;
+            let mut p_o = out;
+            let mut mv = m;
+            let mut kv = k_dim;
+            let gx = ((m as u32) + 7) / 8;
+            let mut params = [arg_ptr(&mut p_w), arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut mv), arg_ptr(&mut kv)];
+            return self.drv.launch_kernel(self.k.router_mv_bf16_f32, (gx, 1, 1), (256, 1, 1), 0, self.stream, &mut params);
+        }
+        if w.tid == GGML_TYPE_F32 && out_is_bf16 == 0 {
+            let mut p_w = w.ptr;
+            let mut p_x = x_bf16;
+            let mut p_o = out;
+            let mut mv = m;
+            let mut kv = k_dim;
+            let gx = ((m as u32) + 7) / 8;
+            let mut params = [arg_ptr(&mut p_w), arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut mv), arg_ptr(&mut kv)];
+            return self.drv.launch_kernel(self.k.gemv_f32_bf16_small, (gx, 1, 1), (256, 1, 1), 0, self.stream, &mut params);
+        }
+        self.launch_dp4a_gemv(w, x_q8, out, m, k_dim, out_is_bf16)
+    }
+
     fn launch_dp4a_gemv(
         &self,
         w: GgmlW,
@@ -899,9 +951,9 @@ impl Qwen4RustEngine {
         let mut kv = k_dim;
         let mut tv: i32 = 1;
         let mut tk: i32 = 1;
-        let mut es: i32 = 0;
-        let mut xs: i32 = 0;
-        let mut xt: i32 = k_dim / 32;
+        let mut es: i64 = 0;
+        let mut xs: i64 = 0;
+        let mut xt: i64 = (k_dim / 32) as i64;
         let mut ob = out_is_bf16;
         let mut dk: u64 = 0;
         let gx = ((m as u32) + 3) / 4;
@@ -960,16 +1012,18 @@ impl Qwen4RustEngine {
         self.drv.launch_kernel(self.k.hc_w4_up_and_mix_pre, (((n_embd as u32) + 63) / 64, 1, 1), (64, 1, 1), 0, s, &mut p2)
     }
 
-    fn enqueue_layer(&self, il: usize) -> Result<(), String> {
+    fn enqueue_layer(&self, il: usize, dbg_trace: bool) -> Result<(), String> {
         let s = self.stream;
         let cfg = &self.config;
         let sc = &self.sc;
         let lw = &self.layers[il];
         let mut d = cfg.n_embd;
         let mut eps = cfg.eps;
+        let dbg = dbg_trace && (il == 0 || il == 1 || il == 3);
 
         // 1. Pre-Attn HC
         self.enqueue_hc_pre(lw.hc_attn_down, lw.hc_attn_up, true)?;
+        self.sync_dbg(dbg, &format!("L{} pre_attn_hc", il))?;
 
         // 2. DeltaNet OR QSA
         match &lw.block {
@@ -1026,6 +1080,7 @@ impl Qwen4RustEngine {
                     self.drv.launch_kernel(self.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut params)?;
                 }
                 self.launch_dp4a_gemv(*ssm_out, sc.x_q8_4096, sc.block_out, d, 4096, 1)?;
+                self.sync_dbg(dbg, &format!("L{} deltanet_block", il))?;
             }
             Qwen4BlockW::Qsa {
                 qsa_idx,
@@ -1041,11 +1096,13 @@ impl Qwen4RustEngine {
                 attn_output,
             } => {
                 let st = &self.qsa_states[*qsa_idx];
-                self.launch_dp4a_gemv(*idx_k_proj, sc.x_q8_2048, sc.idx_k_raw, 128, d, 0)?;
-                self.launch_dp4a_gemv(*idx_q_proj, sc.x_q8_2048, sc.idx_q, 512, d, 0)?;
+                self.launch_gemv_auto(*idx_k_proj, sc.cur, sc.x_q8_2048, sc.idx_k_raw, 128, d, 0)?;
+                self.launch_gemv_auto(*idx_q_proj, sc.cur, sc.x_q8_2048, sc.idx_q, 512, d, 0)?;
+                self.sync_dbg(dbg, &format!("L{} qsa_idx_proj", il))?;
                 self.launch_dp4a_gemv(*attn_q, sc.x_q8_2048, sc.qsa_qfull, 8192, d, 1)?;
                 self.launch_dp4a_gemv(*attn_k, sc.x_q8_2048, sc.qsa_k, 512, d, 1)?;
                 self.launch_dp4a_gemv(*attn_v, sc.x_q8_2048, sc.qsa_v, 512, d, 1)?;
+                self.sync_dbg(dbg, &format!("L{} qsa_qkv", il))?;
 
                 // Split qfull [16, 2, 256] -> q_in [16, 256] & gate [16, 256]
                 {
@@ -1173,6 +1230,7 @@ impl Qwen4RustEngine {
                     self.drv.launch_kernel(self.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut params)?;
                 }
                 self.launch_dp4a_gemv(*attn_output, sc.x_q8_4096, sc.block_out, d, 4096, 1)?;
+                self.sync_dbg(dbg, &format!("L{} qsa_block", il))?;
             }
         }
 
@@ -1237,6 +1295,7 @@ impl Qwen4RustEngine {
                 arg_ptr(&mut tk),
             ];
             self.drv.launch_kernel(self.k.gather_moe_ptrs_k8, (1, 1, 1), (32, 1, 1), 0, s, &mut pg)?;
+            self.sync_dbg(dbg, &format!("L{} router_gather", il))?;
         }
 
         // 6. Routed Experts: Fused Gate+Up+SwiGLU+Q8_1 + Batched Down
@@ -1269,9 +1328,9 @@ impl Qwen4RustEngine {
             let mut kv = cfg.n_ff_exp;
             let mut tv: i32 = 1;
             let mut tk = cfg.top_k;
-            let mut es: i32 = 0;
-            let mut xs: i32 = kv / 32;
-            let mut xt: i32 = tk * (kv / 32);
+            let mut es: i64 = 0;
+            let mut xs: i64 = (kv / 32) as i64;
+            let mut xt: i64 = (tk * (kv / 32)) as i64;
             let mut ob: i32 = 1;
             let mut dk = sc.d_k_active;
             let gx = ((mv as u32) + 3) / 4;
@@ -1335,6 +1394,7 @@ impl Qwen4RustEngine {
                 arg_ptr(&mut tk), arg_ptr(&mut d), arg_ptr(&mut eps),
             ];
             self.drv.launch_kernel(self.k.moe_reduce_and_hc_combine_rmsnorm_q8_1, (cfg.hc as u32, 1, 1), (256, 1, 1), 0, s, &mut params)?;
+            self.sync_dbg(dbg, &format!("L{} moe_reduce_hc", il))?;
         }
         Ok(())
     }
@@ -1345,7 +1405,7 @@ impl Qwen4RustEngine {
         }
         let s = self.stream;
 
-        let run_l0 = |this: &Self| -> Result<(), String> {
+        let run_l0 = |this: &Self, dbg: bool| -> Result<(), String> {
             let mut d = this.config.n_embd;
             let mut eps = this.config.eps;
             let mut p_rh = this.sc.res_hc;
@@ -1358,10 +1418,11 @@ impl Qwen4RustEngine {
             let mut is_bf16: i32 = 1;
             let mut p2 = [arg_ptr(&mut p_ox), arg_ptr(&mut p_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
             this.drv.launch_kernel(this.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut p2)?;
-            this.enqueue_layer(0)
+            this.sync_dbg(dbg, "L0 rmsnorm_q8_1")?;
+            this.enqueue_layer(0, dbg)
         };
 
-        let run_l1_39 = |this: &Self| -> Result<(), String> {
+        let run_l1_39 = |this: &Self, dbg: bool| -> Result<(), String> {
             let mut d = this.config.n_embd;
             let mut eps = this.config.eps;
             if let Some(ref ple) = this.ple1 {
@@ -1415,10 +1476,11 @@ impl Qwen4RustEngine {
                 let mut is_bf16: i32 = 1;
                 let mut p2 = [arg_ptr(&mut p_ox), arg_ptr(&mut p_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
                 this.drv.launch_kernel(this.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut p2)?;
+                this.sync_dbg(dbg, "L1 ple_and_rmsnorm")?;
             }
 
             for il in 1..this.config.n_layers {
-                this.enqueue_layer(il)?;
+                this.enqueue_layer(il, dbg)?;
             }
 
             // Advance d_pos + Final Output HC + Full Q5_K LM Head + Argmax
@@ -1441,28 +1503,30 @@ impl Qwen4RustEngine {
                 let mut p2 = [arg_ptr(&mut p_bv), arg_ptr(&mut p_bi), arg_ptr(&mut p_out), arg_ptr(&mut nb)];
                 this.drv.launch_kernel(this.k.argmax_f32_i32_stage2, (1, 1, 1), (128, 1, 1), 0, s, &mut p2)?;
             }
+            this.sync_dbg(dbg, "final_lm_head_argmax")?;
             Ok(())
         };
 
         // Warmup
         self.reset_state()?;
-        for _ in 0..2 {
+        for wi in 0..2 {
+            let dbg = self.debug_sync && wi == 0;
             self.drv.memset_d8(self.sc.d_pos, 0, 4)?;
-            run_l0(self)?;
-            run_l1_39(self)?;
+            run_l0(self, dbg)?;
+            run_l1_39(self, dbg)?;
             self.drv.stream_synchronize(s)?;
         }
 
         // Capture Graph 0 (Layer 0)
         self.reset_state()?;
         self.drv.stream_begin_capture(s, CU_STREAM_CAPTURE_MODE_RELAXED)?;
-        run_l0(self)?;
+        run_l0(self, false)?;
         let g0 = self.drv.stream_end_capture(s)?;
         let e0 = self.drv.graph_instantiate(g0)?;
 
         // Capture Graph 1 (Layers 1..39 + LM Head)
         self.drv.stream_begin_capture(s, CU_STREAM_CAPTURE_MODE_RELAXED)?;
-        run_l1_39(self)?;
+        run_l1_39(self, false)?;
         let g1 = self.drv.stream_end_capture(s)?;
         let e1 = self.drv.graph_instantiate(g1)?;
 

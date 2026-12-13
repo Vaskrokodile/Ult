@@ -89,6 +89,7 @@ struct KernelSet {
     fused_paged_gqa_decode_gated_int8_d128: CUfunction,
     cascaded_w1_hi_scout_2bit_lop3: CUfunction,
     fused_w1_lo_refine_w3_w4a16: CUfunction,
+    fused_bitplane_1pass: Option<CUfunction>,
     ktransposed_sparse_w2_stage1: CUfunction,
     ktransposed_sparse_w2_sandwich_epilogue: CUfunction,
     c2f_proj_128_b1: CUfunction,
@@ -99,7 +100,12 @@ struct KernelSet {
 }
 
 impl KernelSet {
-    fn load(drv: &CudaDriver, module: CUmodule) -> Result<Self, String> {
+    fn load(drv: &CudaDriver, module: CUmodule, module_bp1: Option<CUmodule>) -> Result<Self, String> {
+        let fused_bitplane_1pass = if let Some(m1) = module_bp1 {
+            Some(drv.module_get_function(m1, "fused_bitplane_w1_hi_lo_w3_1pass_w4a16_kernel")?)
+        } else {
+            None
+        };
         Ok(Self {
             fused_embed_rope_gather_b1: drv
                 .module_get_function(module, "fused_embed_rope_gather_b1_kernel")?,
@@ -121,6 +127,7 @@ impl KernelSet {
                 .module_get_function(module, "cascaded_w1_hi_scout_2bit_lop3_kernel")?,
             fused_w1_lo_refine_w3_w4a16: drv
                 .module_get_function(module, "fused_w1_lo_refine_w3_w4a16_kernel")?,
+            fused_bitplane_1pass,
             ktransposed_sparse_w2_stage1: drv
                 .module_get_function(module, "ktransposed_sparse_w2_stage1_kernel")?,
             ktransposed_sparse_w2_sandwich_epilogue: drv
@@ -281,6 +288,7 @@ pub struct Lfm3Engine {
     pub device_name: String,
     ctx: CUcontext,
     module: CUmodule,
+    module_bp1: Option<CUmodule>,
     stream: CUstream,
     pub config: Lfm3Config,
     kernels: KernelSet,
@@ -360,7 +368,15 @@ impl Lfm3Engine {
         let ptx_bytes = std::fs::read(&ptx_path)
             .map_err(|e| format!("Failed to read PTX {}: {}", ptx_path.display(), e))?;
         let module = drv.module_load_data(&ptx_bytes)?;
-        let kernels = KernelSet::load(&drv, module)?;
+        let bp1_path = model_dir.join("lfm3_bitplane_1pass.ptx");
+        let module_bp1 = if bp1_path.is_file() {
+            let b = std::fs::read(&bp1_path)
+                .map_err(|e| format!("Failed to read PTX {}: {}", bp1_path.display(), e))?;
+            Some(drv.module_load_data(&b)?)
+        } else {
+            None
+        };
+        let kernels = KernelSet::load(&drv, module, module_bp1)?;
 
         let manifest_path = model_dir.join("manifest.txt");
         let (kv, tensors) = parse_manifest(&manifest_path)?;
@@ -548,10 +564,11 @@ impl Lfm3Engine {
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "[rust_polyinfer] Loaded LFM3-1.7B on {} ({:.1} MB weights, {} layers) in {:.1} ms",
+            "[rust_polyinfer] Loaded LFM3-1.7B on {} ({:.1} MB weights, {} layers, bp_1pass={}) in {:.1} ms",
             device_name,
             weights_bytes as f64 / (1024.0 * 1024.0),
             config.num_layers,
+            kernels.fused_bitplane_1pass.is_some(),
             load_ms
         );
 
@@ -560,6 +577,7 @@ impl Lfm3Engine {
             device_name,
             ctx,
             module,
+            module_bp1,
             stream,
             config,
             kernels,
@@ -1151,79 +1169,120 @@ impl Lfm3Engine {
                 }
             }
 
-            // FFN: BitPlane-LOP3 2-bit MSB Scout -> 2-bit LSB Refine + 4-bit W3 -> K-Transposed Sparse W2 + Sandwich Residual + Next PreNorm
+            // FFN: Zero-Fence 1-Pass BitPlane-LOP3 (if available) OR 2-Pass Fallback -> K-Transposed Sparse W2 + Sandwich Residual + Next PreNorm
             let is_outer = layer_idx == 0 || layer_idx + 1 == num_layers;
             let mut gate_thresh = if is_outer {
                 cfg.outer_gate_thresh
             } else {
                 cfg.cascaded_gate_thresh
             };
-            {
+            if let Some(f_1pass) = k.fused_bitplane_1pass {
                 let mut p_x = h_ptr;
                 let mut p_nw = layer.ffn_norm;
                 let mut p_w1hi = layer.bp.w1_hi;
+                let mut p_w1lo = layer.bp.w1_lo;
                 let mut p_w1sc = layer.bp.w1_sc;
                 let mut p_w1zr = layer.bp.w1_zr;
+                let mut p_w3qw = layer.bp.w3_qw;
+                let mut p_w3sc = layer.bp.w3_sc;
+                let mut p_w3zr = layer.bp.w3_zr;
                 let mut p_ids = sc.casc_active_ids;
-                let mut p_msb = sc.bp_msb_partial;
+                let mut p_act = sc.casc_active_act;
                 let mut p_cnt = sc.casc_active_count;
-                let mut p_xn = sc.casc_x_norm;
                 let mut params = [
                     arg_ptr(&mut p_x),
                     arg_ptr(&mut p_nw),
                     arg_ptr(&mut p_w1hi),
+                    arg_ptr(&mut p_w1lo),
                     arg_ptr(&mut p_w1sc),
                     arg_ptr(&mut p_w1zr),
+                    arg_ptr(&mut p_w3qw),
+                    arg_ptr(&mut p_w3sc),
+                    arg_ptr(&mut p_w3zr),
                     arg_ptr(&mut p_ids),
-                    arg_ptr(&mut p_msb),
+                    arg_ptr(&mut p_act),
                     arg_ptr(&mut p_cnt),
-                    arg_ptr(&mut p_xn),
                     arg_ptr(&mut inter_i32),
                     arg_ptr(&mut eps),
                     arg_ptr(&mut gate_thresh),
                     arg_ptr(&mut use_poly),
                 ];
                 self.drv.launch_kernel(
-                    k.cascaded_w1_hi_scout_2bit_lop3,
+                    f_1pass,
                     (84, 1, 1),
                     (256, 1, 1),
                     0,
                     s,
                     &mut params,
                 )?;
-            }
-            {
-                let mut p_xn = sc.casc_x_norm;
-                let mut p_ids = sc.casc_active_ids;
-                let mut p_msb = sc.bp_msb_partial;
-                let mut p_cnt = sc.casc_active_count;
-                let mut p_w1lo = layer.bp.w1_lo;
-                let mut p_w1sc = layer.bp.w1_sc;
-                let mut p_w3qw = layer.bp.w3_qw;
-                let mut p_w3sc = layer.bp.w3_sc;
-                let mut p_w3zr = layer.bp.w3_zr;
-                let mut p_act = sc.casc_active_act;
-                let mut params = [
-                    arg_ptr(&mut p_xn),
-                    arg_ptr(&mut p_ids),
-                    arg_ptr(&mut p_msb),
-                    arg_ptr(&mut p_cnt),
-                    arg_ptr(&mut p_w1lo),
-                    arg_ptr(&mut p_w1sc),
-                    arg_ptr(&mut p_w3qw),
-                    arg_ptr(&mut p_w3sc),
-                    arg_ptr(&mut p_w3zr),
-                    arg_ptr(&mut p_act),
-                    arg_ptr(&mut use_poly),
-                ];
-                self.drv.launch_kernel(
-                    k.fused_w1_lo_refine_w3_w4a16,
-                    (84, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    s,
-                    &mut params,
-                )?;
+            } else {
+                {
+                    let mut p_x = h_ptr;
+                    let mut p_nw = layer.ffn_norm;
+                    let mut p_w1hi = layer.bp.w1_hi;
+                    let mut p_w1sc = layer.bp.w1_sc;
+                    let mut p_w1zr = layer.bp.w1_zr;
+                    let mut p_ids = sc.casc_active_ids;
+                    let mut p_msb = sc.bp_msb_partial;
+                    let mut p_cnt = sc.casc_active_count;
+                    let mut p_xn = sc.casc_x_norm;
+                    let mut params = [
+                        arg_ptr(&mut p_x),
+                        arg_ptr(&mut p_nw),
+                        arg_ptr(&mut p_w1hi),
+                        arg_ptr(&mut p_w1sc),
+                        arg_ptr(&mut p_w1zr),
+                        arg_ptr(&mut p_ids),
+                        arg_ptr(&mut p_msb),
+                        arg_ptr(&mut p_cnt),
+                        arg_ptr(&mut p_xn),
+                        arg_ptr(&mut inter_i32),
+                        arg_ptr(&mut eps),
+                        arg_ptr(&mut gate_thresh),
+                        arg_ptr(&mut use_poly),
+                    ];
+                    self.drv.launch_kernel(
+                        k.cascaded_w1_hi_scout_2bit_lop3,
+                        (84, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        s,
+                        &mut params,
+                    )?;
+                }
+                {
+                    let mut p_xn = sc.casc_x_norm;
+                    let mut p_ids = sc.casc_active_ids;
+                    let mut p_msb = sc.bp_msb_partial;
+                    let mut p_cnt = sc.casc_active_count;
+                    let mut p_w1lo = layer.bp.w1_lo;
+                    let mut p_w1sc = layer.bp.w1_sc;
+                    let mut p_w3qw = layer.bp.w3_qw;
+                    let mut p_w3sc = layer.bp.w3_sc;
+                    let mut p_w3zr = layer.bp.w3_zr;
+                    let mut p_act = sc.casc_active_act;
+                    let mut params = [
+                        arg_ptr(&mut p_xn),
+                        arg_ptr(&mut p_ids),
+                        arg_ptr(&mut p_msb),
+                        arg_ptr(&mut p_cnt),
+                        arg_ptr(&mut p_w1lo),
+                        arg_ptr(&mut p_w1sc),
+                        arg_ptr(&mut p_w3qw),
+                        arg_ptr(&mut p_w3sc),
+                        arg_ptr(&mut p_w3zr),
+                        arg_ptr(&mut p_act),
+                        arg_ptr(&mut use_poly),
+                    ];
+                    self.drv.launch_kernel(
+                        k.fused_w1_lo_refine_w3_w4a16,
+                        (84, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        s,
+                        &mut params,
+                    )?;
+                }
             }
             {
                 let mut p_ids = sc.casc_active_ids;
@@ -1810,6 +1869,9 @@ impl Drop for Lfm3Engine {
             let _ = self.drv.mem_free(p);
         }
         let _ = self.drv.mem_free(self.weights_base);
+        if let Some(m1) = self.module_bp1 {
+            let _ = self.drv.module_unload(m1);
+        }
         let _ = self.drv.module_unload(self.module);
         let _ = self.drv.stream_destroy(self.stream);
         let _ = self.drv.ctx_destroy(self.ctx);
