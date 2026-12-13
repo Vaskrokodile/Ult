@@ -42,20 +42,20 @@ CONTEXT_LENGTHS = [512, 32768, 65536, 131072]
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Wave 15 output.weight Pinned + 7.42 GB Knapsack Experts @ 128K")
-    p.add_argument("--budget-gb", type=float, default=7.42, help="Trunk VRAM expert budget (default 7.42 GB -> <= 9.60 GiB total @ 128K)")
+    p = argparse.ArgumentParser(description="Wave 15 output.weight Pinned + 7.30 GB In-Place Zipf Experts @ 128K")
+    p.add_argument("--budget-gb", type=float, default=7.30, help="Trunk VRAM expert budget (default 7.30 GB -> 175/256 uniform, VRAM res <= 9.65 GiB!)")
     p.add_argument("--max-ctx", type=int, default=131072)
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--cold-prune-tau", type=float, default=0.14)
     p.add_argument("--keep-exact-top", type=int, default=1)
-    p.add_argument("--uniform-layers", action="store_true", help="Disable global knapsack (use uniform experts/layer)")
+    p.add_argument("--global-knapsack", action="store_true", help="Enable variable-capacity global knapsack (default: in-place uniform to prevent VRAM fragmentation)")
     args = p.parse_args()
 
     assert torch.cuda.is_available(), "CUDA is required!"
     print(
-        f"=== Qwen4-35B-A3B WAVE 15 (output.weight Pinned + C2F-128 + Knapsack Hot Experts @ 128K) ===\n"
+        f"=== Qwen4-35B-A3B WAVE 15 (output.weight Pinned + C2F-128 + In-Place Zipf Hot Experts @ 128K) ===\n"
         f"  budget_gb={args.budget_gb} | max_ctx={args.max_ctx} | cold_prune_tau={args.cold_prune_tau} | "
-        f"global_knapsack={not args.uniform_layers} | max_new={args.max_new}",
+        f"global_knapsack={args.global_knapsack} | max_new={args.max_new}",
         flush=True,
     )
 
@@ -65,7 +65,7 @@ def main() -> None:
         cold_prune_tau=0.0,
         keep_exact_top=args.keep_exact_top,
         qsa_top_k=2048,
-        global_knapsack=(not args.uniform_layers),
+        global_knapsack=args.global_knapsack,
         verbose=True,
     )
 

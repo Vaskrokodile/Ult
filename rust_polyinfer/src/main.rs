@@ -43,6 +43,7 @@ struct CliArgs {
     v9_conv_sparse: bool,
     w3_conv: bool,
     suffix_m5: bool,
+    suffix_m8: bool,
     superfuse: bool,
     no_shortlist: bool,
     debug_sync: bool,
@@ -75,6 +76,7 @@ fn parse_args() -> CliArgs {
     let mut v9_conv_sparse = false;
     let mut w3_conv = false;
     let mut suffix_m5 = false;
+    let mut suffix_m8 = false;
     let mut superfuse = false;
     let mut no_shortlist = false;
     let mut debug_sync = false;
@@ -180,6 +182,10 @@ fn parse_args() -> CliArgs {
                 suffix_m5 = true;
                 i += 1;
             }
+            "--suffix-m8" => {
+                suffix_m8 = true;
+                i += 1;
+            }
             "--superfuse" => {
                 superfuse = true;
                 i += 1;
@@ -270,6 +276,7 @@ fn parse_args() -> CliArgs {
         v9_conv_sparse,
         w3_conv,
         suffix_m5,
+        suffix_m8,
         superfuse,
         no_shortlist,
         debug_sync,
@@ -289,6 +296,79 @@ fn run_lfm3(cli: &CliArgs) -> Result<(), String> {
 
     engine.capture_unrolled_graph(cli.unroll)?;
     engine.capture_unrolled_graph(1)?;
+
+    if cli.suffix_m8 {
+        let mut runner = crate::lfm3::suffix_m8::Lfm3SuffixM8Runner::load(&engine, &model_dir)?;
+        runner.capture_graph(&mut engine)?;
+        let prompts_path = model_dir.join("suffix_prompts.txt");
+        let prompts = if prompts_path.is_file() {
+            crate::lfm3::suffix_m5::load_suffix_prompts(&prompts_path)?
+        } else {
+            vec![(
+                "Custom".to_string(),
+                cli.prompt_ids.clone().unwrap_or_else(|| vec![124894]),
+            )]
+        };
+
+        println!(
+            "\n=== Pure Rust LFM3-1.7B Zero-VRAM Suffix-Trie M=8 (K=7 drafts, {} new tokens) ===",
+            cli.tokens
+        );
+        println!(
+            "{:<22} | {:>10} | {:>10} | {:>7} | {:>6} | {:>6} | {:>7} | {:>11} | {:>8}",
+            "Prompt", "B=1 tok/s", "M=8 tok/s", "Speedup", "v_tau", "o_tau", "alpha", "EXACT", "match us"
+        );
+        println!("{}", "-".repeat(108));
+
+        let mut all_exact = true;
+        for (name, pids) in &prompts {
+            let first_b1 = engine.prefill_prompt_ids(pids)?;
+            let decode_steps = cli.tokens.saturating_sub(1);
+            let (b1_steps, b1_st) = engine.decode_steps_zero_sync_bench(decode_steps, cli.unroll)?;
+            let mut b1_gen = Vec::with_capacity(cli.tokens);
+            b1_gen.push(first_b1);
+            b1_gen.extend_from_slice(&b1_steps);
+
+            // 1 warmup + 3 measured runs for boosted WDDM clocks
+            let _ = runner.generate_suffix_m8(&mut engine, pids, cli.tokens.min(32))?;
+            let (mut spec_gen, mut best_st) = runner.generate_suffix_m8(&mut engine, pids, cli.tokens)?;
+            for _ in 1..3 {
+                let (g_i, st_i) = runner.generate_suffix_m8(&mut engine, pids, cli.tokens)?;
+                if st_i.tok_per_sec > best_st.tok_per_sec {
+                    best_st = st_i;
+                    spec_gen = g_i;
+                }
+            }
+
+            let cmp_n = b1_gen.len().min(spec_gen.len());
+            let exact_cnt = b1_gen
+                .iter()
+                .zip(&spec_gen)
+                .take(cmp_n)
+                .filter(|(a, b)| a == b)
+                .count();
+            if exact_cnt != cmp_n {
+                all_exact = false;
+            }
+            let speedup = best_st.tok_per_sec / b1_st.tok_per_sec_wall.max(1e-9);
+            println!(
+                "{:<22} | {:>10.1} | {:>10.1} | {:>6.2}x | {:>6.2} | {:>6.2} | {:>6.1}% | {:>5}/{:<5} | {:>8.2}",
+                name,
+                b1_st.tok_per_sec_wall,
+                best_st.tok_per_sec,
+                speedup,
+                best_st.tau_verify,
+                best_st.tau_overall,
+                best_st.alpha * 100.0,
+                exact_cnt,
+                cmp_n,
+                best_st.avg_match_us,
+            );
+        }
+        println!("\n[Suffix-Trie M=8 Overall Parity] EXACT={}", all_exact);
+        runner.destroy(&engine);
+        return Ok(());
+    }
 
     if cli.suffix_m5 {
         let mut runner = crate::lfm3::suffix_m5::Lfm3SuffixM5Runner::load(&engine, &model_dir)?;

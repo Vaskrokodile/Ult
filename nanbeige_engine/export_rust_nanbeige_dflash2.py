@@ -38,6 +38,7 @@ import nanbeige_fused_cycle_kernel as nb_fc
 import nanbeige_kernels as nb_base
 import nanbeige_lm_argmax_t8 as nb_lm
 import nanbeige_m8_kernels as nb_m8
+import nanbeige_shortlist_topk16_t7 as nb_sl
 import nanbeige_wave4_kernels as nb_w4
 from c2f_lm_head_nanbeige import DEFAULT_MODEL_DIR
 from engine_nanbeige import DEFAULT_Q4_CKPT_PATH, NanbeigeEngine
@@ -356,6 +357,7 @@ def _export_cpu_only(args: argparse.Namespace, out_dir: Path) -> None:
         (nb_attn_tc._CUDA_SOURCE, "nanbeige_attn_tc_m8_v1", "nanbeige_attn_tc_m8.ptx"),
         (nb_sf._CUDA_SOURCE, "nanbeige_dflash2_superfuse_v1", "nanbeige_dflash2_superfuse.ptx"),
         (nb_dt._CUDA_SOURCE, "nanbeige_dflash2_turbo_t8_v1", "nanbeige_dflash2_turbo_t8.ptx"),
+        (nb_sl._CUDA_SRC, "nanbeige_shortlist_topk16_t7_v2", "nanbeige_shortlist_topk16_t7.ptx"),
     ]
     for src, cname, out_name in ptx_map:
         _compile_or_copy_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE, out_dir / out_name)
@@ -614,6 +616,7 @@ def main() -> None:
         (nb_attn_tc._CUDA_SOURCE, "nanbeige_attn_tc_m8_v1", "nanbeige_attn_tc_m8.ptx"),
         (nb_sf._CUDA_SOURCE, "nanbeige_dflash2_superfuse_v1", "nanbeige_dflash2_superfuse.ptx"),
         (nb_dt._CUDA_SOURCE, "nanbeige_dflash2_turbo_t8_v1", "nanbeige_dflash2_turbo_t8.ptx"),
+        (nb_sl._CUDA_SRC, "nanbeige_shortlist_topk16_t7_v2", "nanbeige_shortlist_topk16_t7.ptx"),
     ]
     for src, cname, out_name in ptx_map:
         _compile_or_copy_ptx(src, cname, nb_base.PTX_CACHE_DIR_NANBEIGE, out_dir / out_name)

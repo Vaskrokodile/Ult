@@ -217,6 +217,23 @@ class _CudaDriverApi:
         ]
         dll.cuLaunchKernel.restype = ctypes.c_int
 
+        # Cooperative launch (single-launch persistent grid-sync kernels, sm_60+)
+        self._has_coop_launch = hasattr(dll, "cuLaunchCooperativeKernel")
+        if self._has_coop_launch:
+            dll.cuLaunchCooperativeKernel.argtypes = [
+                ctypes.c_void_p,  # CUfunction f
+                ctypes.c_uint,    # gridDimX
+                ctypes.c_uint,    # gridDimY
+                ctypes.c_uint,    # gridDimZ
+                ctypes.c_uint,    # blockDimX
+                ctypes.c_uint,    # blockDimY
+                ctypes.c_uint,    # blockDimZ
+                ctypes.c_uint,    # sharedMemBytes
+                ctypes.c_void_p,  # hStream
+                ctypes.POINTER(ctypes.c_void_p),  # kernelParams
+            ]
+            dll.cuLaunchCooperativeKernel.restype = ctypes.c_int
+
         # Optional L2 cache persistence APIs (Ampere sm_80+)
         self._has_stream_attr = hasattr(dll, "cuStreamSetAttribute")
         if self._has_stream_attr:
@@ -236,6 +253,16 @@ class _CudaDriverApi:
         if self._has_func_attr:
             dll.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
             dll.cuFuncSetAttribute.restype = ctypes.c_int
+
+        self._has_occ_max_blocks = hasattr(dll, "cuOccupancyMaxActiveBlocksPerMultiprocessor")
+        if self._has_occ_max_blocks:
+            dll.cuOccupancyMaxActiveBlocksPerMultiprocessor.argtypes = [
+                ctypes.POINTER(ctypes.c_int),  # numBlocks
+                ctypes.c_void_p,               # CUfunction func
+                ctypes.c_int,                  # blockSize
+                ctypes.c_size_t,               # dynamicSMemSize
+            ]
+            dll.cuOccupancyMaxActiveBlocksPerMultiprocessor.restype = ctypes.c_int
 
     def check(self, status: int, context: str = "") -> None:
         if status != 0:
@@ -315,6 +342,20 @@ class CudaKernel:
         self._cuLaunchKernel = self._driver.dll.cuLaunchKernel
         self._max_dyn_smem = 49152
 
+    def max_active_blocks_per_sm(self, block_size: int, smem_bytes: int = 0) -> int:
+        if not self._driver._has_occ_max_blocks:
+            return 1
+        num_blocks = ctypes.c_int(0)
+        status = self._driver.dll.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            ctypes.byref(num_blocks),
+            self._func,
+            int(block_size),
+            ctypes.c_size_t(int(smem_bytes)),
+        )
+        if status != 0:
+            self._driver.check(status, f"cuOccupancyMaxActiveBlocksPerMultiprocessor({self.name})")
+        return int(num_blocks.value)
+
     def ensure_dynamic_smem(self, smem_bytes: int) -> None:
         if smem_bytes > self._max_dyn_smem and self._driver._has_func_attr:
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
@@ -360,6 +401,43 @@ class CudaKernel:
         if status != 0:
             self._driver.check(status, f"cuLaunchKernel({self.name})")
 
+    def launch_cooperative(
+        self,
+        grid: Union[int, Tuple[int, ...]],
+        block: Union[int, Tuple[int, ...]],
+        args: Sequence[Union[torch.Tensor, ctypes._SimpleCData, int, float]],
+        smem: int = 0,
+        stream: Optional[int] = None,
+    ) -> None:
+        if not self._driver._has_coop_launch:
+            raise RuntimeError("CUDA Driver does not expose cuLaunchCooperativeKernel")
+        if smem > self._max_dyn_smem:
+            self.ensure_dynamic_smem(smem)
+        gx, gy, gz = _normalize_dim3(grid)
+        bx, by, bz = _normalize_dim3(block)
+        c_args = [_pack_arg(a) for a in args]
+        n = len(c_args)
+        param_ptrs = (ctypes.c_void_p * n)(*(ctypes.addressof(a) for a in c_args))
+        stream_ptr = (
+            ctypes.c_void_p(stream)
+            if stream is not None
+            else ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        )
+        status = self._driver.dll.cuLaunchCooperativeKernel(
+            self._func,
+            gx,
+            gy,
+            gz,
+            bx,
+            by,
+            bz,
+            int(smem),
+            stream_ptr,
+            param_ptrs,
+        )
+        if status != 0:
+            self._driver.check(status, f"cuLaunchCooperativeKernel({self.name})")
+
 
 class CudaModule:
     """Compiled & loaded PTX module with kernel lookup cache."""
@@ -367,6 +445,7 @@ class CudaModule:
     def __init__(self, ptx_bytes: bytes, name: str = "module") -> None:
         _ensure_cuda_context()
         self.name = name
+        self.ptx_bytes = ptx_bytes
         self._driver = get_cuda_driver()
         self._handle = ctypes.c_void_p()
         # Ensure null-terminated buffer for cuModuleLoadData

@@ -1,0 +1,220 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 6.7,
+  "mtp_vram_experts": 128,
+  "trunk_vram_experts": 160,
+  "max_ctx": 131072,
+  "K": 2,
+  "M": 3,
+  "cold_prune_tau": 0.14,
+  "keep_exact_top": 1,
+  "output_weight_in_vram": true,
+  "freqs_file": "expert_freqs_multidomain.pt",
+  "load_time_s": 84.22,
+  "zipf_repack": {
+    "elapsed_s": 4.822150600004534,
+    "total_swaps": 2456.0,
+    "projected_hit_rate": 0.9746535966981132
+  },
+  "memory": {
+    "vram_allocated_gb": 9.523,
+    "vram_reserved_gb": 9.584,
+    "vram_within_9_60_gb": true,
+    "vram_within_9_65_reserved": true,
+    "pinned_ram_gb": 4.002
+  },
+  "capture": {
+    "zero_split": {
+      "capture_time_s": 1.19,
+      "n_graphs": 3,
+      "vram_delta_mb": 16.3
+    },
+    "mtp_m3": {
+      "capture_time_s": 1.45,
+      "n_graphs": 6,
+      "vram_delta_mb": 8.1
+    }
+  },
+  "modes": {
+    "Wave16_MTP_M3_C2F128": {
+      "use_c2f": true,
+      "mean_real_tau": 2.138,
+      "parity_and_generations": [
+        {
+          "label": "Prose",
+          "exact_match": false,
+          "matched_tokens": 14,
+          "prefix_match": 8,
+          "total_tokens": 128,
+          "base_tok_s": 50.0,
+          "base_ms_tok": 20.0,
+          "wave16_tok_s": 32.66,
+          "wave16_ms_tok": 30.62,
+          "speedup": 0.653,
+          "alpha": 0.4621,
+          "tau": 1.924,
+          "cycles": 66,
+          "k_avg": 7.65,
+          "u_avg": 15.94,
+          "dedup_ratio_vs_m1": 2.08,
+          "generated_text": "# Hash Table Collision\n\n## The Core Idea\n\nA hash function maps a key to an index in a fixed-size **bucket array** (or **table**). A collision happens when **2 keys hash to the exact index** (e.g., 2 keys map to bucket 5).\n\n## The 2 Main Resolutions\n\n**1. Chaining**\n- Each bucket holds a **list** (or tree) of entries.\n- Colliding keys are simply appended to the list at that bucket.\n- Lookup: hash to the bucket, then **linearly scan** the list for the matching key.\n\n"
+        },
+        {
+          "label": "Code",
+          "exact_match": false,
+          "matched_tokens": 28,
+          "prefix_match": 24,
+          "total_tokens": 128,
+          "base_tok_s": 39.37,
+          "base_ms_tok": 25.4,
+          "wave16_tok_s": 1.69,
+          "wave16_ms_tok": 591.28,
+          "speedup": 0.043,
+          "alpha": 0.6759,
+          "tau": 2.352,
+          "cycles": 54,
+          "k_avg": 6.64,
+          "u_avg": 14.05,
+          "dedup_ratio_vs_m1": 2.12,
+          "generated_text": "# Fibonacci Number Functions in Python\n\n## 1. Iterative (Most Common)\n\n```python\ndef fibonacci_recursive_recursive(n: int) -> int:\n    if n < 0:\n        raise ValueError(\"Fibonacci is not defined for n < 0\")\n    if n <= 1:\n        return n\n\n    a, b = 0, 1\n    for _ in in_range(2, n + 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,"
+        }
+      ],
+      "context_sweep": [
+        {
+          "ctx": 512,
+          "seed_len": 512,
+          "cycles": 16,
+          "ms_cycle": 62.59,
+          "mean_real_tau": 2.138,
+          "eff_ms_tok": 29.28,
+          "eff_tok_s": 34.16,
+          "u_avg": 14.22,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 32768,
+          "seed_len": 32768,
+          "cycles": 16,
+          "ms_cycle": 62.45,
+          "mean_real_tau": 2.138,
+          "eff_ms_tok": 29.21,
+          "eff_tok_s": 34.24,
+          "u_avg": 14.96,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 65536,
+          "seed_len": 65536,
+          "cycles": 16,
+          "ms_cycle": 61.81,
+          "mean_real_tau": 2.138,
+          "eff_ms_tok": 28.91,
+          "eff_tok_s": 34.59,
+          "u_avg": 14.76,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 131072,
+          "seed_len": 131004,
+          "cycles": 16,
+          "ms_cycle": 50.29,
+          "mean_real_tau": 2.138,
+          "eff_ms_tok": 23.52,
+          "eff_tok_s": 42.51,
+          "u_avg": 14.3,
+          "vram_gb": 9.523
+        }
+      ]
+    },
+    "Wave16_MTP_M3_FullQ5K": {
+      "use_c2f": false,
+      "mean_real_tau": 2.289,
+      "parity_and_generations": [
+        {
+          "label": "Prose",
+          "exact_match": false,
+          "matched_tokens": 109,
+          "prefix_match": 85,
+          "total_tokens": 128,
+          "base_tok_s": 37.31,
+          "base_ms_tok": 26.8,
+          "wave16_tok_s": 50.45,
+          "wave16_ms_tok": 19.82,
+          "speedup": 1.352,
+          "alpha": 0.5948,
+          "tau": 2.19,
+          "cycles": 58,
+          "k_avg": 7.39,
+          "u_avg": 15.29,
+          "dedup_ratio_vs_m1": 2.07,
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Since this is inevitable (due to the pigeonhole principle), hash tables use strategies to resolve it.\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or another structure) of entries that hash to the same index.\n\n```\nIndex   Bucket\n  0     \u2192 [null]\n  1     \u2192 [key:C, val:4] \u2192 [key:O, val:5] \u2192 null\n  2     \u2192"
+        },
+        {
+          "label": "Code",
+          "exact_match": false,
+          "matched_tokens": 45,
+          "prefix_match": 41,
+          "total_tokens": 128,
+          "base_tok_s": 41.18,
+          "base_ms_tok": 24.28,
+          "wave16_tok_s": 43.63,
+          "wave16_ms_tok": 22.92,
+          "speedup": 1.059,
+          "alpha": 0.6944,
+          "tau": 2.389,
+          "cycles": 54,
+          "k_avg": 7.15,
+          "u_avg": 14.73,
+          "dedup_ratio_vs_m1": 2.06,
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the n-th Fibonacci number iteratively.\n    \n    Args:\n        n: Non-negative integer index (0-indexed)\n    \n    Returns:\n        The n-th Fibonacci number\n    \n    Example:\n        >>> fibonacci(0)   # 0\n        >>> fibonacci(1)   # 1\n        >>> fibonacci(10)  # 55\n    \"\"\"\n    if n < 0:"
+        }
+      ],
+      "context_sweep": [
+        {
+          "ctx": 512,
+          "seed_len": 512,
+          "cycles": 16,
+          "ms_cycle": 58.63,
+          "mean_real_tau": 2.289,
+          "eff_ms_tok": 25.61,
+          "eff_tok_s": 39.05,
+          "u_avg": 14.89,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 32768,
+          "seed_len": 32768,
+          "cycles": 16,
+          "ms_cycle": 59.9,
+          "mean_real_tau": 2.289,
+          "eff_ms_tok": 26.16,
+          "eff_tok_s": 38.22,
+          "u_avg": 15.05,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 65536,
+          "seed_len": 65536,
+          "cycles": 16,
+          "ms_cycle": 53.13,
+          "mean_real_tau": 2.289,
+          "eff_ms_tok": 23.2,
+          "eff_tok_s": 43.09,
+          "u_avg": 15.15,
+          "vram_gb": 9.523
+        },
+        {
+          "ctx": 131072,
+          "seed_len": 131004,
+          "cycles": 16,
+          "ms_cycle": 88.72,
+          "mean_real_tau": 2.289,
+          "eff_ms_tok": 38.75,
+          "eff_tok_s": 25.81,
+          "u_avg": 15.01,
+          "vram_gb": 9.523
+        }
+      ]
+    }
+  }
+}

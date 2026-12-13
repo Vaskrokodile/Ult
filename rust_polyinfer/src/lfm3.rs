@@ -20,6 +20,8 @@ use crate::cuda_driver::{
 
 #[path = "lfm3_suffix_m5.rs"]
 pub mod suffix_m5;
+#[path = "lfm3_suffix_m8.rs"]
+pub mod suffix_m8;
 
 pub const NUM_LAYERS: usize = 24;
 pub const NUM_CONV_LAYERS: usize = 13;

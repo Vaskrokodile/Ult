@@ -1,0 +1,213 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 7.05,
+  "trunk_vram_experts": 169,
+  "max_ctx": 131072,
+  "lookahead_topk": 8,
+  "ring_mb": 20.62,
+  "q5_hc": false,
+  "q5_stats": null,
+  "freqs_file": "expert_freqs_multidomain.pt",
+  "load_time_s": 105.76,
+  "zipf_repack": {
+    "elapsed_s": 7.777364000001398,
+    "total_swaps": 2347.0,
+    "projected_hit_rate": 0.9818580483490567
+  },
+  "results_by_tau": [
+    {
+      "cold_prune_tau": 0.0,
+      "use_c2f": false,
+      "vram_alloc_gb": 9.529,
+      "vram_reserved_gb": 9.729,
+      "vram_within_9_65_gb": true,
+      "pinned_ram_gb": 3.627,
+      "zero_split_capture": {
+        "capture_time_s": 2.03,
+        "n_graphs": 3,
+        "vram_delta_mb": 16.3
+      },
+      "wave13_capture": {
+        "capture_time_s": 11.28,
+        "n_graphs": 82,
+        "ring_mb": 20.62,
+        "vram_delta_mb": 8.1
+      },
+      "prompts": [
+        {
+          "label": "Prose",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 64,
+          "total_tokens": 64,
+          "wave11_tok_s": 33.44,
+          "wave11_ms_tok": 29.9,
+          "wave13_tok_s": 28.92,
+          "wave13_ms_tok": 34.58,
+          "ms_saved": -4.68,
+          "telemetry": {
+            "enqueued_dma": 819,
+            "vram_hits": 9725,
+            "dma_hits": 75,
+            "pcie_misses": 120,
+            "lookahead_cold_hit_rate_pct": 38.46,
+            "effective_gddr6_rate_pct": 98.79
+          },
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index (bucket). Since the hash function maps keys to a fixed number of buckets, collisions are inevitable. Here are the main strategies to resolve them:\n\n---\n\n## 1. Chaining (Separate Ch"
+        },
+        {
+          "label": "Code",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 64,
+          "total_tokens": 64,
+          "wave11_tok_s": 25.23,
+          "wave11_ms_tok": 39.64,
+          "wave13_tok_s": 16.51,
+          "wave13_ms_tok": 60.57,
+          "ms_saved": -20.93,
+          "telemetry": {
+            "enqueued_dma": 691,
+            "vram_hits": 9685,
+            "dma_hits": 81,
+            "pcie_misses": 154,
+            "lookahead_cold_hit_rate_pct": 34.47,
+            "effective_gddr6_rate_pct": 98.45
+          },
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence ("
+        }
+      ],
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "wave11_tok_s": 44.04,
+          "wave11_ms_tok": 22.71,
+          "wave13_tok_s": 18.24,
+          "wave13_ms_tok": 54.83,
+          "ms_saved": -32.12
+        },
+        {
+          "ctx": 32768,
+          "wave11_tok_s": 45.58,
+          "wave11_ms_tok": 21.94,
+          "wave13_tok_s": 19.89,
+          "wave13_ms_tok": 50.28,
+          "ms_saved": -28.34
+        },
+        {
+          "ctx": 65536,
+          "wave11_tok_s": 47.87,
+          "wave11_ms_tok": 20.89,
+          "wave13_tok_s": 23.6,
+          "wave13_ms_tok": 42.37,
+          "ms_saved": -21.48
+        },
+        {
+          "ctx": 131072,
+          "wave11_tok_s": 47.57,
+          "wave11_ms_tok": 21.02,
+          "wave13_tok_s": 25.63,
+          "wave13_ms_tok": 39.01,
+          "ms_saved": -17.99
+        }
+      ]
+    },
+    {
+      "cold_prune_tau": 0.14,
+      "use_c2f": false,
+      "vram_alloc_gb": 9.545,
+      "vram_reserved_gb": 9.768,
+      "vram_within_9_65_gb": true,
+      "pinned_ram_gb": 3.627,
+      "zero_split_capture": {
+        "capture_time_s": 1.22,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "wave13_capture": {
+        "capture_time_s": 12.84,
+        "n_graphs": 82,
+        "ring_mb": 20.62,
+        "vram_delta_mb": 8.1
+      },
+      "prompts": [
+        {
+          "label": "Prose",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 64,
+          "total_tokens": 64,
+          "wave11_tok_s": 54.79,
+          "wave11_ms_tok": 18.25,
+          "wave13_tok_s": 31.83,
+          "wave13_ms_tok": 31.42,
+          "ms_saved": -13.17,
+          "telemetry": {
+            "enqueued_dma": 850,
+            "vram_hits": 9677,
+            "dma_hits": 23,
+            "pcie_misses": 3,
+            "lookahead_cold_hit_rate_pct": 88.46,
+            "effective_gddr6_rate_pct": 99.97
+          },
+          "generated_text": "# How Hash Tables Handle Collisions\n\nA **collision** occurs when two different keys produce the same hash index. Since this is inevitable (due to the pigeonhole principle), hash tables use strategies to resolve it.\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **"
+        },
+        {
+          "label": "Code",
+          "cos": 1.0,
+          "exact_match": true,
+          "matched_tokens": 64,
+          "total_tokens": 64,
+          "wave11_tok_s": 62.57,
+          "wave11_ms_tok": 15.98,
+          "wave13_tok_s": 34.12,
+          "wave13_ms_tok": 29.31,
+          "ms_saved": -13.33,
+          "telemetry": {
+            "enqueued_dma": 708,
+            "vram_hits": 9672,
+            "dma_hits": 14,
+            "pcie_misses": 5,
+            "lookahead_cold_hit_rate_pct": 73.68,
+            "effective_gddr6_rate_pct": 99.95
+          },
+          "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches, from simple to optimized:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence (0"
+        }
+      ],
+      "ctx_sweep": [
+        {
+          "ctx": 512,
+          "wave11_tok_s": 65.51,
+          "wave11_ms_tok": 15.26,
+          "wave13_tok_s": 30.83,
+          "wave13_ms_tok": 32.43,
+          "ms_saved": -17.17
+        },
+        {
+          "ctx": 32768,
+          "wave11_tok_s": 64.15,
+          "wave11_ms_tok": 15.59,
+          "wave13_tok_s": 30.88,
+          "wave13_ms_tok": 32.38,
+          "ms_saved": -16.79
+        },
+        {
+          "ctx": 65536,
+          "wave11_tok_s": 29.54,
+          "wave11_ms_tok": 33.85,
+          "wave13_tok_s": 23.49,
+          "wave13_ms_tok": 42.56,
+          "ms_saved": -8.71
+        },
+        {
+          "ctx": 131072,
+          "wave11_tok_s": 61.64,
+          "wave11_ms_tok": 16.22,
+          "wave13_tok_s": 25.86,
+          "wave13_ms_tok": 38.68,
+          "ms_saved": -22.45
+        }
+      ]
+    }
+  ]
+}

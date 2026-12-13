@@ -1,0 +1,76 @@
+{
+  "model_path": "LiquidAI/LFM3-1.7B",
+  "mode": "alien_v8_bitplane_lop3",
+  "eagle_ckpt": "E:\\models\\lfm3_eagle_conv1\\eagle_conv1.pt",
+  "draft_k": 4,
+  "m_verify": 5,
+  "max_new_tokens": 128,
+  "tasks": {
+    "prose": {
+      "prompt_len": 13,
+      "exact_match": false,
+      "exact_prefix_tokens": 93,
+      "speedup_vs_tc_m1": 0.76,
+      "tc_m1_baseline": {
+        "prompt_len": 13,
+        "new_tokens": 128,
+        "ttft_ms": 139.69,
+        "tpot_ms": 6.883,
+        "decode_tok_s": 145.3,
+        "peak_vram_mb": 2445.1
+      },
+      "eagle_tc_m5": {
+        "prompt_len": 13,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "cycles": 111,
+        "proposed": 444,
+        "accepted": 15,
+        "alpha": 0.0338,
+        "tau": 1.135,
+        "ms_draft": 2.099,
+        "ms_verify_m5": 6.522,
+        "ttft_ms": 198.65,
+        "tpot_ms": 9.037,
+        "decode_tok_s": 110.7,
+        "e2e_tok_s": 95.1,
+        "peak_vram_mb": 2445.1
+      },
+      "text": " 1. Initialize weights randomly. 2. Compute loss (error) between current weights and target values. 3. Calculate gradient of loss w.r.t. weights (derivative). 4. Update weights by moving in direction of negative gradient (weight adjustment). 5. Repeat steps 2-4 for multiple epochs (passes through data). 6. At end, check performance on validation data. 7. If performance is high, network is considered trained. 8. If not, adjust learning rate or use more epochs. 9. Gradient descent is an iterative optimization method.  9"
+    },
+    "code": {
+      "prompt_len": 190,
+      "exact_match": false,
+      "exact_prefix_tokens": 16,
+      "speedup_vs_tc_m1": 0.7,
+      "tc_m1_baseline": {
+        "prompt_len": 190,
+        "new_tokens": 128,
+        "ttft_ms": 172.06,
+        "tpot_ms": 6.954,
+        "decode_tok_s": 143.8,
+        "peak_vram_mb": 2466.9
+      },
+      "eagle_tc_m5": {
+        "prompt_len": 190,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "cycles": 119,
+        "proposed": 476,
+        "accepted": 7,
+        "alpha": 0.0147,
+        "tau": 1.059,
+        "ms_draft": 2.012,
+        "ms_verify_m5": 6.807,
+        "ttft_ms": 237.95,
+        "tpot_ms": 9.925,
+        "decode_tok_s": 100.8,
+        "e2e_tok_s": 85.4,
+        "peak_vram_mb": 2466.9
+      },
+      "text": "class RingBuffer:\n    'RingBuffer is a buffer that uses a fixed size and a circular array to store elements. \n    The buffer has a head index and a size index. \n    The head index points to the next position to be filled. \n    The size index points to the next position to be removed. \n    ' \n    attributes:\n        'capacity: The maximum number of elements the buffer can hold. \n        'buf: The underlying array that stores elements. \n        'head: The index of the next position to be filled. \n        'size: The number of elements currently in the buffer"
+    }
+  }
+}

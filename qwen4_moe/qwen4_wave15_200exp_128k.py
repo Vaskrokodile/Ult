@@ -19,6 +19,7 @@ Key Breakthrough over Wave 14 (`70.12 tok/s @ 128K`):
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import time
@@ -47,12 +48,12 @@ class Qwen4Wave15Engine:
 
     def __init__(
         self,
-        vram_expert_budget_gb: float = 7.42,
+        vram_expert_budget_gb: float = 7.30,
         max_ctx: int = 131072,
         cold_prune_tau: float = 0.14,
         keep_exact_top: int = 1,
         qsa_top_k: int = 2048,
-        global_knapsack: bool = True,
+        global_knapsack: bool = False,
         c2f_lm_head_path: str = C2F_128_PATH,
         freqs_path: Optional[str] = None,
         device: str = "cuda:0",
@@ -99,6 +100,7 @@ class Qwen4Wave15Engine:
             freqs,
             preserve_layer_capacities=(not self.global_knapsack),
         )
+        gc.collect()
         torch.cuda.empty_cache()
 
         # Collect per-layer VRAM expert distribution after knapsack repack
@@ -134,6 +136,7 @@ class Qwen4Wave15Engine:
     def capture_graphs(self) -> Dict[str, Any]:
         """Capture ONLY 2 Zero-Split CUDAGraphs (`g_l0` + `g_l1_to_39_c2f`, zero extra graphs!)."""
         self.capture_stats = self.engine.capture_zero_split_cuda_graphs(use_c2f=True)
+        torch.cuda.empty_cache()
         return self.capture_stats
 
     def vram_report(self) -> Dict[str, Any]:

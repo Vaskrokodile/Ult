@@ -180,6 +180,9 @@ struct DfKernels {
     turbo_rmsnorm_from_ss: Option<CUfunction>,
     // Optional nanbeige_dflash2_turbo_t8.ptx (1.30x DFlash2 O_proj turbo!)
     df_turbo_o_proj: Option<CUfunction>,
+    // Optional nanbeige_shortlist_topk16_t7.ptx (2.39x fused 2-slice Top-16 Shortlist, zero BF16 logit writes!)
+    shortlist_topk16_s1: Option<CUfunction>,
+    shortlist_topk16_s2: Option<CUfunction>,
     // aux (nanbeige_dflash2_aux.ptx)
     bf16_gemm_t8_split2: CUfunction,
     bf16_gemm_t7_f32: CUfunction,
@@ -203,6 +206,7 @@ impl DfKernels {
         m_superfuse: Option<CUmodule>,
         m_turbo: Option<CUmodule>,
         m_df_turbo: Option<CUmodule>,
+        m_shortlist: Option<CUmodule>,
         m_aux: CUmodule,
     ) -> Result<Self, String> {
         Ok(Self {
@@ -325,6 +329,14 @@ impl DfKernels {
             },
             df_turbo_o_proj: match m_df_turbo {
                 Some(m) => drv.module_get_function(m, "q3_1_g64_dflash2_o_proj_turbo_t8_kernel").ok(),
+                None => None,
+            },
+            shortlist_topk16_s1: match m_shortlist {
+                Some(m) => drv.module_get_function(m, "q4_1_shortlist_topk16_t7_stage1_kernel").ok(),
+                None => None,
+            },
+            shortlist_topk16_s2: match m_shortlist {
+                Some(m) => drv.module_get_function(m, "shortlist_topk16_t7_stage2_kernel").ok(),
                 None => None,
             },
 
@@ -463,6 +475,8 @@ struct DfScratch {
     df_cand_vals_7: CUdeviceptr,     // [7, 16] FP32
     df_cand_ids_hi_7: CUdeviceptr,   // [7, 16] int32 (2-slice shortlist hi bank)
     df_cand_vals_hi_7: CUdeviceptr,  // [7, 16] FP32
+    sl_blk_vals: CUdeviceptr,        // [9216, 8] FP32 (fused 2-slice shortlist scratch)
+    sl_blk_ids: CUdeviceptr,         // [9216, 8] int32
     df_pred_h_sel_7: CUdeviceptr,    // [7, 256] FP32
     // Prefill argmax scratch
     pf_argmax_vals: CUdeviceptr,
@@ -522,6 +536,7 @@ pub struct NanbeigeDFlash2RustEngine {
     m_superfuse: Option<CUmodule>,
     m_turbo: Option<CUmodule>,
     m_df_turbo: Option<CUmodule>,
+    m_shortlist: Option<CUmodule>,
     m_aux: CUmodule,
     stream: CUstream,
     pub config: DFlash2Config,
@@ -718,8 +733,13 @@ impl NanbeigeDFlash2RustEngine {
         } else {
             None
         };
+        let m_shortlist = if model_dir.join("nanbeige_shortlist_topk16_t7.ptx").is_file() {
+            Some(load_mod("nanbeige_shortlist_topk16_t7.ptx")?)
+        } else {
+            None
+        };
         let m_aux = load_mod("nanbeige_dflash2_aux.ptx")?;
-        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_attn_tc, m_superfuse, m_turbo, m_df_turbo, m_aux)?;
+        let k = DfKernels::load(&drv, m_base, m_w4, m_m8, m_fc, m_lm, m_attn_tc, m_superfuse, m_turbo, m_df_turbo, m_shortlist, m_aux)?;
 
         let (kv_map, tensors) = parse_manifest(&model_dir.join("manifest.txt"))?;
         let mut cfg = DFlash2Config::default();
@@ -901,6 +921,7 @@ impl NanbeigeDFlash2RustEngine {
             m_superfuse,
             m_turbo,
             m_df_turbo,
+            m_shortlist,
             m_aux,
             stream,
             config: cfg,
@@ -1030,6 +1051,8 @@ impl NanbeigeDFlash2RustEngine {
             df_cand_vals_7: Self::alloc_zero(drv, (BLOCK_SIZE - 1) * (cfg.selector_top_k as usize) * 4, &mut all)?,
             df_cand_ids_hi_7: Self::alloc_zero(drv, (BLOCK_SIZE - 1) * (cfg.selector_top_k as usize) * 4, &mut all)?,
             df_cand_vals_hi_7: Self::alloc_zero(drv, (BLOCK_SIZE - 1) * (cfg.selector_top_k as usize) * 4, &mut all)?,
+            sl_blk_vals: Self::alloc_zero(drv, 9216 * 8 * 4, &mut all)?,
+            sl_blk_ids: Self::alloc_zero(drv, 9216 * 8 * 4, &mut all)?,
             df_pred_h_sel_7: Self::alloc_zero(drv, (BLOCK_SIZE - 1) * (cfg.selector_rank as usize) * 4, &mut all)?,
             pf_argmax_vals: Self::alloc_zero(drv, 128 * 4, &mut all)?,
             pf_argmax_idxs: Self::alloc_zero(drv, 128 * 4, &mut all)?,
@@ -1526,68 +1549,112 @@ impl NanbeigeDFlash2RustEngine {
             let mut params = [arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut n_blks), arg_ptr(&mut is_bf16)];
             self.drv.launch_kernel(self.k.quantize_x_q8_1_nb, (((n_blks as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut params)?;
         }
-        // Wave 10: 2-Slice Zero-VRAM BPE Shortlist ([0..N_lo) U [HI_OFF..HI_OFF+N_hi)) for Drafter LM Head!
+        // Wave 21: 2.39x Fused Single-Pass 2-Slice Top-16 Shortlist (ZERO BF16 logit HBM writes!)
         let n_lo = if cfg.drafter_vocab_limit > 0 && cfg.drafter_vocab_limit < cfg.vocab_size {
             cfg.drafter_vocab_limit
         } else {
             cfg.vocab_size
         };
-        self.launch_gemv_tc_t8(self.lm_head, sc.df_x_q8_3072_8, sc.df_logits_7, n_lo, h, 7, false)?;
-        // Top-16 over 7 rows (Slice 1)
-        {
-            let mut p_log = sc.df_logits_7;
-            let mut p_cv = sc.df_topk_vals_s1;
-            let mut p_ci = sc.df_topk_ids_s1;
-            let mut v = n_lo;
-            let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut v)];
-            self.drv.launch_kernel(self.k.topk16_bf16_stage1, (128, 7, 1), (256, 1, 1), 0, s, &mut p1)?;
-            let mut p_oids = sc.df_cand_ids_7;
-            let mut p_ovals = sc.df_cand_vals_7;
-            let mut p2 = [arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut p_oids), arg_ptr(&mut p_ovals)];
-            self.drv.launch_kernel(self.k.topk16_bf16_stage2, (7, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
-        }
-        // Slice 2: ASCII/punct/digit high bank [HI_OFF..HI_OFF+N_hi) + 1-warp Top-16 merge!
-        if n_lo < cfg.vocab_size
+        let n_hi = if n_lo < cfg.vocab_size
             && cfg.drafter_shortlist_hi_len > 0
             && cfg.drafter_shortlist_hi_off + cfg.drafter_shortlist_hi_len <= cfg.vocab_size
         {
-            if let Some(f_merge) = self.k.merge_2slice_topk16 {
-                let hi_off = cfg.drafter_shortlist_hi_off as usize;
-                let n_hi = cfg.drafter_shortlist_hi_len;
-                let hu = h as usize;
-                let lm_hi = match self.lm_head {
-                    QuantW::Q4(q) => QuantW::Q4(Q4W {
-                        q4: q.q4 + (hi_off * (hu / 2)) as u64,
-                        sc: q.sc + (hi_off * (hu / 32) * 2) as u64,
-                        mn: q.mn + (hi_off * (hu / 32) * 2) as u64,
-                    }),
-                    QuantW::Q3(q) => QuantW::Q3(Q3W {
-                        lo2: q.lo2 + (hi_off * (hu / 4)) as u64,
-                        hi1: q.hi1 + (hi_off * (hu / 8)) as u64,
-                        sc: q.sc + (hi_off * (hu / 64) * 2) as u64,
-                        mn: q.mn + (hi_off * (hu / 64) * 2) as u64,
-                    }),
-                };
-                self.launch_gemv_tc_t8(lm_hi, sc.df_x_q8_3072_8, sc.df_logits_7, n_hi, h, 7, false)?;
+            cfg.drafter_shortlist_hi_len
+        } else {
+            0
+        };
+        let use_fused_sl = n_lo < cfg.vocab_size
+            && (n_lo + n_hi) <= 36864
+            && (n_lo % 32 == 0)
+            && (n_hi % 32 == 0)
+            && self.k.shortlist_topk16_s1.is_some()
+            && self.k.shortlist_topk16_s2.is_some()
+            && matches!(self.lm_head, QuantW::Q4(_));
+
+        if use_fused_sl {
+            if let (QuantW::Q4(q), Some(f_s1), Some(f_s2)) =
+                (self.lm_head, self.k.shortlist_topk16_s1, self.k.shortlist_topk16_s2)
+            {
+                let (mut wq, mut ws, mut wm) = (q.q4, q.sc, q.mn);
+                let mut p_x = sc.df_x_q8_3072_8;
+                let mut p_bv = sc.sl_blk_vals;
+                let mut p_bi = sc.sl_blk_ids;
+                let mut n_lo_v = n_lo;
+                let mut hi_off_v = cfg.drafter_shortlist_hi_off;
+                let mut n_hi_v = n_hi;
+                let mut k_v = h;
+                let mut t7: i32 = 7;
+                let n_blocks = ((n_lo + n_hi + 31) / 32) as u32;
+                let mut n_cand = (n_blocks * 8) as i32;
+                let mut p1 = [
+                    arg_ptr(&mut wq), arg_ptr(&mut ws), arg_ptr(&mut wm), arg_ptr(&mut p_x),
+                    arg_ptr(&mut p_bv), arg_ptr(&mut p_bi),
+                    arg_ptr(&mut n_lo_v), arg_ptr(&mut hi_off_v), arg_ptr(&mut n_hi_v),
+                    arg_ptr(&mut k_v), arg_ptr(&mut t7),
+                ];
+                self.drv.launch_kernel(f_s1, (n_blocks, 1, 1), (64, 1, 1), 0, s, &mut p1)?;
+                let mut p_oids = sc.df_cand_ids_7;
+                let mut p_ovals = sc.df_cand_vals_7;
+                let mut p2 = [
+                    arg_ptr(&mut p_bv), arg_ptr(&mut p_bi),
+                    arg_ptr(&mut p_oids), arg_ptr(&mut p_ovals), arg_ptr(&mut n_cand),
+                ];
+                self.drv.launch_kernel(f_s2, (7, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
+            }
+        } else {
+            self.launch_gemv_tc_t8(self.lm_head, sc.df_x_q8_3072_8, sc.df_logits_7, n_lo, h, 7, false)?;
+            // Top-16 over 7 rows (Slice 1)
+            {
                 let mut p_log = sc.df_logits_7;
                 let mut p_cv = sc.df_topk_vals_s1;
                 let mut p_ci = sc.df_topk_ids_s1;
-                let mut v_hi = n_hi;
-                let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut v_hi)];
+                let mut v = n_lo;
+                let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut v)];
                 self.drv.launch_kernel(self.k.topk16_bf16_stage1, (128, 7, 1), (256, 1, 1), 0, s, &mut p1)?;
-                let mut p_hi_ids = sc.df_cand_ids_hi_7;
-                let mut p_hi_vals = sc.df_cand_vals_hi_7;
-                let mut p2 = [arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut p_hi_ids), arg_ptr(&mut p_hi_vals)];
+                let mut p_oids = sc.df_cand_ids_7;
+                let mut p_ovals = sc.df_cand_vals_7;
+                let mut p2 = [arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut p_oids), arg_ptr(&mut p_ovals)];
                 self.drv.launch_kernel(self.k.topk16_bf16_stage2, (7, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
-                let mut p_lo_ids = sc.df_cand_ids_7;
-                let mut p_lo_vals = sc.df_cand_vals_7;
-                let mut hi_off_i32 = cfg.drafter_shortlist_hi_off;
-                let mut pm = [
-                    arg_ptr(&mut p_lo_ids), arg_ptr(&mut p_lo_vals),
-                    arg_ptr(&mut p_hi_ids), arg_ptr(&mut p_hi_vals),
-                    arg_ptr(&mut hi_off_i32),
-                ];
-                self.drv.launch_kernel(f_merge, (7, 1, 1), (32, 1, 1), 0, s, &mut pm)?;
+            }
+            // Slice 2: ASCII/punct/digit high bank [HI_OFF..HI_OFF+N_hi) + 1-warp Top-16 merge!
+            if n_hi > 0 {
+                if let Some(f_merge) = self.k.merge_2slice_topk16 {
+                    let hi_off = cfg.drafter_shortlist_hi_off as usize;
+                    let hu = h as usize;
+                    let lm_hi = match self.lm_head {
+                        QuantW::Q4(q) => QuantW::Q4(Q4W {
+                            q4: q.q4 + (hi_off * (hu / 2)) as u64,
+                            sc: q.sc + (hi_off * (hu / 32) * 2) as u64,
+                            mn: q.mn + (hi_off * (hu / 32) * 2) as u64,
+                        }),
+                        QuantW::Q3(q) => QuantW::Q3(Q3W {
+                            lo2: q.lo2 + (hi_off * (hu / 4)) as u64,
+                            hi1: q.hi1 + (hi_off * (hu / 8)) as u64,
+                            sc: q.sc + (hi_off * (hu / 64) * 2) as u64,
+                            mn: q.mn + (hi_off * (hu / 64) * 2) as u64,
+                        }),
+                    };
+                    self.launch_gemv_tc_t8(lm_hi, sc.df_x_q8_3072_8, sc.df_logits_7, n_hi, h, 7, false)?;
+                    let mut p_log = sc.df_logits_7;
+                    let mut p_cv = sc.df_topk_vals_s1;
+                    let mut p_ci = sc.df_topk_ids_s1;
+                    let mut v_hi = n_hi;
+                    let mut p1 = [arg_ptr(&mut p_log), arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut v_hi)];
+                    self.drv.launch_kernel(self.k.topk16_bf16_stage1, (128, 7, 1), (256, 1, 1), 0, s, &mut p1)?;
+                    let mut p_hi_ids = sc.df_cand_ids_hi_7;
+                    let mut p_hi_vals = sc.df_cand_vals_hi_7;
+                    let mut p2 = [arg_ptr(&mut p_cv), arg_ptr(&mut p_ci), arg_ptr(&mut p_hi_ids), arg_ptr(&mut p_hi_vals)];
+                    self.drv.launch_kernel(self.k.topk16_bf16_stage2, (7, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
+                    let mut p_lo_ids = sc.df_cand_ids_7;
+                    let mut p_lo_vals = sc.df_cand_vals_7;
+                    let mut hi_off_i32 = cfg.drafter_shortlist_hi_off;
+                    let mut pm = [
+                        arg_ptr(&mut p_lo_ids), arg_ptr(&mut p_lo_vals),
+                        arg_ptr(&mut p_hi_ids), arg_ptr(&mut p_hi_vals),
+                        arg_ptr(&mut hi_off_i32),
+                    ];
+                    self.drv.launch_kernel(f_merge, (7, 1, 1), (32, 1, 1), 0, s, &mut pm)?;
+                }
             }
         }
         // sel_hidden_proj: [7, 3072] x [256, 3072]^T -> FP32 [7, 256]
@@ -2402,6 +2469,9 @@ impl Drop for NanbeigeDFlash2RustEngine {
         }
         let _ = self.drv.mem_free(self.weights_base);
         let _ = self.drv.module_unload(self.m_aux);
+        if let Some(m) = self.m_shortlist {
+            let _ = self.drv.module_unload(m);
+        }
         if let Some(m) = self.m_df_turbo {
             let _ = self.drv.module_unload(m);
         }
