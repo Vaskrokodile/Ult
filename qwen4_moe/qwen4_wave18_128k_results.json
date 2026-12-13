@@ -1,0 +1,434 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "budget_gb": 4.18,
+  "n_w2_per_layer": 94,
+  "max_ctx": 131072,
+  "cold_prune_tau": 0.14,
+  "w2_tier_stats": {
+    "w2_group_size": 128,
+    "native_vram_per_layer": 100,
+    "w2_vram_per_layer": 94.0,
+    "total_vram_per_layer": 194.0,
+    "w2_vram_gb": 2.926,
+    "combined_vram_hit_rate": 0.995456
+  },
+  "results_by_top6_mass": [
+    {
+      "top6_mass": 0.85,
+      "cos_vs_w17": {
+        "Prose": 0.888409,
+        "Code": 0.920978
+      },
+      "memory": {
+        "vram_allocated_gb": 9.572,
+        "vram_reserved_gb": 9.893,
+        "vram_within_9_55_gb": false,
+        "vram_within_9_65_gb": true,
+        "pinned_ram_gb": 2.585
+      },
+      "capture": {
+        "capture_time_s": 0.84,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "modes": {
+        "Wave18_Top6_0.85_C2F128": {
+          "use_c2f": true,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 52.41,
+              "ms_tok": 19.08,
+              "cos_vs_w17": 0.888409,
+              "k_avg": 6.72,
+              "w2_hits_per_layer": 1.2,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision\n\n## The Core Idea\n\nA hash function maps keys to bucket indices. Collisions are **inevitable** (the Pidgeonhole Principle guarantees it), so we need a strategy to deal with it.\n\n## The Main Resolutions\n\n**1. Chaining**\n- Colliding entries are stored in a linked list (or other container) at the same bucket.\n- Each bucket holds a list of all entries that hash to the same index.\n\n| Bucket | Chain |\n|--------|-------|\n| 0 | \u2192 key=A \u2192 key=D |\n| 1 | \u2192"
+            },
+            {
+              "label": "Code",
+              "tok_s": 48.24,
+              "ms_tok": 20.73,
+              "cos_vs_w17": 0.920978,
+              "k_avg": 6.39,
+              "w2_hits_per_layer": 2.02,
+              "generated_tokens": 128,
+              "generated_text": "# Fibonacci Number Computation in Python\n\n## Basic Recursive Function\n\nA simple recursive implementation:\n\n```python\ndef fibonacci_recursive(n: int) -> int:\n    if n < 0:\n        raise ValueError(\"n (n) should be a non-zero positive integer\")\n    if n <= 1:\n        return n\n    return (\n        (n - 1) +\n        (n - 2)\n    )\n    # Base cases:\n    # if n <= 1: return n\n    # else: return (n-1) + (n-2)\n"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 79.62,
+              "ms_tok": 12.56,
+              "k_avg": 6.77,
+              "w2_hits_per_layer": 1.08,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 74.23,
+              "ms_tok": 13.47,
+              "k_avg": 6.77,
+              "w2_hits_per_layer": 1.1,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 77.05,
+              "ms_tok": 12.98,
+              "k_avg": 6.77,
+              "w2_hits_per_layer": 1.08,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 75.08,
+              "ms_tok": 13.32,
+              "k_avg": 6.76,
+              "w2_hits_per_layer": 1.09,
+              "vram_gb": 9.572
+            }
+          ]
+        },
+        "Wave18_Top6_0.85_FullQ5K": {
+          "use_c2f": false,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 9.68,
+              "ms_tok": 103.3,
+              "cos_vs_w17": 0.888409,
+              "k_avg": 6.64,
+              "w2_hits_per_layer": 1.41,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision Handling\n\nWhen two keys hash to the same index, a **collision** occurs. Here are the main strategies to resolve it:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of entries that hash to the same index.\n\n```\nIndex 0 \u2192 [null]\nIndex 1 \u2192 [key:C] \u2192 [key:D] \u2192 null\nIndex 2 \u2192 [null]\nIndex 3 \u2192 [key:A] \u2192 null\n```\n\n- **Insertion:** Add to the front of the list"
+            },
+            {
+              "label": "Code",
+              "tok_s": 44.97,
+              "ms_tok": 22.24,
+              "cos_vs_w17": 0.920978,
+              "k_avg": 6.46,
+              "w2_hits_per_layer": 1.59,
+              "generated_tokens": 128,
+              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed).\"\"\"\n    if n <= 0:\n        return 0\n    a, b = 0, 1\n    for _ in range(1, n):\n        a, b = b, a + b\n    return b\n```\n\n## 2. Recursive (Simple but Slow)\n\n```python\ndef fibonacci_recursive(n):\n    \"\"\"Return the nth Fibonacci number"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 66.98,
+              "ms_tok": 14.93,
+              "k_avg": 6.73,
+              "w2_hits_per_layer": 0.93,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 60.52,
+              "ms_tok": 16.52,
+              "k_avg": 6.72,
+              "w2_hits_per_layer": 0.93,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 64.69,
+              "ms_tok": 15.46,
+              "k_avg": 6.73,
+              "w2_hits_per_layer": 0.94,
+              "vram_gb": 9.572
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 67.57,
+              "ms_tok": 14.8,
+              "k_avg": 6.73,
+              "w2_hits_per_layer": 0.94,
+              "vram_gb": 9.572
+            }
+          ]
+        }
+      }
+    },
+    {
+      "top6_mass": 0.88,
+      "cos_vs_w17": {
+        "Prose": 0.898393,
+        "Code": 0.938498
+      },
+      "memory": {
+        "vram_allocated_gb": 9.58,
+        "vram_reserved_gb": 9.912,
+        "vram_within_9_55_gb": false,
+        "vram_within_9_65_gb": true,
+        "pinned_ram_gb": 2.585
+      },
+      "capture": {
+        "capture_time_s": 0.94,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "modes": {
+        "Wave18_Top6_0.88_C2F128": {
+          "use_c2f": true,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 61.33,
+              "ms_tok": 16.31,
+              "cos_vs_w17": 0.898393,
+              "k_avg": 6.87,
+              "w2_hits_per_layer": 1.1,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision\n\n## The Core Idea\n\nA hash function maps keys to bucket indices. Collisions are **inevitable** (the Pidgeon-Hole Theorem guarantees it), so we need a strategy to deal with it.\n\n## 1. Chaining (Separate Chaining)\n\n**How it works**\n- The hash function maps a key to a bucket.\n- Each **bucket holds a linked list** (or another container).\n- All keys that hash to the **same bucket** are stored in that list.\n\n**Insertion**\n- Hash the key \u2192 find the bucket \u2192"
+            },
+            {
+              "label": "Code",
+              "tok_s": 51.02,
+              "ms_tok": 19.6,
+              "cos_vs_w17": 0.938498,
+              "k_avg": 6.5,
+              "w2_hits_per_layer": 1.84,
+              "generated_tokens": 128,
+              "generated_text": "# Fibonacci Number Comptation in Python\n\n## Method 1: Iterative (Most Common)\n\nThis is the **standard and efficient** iterative solution:\n\n```python\ndef fibonacci(iterations: int) -> int:\n    if iterations < 0:\n        raise ValueError(\"Input number of iterations has to be a positive integer\")\n    if iterations <= 1:\n        return iterations\n\n    a, b = 0, 1\n    for _ in  range(2, iterations + 1):\n        a, b = b, a + b\n\n    return b\nprint(fibonacci"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 46.27,
+              "ms_tok": 21.61,
+              "k_avg": 6.88,
+              "w2_hits_per_layer": 1.08,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 71.02,
+              "ms_tok": 14.08,
+              "k_avg": 6.87,
+              "w2_hits_per_layer": 1.09,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 70.57,
+              "ms_tok": 14.17,
+              "k_avg": 6.87,
+              "w2_hits_per_layer": 1.11,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 75.12,
+              "ms_tok": 13.31,
+              "k_avg": 6.85,
+              "w2_hits_per_layer": 1.08,
+              "vram_gb": 9.58
+            }
+          ]
+        },
+        "Wave18_Top6_0.88_FullQ5K": {
+          "use_c2f": false,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 63.07,
+              "ms_tok": 15.85,
+              "cos_vs_w17": 0.898393,
+              "k_avg": 6.74,
+              "w2_hits_per_layer": 1.47,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision Handling\n\nWhen two keys hash to the same index (bucket), a **collision** occurs. Here are the main strategies to resolve it:\n\n---\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of entries that hash to the same index.\n\n```\nIndex 0 \u2192 [null]\nIndex 1 \u2192 [key:C] \u2192 [key:D] \u2192 null\nIndex 2 \u2192 [null]\nIndex 3 \u2192 [key:A] \u2192 [key:B] \u2192 null\n```\n\n- **Insertion:**"
+            },
+            {
+              "label": "Code",
+              "tok_s": 55.17,
+              "ms_tok": 18.13,
+              "cos_vs_w17": 0.938498,
+              "k_avg": 6.59,
+              "w2_hits_per_layer": 1.61,
+              "generated_tokens": 128,
+              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed).\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```\n\n## 2. Recursive (Simple but Slow)\n\n```python\ndef fibonacci_recursive(n):\n    \"\"\"Return the"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 67.44,
+              "ms_tok": 14.83,
+              "k_avg": 6.83,
+              "w2_hits_per_layer": 0.97,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 64.56,
+              "ms_tok": 15.49,
+              "k_avg": 6.84,
+              "w2_hits_per_layer": 0.96,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 48.31,
+              "ms_tok": 20.7,
+              "k_avg": 6.84,
+              "w2_hits_per_layer": 0.97,
+              "vram_gb": 9.58
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 43.41,
+              "ms_tok": 23.04,
+              "k_avg": 6.84,
+              "w2_hits_per_layer": 0.99,
+              "vram_gb": 9.58
+            }
+          ]
+        }
+      }
+    },
+    {
+      "top6_mass": 0.9,
+      "cos_vs_w17": {
+        "Prose": 0.91278,
+        "Code": 0.935036
+      },
+      "memory": {
+        "vram_allocated_gb": 9.588,
+        "vram_reserved_gb": 9.932,
+        "vram_within_9_55_gb": false,
+        "vram_within_9_65_gb": true,
+        "pinned_ram_gb": 2.585
+      },
+      "capture": {
+        "capture_time_s": 0.76,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "modes": {
+        "Wave18_Top6_0.90_C2F128": {
+          "use_c2f": true,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 54.38,
+              "ms_tok": 18.39,
+              "cos_vs_w17": 0.91278,
+              "k_avg": 7.09,
+              "w2_hits_per_layer": 1.33,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision Handle\n\nA **hash collision** occurs when two different keys produce the same hash index (bucket).\n\n## 1. Chaining (Separate Chaining)\n\nEach bucket holds a **linked list** (or other structure) of entries that hash to the same index.\n\n**How it works (inserting a collision key `C` that maps to bucket 3):**\n\n1. Hash key `C` \u2192 get bucket index 3\n2. Bucket 3 already contains key `A`\n3. Append `C` to the linked list at bucket 3\n\n**Example (bucket"
+            },
+            {
+              "label": "Code",
+              "tok_s": 62.35,
+              "ms_tok": 16.04,
+              "cos_vs_w17": 0.935036,
+              "k_avg": 7.08,
+              "w2_hits_per_layer": 1.11,
+              "generated_tokens": 128,
+              "generated_text": "# Fibonacci Function in Python\n\n## Iterative (Most Common)\n\n**Step 1: Define the function with input validation**\n**Step 2: Initialize the base cases**\n**Step 3: Loop and compute**\n\nHere's a clean, iterative solution:\n\n## Iterative (Most Common)\n\n**Step 1: Define the function with input validation**\n**Step 2: Loop and compute**\n\n## Recursive (Simple but Inefficient)\n\n**Step 1: Define base cases**\n**Step 2: Use recursion**\n\n## Recursive with `functools.cache` (Efficient"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 75.67,
+              "ms_tok": 13.22,
+              "k_avg": 7.05,
+              "w2_hits_per_layer": 0.88,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 76.57,
+              "ms_tok": 13.06,
+              "k_avg": 7.06,
+              "w2_hits_per_layer": 0.91,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 74.62,
+              "ms_tok": 13.4,
+              "k_avg": 7.05,
+              "w2_hits_per_layer": 0.9,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 73.23,
+              "ms_tok": 13.66,
+              "k_avg": 7.08,
+              "w2_hits_per_layer": 0.9,
+              "vram_gb": 9.588
+            }
+          ]
+        },
+        "Wave18_Top6_0.90_FullQ5K": {
+          "use_c2f": false,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_s": 51.83,
+              "ms_tok": 19.3,
+              "cos_vs_w17": 0.91278,
+              "k_avg": 7.04,
+              "w2_hits_per_layer": 1.37,
+              "generated_tokens": 128,
+              "generated_text": "# Hash Table Collision Handling\n\n## What Is a Collision?\n\nA **hash table** maps keys to slots using a **hash function**. A **collision** occurs when two different keys produce the same hash index (slot).\n\n```\nHash Function: index = key % table_size\n\nKey \"5\"  \u2192 5 % 10 = slot 5\nKey \"15\" \u2192 15 % 10 = slot 5  \u2190 COLLISION!\n```\n\n---\n\n## Main Collision Resolution Strategies\n\n### 1. Chaining (Separate Chaining)\n\nEach slot holds a **linked list"
+            },
+            {
+              "label": "Code",
+              "tok_s": 52.75,
+              "ms_tok": 18.96,
+              "cos_vs_w17": 0.935036,
+              "k_avg": 6.82,
+              "w2_hits_per_layer": 1.59,
+              "generated_tokens": 128,
+              "generated_text": "# Computing Fibonacci Numbers in Python\n\nHere are several approaches to compute Fibonacci numbers:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number iteratively.\n    \n    Args:\n        n: The position in the Fibonacci sequence (0-indexed).\n    \n    Returns:\n        The nth Fibonacci number.\n    \"\"\"\n    if n <= 0:\n        return 0\n    elif n == 1:\n        return 1\n    \n    a, b = 0, 1\n    for _ in range(2"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 63.88,
+              "ms_tok": 15.65,
+              "k_avg": 7.06,
+              "w2_hits_per_layer": 0.81,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 69.66,
+              "ms_tok": 14.35,
+              "k_avg": 7.06,
+              "w2_hits_per_layer": 0.82,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 65536,
+              "tok_s": 71.33,
+              "ms_tok": 14.02,
+              "k_avg": 7.06,
+              "w2_hits_per_layer": 0.81,
+              "vram_gb": 9.588
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 68.94,
+              "ms_tok": 14.51,
+              "k_avg": 7.08,
+              "w2_hits_per_layer": 0.82,
+              "vram_gb": 9.588
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

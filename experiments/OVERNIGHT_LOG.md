@@ -54,3 +54,11 @@
   - Pure Rust `qwen4 --c2f --w2-cold` (`192/256` VRAM experts) also verified end-to-end (`66.70 tok/s @ 16K`, `63.74 tok/s @ 32K`).
 - **Nanbeige `M=8` Turbo Gate+Up (`nanbeige_m8_turbo_gateup.py`)**: Verified bit-exact (`cos=1.0000001`, `+0.17 ms/cyc` on `Q3_1` Gate+Up).
 - **Pure Rust `Nanbeige Wave 13`** (fixed `Q3_1` Down on `v6`): **`98.70 tok/s` Chat (`tau=2.339`, `23.38 ms/cyc @ 512`, `25.47 ms/cyc @ 128K`)**.
+
+
+## Round 13 Verified Update (`02:30 AM` Local Time)
+- **Qwen4-35B-A3B Wave 18 (`194/256` VRAM Experts + Confidence-Gated `K_active = 8 → 6`) — SMASHED `75 tok/s` AT `128K`!!**:
+  - **`top6=0.85` `C2F-128`**: **`79.62 tok/s` @ `512`**, **`77.05 tok/s` @ `64K`**, **`75.08 tok/s` (`13.32 ms/tok`) AT `131,072` (`128K`)** in `9.572 GiB` VRAM & `2.585 GiB` Pinned RAM!
+  - **`top6=0.90` `Full Q5_K`**: **`68.94 tok/s` AT `128K`** (`71.33 @ 64K`, `51.83` Prose / `52.75` Code), 100% flawless English & Python!
+  - **`top6=0.90` `C2F-128`**: **`73.23 tok/s` AT `128K`** (`76.57 @ 32K`, `62.35` Code / `54.38` Prose)!
+- **LFM3-1.7B Zero-VRAM `Suffix-Trie M=5` (`lfm3_suffix_spec_bench.py`)**: Verified **100% `EXACT=True` (`128/128` on all 4 prompts)** with **`1.20×–1.55×` speedup** (`verify_tau = 2.96–3.80`); Pure Rust port (`--suffix-m5`) actively compiling!

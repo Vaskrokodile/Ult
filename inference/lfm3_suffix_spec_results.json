@@ -1,0 +1,137 @@
+{
+  "model_path": "LiquidAI/LFM3-1.7B",
+  "mode": "alien_v6_w4a8_spec",
+  "draft_k": 4,
+  "m_verify": 5,
+  "max_new_tokens": 128,
+  "tasks": {
+    "Direct_Fib": {
+      "prompt_len": 142,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "speedup_vs_b1": 1.2,
+      "b1_baseline": {
+        "ttft_ms": 75.68,
+        "tpot_ms": 4.331,
+        "decode_tok_s": 230.9,
+        "peak_vram_mb": 1675.3
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 142,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 23,
+        "b1_fallback_steps": 59,
+        "proposed": 92,
+        "accepted": 45,
+        "alpha": 0.4891,
+        "tau_overall": 1.549,
+        "tau_verify": 2.957,
+        "avg_match_us": 20.19,
+        "ttft_ms": 54.59,
+        "tpot_ms": 3.603,
+        "decode_tok_s": 277.5,
+        "e2e_tok_s": 249.9,
+        "peak_vram_mb": 1675.3
+      },
+      "text": "from functools import lru_cache\n\ndef fib_recursive(n: int) -> int:\n    if n <= 1:\n        return n\n    return fib_recursive(n - 1) + fib_recursive(n - 2)\n# Note: This is the original recursive function, not the iterative one. The iterative version is in fib_memo.\n\ndef fib_memo(n: int, cache: dict = None) -> int:\n    if cache is None:\n        cache = {0: 0, 1: 1}  # Initialize cache with base cases\n    if n not in cache:  # Check if n"
+    },
+    "HashTable": {
+      "prompt_len": 223,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "speedup_vs_b1": 1.55,
+      "b1_baseline": {
+        "ttft_ms": 63.19,
+        "tpot_ms": 5.236,
+        "decode_tok_s": 191.0,
+        "peak_vram_mb": 1687.2
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 223,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 25,
+        "b1_fallback_steps": 32,
+        "proposed": 100,
+        "accepted": 70,
+        "alpha": 0.7,
+        "tau_overall": 2.228,
+        "tau_verify": 3.8,
+        "avg_match_us": 28.49,
+        "ttft_ms": 98.47,
+        "tpot_ms": 3.372,
+        "decode_tok_s": 296.6,
+        "e2e_tok_s": 243.0,
+        "peak_vram_mb": 1687.2
+      },
+      "text": "class HashTable:\n    @param capacity: int, default 16\n    @param self: HashTable instance\n    @param keys: list of None, length capacity\n    @param values: list of None, length capacity\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n"
+    },
+    "QuickSort": {
+      "prompt_len": 181,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "speedup_vs_b1": 1.42,
+      "b1_baseline": {
+        "ttft_ms": 112.13,
+        "tpot_ms": 5.431,
+        "decode_tok_s": 184.1,
+        "peak_vram_mb": 1687.2
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 181,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 29,
+        "b1_fallback_steps": 43,
+        "proposed": 116,
+        "accepted": 55,
+        "alpha": 0.4741,
+        "tau_overall": 1.764,
+        "tau_verify": 2.897,
+        "avg_match_us": 29.03,
+        "ttft_ms": 106.96,
+        "tpot_ms": 3.829,
+        "decode_tok_s": 261.2,
+        "e2e_tok_s": 215.8,
+        "peak_vram_mb": 1687.2
+      },
+      "text": "def quicksort(arr, low=0, high=None, pivot=arr[high] if high is not None else None, i=0, f=0, s=0, l=0, h=0, p=0, a=0, b=0, c=0, d=0, e=0, f=0, arr=arr, l=0, h=0, p=0, a=0, b=0, c=0, d=0, e=0, f=0, i=0, j=0, k=0, arr=arr"
+    },
+    "Structured_JSON_Prose": {
+      "prompt_len": 162,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "speedup_vs_b1": 1.39,
+      "b1_baseline": {
+        "ttft_ms": 103.34,
+        "tpot_ms": 5.646,
+        "decode_tok_s": 177.1,
+        "peak_vram_mb": 1687.2
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 162,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 24,
+        "b1_fallback_steps": 64,
+        "proposed": 96,
+        "accepted": 39,
+        "alpha": 0.4062,
+        "tau_overall": 1.443,
+        "tau_verify": 2.625,
+        "avg_match_us": 29.37,
+        "ttft_ms": 117.4,
+        "tpot_ms": 4.064,
+        "decode_tok_s": 246.1,
+        "e2e_tok_s": 202.0,
+        "peak_vram_mb": 1687.2
+      },
+      "text": "{\n  \"servicesServiceNameAuthGatewayRegionUsEast1PortOppurator: 8443, maxRetries: 3, timeoutMs: 1500, \"serviceNameBillingWorkerRegionEuWest1PortOppurator: 9090, maxRetries: 5, timeoutMs: 3000, \"telemetryIngestRegionApSouth1PortOppurator: 8080, maxRetries: 4, timeoutMs: 2000\"\n}\n```\n\nExplanation: The JSON is malformed; it should be an array of objects, each with keys: service"
+    }
+  }
+}
