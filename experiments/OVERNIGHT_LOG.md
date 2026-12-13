@@ -79,3 +79,11 @@
 - **Pure Native Rust `Qwen4-35B-A3B` (`--c2f --w2-cold --top6-mass`, `1.07 MB` zero-crate exe, `195/256` VRAM)**:
   - **`top6=0.90`**: **`81.74 tok/s` @ `512`** (`79.47 tok/s` warmup, `205 µs` HostSubmit), `72.51 tok/s` AT `128K`!
   - **`top6=0.85`**: **`76.39 tok/s` (`13.09 ms/tok`) AT `131,072` (`128K`)** (`77.43 @ 32K`, `76.61` warmup)!
+
+
+## Round 17 Verified Update (`02:56 AM` Local Time) — **`591.9 tok/s` ON `LFM3-1.7B` IN PURE RUST!!**
+- **Pure Rust `LFM3-1.7B --suffix-m5` (`1.07 MB` exe, 1-Read `M=5` BitPlane-LOP3 FFN `lfm3_m5_ffn.ptx`, ZERO `atomicAdd`, `-408` launches/verify)**:
+  - **`HashTable`**: **`591.9 tok/s`** (`1.69 ms/tok`, **`1.67×` vs `B=1`**, **`89.7×` HF BF16!**, `v_tau=4.71`, `alpha=92.7%`, `0.88 µs` match!)
+  - **`Direct_Fib`**: **`560.9 tok/s`** (`1.78 ms/tok`, **`1.58×`**, `v_tau=4.33`, `alpha=83.3%`, `1.42 µs` match!)
+  - **`QuickSort`**: **`520.5 tok/s`** (`1.92 ms/tok`, **`1.42×`**, `v_tau=4.19`, `alpha=79.6%`, `1.65 µs` match!)
+- **`qwen4_native_down_turbo.py`**: Verified bit-exact (`cos=0.9999999`) **`1.41×` speedup** on `Q4_K K=512 down_proj` (`42.14 -> 29.99 µs`, `157.3 GB/s`, `+0.49 ms/tok`); `IQ2_S/IQ3_*` kept on original fast kernel (`41.5 µs`).

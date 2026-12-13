@@ -118,10 +118,14 @@ pub struct SuffixM5Stats {
 
 pub struct Lfm3SuffixM5Runner {
     m_m5: CUmodule,
+    m_ffn_m5: Option<CUmodule>,
     f_embed_rope_m5: CUfunction,
     f_shortconv_m5: CUfunction,
     f_gemv_m5_k2048: CUfunction,
     f_sandwich_vec8: CUfunction,
+    f_ffn_w13_m5: Option<CUfunction>,
+    f_ffn_w2_s1_m5: Option<CUfunction>,
+    f_ffn_w2_epi_m5: Option<CUfunction>,
     // Static M=5 scratch buffers (< 4 MiB VRAM total)
     v_tok_ids: CUdeviceptr,     // [5] i64
     v_positions: CUdeviceptr,   // [5] i32
@@ -141,6 +145,8 @@ pub struct Lfm3SuffixM5Runner {
     q_rot_m5: CUdeviceptr,      // [5, 16, 128] bf16
     gate_m5: CUdeviceptr,       // [5, 16] bf16
     op_out_m5: CUdeviceptr,     // [5, 2048] bf16
+    act_m5: CUdeviceptr,        // [5, 7680] bf16
+    w2_partial_m5: CUdeviceptr, // [14, 5, 2048] f32
     conv_hist: Vec<CUdeviceptr>,// 13 x [5, 2048, 7] bf16
     c2f_q_m5: CUdeviceptr,      // [5, 128] bf16
     c2f_cand_ids: CUdeviceptr,  // [5, 512] i32
@@ -181,7 +187,27 @@ impl Lfm3SuffixM5Runner {
             .drv
             .module_get_function(eng.module, "sandwich_norm_residual_bf16_vec8_kernel")?;
 
+        let ffn_ptx_path = model_dir.join("lfm3_m5_ffn.ptx");
+        let (m_ffn_m5, f_ffn_w13_m5, f_ffn_w2_s1_m5, f_ffn_w2_epi_m5) = if ffn_ptx_path.is_file() {
+            let bytes = std::fs::read(&ffn_ptx_path)
+                .map_err(|e| format!("Failed to read {}: {}", ffn_ptx_path.display(), e))?;
+            let mf = eng.drv.module_load_data(&bytes)?;
+            let fw13 = eng
+                .drv
+                .module_get_function(mf, "fused_norm_bp_w1_w3_swiglu_m5_kernel")?;
+            let fw2s1 = eng
+                .drv
+                .module_get_function(mf, "ktransposed_w2_m5_stage1_kernel")?;
+            let fw2epi = eng
+                .drv
+                .module_get_function(mf, "ktransposed_w2_m5_sandwich_epilogue_kernel")?;
+            (Some(mf), Some(fw13), Some(fw2s1), Some(fw2epi))
+        } else {
+            (None, None, None, None)
+        };
+
         let d = eng.config.hidden_size as usize;
+        let inter = eng.config.intermediate_size as usize;
         let hd = eng.config.head_dim as usize;
         let n_q = eng.config.num_q_heads as usize;
         let l_c = eng.config.conv_l_cache as usize;
@@ -206,6 +232,8 @@ impl Lfm3SuffixM5Runner {
         let q_rot_m5 = Self::alloc_zero(eng, M_VERIFY * n_q * hd * 2, &mut all)?;
         let gate_m5 = Self::alloc_zero(eng, M_VERIFY * n_q * 2, &mut all)?;
         let op_out_m5 = Self::alloc_zero(eng, M_VERIFY * d * 2, &mut all)?;
+        let act_m5 = Self::alloc_zero(eng, M_VERIFY * inter * 2, &mut all)?;
+        let w2_partial_m5 = Self::alloc_zero(eng, 14 * M_VERIFY * d * 4, &mut all)?;
         let mut conv_hist = Vec::with_capacity(NUM_CONV_LAYERS);
         for _ in 0..NUM_CONV_LAYERS {
             conv_hist.push(Self::alloc_zero(eng, M_VERIFY * d * l_c * 2, &mut all)?);
@@ -230,10 +258,14 @@ impl Lfm3SuffixM5Runner {
 
         Ok(Self {
             m_m5,
+            m_ffn_m5,
             f_embed_rope_m5,
             f_shortconv_m5,
             f_gemv_m5_k2048,
             f_sandwich_vec8,
+            f_ffn_w13_m5,
+            f_ffn_w2_s1_m5,
+            f_ffn_w2_epi_m5,
             v_tok_ids,
             v_positions,
             v_seq_lens,
@@ -252,6 +284,8 @@ impl Lfm3SuffixM5Runner {
             q_rot_m5,
             gate_m5,
             op_out_m5,
+            act_m5,
+            w2_partial_m5,
             conv_hist,
             c2f_q_m5,
             c2f_cand_ids,
@@ -631,101 +665,62 @@ impl Lfm3SuffixM5Runner {
                 check_dbg(&format!("L{}_post_op", layer_idx))?;
             }
 
-            // 1d. Exact v8 BitPlane-LOP3 MLP for t = 0..4 (0 MB extra weights, 0-ULP EXACT=True vs B=1!)
+            // 1d. 1-Read M=5 BitPlane-LOP3 FFN (3 launches/layer, ZERO atomicAdd, 0-ULP EXACT=True vs v8 B=1!)
             let is_outer = layer_idx == 0 || layer_idx + 1 == num_layers;
             let mut gate_thresh = if is_outer {
                 cfg.outer_gate_thresh
             } else {
                 cfg.cascaded_gate_thresh
             };
-            for t in 0..M_VERIFY {
-                let h_t = self.h_m5 + (t as u64) * row_bytes_h;
+            if let (Some(fw13), Some(fw2s1), Some(fw2epi)) =
+                (self.f_ffn_w13_m5, self.f_ffn_w2_s1_m5, self.f_ffn_w2_epi_m5)
+            {
                 {
-                    let mut p_x = h_t;
+                    let mut p_h = self.h_m5;
                     let mut p_nw = layer.ffn_norm;
                     let mut p_hi = layer.bp.w1_hi;
-                    let mut p_sc = layer.bp.w1_sc;
-                    let mut p_zr = layer.bp.w1_zr;
-                    let mut p_ids = sc.casc_active_ids;
-                    let mut p_msb = sc.bp_msb_partial;
-                    let mut p_cnt = sc.casc_active_count;
-                    let mut p_xn = sc.casc_x_norm;
+                    let mut p_lo = layer.bp.w1_lo;
+                    let mut p_w1sc = layer.bp.w1_sc;
+                    let mut p_w1zr = layer.bp.w1_zr;
+                    let mut p_w3qw = layer.bp.w3_qw;
+                    let mut p_w3sc = layer.bp.w3_sc;
+                    let mut p_w3zr = layer.bp.w3_zr;
+                    let mut p_act = self.act_m5;
                     let mut params = [
-                        arg_ptr(&mut p_x),
+                        arg_ptr(&mut p_h),
                         arg_ptr(&mut p_nw),
                         arg_ptr(&mut p_hi),
-                        arg_ptr(&mut p_sc),
-                        arg_ptr(&mut p_zr),
-                        arg_ptr(&mut p_ids),
-                        arg_ptr(&mut p_msb),
-                        arg_ptr(&mut p_cnt),
-                        arg_ptr(&mut p_xn),
+                        arg_ptr(&mut p_lo),
+                        arg_ptr(&mut p_w1sc),
+                        arg_ptr(&mut p_w1zr),
+                        arg_ptr(&mut p_w3qw),
+                        arg_ptr(&mut p_w3sc),
+                        arg_ptr(&mut p_w3zr),
+                        arg_ptr(&mut p_act),
                         arg_ptr(&mut inter),
                         arg_ptr(&mut eps),
                         arg_ptr(&mut gate_thresh),
                         arg_ptr(&mut use_poly),
                     ];
-                    eng.drv.launch_kernel(
-                        k.cascaded_w1_hi_scout_2bit_lop3,
-                        (84, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        s,
-                        &mut params,
-                    )?;
+                    eng.drv
+                        .launch_kernel(fw13, (84, 1, 1), (256, 1, 1), 0, s, &mut params)?;
                 }
                 {
-                    let mut p_xn = sc.casc_x_norm;
-                    let mut p_ids = sc.casc_active_ids;
-                    let mut p_msb = sc.bp_msb_partial;
-                    let mut p_cnt = sc.casc_active_count;
-                    let mut p_lo = layer.bp.w1_lo;
-                    let mut p_w1sc = layer.bp.w1_sc;
-                    let mut p_w3qw = layer.bp.w3_qw;
-                    let mut p_w3sc = layer.bp.w3_sc;
-                    let mut p_w3zr = layer.bp.w3_zr;
-                    let mut p_act = sc.casc_active_act;
-                    let mut params = [
-                        arg_ptr(&mut p_xn),
-                        arg_ptr(&mut p_ids),
-                        arg_ptr(&mut p_msb),
-                        arg_ptr(&mut p_cnt),
-                        arg_ptr(&mut p_lo),
-                        arg_ptr(&mut p_w1sc),
-                        arg_ptr(&mut p_w3qw),
-                        arg_ptr(&mut p_w3sc),
-                        arg_ptr(&mut p_w3zr),
-                        arg_ptr(&mut p_act),
-                        arg_ptr(&mut use_poly),
-                    ];
-                    eng.drv.launch_kernel(
-                        k.fused_w1_lo_refine_w3_w4a16,
-                        (84, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        s,
-                        &mut params,
-                    )?;
-                }
-                {
-                    let mut p_ids = sc.casc_active_ids;
-                    let mut p_act = sc.casc_active_act;
-                    let mut p_cnt = sc.casc_active_count;
+                    let mut p_act = self.act_m5;
                     let mut p_w2qw = layer.bp.w2_t_qw;
                     let mut p_w2sc = layer.bp.w2_t_sc;
                     let mut p_w2zr = layer.bp.w2_t_zr;
-                    let mut p_part = sc.w2_partial_out;
+                    let mut p_part = self.w2_partial_m5;
                     let mut params = [
-                        arg_ptr(&mut p_ids),
                         arg_ptr(&mut p_act),
-                        arg_ptr(&mut p_cnt),
                         arg_ptr(&mut p_w2qw),
                         arg_ptr(&mut p_w2sc),
                         arg_ptr(&mut p_w2zr),
                         arg_ptr(&mut p_part),
+                        arg_ptr(&mut inter),
                     ];
                     eng.drv.launch_kernel(
-                        k.ktransposed_sparse_w2_stage1,
+                        fw2s1,
                         (8, split_k as u32, 1),
                         (256, 1, 1),
                         0,
@@ -734,33 +729,150 @@ impl Lfm3SuffixM5Runner {
                     )?;
                 }
                 {
-                    let mut p_part = sc.w2_partial_out;
-                    let mut p_res = h_t;
+                    let mut p_part = self.w2_partial_m5;
                     let mut p_pw = layer.post_ffn_norm;
-                    let mut p_nw: u64 = 0;
-                    let mut p_out = h_t;
-                    let mut p_xno: u64 = 0;
-                    let mut p_cnt = sc.casc_active_count;
+                    let mut p_h = self.h_m5;
                     let mut params = [
                         arg_ptr(&mut p_part),
-                        arg_ptr(&mut p_res),
                         arg_ptr(&mut p_pw),
-                        arg_ptr(&mut p_nw),
-                        arg_ptr(&mut p_out),
-                        arg_ptr(&mut p_xno),
-                        arg_ptr(&mut p_cnt),
+                        arg_ptr(&mut p_h),
                         arg_ptr(&mut split_k),
                         arg_ptr(&mut eps),
-                        arg_ptr(&mut self_reset),
                     ];
                     eng.drv.launch_kernel(
-                        k.ktransposed_sparse_w2_sandwich_epilogue,
-                        (1, 1, 1),
+                        fw2epi,
+                        (M_VERIFY as u32, 1, 1),
                         (256, 1, 1),
                         0,
                         s,
                         &mut params,
                     )?;
+                }
+            } else {
+                for t in 0..M_VERIFY {
+                    let h_t = self.h_m5 + (t as u64) * row_bytes_h;
+                    {
+                        let mut p_x = h_t;
+                        let mut p_nw = layer.ffn_norm;
+                        let mut p_hi = layer.bp.w1_hi;
+                        let mut p_sc = layer.bp.w1_sc;
+                        let mut p_zr = layer.bp.w1_zr;
+                        let mut p_ids = sc.casc_active_ids;
+                        let mut p_msb = sc.bp_msb_partial;
+                        let mut p_cnt = sc.casc_active_count;
+                        let mut p_xn = sc.casc_x_norm;
+                        let mut params = [
+                            arg_ptr(&mut p_x),
+                            arg_ptr(&mut p_nw),
+                            arg_ptr(&mut p_hi),
+                            arg_ptr(&mut p_sc),
+                            arg_ptr(&mut p_zr),
+                            arg_ptr(&mut p_ids),
+                            arg_ptr(&mut p_msb),
+                            arg_ptr(&mut p_cnt),
+                            arg_ptr(&mut p_xn),
+                            arg_ptr(&mut inter),
+                            arg_ptr(&mut eps),
+                            arg_ptr(&mut gate_thresh),
+                            arg_ptr(&mut use_poly),
+                        ];
+                        eng.drv.launch_kernel(
+                            k.cascaded_w1_hi_scout_2bit_lop3,
+                            (84, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    {
+                        let mut p_xn = sc.casc_x_norm;
+                        let mut p_ids = sc.casc_active_ids;
+                        let mut p_msb = sc.bp_msb_partial;
+                        let mut p_cnt = sc.casc_active_count;
+                        let mut p_lo = layer.bp.w1_lo;
+                        let mut p_w1sc = layer.bp.w1_sc;
+                        let mut p_w3qw = layer.bp.w3_qw;
+                        let mut p_w3sc = layer.bp.w3_sc;
+                        let mut p_w3zr = layer.bp.w3_zr;
+                        let mut p_act = sc.casc_active_act;
+                        let mut params = [
+                            arg_ptr(&mut p_xn),
+                            arg_ptr(&mut p_ids),
+                            arg_ptr(&mut p_msb),
+                            arg_ptr(&mut p_cnt),
+                            arg_ptr(&mut p_lo),
+                            arg_ptr(&mut p_w1sc),
+                            arg_ptr(&mut p_w3qw),
+                            arg_ptr(&mut p_w3sc),
+                            arg_ptr(&mut p_w3zr),
+                            arg_ptr(&mut p_act),
+                            arg_ptr(&mut use_poly),
+                        ];
+                        eng.drv.launch_kernel(
+                            k.fused_w1_lo_refine_w3_w4a16,
+                            (84, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    {
+                        let mut p_ids = sc.casc_active_ids;
+                        let mut p_act = sc.casc_active_act;
+                        let mut p_cnt = sc.casc_active_count;
+                        let mut p_w2qw = layer.bp.w2_t_qw;
+                        let mut p_w2sc = layer.bp.w2_t_sc;
+                        let mut p_w2zr = layer.bp.w2_t_zr;
+                        let mut p_part = sc.w2_partial_out;
+                        let mut params = [
+                            arg_ptr(&mut p_ids),
+                            arg_ptr(&mut p_act),
+                            arg_ptr(&mut p_cnt),
+                            arg_ptr(&mut p_w2qw),
+                            arg_ptr(&mut p_w2sc),
+                            arg_ptr(&mut p_w2zr),
+                            arg_ptr(&mut p_part),
+                        ];
+                        eng.drv.launch_kernel(
+                            k.ktransposed_sparse_w2_stage1,
+                            (8, split_k as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
+                    {
+                        let mut p_part = sc.w2_partial_out;
+                        let mut p_res = h_t;
+                        let mut p_pw = layer.post_ffn_norm;
+                        let mut p_nw: u64 = 0;
+                        let mut p_out = h_t;
+                        let mut p_xno: u64 = 0;
+                        let mut p_cnt = sc.casc_active_count;
+                        let mut params = [
+                            arg_ptr(&mut p_part),
+                            arg_ptr(&mut p_res),
+                            arg_ptr(&mut p_pw),
+                            arg_ptr(&mut p_nw),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut p_xno),
+                            arg_ptr(&mut p_cnt),
+                            arg_ptr(&mut split_k),
+                            arg_ptr(&mut eps),
+                            arg_ptr(&mut self_reset),
+                        ];
+                        eng.drv.launch_kernel(
+                            k.ktransposed_sparse_w2_sandwich_epilogue,
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params,
+                        )?;
+                    }
                 }
             }
             check_dbg(&format!("L{}_ffn", layer_idx))?;
@@ -1082,6 +1194,9 @@ impl Lfm3SuffixM5Runner {
             let _ = eng.drv.mem_free(p);
         }
         self.all_allocs.clear();
+        if let Some(mf) = self.m_ffn_m5.take() {
+            let _ = eng.drv.module_unload(mf);
+        }
         let _ = eng.drv.module_unload(self.m_m5);
     }
 }

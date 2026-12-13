@@ -41,7 +41,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 | Exp 2 + 5: `alien_v7_w3_cascaded` (`U=16`, W3A16 MLPs) | 325.4 | 3.07 | 1,918.6 | `cos=0.8875` (88.8%) | 49.3x | 1.98x |
 | **Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1` + Fused Non-MLP)** | **370.1** *(idle)* | **2.70** | 2,003.6 | **`cos=0.9411` (94.1%)**, coherent | **56.1x** | **2.26x** |
 | **Exp 9: `rust_polyinfer.exe` (Pure Rust `rustc 1.95` + Direct `nvcuda.dll`, ZERO Python/PyTorch, `alien_v8` `U=16`)** | **`410.2`** *(GPU)* / **`408.6`** *(Wall)* | **`2.44`** | **`1,388` wt** | **`cos=0.9411` (`+11.7%` vs Python!)** | **`62.2x`** | **`2.50x`** |
-| **Round 15: `rust_polyinfer.exe --suffix-m5` (Pure Rust Zero-VRAM `<2 µs` Suffix-Trie `M=5`, Structured JSON)** | **`428.3`** *(JSON, `3.37×` vs B=1!)* | **`2.33`** | **`1,388` wt** | **`v_tau=4.61`, `alpha=90.2%`, `1.38 µs` match!** | **`64.9x`** | **`2.61x`** |
+| **Exp 10: `rust_polyinfer.exe --suffix-m5` (Pure Rust `<1.5 µs` Suffix-Trie + 1-Read `M=5` BitPlane-LOP3 FFN, `0 MB` extra wt!)** | **`520.5–591.9`** *(Code: `591.9` Hash, `560.9` Fib, `520.5` QSort!)* | **`1.69–1.92`** | **`1,388` wt** | **`v_tau=4.19–4.71`, `alpha=80–93%`, ZERO `atomicAdd`!** | **`78.9–89.7x`** | **`3.17–3.61x`** |
 
 *High-concurrency batched throughput (`B = 64`, Wave 1 BF16-Megakernel): **3,202.7 tok/s**.*
 

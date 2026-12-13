@@ -267,8 +267,9 @@ class NanbeigeDFlash2Engine:
         self._ev_v1 = torch.cuda.Event(enable_timing=True)
         self._ev_c1 = torch.cuda.Event(enable_timing=True)
 
-        # Pre-allocated static U=4 Single-Graph Zero-CPU-Round-Trip buffers (< 1 KB!)
+        # Pre-allocated static U=4/U=8 Single-Graph Zero-CPU-Round-Trip buffers (< 1 KB!)
         self.u_cycles: int = 4
+        self.quest_cycle_stride: int = 1
         self._d_u4_out_ring = torch.zeros((self.u_cycles * B,), device=dev, dtype=torch.int32)
         self._d_u4_out_count = torch.zeros((1,), device=dev, dtype=torch.int32)
         self._d_u4_commit_meta = torch.zeros((3,), device=dev, dtype=torch.int32)
@@ -301,7 +302,7 @@ class NanbeigeDFlash2Engine:
     # 1. `graph_verify_m8`: 1-Read M=8 Full 44-Layer Exact Wave 5A Verifier
     # -------------------------------------------------------------------------
 
-    def _run_verify_m8_in_graph(self) -> None:
+    def _run_verify_m8_in_graph(self, skip_quest_select: bool = False) -> None:
         """1-Read M=8 Full 44-Layer Wave 5A Verification + 5-Layer Target Feature Capture (`CUDAGraph`-safe)."""
         eng = self.engine
         H = eng.hidden_size
@@ -380,7 +381,7 @@ class NanbeigeDFlash2Engine:
                 if eng.share_quest_across_loops:
                     sel_pages = eng._sel_pages_loop0[il]
                     d_n_pages = eng._d_n_pages_loop0[il]
-                    if loop_idx == 0:
+                    if loop_idx == 0 and (not skip_quest_select):
                         quest_page_select_fast_dpos(
                             self._q_rot_m8[0], pmin, pmax, psc, eng._d_pos,
                             sel_pages, d_n_pages,
@@ -390,12 +391,13 @@ class NanbeigeDFlash2Engine:
                 else:
                     sel_pages = eng._sel_pages_tmp
                     d_n_pages = eng._d_n_pages_tmp
-                    quest_page_select_fast_dpos(
-                        self._q_rot_m8[0], pmin, pmax, psc, eng._d_pos,
-                        sel_pages, d_n_pages,
-                        top_p=eng.quest_top_p, sink_pages=eng.quest_sink_pages,
-                        local_pages=eng.quest_local_pages, n_head_kv=eng.n_head_kv,
-                    )
+                    if not skip_quest_select:
+                        quest_page_select_fast_dpos(
+                            self._q_rot_m8[0], pmin, pmax, psc, eng._d_pos,
+                            sel_pages, d_n_pages,
+                            top_p=eng.quest_top_p, sink_pages=eng.quest_sink_pages,
+                            local_pages=eng.quest_local_pages, n_head_kv=eng.n_head_kv,
+                        )
 
                 # 8x Shared-KV Exact Causal Verification Attention -> direct BlockQ8_1 [8, 192*36]!
                 _verify_attn_fn = (
@@ -604,13 +606,14 @@ class NanbeigeDFlash2Engine:
             )
 
     def _run_spec_u4_in_graph(self) -> None:
-        """Single-Graph U=4 Unrolled `Draft -> Verify -> CtxAppend -> GPU Accept/Commit` (ZERO CPU syncs!)."""
+        """Single-Graph U-Cycle Unrolled `Draft -> Verify -> CtxAppend -> GPU Accept/Commit` (ZERO CPU syncs!)."""
         eng = self.engine
         df = self.drafter
         eos_id = int(eng.eos_token_id) if eng.eos_token_id is not None else -1
-        for _ in range(self.u_cycles):
+        q_stride = max(1, int(self.quest_cycle_stride))
+        for u_idx in range(self.u_cycles):
             self._run_draft_block8_in_graph()
-            self._run_verify_m8_in_graph()
+            self._run_verify_m8_in_graph(skip_quest_select=(u_idx % q_stride != 0))
             self._run_ctx_append_m8_in_graph()
             dflash2_accept_commit_gpu(
                 self._d_block_ids_8,
@@ -630,7 +633,7 @@ class NanbeigeDFlash2Engine:
             )
 
     @torch.inference_mode()
-    def capture_u4_graph(self, u_cycles: int = 4) -> None:
+    def capture_u4_graph(self, u_cycles: int = 4, quest_cycle_stride: int = 1) -> None:
         """Capture Single-Graph `U`-cycle zero-CPU-sync speculative graph sharing `self._graph_pool`."""
         if not self._graphs_captured:
             self.capture_graphs()
@@ -638,6 +641,7 @@ class NanbeigeDFlash2Engine:
         dev = self.device
         eng = self.engine
         self.u_cycles = int(u_cycles)
+        self.quest_cycle_stride = max(1, int(quest_cycle_stride))
         if self._d_u4_out_ring.numel() != self.u_cycles * self.block_size:
             self._d_u4_out_ring = torch.zeros((self.u_cycles * self.block_size,), device=dev, dtype=torch.int32)
 
@@ -1290,12 +1294,14 @@ class NanbeigeDFlash2Engine:
         prompt_ids: Optional[Sequence[int]] = None,
         stop_on_eos: bool = True,
         u_cycles: int = 4,
+        quest_cycle_stride: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """100% Exact (`EXACT=True`) Single-Graph `U=4` Zero-CPU-Round-Trip DFlash2 generation."""
+        """100% Exact (`EXACT=True`) Single-Graph `U=4/8` Zero-CPU-Round-Trip DFlash2 generation."""
         eng = self.engine
         df = self.drafter
-        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)):
-            self.capture_u4_graph(u_cycles=u_cycles)
+        q_str = self.quest_cycle_stride if quest_cycle_stride is None else max(1, int(quest_cycle_stride))
+        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)) or (self.quest_cycle_stride != q_str):
+            self.capture_u4_graph(u_cycles=u_cycles, quest_cycle_stride=q_str)
 
         ids = list(prompt_ids) if prompt_ids is not None else eng.format_prompt(prompt_text)
         if not ids:
@@ -1431,12 +1437,14 @@ class NanbeigeDFlash2Engine:
         warmup_iters: int = 2,
         bench_iters: int = 8,
         u_cycles: int = 4,
+        quest_cycle_stride: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Measure exact `graph_spec_u4` per-cycle latency & effective tok/s at `target_ctx` (up to `128K`!)."""
         eng = self.engine
         df = self.drafter
-        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)):
-            self.capture_u4_graph(u_cycles=u_cycles)
+        q_str = self.quest_cycle_stride if quest_cycle_stride is None else max(1, int(quest_cycle_stride))
+        if (not self._u4_graph_captured) or (self.u_cycles != int(u_cycles)) or (self.quest_cycle_stride != q_str):
+            self.capture_u4_graph(u_cycles=u_cycles, quest_cycle_stride=q_str)
 
         u_max = self.u_cycles * self.block_size
         ctx_eff = min(target_ctx, eng.max_ctx - u_max - 32)
