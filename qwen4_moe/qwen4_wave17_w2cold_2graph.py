@@ -72,6 +72,7 @@ from quant_cold_experts_w2 import (  # noqa: E402
     load_cold_experts_w2_header,
 )
 from qwen4_cold_w2_kernels import (  # noqa: E402
+    moe_batched_fused_gate_up_swiglu_w2_dp4a,
     moe_batched_gemv_w2_dp4a,
 )
 from qwen4_ops_kernels import (  # noqa: E402
@@ -493,19 +494,12 @@ class Qwen4Wave17W2ColdEngine:
             ptr_table=self._nat_ptrs_d, d_k_active=self._d_n_nat,
         )
 
-        # 3B. W2_G128 experts (d_n_w2 -> zero work when d_n_w2 == 0, ~8 us/exp in GDDR6 when active!)
-        moe_batched_gemv_w2_dp4a(
-            self._w2_ptrs_g, eng._x_q8_2048, self._w2_gate,
+        # 3B. W2_G128 experts: 1-Launch Fused Gate+Up+SwiGLU+Q8_1 (29 us, -120 launches/tok!) + 30.65 us Down!
+        moe_batched_fused_gate_up_swiglu_w2_dp4a(
+            self._w2_ptrs_g, self._w2_ptrs_u, eng._x_q8_2048, self._w2_act_q8,
             N_out=ht_g.N_out, K=ht_g.K, top_k=k_max, group_size=self.w2_group_size,
-            x_is_per_slot=False, d_k_active=self._d_n_w2,
+            d_k_active=self._d_n_w2,
         )
-        moe_batched_gemv_w2_dp4a(
-            self._w2_ptrs_u, eng._x_q8_2048, self._w2_up,
-            N_out=ht_u.N_out, K=ht_u.K, top_k=k_max, group_size=self.w2_group_size,
-            x_is_per_slot=False, d_k_active=self._d_n_w2,
-        )
-        moe_swiglu_fuse(self._w2_gate, self._w2_up, out=self._w2_act)
-        quantize_x_q8_1(self._w2_act, self._w2_act_q8)
         moe_batched_gemv_w2_dp4a(
             self._w2_ptrs_d, self._w2_act_q8, self._w2_down,
             N_out=ht_d.N_out, K=ht_d.K, top_k=k_max, group_size=self.w2_group_size,

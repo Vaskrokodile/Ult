@@ -422,6 +422,7 @@ struct W2ColdState {
     f_split: CUfunction,
     f_merge: CUfunction,
     f_w2_gemv: CUfunction,
+    f_w2_fused: Option<CUfunction>,
     f_swiglu: CUfunction,
     layers: Vec<W2ColdLayer>,
     nat_ptrs_g: CUdeviceptr,
@@ -867,7 +868,7 @@ impl Qwen4RustEngine {
 
         let mut w2_man: Option<W2Manifest> = None;
         let mut w2_file: Option<File> = None;
-        let mut w2_funcs: Option<(CUfunction, CUfunction, CUfunction, CUfunction)> = None;
+        let mut w2_funcs: Option<(CUfunction, CUfunction, CUfunction, Option<CUfunction>, CUfunction)> = None;
         let mut w2_layers_vec: Vec<W2ColdLayer> = Vec::new();
         let mut total_w2_loaded = 0usize;
 
@@ -878,10 +879,13 @@ impl Qwen4RustEngine {
             mods.push(m_w2);
             mods.push(m_w2d);
             let f_w2_gemv = drv.module_get_function(m_w2, "moe_batched_gemv_w2_dp4a_kernel")?;
+            let f_w2_fused = drv
+                .module_get_function(m_w2, "moe_batched_fused_gate_up_swiglu_w2_dp4a_kernel")
+                .ok();
             let f_split = drv.module_get_function(m_w2d, "moe_split_native_w2_kernel")?;
             let f_merge = drv.module_get_function(m_w2d, "moe_merge_native_w2_down_kernel")?;
             let f_swiglu = drv.module_get_function(m_ops, "moe_swiglu_fuse_kernel")?;
-            w2_funcs = Some((f_split, f_merge, f_w2_gemv, f_swiglu));
+            w2_funcs = Some((f_split, f_merge, f_w2_gemv, f_w2_fused, f_swiglu));
 
             let wf = File::open(&man.bin_path)
                 .map_err(|e| format!("Failed to open W2 bin {}: {}", man.bin_path, e))?;
@@ -1180,7 +1184,7 @@ impl Qwen4RustEngine {
         let (emb_stage_host, emb_stage_dptr) = drv.mem_host_alloc_mapped(16 * 1024)?;
         pinned_exps_host.push(emb_stage_host);
 
-        let w2_cold = if let (Some(man), Some((f_split, f_merge, f_w2_gemv, f_swiglu))) = (w2_man, w2_funcs) {
+        let w2_cold = if let (Some(man), Some((f_split, f_merge, f_w2_gemv, f_w2_fused, f_swiglu))) = (w2_man, w2_funcs) {
             let k_max = cfg.top_k as usize;
             let n_ff = cfg.n_ff_exp as usize;
             let d_emb = cfg.n_embd as usize;
@@ -1191,6 +1195,7 @@ impl Qwen4RustEngine {
                 f_split,
                 f_merge,
                 f_w2_gemv,
+                f_w2_fused,
                 f_swiglu,
                 layers: w2_layers_vec,
                 nat_ptrs_g: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
@@ -1875,52 +1880,70 @@ impl Qwen4RustEngine {
                     self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
                 }
             }
-            // 6B. W2_G128 experts (d_n_w2 -> zero work when d_n_w2 == 0)
+            // 6B. W2_G128 experts (v2: 1-launch fused Gate+Up+SwiGLU+Q8_1 + 8-lane sub-warp Down!)
             {
                 let mut p_wg = w2.w2_ptrs_g;
                 let mut p_wu = w2.w2_ptrs_u;
                 let mut p_wd = w2.w2_ptrs_d;
                 let mut p_x = sc.x_q8_2048;
-                let mut p_gout = w2.w2_gate;
-                let mut p_uout = w2.w2_up;
-                let mut p_act = w2.w2_act;
                 let mut p_act_q8 = w2.w2_act_q8;
                 let mut p_dout = w2.w2_down;
                 let mut p_dk = w2.d_n_w2;
                 let mut n_ff = cfg.n_ff_exp;
                 let mut k_d = d;
-                let mut x_ps0: i32 = 0;
                 let mut x_ps1: i32 = 1;
                 let mut gshift = w2.group_shift;
                 let mut ob1: i32 = 1;
                 let tk_u = cfg.top_k as u32;
-                let gx_gu = ((n_ff as u32) + 3) / 4;
-                let mut pg = [
-                    arg_ptr(&mut p_wg), arg_ptr(&mut p_x), arg_ptr(&mut p_gout), arg_ptr(&mut p_dk),
-                    arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
-                ];
-                self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pg)?;
-                let mut pu = [
-                    arg_ptr(&mut p_wu), arg_ptr(&mut p_x), arg_ptr(&mut p_uout), arg_ptr(&mut p_dk),
-                    arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
-                ];
-                self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pu)?;
 
-                let mut numel = cfg.top_k * cfg.n_ff_exp;
-                let mut psw = [arg_ptr(&mut p_gout), arg_ptr(&mut p_uout), arg_ptr(&mut p_act), arg_ptr(&mut numel)];
-                self.drv.launch_kernel(w2.f_swiglu, (((numel as u32) + 255) / 256, 1, 1), (256, 1, 1), 0, s, &mut psw)?;
+                if let Some(f_fused) = w2.f_w2_fused {
+                    // Wave 17 v2: 1-launch fused Gate+Up+SwiGLU+Q8_1 (-120 launches/tok across 40L!)
+                    let mut pf = [
+                        arg_ptr(&mut p_wg), arg_ptr(&mut p_wu), arg_ptr(&mut p_x), arg_ptr(&mut p_act_q8),
+                        arg_ptr(&mut p_dk), arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut gshift),
+                    ];
+                    self.drv.launch_kernel(f_fused, (((n_ff as u32) + 31) / 32, tk_u, 1), (256, 1, 1), 0, s, &mut pf)?;
+                    // Wave 17 v2 Down: 8-lane sub-warp fast path for K=512 (16 rows/CTA!)
+                    let rows_per_cta: u32 = if n_ff == 512 { 16 } else { 4 };
+                    let gx_dn = ((k_d as u32) + rows_per_cta - 1) / rows_per_cta;
+                    let mut pd = [
+                        arg_ptr(&mut p_wd), arg_ptr(&mut p_act_q8), arg_ptr(&mut p_dout), arg_ptr(&mut p_dk),
+                        arg_ptr(&mut k_d), arg_ptr(&mut n_ff), arg_ptr(&mut x_ps1), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                    ];
+                    self.drv.launch_kernel(w2.f_w2_gemv, (gx_dn, tk_u, 1), (128, 1, 1), 0, s, &mut pd)?;
+                } else {
+                    let mut p_gout = w2.w2_gate;
+                    let mut p_uout = w2.w2_up;
+                    let mut p_act = w2.w2_act;
+                    let mut x_ps0: i32 = 0;
+                    let gx_gu = ((n_ff as u32) + 3) / 4;
+                    let mut pg = [
+                        arg_ptr(&mut p_wg), arg_ptr(&mut p_x), arg_ptr(&mut p_gout), arg_ptr(&mut p_dk),
+                        arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                    ];
+                    self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pg)?;
+                    let mut pu = [
+                        arg_ptr(&mut p_wu), arg_ptr(&mut p_x), arg_ptr(&mut p_uout), arg_ptr(&mut p_dk),
+                        arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                    ];
+                    self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pu)?;
 
-                let mut nb = numel / 32;
-                let mut is_bf16: i32 = 1;
-                let mut pq = [arg_ptr(&mut p_act), arg_ptr(&mut p_act_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
-                self.drv.launch_kernel(self.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut pq)?;
+                    let mut numel = cfg.top_k * cfg.n_ff_exp;
+                    let mut psw = [arg_ptr(&mut p_gout), arg_ptr(&mut p_uout), arg_ptr(&mut p_act), arg_ptr(&mut numel)];
+                    self.drv.launch_kernel(w2.f_swiglu, (((numel as u32) + 255) / 256, 1, 1), (256, 1, 1), 0, s, &mut psw)?;
 
-                let gx_dn = ((k_d as u32) + 3) / 4;
-                let mut pd = [
-                    arg_ptr(&mut p_wd), arg_ptr(&mut p_act_q8), arg_ptr(&mut p_dout), arg_ptr(&mut p_dk),
-                    arg_ptr(&mut k_d), arg_ptr(&mut n_ff), arg_ptr(&mut x_ps1), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
-                ];
-                self.drv.launch_kernel(w2.f_w2_gemv, (gx_dn, tk_u, 1), (128, 1, 1), 0, s, &mut pd)?;
+                    let mut nb = numel / 32;
+                    let mut is_bf16: i32 = 1;
+                    let mut pq = [arg_ptr(&mut p_act), arg_ptr(&mut p_act_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
+                    self.drv.launch_kernel(self.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut pq)?;
+
+                    let gx_dn = ((k_d as u32) + 3) / 4;
+                    let mut pd = [
+                        arg_ptr(&mut p_wd), arg_ptr(&mut p_act_q8), arg_ptr(&mut p_dout), arg_ptr(&mut p_dk),
+                        arg_ptr(&mut k_d), arg_ptr(&mut n_ff), arg_ptr(&mut x_ps1), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                    ];
+                    self.drv.launch_kernel(w2.f_w2_gemv, (gx_dn, tk_u, 1), (128, 1, 1), 0, s, &mut pd)?;
+                }
             }
             // 6C. Scatter-merge nat_down + w2_down -> sc.moe_down
             {

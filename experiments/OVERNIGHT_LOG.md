@@ -68,3 +68,14 @@
 - **Nanbeige4.3-3B Wave 15/16 (`EXACT=True`, `9.109 GiB` @ `128K`)**: **`278.65 tok/s` Direct Code** (`3.59 ms/tok`, `τ=6.70`, **`27.73×` HF BF16!**) & **`250.47 tok/s` Direct Code AT `131,072` (`128K`)**!
 - **Pure Rust `LFM3-1.7B --suffix-m5` (`1.07 MB` exe)**: **`428.3 tok/s`** on `Structured_JSON_Prose` (`3.37×` vs `B=1`, `v_tau=4.61`, `alpha=90.2%`, `1.38 µs` Rust Trie match)!
 - **Qwen4 `W2_G128 v2` (`qwen4_cold_w2_kernels.py`)**: **`3.28×` faster** cold-expert MLP (`196 -> 59.7 µs`: `29.04 µs` Fused Gate+Up+SwiGLU+Q8_1 @ `153.5 GB/s` + `30.65 µs` 8-lane sub-warp `down_proj`), currently wiring into Wave 18 v2!
+
+
+## Round 16 Verified Update (`02:47 AM` Local Time) — SMASHED `83+ tok/s` AT `128K` ON `Qwen4-35B-A3B`!!
+- **Python Qwen4 Wave 18 v2 (`W2_G128 v2` `3.28×` Fused `-120 launches/tok`, `194/256` VRAM, `2.59 GB` Pinned RAM)**:
+  - **`top6=0.85` `C2F-128`**: **`83.07 tok/s` (`12.04 ms/tok`) AT `131,072` (`128K`)** (`83.59 @ 512`, `82.32 @ 32K`, `82.73 @ 64K` — flat `+0.08 ms` across `256×` context!!).
+  - **`top6=0.90` `C2F-128`**: **`84.21 tok/s` @ `512`**, **`77.39 tok/s` AT `128K`**!
+  - **`top6=0.85` `Full Q5_K`**: **`75.32 tok/s` (`13.28 ms/tok`) AT `131,072` (`128K`)** (`76.17 @ 32K`, 100% flawless!).
+  - **`top6=0.90` `Full Q5_K`**: **`70.65 tok/s` Real Prose**, **`73.32 tok/s` AT `128K`** (`75.27 @ 512`, 100% flawless!).
+- **Pure Native Rust `Qwen4-35B-A3B` (`--c2f --w2-cold --top6-mass`, `1.07 MB` zero-crate exe, `195/256` VRAM)**:
+  - **`top6=0.90`**: **`81.74 tok/s` @ `512`** (`79.47 tok/s` warmup, `205 µs` HostSubmit), `72.51 tok/s` AT `128K`!
+  - **`top6=0.85`**: **`76.39 tok/s` (`13.09 ms/tok`) AT `131,072` (`128K`)** (`77.43 @ 32K`, `76.61` warmup)!

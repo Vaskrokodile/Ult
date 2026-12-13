@@ -120,16 +120,18 @@ def main() -> None:
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy qwen4_cold_w2_sm86_v1_*.ptx (or compile on CPU via NVRTC)
+    # 1. Copy latest qwen4_cold_w2_sm86_v2_*.ptx (fallback v1 or compile on CPU via NVRTC)
     cache_dir = _THIS_DIR / ".ptx_cache"
-    cands = sorted(cache_dir.glob("qwen4_cold_w2_sm86_v1_*.ptx"), key=lambda p: p.stat().st_mtime, reverse=True)
+    cands = sorted(cache_dir.glob("qwen4_cold_w2_sm86_v2_*.ptx"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not cands:
+        cands = sorted(cache_dir.glob("qwen4_cold_w2_sm86_v1_*.ptx"), key=lambda p: p.stat().st_mtime, reverse=True)
     ptx_w2_dst = out_dir / "qwen4_cold_w2.ptx"
     if cands:
         shutil.copy2(cands[0], ptx_w2_dst)
         print(f"[export_rust_qwen4_w2cold] Copied {cands[0].name} -> {ptx_w2_dst} ({ptx_w2_dst.stat().st_size:,} bytes)")
     else:
         from qwen4_cold_w2_kernels import _COLD_W2_CUDA_SRC
-        ptx_bytes = cuda_runtime.get_nvrtc().compile_to_ptx(_COLD_W2_CUDA_SRC, "qwen4_cold_w2_sm86_v1.cu")
+        ptx_bytes = cuda_runtime.get_nvrtc().compile_to_ptx(_COLD_W2_CUDA_SRC, "qwen4_cold_w2_sm86_v2.cu")
         ptx_w2_dst.write_bytes(ptx_bytes)
         print(f"[export_rust_qwen4_w2cold] Compiled -> {ptx_w2_dst} ({len(ptx_bytes):,} bytes)")
 
