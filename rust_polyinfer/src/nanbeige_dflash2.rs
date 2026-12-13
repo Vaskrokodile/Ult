@@ -1053,19 +1053,7 @@ impl NanbeigeDFlash2RustEngine {
                 self.drv.launch_kernel(f, (gx, 1, 1), (128, 1, 1), 0, self.stream, &mut params)
             }
             QuantW::Q3(q) => {
-                if add_res {
-                    if let Some(f_turbo) = self.k.turbo_q3_down_res {
-                        let (mut a, mut b, mut c, mut d) = (q.lo2, q.hi1, q.sc, q.mn);
-                        let mut p_ss: u64 = 0;
-                        let gx_t = ((n as u32) + 31) / 32;
-                        let mut params = [
-                            arg_ptr(&mut a), arg_ptr(&mut b), arg_ptr(&mut c), arg_ptr(&mut d),
-                            arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut p_ss),
-                            arg_ptr(&mut n_v), arg_ptr(&mut k_v), arg_ptr(&mut t_v),
-                        ];
-                        return self.drv.launch_kernel(f_turbo, (gx_t, 1, 1), (64, 1, 1), 0, self.stream, &mut params);
-                    }
-                }
+                // Keep Q3_1 Down on faster v6 (`nanbeige_m8_kernels.ptx`, 96.96 us vs 121.77 us turbo)
                 let (mut a, mut b, mut c, mut d) = (q.lo2, q.hi1, q.sc, q.mn);
                 let mut params = [
                     arg_ptr(&mut a),

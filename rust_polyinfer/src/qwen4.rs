@@ -407,6 +407,116 @@ struct C2fLmHeadState {
     f_argmax: CUfunction,
 }
 
+struct W2ColdLayer {
+    w2_gate_ptr_table: CUdeviceptr, // [256] u64
+    w2_up_ptr_table: CUdeviceptr,   // [256] u64
+    w2_down_ptr_table: CUdeviceptr, // [256] u64
+    is_w2_u8: CUdeviceptr,          // [256] u8
+}
+
+struct W2ColdState {
+    group_shift: i32, // 0 for G64, 1 for G128
+    n_w2_per_layer: usize,
+    f_split: CUfunction,
+    f_merge: CUfunction,
+    f_w2_gemv: CUfunction,
+    f_swiglu: CUfunction,
+    layers: Vec<W2ColdLayer>,
+    nat_ptrs_g: CUdeviceptr,
+    nat_ptrs_u: CUdeviceptr,
+    nat_ptrs_d: CUdeviceptr,
+    nat_slot_map: CUdeviceptr,
+    d_n_nat: CUdeviceptr,
+    w2_ptrs_g: CUdeviceptr,
+    w2_ptrs_u: CUdeviceptr,
+    w2_ptrs_d: CUdeviceptr,
+    w2_slot_map: CUdeviceptr,
+    d_n_w2: CUdeviceptr,
+    d_w2_hits_accum: CUdeviceptr,
+    nat_down: CUdeviceptr,
+    w2_gate: CUdeviceptr,
+    w2_up: CUdeviceptr,
+    w2_act: CUdeviceptr,
+    w2_act_q8: CUdeviceptr,
+    w2_down: CUdeviceptr,
+}
+
+struct W2Manifest {
+    bin_path: String,
+    group_size: i32,
+    start_rank: usize,
+    n_cold: usize,
+    cids_by_layer: Vec<Vec<usize>>,
+    entries: HashMap<(usize, String), (u64, usize)>,
+}
+
+fn parse_w2_cold_manifest(path: &Path) -> Result<W2Manifest, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read W2 manifest {}: {}", path.display(), e))?;
+    let mut bin_path = String::new();
+    let mut group_size = 128i32;
+    let mut start_rank = 100usize;
+    let mut n_cold = 96usize;
+    let mut cids_by_layer: Vec<Vec<usize>> = Vec::new();
+    let mut entries: HashMap<(usize, String), (u64, usize)> = HashMap::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("cfg ") {
+            if let Some((k, v)) = rest.split_once(' ') {
+                let v = v.trim();
+                match k {
+                    "w2_bin_path" => bin_path = v.to_string(),
+                    "group_size" => group_size = v.parse().unwrap_or(128),
+                    "n_layers" => {
+                        let nl: usize = v.parse().unwrap_or(40);
+                        if cids_by_layer.len() < nl {
+                            cids_by_layer.resize(nl, Vec::new());
+                        }
+                    }
+                    "start_rank" => start_rank = v.parse().unwrap_or(100),
+                    "n_cold" => n_cold = v.parse().unwrap_or(96),
+                    _ => {}
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("cids ") {
+            if let Some((il_s, csv)) = rest.split_once(' ') {
+                let il: usize = il_s.parse().map_err(|_| format!("Bad cids layer: {}", line))?;
+                if cids_by_layer.len() <= il {
+                    cids_by_layer.resize(il + 1, Vec::new());
+                }
+                cids_by_layer[il] = csv
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                    .collect();
+            }
+        } else if let Some(rest) = line.strip_prefix("entry ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 4 {
+                let il: usize = parts[0].parse().map_err(|_| format!("Bad entry il: {}", line))?;
+                let proj = parts[1].to_string();
+                let off: u64 = parts[2].parse().map_err(|_| format!("Bad entry off: {}", line))?;
+                let stride: usize = parts[3].parse().map_err(|_| format!("Bad entry stride: {}", line))?;
+                entries.insert((il, proj), (off, stride));
+            }
+        }
+    }
+    if bin_path.is_empty() {
+        return Err("Missing `cfg w2_bin_path` in w2_cold_manifest.txt".to_string());
+    }
+    Ok(W2Manifest {
+        bin_path,
+        group_size,
+        start_rank,
+        n_cold,
+        cids_by_layer,
+        entries,
+    })
+}
+
 pub struct Qwen4RustEngine {
     pub drv: CudaDriver,
     pub device_name: String,
@@ -429,6 +539,7 @@ pub struct Qwen4RustEngine {
     output_hc_up: HcW4,
     lm_head: GgmlW,
     c2f: Option<C2fLmHeadState>,
+    w2_cold: Option<W2ColdState>,
     layers: Vec<Qwen4LayerW>,
     ple1: Option<PleLayer1W>,
     gdn_states: Vec<GdnState>,
@@ -491,6 +602,7 @@ impl Qwen4RustEngine {
         max_ctx_override: Option<usize>,
         cold_prune_tau_override: Option<f32>,
         use_c2f: bool,
+        use_w2_cold: bool,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let drv = CudaDriver::load()?;
@@ -739,11 +851,56 @@ impl Qwen4RustEngine {
             }
         }
 
-        // 3. Load Zipfian-sorted routed experts: HOT experts in GPU VRAM (up to budget), COLD experts in CUDA Pinned Host RAM!
+        // 3. Load Zipfian-sorted routed experts:
+        //    - Default mode: HOT experts in GPU VRAM (up to budget), COLD experts in CUDA Pinned Host RAM.
+        //    - `--w2-cold` mode (Wave 17 3-Tier, ZERO Pinned-RAM OOM!):
+        //        Tier 1 (ranks 0..n_vram-1, ~100/L): Native UD-IQ2_S in GPU VRAM
+        //        Tier 2 (96/L from cold_experts_w2.bin): W2_G128 in GPU VRAM (SKIPPED from Pinned RAM!)
+        //        Tier 3 (~60 coldest/L): Native UD-IQ2_S in Mapped Pinned RAM (~2.5 GiB total!)
         let (exp_kv, _) = parse_manifest(&model_dir.join("experts_manifest.txt"))?;
         let exp_bytes_per_e: usize = kv_i32(&exp_kv, "bytes_per_expert_triple", 3 * 512 * 824) as usize;
         let budget_bytes = (vram_expert_budget_gb * 1024.0 * 1024.0 * 1024.0) as usize;
-        let max_vram_e_per_layer = (budget_bytes / (cfg.n_layers * exp_bytes_per_e)).min(cfg.n_experts);
+
+        let mut w2_man: Option<W2Manifest> = None;
+        let mut w2_file: Option<File> = None;
+        let mut w2_funcs: Option<(CUfunction, CUfunction, CUfunction, CUfunction)> = None;
+        let mut w2_layers_vec: Vec<W2ColdLayer> = Vec::new();
+        let mut total_w2_loaded = 0usize;
+
+        let max_vram_e_per_layer = if use_w2_cold {
+            let man = parse_w2_cold_manifest(&model_dir.join("w2_cold_manifest.txt"))?;
+            let m_w2 = load_mod("qwen4_cold_w2.ptx")?;
+            let m_w2d = load_mod("qwen4_w2_dispatch.ptx")?;
+            mods.push(m_w2);
+            mods.push(m_w2d);
+            let f_w2_gemv = drv.module_get_function(m_w2, "moe_batched_gemv_w2_dp4a_kernel")?;
+            let f_split = drv.module_get_function(m_w2d, "moe_split_native_w2_kernel")?;
+            let f_merge = drv.module_get_function(m_w2d, "moe_merge_native_w2_down_kernel")?;
+            let f_swiglu = drv.module_get_function(m_ops, "moe_swiglu_fuse_kernel")?;
+            w2_funcs = Some((f_split, f_merge, f_w2_gemv, f_swiglu));
+
+            let wf = File::open(&man.bin_path)
+                .map_err(|e| format!("Failed to open W2 bin {}: {}", man.bin_path, e))?;
+            w2_file = Some(wf);
+
+            // Exact W2 byte size across all layers (96 experts/layer = ~2.988 GiB)
+            let mut w2_total_bytes = 0usize;
+            for il in 0..cfg.n_layers {
+                for proj in &["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                    if let Some(&(_, stride)) = man.entries.get(&(il, proj.to_string())) {
+                        w2_total_bytes += man.n_cold * stride;
+                    }
+                }
+            }
+            let nat_budget = budget_bytes.saturating_sub(w2_total_bytes);
+            let n_nat = (nat_budget / (cfg.n_layers * exp_bytes_per_e))
+                .min(man.start_rank)
+                .min(cfg.n_experts);
+            w2_man = Some(man);
+            n_nat
+        } else {
+            (budget_bytes / (cfg.n_layers * exp_bytes_per_e)).min(cfg.n_experts)
+        };
 
         let mut vram_exps_allocs = Vec::new();
         let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -752,6 +909,11 @@ impl Qwen4RustEngine {
 
         let mut exp_file = File::open(model_dir.join("experts_zipf.bin"))
             .map_err(|e| format!("Failed to open experts_zipf.bin: {}", e))?;
+
+        let upload_u64 = |dst: CUdeviceptr, v: &[u64]| -> Result<(), String> {
+            let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
+            drv.memcpy_htod(dst, b)
+        };
 
         for il in 0..cfg.n_layers {
             let p = format!("l{}", il);
@@ -769,8 +931,8 @@ impl Qwen4RustEngine {
                 .unwrap_or_else(|| (0..cfg.n_experts).collect());
 
             let n_vram = max_vram_e_per_layer.min(cfg.n_experts);
-            let n_pin = cfg.n_experts - n_vram;
 
+            // Tier 1: Native VRAM experts (ranks 0..n_vram)
             let vram_bytes = n_vram * triple_stride;
             let vram_ptr = if vram_bytes > 0 {
                 let dp = drv.mem_alloc(vram_bytes)?;
@@ -783,44 +945,141 @@ impl Qwen4RustEngine {
                 0
             };
 
-            let pin_bytes = n_pin * triple_stride;
-            let pin_dptr = if pin_bytes > 0 {
-                let (hptr, dptr) = drv.mem_host_alloc_mapped(pin_bytes)?;
-                let dst_slice = unsafe { std::slice::from_raw_parts_mut(hptr as *mut u8, pin_bytes) };
-                exp_file.read_exact(dst_slice).map_err(|e| format!("experts_zipf read pin L{}: {}", il, e))?;
-                pinned_exps_host.push(hptr);
-                dptr
-            } else {
-                0
-            };
-
-            // Build per-layer GPU ptr_tables [256] + is_vram_u8 [256]
             let mut g_ptrs = vec![0u64; cfg.n_experts];
             let mut u_ptrs = vec![0u64; cfg.n_experts];
             let mut d_ptrs = vec![0u64; cfg.n_experts];
             let mut vram_mask = vec![0u8; cfg.n_experts];
+            let mut nat_is_vram = vec![false; cfg.n_experts];
 
-            for (rank, &orig_id) in perm.iter().take(cfg.n_experts).enumerate() {
-                let base = if rank < n_vram {
-                    vram_mask[orig_id] = 1;
-                    vram_ptr + (rank * triple_stride) as u64
-                } else {
-                    vram_mask[orig_id] = 0;
-                    pin_dptr + ((rank - n_vram) * triple_stride) as u64
-                };
+            for (rank, &orig_id) in perm.iter().take(n_vram).enumerate() {
+                vram_mask[orig_id] = 1;
+                nat_is_vram[orig_id] = true;
+                let base = vram_ptr + (rank * triple_stride) as u64;
                 g_ptrs[orig_id] = base;
                 u_ptrs[orig_id] = base + g_stride as u64;
                 d_ptrs[orig_id] = base + (g_stride + u_stride) as u64;
+            }
+
+            if let (Some(ref man), Some(ref mut wf)) = (&w2_man, &mut w2_file) {
+                // Tier 2: W2_G128 experts in GPU VRAM (NOT pinned in host RAM!)
+                let mut is_w2_cpu = vec![0u8; cfg.n_experts];
+                let mut keep_pairs: Vec<(usize, usize)> = Vec::with_capacity(man.n_cold);
+                if il < man.cids_by_layer.len() {
+                    for (f_idx, &eid) in man.cids_by_layer[il].iter().enumerate() {
+                        if eid < cfg.n_experts && !nat_is_vram[eid] {
+                            keep_pairs.push((f_idx, eid));
+                            is_w2_cpu[eid] = 1;
+                            vram_mask[eid] = 1; // Router treats both Native & W2 VRAM experts as fast VRAM!
+                        }
+                    }
+                }
+                let n_keep = keep_pairs.len();
+                total_w2_loaded += n_keep;
+
+                // Tier 3: ONLY pin the ~60 coldest experts that are neither Tier-1 Native nor Tier-2 W2!
+                let n_tier3 = perm
+                    .iter()
+                    .skip(n_vram)
+                    .take(cfg.n_experts - n_vram)
+                    .filter(|&&eid| is_w2_cpu[eid] == 0)
+                    .count();
+                let pin_bytes = n_tier3 * triple_stride;
+                let (pin_hptr, pin_dptr) = if pin_bytes > 0 {
+                    let (hp, dp) = drv.mem_host_alloc_mapped(pin_bytes)?;
+                    pinned_exps_host.push(hp);
+                    (hp, dp)
+                } else {
+                    (std::ptr::null_mut(), 0)
+                };
+
+                let mut tier3_slot = 0usize;
+                for &orig_id in perm.iter().skip(n_vram).take(cfg.n_experts - n_vram) {
+                    if is_w2_cpu[orig_id] != 0 {
+                        // Skip Tier-2 expert in experts_zipf.bin (ZERO pinned RAM used!)
+                        exp_file
+                            .seek(SeekFrom::Current(triple_stride as i64))
+                            .map_err(|e| format!("experts_zipf seek skip L{}: {}", il, e))?;
+                    } else {
+                        let dst_off = tier3_slot * triple_stride;
+                        let dst_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (pin_hptr as *mut u8).add(dst_off),
+                                triple_stride,
+                            )
+                        };
+                        exp_file
+                            .read_exact(dst_slice)
+                            .map_err(|e| format!("experts_zipf read tier3 L{}: {}", il, e))?;
+                        let base = pin_dptr + dst_off as u64;
+                        g_ptrs[orig_id] = base;
+                        u_ptrs[orig_id] = base + g_stride as u64;
+                        d_ptrs[orig_id] = base + (g_stride + u_stride) as u64;
+                        tier3_slot += 1;
+                    }
+                }
+
+                // Load Tier-2 W2_G128 payloads from cold_experts_w2.bin into GPU VRAM
+                let mut w2_tbls = [0u64; 3];
+                let projs = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+                for (pi, proj) in projs.iter().enumerate() {
+                    let &(off_0, stride) = man
+                        .entries
+                        .get(&(il, proj.to_string()))
+                        .ok_or_else(|| format!("Missing W2 entry L{} {}", il, proj))?;
+                    let mut w2_ptrs = vec![0u64; cfg.n_experts];
+                    if n_keep > 0 {
+                        let mut buf_cpu = vec![0u8; n_keep * stride];
+                        for (slot_i, &(f_idx, _eid)) in keep_pairs.iter().enumerate() {
+                            wf.seek(SeekFrom::Start(off_0 + (f_idx * stride) as u64))
+                                .map_err(|e| format!("w2_bin seek L{} {}: {}", il, proj, e))?;
+                            wf.read_exact(&mut buf_cpu[slot_i * stride..(slot_i + 1) * stride])
+                                .map_err(|e| format!("w2_bin read L{} {}: {}", il, proj, e))?;
+                        }
+                        let dp = drv.mem_alloc(buf_cpu.len())?;
+                        drv.memcpy_htod(dp, &buf_cpu)?;
+                        vram_exps_allocs.push(dp);
+                        for (slot_i, &(_f_idx, eid)) in keep_pairs.iter().enumerate() {
+                            w2_ptrs[eid] = dp + (slot_i * stride) as u64;
+                        }
+                    }
+                    let tbl_dp = Self::alloc_zero(&drv, cfg.n_experts * 8, &mut sc.all_allocs)?;
+                    upload_u64(tbl_dp, &w2_ptrs)?;
+                    w2_tbls[pi] = tbl_dp;
+                }
+                let is_w2_u8 = Self::alloc_zero(&drv, cfg.n_experts, &mut sc.all_allocs)?;
+                drv.memcpy_htod(is_w2_u8, &is_w2_cpu)?;
+                w2_layers_vec.push(W2ColdLayer {
+                    w2_gate_ptr_table: w2_tbls[0],
+                    w2_up_ptr_table: w2_tbls[1],
+                    w2_down_ptr_table: w2_tbls[2],
+                    is_w2_u8,
+                });
+            } else {
+                // Default 2-tier mode: pin all remaining cold experts
+                let n_pin = cfg.n_experts - n_vram;
+                let pin_bytes = n_pin * triple_stride;
+                let pin_dptr = if pin_bytes > 0 {
+                    let (hptr, dptr) = drv.mem_host_alloc_mapped(pin_bytes)?;
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(hptr as *mut u8, pin_bytes) };
+                    exp_file.read_exact(dst_slice).map_err(|e| format!("experts_zipf read pin L{}: {}", il, e))?;
+                    pinned_exps_host.push(hptr);
+                    dptr
+                } else {
+                    0
+                };
+                for (rank, &orig_id) in perm.iter().skip(n_vram).take(n_pin).enumerate() {
+                    vram_mask[orig_id] = 0;
+                    let base = pin_dptr + (rank * triple_stride) as u64;
+                    g_ptrs[orig_id] = base;
+                    u_ptrs[orig_id] = base + g_stride as u64;
+                    d_ptrs[orig_id] = base + (g_stride + u_stride) as u64;
+                }
             }
 
             let gate_ptr_table = Self::alloc_zero(&drv, cfg.n_experts * 8, &mut sc.all_allocs)?;
             let up_ptr_table = Self::alloc_zero(&drv, cfg.n_experts * 8, &mut sc.all_allocs)?;
             let down_ptr_table = Self::alloc_zero(&drv, cfg.n_experts * 8, &mut sc.all_allocs)?;
             let is_vram_u8 = Self::alloc_zero(&drv, cfg.n_experts, &mut sc.all_allocs)?;
-            let upload_u64 = |dst: CUdeviceptr, v: &[u64]| -> Result<(), String> {
-                let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
-                drv.memcpy_htod(dst, b)
-            };
             upload_u64(gate_ptr_table, &g_ptrs)?;
             upload_u64(up_ptr_table, &u_ptrs)?;
             upload_u64(down_ptr_table, &d_ptrs)?;
@@ -917,6 +1176,42 @@ impl Qwen4RustEngine {
         let (emb_stage_host, emb_stage_dptr) = drv.mem_host_alloc_mapped(16 * 1024)?;
         pinned_exps_host.push(emb_stage_host);
 
+        let w2_cold = if let (Some(man), Some((f_split, f_merge, f_w2_gemv, f_swiglu))) = (w2_man, w2_funcs) {
+            let k_max = cfg.top_k as usize;
+            let n_ff = cfg.n_ff_exp as usize;
+            let d_emb = cfg.n_embd as usize;
+            let gshift = if man.group_size == 128 { 1 } else { 0 };
+            Some(W2ColdState {
+                group_shift: gshift,
+                n_w2_per_layer: total_w2_loaded / cfg.n_layers.max(1),
+                f_split,
+                f_merge,
+                f_w2_gemv,
+                f_swiglu,
+                layers: w2_layers_vec,
+                nat_ptrs_g: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                nat_ptrs_u: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                nat_ptrs_d: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                nat_slot_map: Self::alloc_zero(&drv, k_max * 4, &mut sc.all_allocs)?,
+                d_n_nat: Self::alloc_zero(&drv, 4, &mut sc.all_allocs)?,
+                w2_ptrs_g: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                w2_ptrs_u: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                w2_ptrs_d: Self::alloc_zero(&drv, k_max * 8, &mut sc.all_allocs)?,
+                w2_slot_map: Self::alloc_zero(&drv, k_max * 4, &mut sc.all_allocs)?,
+                d_n_w2: Self::alloc_zero(&drv, 4, &mut sc.all_allocs)?,
+                d_w2_hits_accum: Self::alloc_zero(&drv, 4, &mut sc.all_allocs)?,
+                nat_down: Self::alloc_zero(&drv, k_max * d_emb * 2, &mut sc.all_allocs)?,
+                w2_gate: Self::alloc_zero(&drv, k_max * n_ff * 2, &mut sc.all_allocs)?,
+                w2_up: Self::alloc_zero(&drv, k_max * n_ff * 2, &mut sc.all_allocs)?,
+                w2_act: Self::alloc_zero(&drv, k_max * n_ff * 2, &mut sc.all_allocs)?,
+                w2_act_q8: Self::alloc_zero(&drv, k_max * (n_ff / 32) * Q8_1_BLOCK_BYTES, &mut sc.all_allocs)?,
+                w2_down: Self::alloc_zero(&drv, k_max * d_emb * 2, &mut sc.all_allocs)?,
+            })
+        } else {
+            None
+        };
+        let total_vram_e_per_layer = max_vram_e_per_layer + w2_cold.as_ref().map(|w| w.n_w2_per_layer).unwrap_or(0);
+
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let vram_str = if let Some((free_b, total_b)) = drv.mem_get_info() {
             format!(
@@ -927,11 +1222,17 @@ impl Qwen4RustEngine {
         } else {
             "N/A".to_string()
         };
+        let tier_str = if let Some(ref w2) = w2_cold {
+            format!("{}/256/L ({} nat + {} W2_G128)", total_vram_e_per_layer, max_vram_e_per_layer, w2.n_w2_per_layer)
+        } else {
+            format!("{}/256/L", max_vram_e_per_layer)
+        };
         println!(
-            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B Wave 11D Gold on {} | max_ctx={} | VRAM experts={}/256/L | tau={} | lm_head={} | VRAM={} | {:.1} ms",
+            "[rust_polyinfer::qwen4] Loaded Qwen4-35B-A3B {} on {} | max_ctx={} | VRAM experts={} | tau={} | lm_head={} | VRAM={} | {:.1} ms",
+            if w2_cold.is_some() { "Wave 17 W2-Cold" } else { "Wave 11D Gold" },
             device_name,
             cfg.max_ctx,
-            max_vram_e_per_layer,
+            tier_str,
             cfg.cold_prune_tau,
             if c2f.is_some() { "C2F-128+PinnedQ5_K" } else { "FullQ5_K" },
             vram_str,
@@ -949,7 +1250,7 @@ impl Qwen4RustEngine {
             backbone_base,
             vram_exps_allocs,
             pinned_exps_host,
-            vram_experts_per_layer: max_vram_e_per_layer,
+            vram_experts_per_layer: total_vram_e_per_layer,
             iq2s_lut,
             iq3xxs_lut,
             iq3s_lut,
@@ -960,6 +1261,7 @@ impl Qwen4RustEngine {
             output_hc_up,
             lm_head,
             c2f,
+            w2_cold,
             layers,
             ple1,
             gdn_states,
@@ -1462,75 +1764,232 @@ impl Qwen4RustEngine {
             ];
             self.drv.launch_kernel(self.k.moe_router_topk_vram_aware, (1, 1, 1), (256, 1, 1), 0, s, &mut ptk)?;
 
-            let mut p_gt = lw.gate_ptr_table;
-            let mut p_ut = lw.up_ptr_table;
-            let mut p_dt = lw.down_ptr_table;
-            let mut p_og = sc.moe_ptrs_g;
-            let mut p_ou = sc.moe_ptrs_u;
-            let mut p_od = sc.moe_ptrs_d;
-            let mut pg = [
-                arg_ptr(&mut p_gt), arg_ptr(&mut p_ut), arg_ptr(&mut p_dt),
-                arg_ptr(&mut p_ids), arg_ptr(&mut p_og), arg_ptr(&mut p_ou), arg_ptr(&mut p_od),
-                arg_ptr(&mut tk),
-            ];
-            self.drv.launch_kernel(self.k.gather_moe_ptrs_k8, (1, 1, 1), (32, 1, 1), 0, s, &mut pg)?;
+            if let Some(ref w2) = self.w2_cold {
+                let wl = &w2.layers[il];
+                let mut p_isw2 = wl.is_w2_u8;
+                let mut p_ng = lw.gate_ptr_table;
+                let mut p_nu = lw.up_ptr_table;
+                let mut p_nd = lw.down_ptr_table;
+                let mut p_wg = wl.w2_gate_ptr_table;
+                let mut p_wu = wl.w2_up_ptr_table;
+                let mut p_wd = wl.w2_down_ptr_table;
+                let mut p_ong = w2.nat_ptrs_g;
+                let mut p_onu = w2.nat_ptrs_u;
+                let mut p_ond = w2.nat_ptrs_d;
+                let mut p_ons = w2.nat_slot_map;
+                let mut p_dnn = w2.d_n_nat;
+                let mut p_owg = w2.w2_ptrs_g;
+                let mut p_owu = w2.w2_ptrs_u;
+                let mut p_owd = w2.w2_ptrs_d;
+                let mut p_ows = w2.w2_slot_map;
+                let mut p_dnw = w2.d_n_w2;
+                let mut p_acc_w2 = w2.d_w2_hits_accum;
+                let mut ps = [
+                    arg_ptr(&mut p_ids), arg_ptr(&mut p_dk), arg_ptr(&mut p_isw2),
+                    arg_ptr(&mut p_ng), arg_ptr(&mut p_nu), arg_ptr(&mut p_nd),
+                    arg_ptr(&mut p_wg), arg_ptr(&mut p_wu), arg_ptr(&mut p_wd),
+                    arg_ptr(&mut p_ong), arg_ptr(&mut p_onu), arg_ptr(&mut p_ond),
+                    arg_ptr(&mut p_ons), arg_ptr(&mut p_dnn),
+                    arg_ptr(&mut p_owg), arg_ptr(&mut p_owu), arg_ptr(&mut p_owd),
+                    arg_ptr(&mut p_ows), arg_ptr(&mut p_dnw),
+                    arg_ptr(&mut p_acc_w2), arg_ptr(&mut tk),
+                ];
+                self.drv.launch_kernel(w2.f_split, (1, 1, 1), (32, 1, 1), 0, s, &mut ps)?;
+            } else {
+                let mut p_gt = lw.gate_ptr_table;
+                let mut p_ut = lw.up_ptr_table;
+                let mut p_dt = lw.down_ptr_table;
+                let mut p_og = sc.moe_ptrs_g;
+                let mut p_ou = sc.moe_ptrs_u;
+                let mut p_od = sc.moe_ptrs_d;
+                let mut pg = [
+                    arg_ptr(&mut p_gt), arg_ptr(&mut p_ut), arg_ptr(&mut p_dt),
+                    arg_ptr(&mut p_ids), arg_ptr(&mut p_og), arg_ptr(&mut p_ou), arg_ptr(&mut p_od),
+                    arg_ptr(&mut tk),
+                ];
+                self.drv.launch_kernel(self.k.gather_moe_ptrs_k8, (1, 1, 1), (32, 1, 1), 0, s, &mut pg)?;
+            }
             self.sync_dbg(dbg, &format!("L{} router_gather", il))?;
         }
 
-        // 6. Routed Experts: Fused Gate+Up+SwiGLU+Q8_1 + Batched Down
-        {
-            let (f_fused, mut lut) = match lw.exp_gate_tid {
-                GGML_TYPE_IQ2_S => (self.k.moe_fused_iq2_s, self.iq2s_lut),
-                GGML_TYPE_IQ3_XXS => (self.k.moe_fused_iq3_xxs, self.iq3xxs_lut),
-                _ => (self.k.moe_fused_iq3_s, self.iq3s_lut),
-            };
-            let mut p_pg = sc.moe_ptrs_g;
-            let mut p_pu = sc.moe_ptrs_u;
-            let mut p_x = sc.x_q8_2048;
-            let mut p_act = sc.moe_act_q8;
-            let mut p_dk = sc.d_k_active;
-            let mut n_out = cfg.n_ff_exp;
-            let mut params = [
-                arg_ptr(&mut p_pg), arg_ptr(&mut p_pu), arg_ptr(&mut p_x), arg_ptr(&mut p_act),
-                arg_ptr(&mut p_dk), arg_ptr(&mut lut), arg_ptr(&mut n_out), arg_ptr(&mut d),
-            ];
-            self.drv.launch_kernel(f_fused, ((n_out / 32) as u32, cfg.top_k as u32, 1), (256, 1, 1), 0, s, &mut params)?;
-        }
-        {
-            let (f_down, opt_lut) = self.dp4a_func_and_lut(lw.exp_down_tid)?;
-            let mut p_w: u64 = 0;
-            let mut p_pt = sc.moe_ptrs_d;
-            let mut p_eid: u64 = 0;
-            let mut p_x = sc.moe_act_q8;
-            let mut p_o = sc.moe_down;
-            let mut mv = d;
-            let mut kv = cfg.n_ff_exp;
-            let mut tv: i32 = 1;
-            let mut tk = cfg.top_k;
-            let mut es: i64 = 0;
-            let mut xs: i64 = (kv / 32) as i64;
-            let mut xt: i64 = (tk * (kv / 32)) as i64;
-            let mut ob: i32 = 1;
-            let mut dk = sc.d_k_active;
-            let gx = ((mv as u32) + 3) / 4;
-            if let Some(mut lut) = opt_lut {
+        // 6. Routed Experts: Fused Gate+Up+SwiGLU+Q8_1 + Batched Down (+ Wave 17 W2_G128 tier when `--w2-cold`)
+        if let Some(ref w2) = self.w2_cold {
+            // 6A. Native experts (d_n_nat)
+            {
+                let (f_fused, mut lut) = match lw.exp_gate_tid {
+                    GGML_TYPE_IQ2_S => (self.k.moe_fused_iq2_s, self.iq2s_lut),
+                    GGML_TYPE_IQ3_XXS => (self.k.moe_fused_iq3_xxs, self.iq3xxs_lut),
+                    _ => (self.k.moe_fused_iq3_s, self.iq3s_lut),
+                };
+                let mut p_pg = w2.nat_ptrs_g;
+                let mut p_pu = w2.nat_ptrs_u;
+                let mut p_x = sc.x_q8_2048;
+                let mut p_act = sc.moe_act_q8;
+                let mut p_dk = w2.d_n_nat;
+                let mut n_out = cfg.n_ff_exp;
                 let mut params = [
-                    arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
-                    arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut lut),
-                    arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
-                    arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
-                    arg_ptr(&mut dk),
+                    arg_ptr(&mut p_pg), arg_ptr(&mut p_pu), arg_ptr(&mut p_x), arg_ptr(&mut p_act),
+                    arg_ptr(&mut p_dk), arg_ptr(&mut lut), arg_ptr(&mut n_out), arg_ptr(&mut d),
                 ];
-                self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
-            } else {
+                self.drv.launch_kernel(f_fused, ((n_out / 32) as u32, cfg.top_k as u32, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+            {
+                let (f_down, opt_lut) = self.dp4a_func_and_lut(lw.exp_down_tid)?;
+                let mut p_w: u64 = 0;
+                let mut p_pt = w2.nat_ptrs_d;
+                let mut p_eid: u64 = 0;
+                let mut p_x = sc.moe_act_q8;
+                let mut p_o = w2.nat_down;
+                let mut mv = d;
+                let mut kv = cfg.n_ff_exp;
+                let mut tv: i32 = 1;
+                let mut tk = cfg.top_k;
+                let mut es: i64 = 0;
+                let mut xs: i64 = (kv / 32) as i64;
+                let mut xt: i64 = (tk * (kv / 32)) as i64;
+                let mut ob: i32 = 1;
+                let mut dk = w2.d_n_nat;
+                let gx = ((mv as u32) + 3) / 4;
+                if let Some(mut lut) = opt_lut {
+                    let mut params = [
+                        arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
+                        arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut lut),
+                        arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
+                        arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
+                        arg_ptr(&mut dk),
+                    ];
+                    self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
+                } else {
+                    let mut params = [
+                        arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
+                        arg_ptr(&mut p_x), arg_ptr(&mut p_o),
+                        arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
+                        arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
+                        arg_ptr(&mut dk),
+                    ];
+                    self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
+                }
+            }
+            // 6B. W2_G128 experts (d_n_w2 -> zero work when d_n_w2 == 0)
+            {
+                let mut p_wg = w2.w2_ptrs_g;
+                let mut p_wu = w2.w2_ptrs_u;
+                let mut p_wd = w2.w2_ptrs_d;
+                let mut p_x = sc.x_q8_2048;
+                let mut p_gout = w2.w2_gate;
+                let mut p_uout = w2.w2_up;
+                let mut p_act = w2.w2_act;
+                let mut p_act_q8 = w2.w2_act_q8;
+                let mut p_dout = w2.w2_down;
+                let mut p_dk = w2.d_n_w2;
+                let mut n_ff = cfg.n_ff_exp;
+                let mut k_d = d;
+                let mut x_ps0: i32 = 0;
+                let mut x_ps1: i32 = 1;
+                let mut gshift = w2.group_shift;
+                let mut ob1: i32 = 1;
+                let tk_u = cfg.top_k as u32;
+                let gx_gu = ((n_ff as u32) + 3) / 4;
+                let mut pg = [
+                    arg_ptr(&mut p_wg), arg_ptr(&mut p_x), arg_ptr(&mut p_gout), arg_ptr(&mut p_dk),
+                    arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                ];
+                self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pg)?;
+                let mut pu = [
+                    arg_ptr(&mut p_wu), arg_ptr(&mut p_x), arg_ptr(&mut p_uout), arg_ptr(&mut p_dk),
+                    arg_ptr(&mut n_ff), arg_ptr(&mut k_d), arg_ptr(&mut x_ps0), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                ];
+                self.drv.launch_kernel(w2.f_w2_gemv, (gx_gu, tk_u, 1), (128, 1, 1), 0, s, &mut pu)?;
+
+                let mut numel = cfg.top_k * cfg.n_ff_exp;
+                let mut psw = [arg_ptr(&mut p_gout), arg_ptr(&mut p_uout), arg_ptr(&mut p_act), arg_ptr(&mut numel)];
+                self.drv.launch_kernel(w2.f_swiglu, (((numel as u32) + 255) / 256, 1, 1), (256, 1, 1), 0, s, &mut psw)?;
+
+                let mut nb = numel / 32;
+                let mut is_bf16: i32 = 1;
+                let mut pq = [arg_ptr(&mut p_act), arg_ptr(&mut p_act_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
+                self.drv.launch_kernel(self.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut pq)?;
+
+                let gx_dn = ((k_d as u32) + 3) / 4;
+                let mut pd = [
+                    arg_ptr(&mut p_wd), arg_ptr(&mut p_act_q8), arg_ptr(&mut p_dout), arg_ptr(&mut p_dk),
+                    arg_ptr(&mut k_d), arg_ptr(&mut n_ff), arg_ptr(&mut x_ps1), arg_ptr(&mut gshift), arg_ptr(&mut ob1),
+                ];
+                self.drv.launch_kernel(w2.f_w2_gemv, (gx_dn, tk_u, 1), (128, 1, 1), 0, s, &mut pd)?;
+            }
+            // 6C. Scatter-merge nat_down + w2_down -> sc.moe_down
+            {
+                let mut p_nd = w2.nat_down;
+                let mut p_ns = w2.nat_slot_map;
+                let mut p_nn = w2.d_n_nat;
+                let mut p_wd = w2.w2_down;
+                let mut p_ws = w2.w2_slot_map;
+                let mut p_nw = w2.d_n_w2;
+                let mut p_md = sc.moe_down;
+                let mut n_u4 = (d * 2) / 16;
+                let mut pm = [
+                    arg_ptr(&mut p_nd), arg_ptr(&mut p_ns), arg_ptr(&mut p_nn),
+                    arg_ptr(&mut p_wd), arg_ptr(&mut p_ws), arg_ptr(&mut p_nw),
+                    arg_ptr(&mut p_md), arg_ptr(&mut n_u4),
+                ];
+                self.drv.launch_kernel(w2.f_merge, (((n_u4 as u32) + 31) / 32, cfg.top_k as u32, 1), (32, 1, 1), 0, s, &mut pm)?;
+            }
+            self.sync_dbg(dbg, &format!("L{} w2_moe_merge", il))?;
+        } else {
+            {
+                let (f_fused, mut lut) = match lw.exp_gate_tid {
+                    GGML_TYPE_IQ2_S => (self.k.moe_fused_iq2_s, self.iq2s_lut),
+                    GGML_TYPE_IQ3_XXS => (self.k.moe_fused_iq3_xxs, self.iq3xxs_lut),
+                    _ => (self.k.moe_fused_iq3_s, self.iq3s_lut),
+                };
+                let mut p_pg = sc.moe_ptrs_g;
+                let mut p_pu = sc.moe_ptrs_u;
+                let mut p_x = sc.x_q8_2048;
+                let mut p_act = sc.moe_act_q8;
+                let mut p_dk = sc.d_k_active;
+                let mut n_out = cfg.n_ff_exp;
                 let mut params = [
-                    arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
-                    arg_ptr(&mut p_x), arg_ptr(&mut p_o),
-                    arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
-                    arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
-                    arg_ptr(&mut dk),
+                    arg_ptr(&mut p_pg), arg_ptr(&mut p_pu), arg_ptr(&mut p_x), arg_ptr(&mut p_act),
+                    arg_ptr(&mut p_dk), arg_ptr(&mut lut), arg_ptr(&mut n_out), arg_ptr(&mut d),
                 ];
-                self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
+                self.drv.launch_kernel(f_fused, ((n_out / 32) as u32, cfg.top_k as u32, 1), (256, 1, 1), 0, s, &mut params)?;
+            }
+            {
+                let (f_down, opt_lut) = self.dp4a_func_and_lut(lw.exp_down_tid)?;
+                let mut p_w: u64 = 0;
+                let mut p_pt = sc.moe_ptrs_d;
+                let mut p_eid: u64 = 0;
+                let mut p_x = sc.moe_act_q8;
+                let mut p_o = sc.moe_down;
+                let mut mv = d;
+                let mut kv = cfg.n_ff_exp;
+                let mut tv: i32 = 1;
+                let mut tk = cfg.top_k;
+                let mut es: i64 = 0;
+                let mut xs: i64 = (kv / 32) as i64;
+                let mut xt: i64 = (tk * (kv / 32)) as i64;
+                let mut ob: i32 = 1;
+                let mut dk = sc.d_k_active;
+                let gx = ((mv as u32) + 3) / 4;
+                if let Some(mut lut) = opt_lut {
+                    let mut params = [
+                        arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
+                        arg_ptr(&mut p_x), arg_ptr(&mut p_o), arg_ptr(&mut lut),
+                        arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
+                        arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
+                        arg_ptr(&mut dk),
+                    ];
+                    self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
+                } else {
+                    let mut params = [
+                        arg_ptr(&mut p_w), arg_ptr(&mut p_pt), arg_ptr(&mut p_eid),
+                        arg_ptr(&mut p_x), arg_ptr(&mut p_o),
+                        arg_ptr(&mut mv), arg_ptr(&mut kv), arg_ptr(&mut tv), arg_ptr(&mut tk),
+                        arg_ptr(&mut es), arg_ptr(&mut xs), arg_ptr(&mut xt), arg_ptr(&mut ob),
+                        arg_ptr(&mut dk),
+                    ];
+                    self.drv.launch_kernel(f_down, (gx, tk as u32, 1), (128, 1, 1), 0, s, &mut params)?;
+                }
             }
         }
 

@@ -482,6 +482,8 @@ class Qwen4HybridLoader:
         output_weight_on_pinned: bool = False,
         mtp_vram_experts: Optional[int] = None,
         drop_cold_mtp_experts: bool = False,
+        tier_vram_ids_by_layer: Optional[Dict[int, List[int]]] = None,
+        tier_skip_ids_by_layer: Optional[Dict[int, Any]] = None,
         device: str = "cuda",
         verbose: bool = True,
     ) -> None:
@@ -495,6 +497,8 @@ class Qwen4HybridLoader:
         self.output_weight_on_pinned = bool(output_weight_on_pinned)
         self.mtp_vram_experts = mtp_vram_experts
         self.drop_cold_mtp_experts = bool(drop_cold_mtp_experts)
+        self.tier_vram_ids_by_layer = tier_vram_ids_by_layer
+        self.tier_skip_ids_by_layer = tier_skip_ids_by_layer
         self.device = torch.device(device)
         self.verbose = verbose
 
@@ -603,6 +607,8 @@ class Qwen4HybridLoader:
                 # 4b. Load routed experts for blk.0..blk.39 split across VRAM + Pinned Host RAM
                 for lid in sorted(routed_by_layer.keys()):
                     lw = self._get_or_create_layer(lid)
+                    vram_ids_l = self.tier_vram_ids_by_layer.get(lid) if self.tier_vram_ids_by_layer else None
+                    skip_ids_l = self.tier_skip_ids_by_layer.get(lid) if self.tier_skip_ids_by_layer else None
                     for t in routed_by_layer[lid]:
                         suffix = ".".join(t.name.split(".")[2:])
                         het = self._load_hybrid_expert_tensor(
@@ -610,6 +616,8 @@ class Qwen4HybridLoader:
                             data_base,
                             t,
                             n_vram=self.n_vram_experts_per_layer,
+                            vram_ids=vram_ids_l,
+                            skip_pinned_ids=skip_ids_l,
                         )
                         lw.routed_experts[suffix] = het
                         self._routed_vram_bytes += het.n_vram * het.expert_stride_bytes
@@ -805,6 +813,8 @@ class Qwen4HybridLoader:
         t: Any,
         n_vram: int,
         drop_pinned: bool = False,
+        vram_ids: Optional[List[int]] = None,
+        skip_pinned_ids: Optional[Any] = None,
     ) -> HybridExpertTensor:
         shape = tuple(int(x) for x in t.shape)
         K, N_out, n_experts = shape[0], shape[1], shape[2]
@@ -813,6 +823,69 @@ class Qwen4HybridLoader:
         n_bytes = int(t.n_bytes)
         expert_stride = n_bytes // n_experts
         file_off = int(t.data_offset)
+
+        if vram_ids is not None or skip_pinned_ids is not None:
+            # Explicit 3-tier placement (Tier 1 -> VRAM, Tier 2 skipped/W2, Tier 3 -> Pinned RAM!)
+            v_list = sorted(int(e) for e in (vram_ids if vram_ids is not None else range(max(0, min(n_experts, n_vram)))))
+            v_set = set(v_list)
+            s_set = set(int(e) for e in (skip_pinned_ids if skip_pinned_ids is not None else ()))
+            p_list = [] if drop_pinned else [e for e in range(n_experts) if e not in v_set and e not in s_set]
+
+            n_vram = len(v_list)
+            n_pinned = len(p_list)
+
+            vram_buf: Optional[torch.Tensor] = None
+            vram_base = 0
+            if n_vram > 0:
+                vram_buf = torch.empty((n_vram, expert_stride), device=self.device, dtype=torch.uint8)
+                staging_np = self._staging[:expert_stride].numpy()
+                for slot_i, eid in enumerate(v_list):
+                    staging_np[:] = np.frombuffer(mm, dtype=np.uint8, count=expert_stride, offset=file_off + eid * expert_stride)
+                    vram_buf[slot_i].copy_(self._staging[:expert_stride], non_blocking=False)
+                vram_base = int(vram_buf.data_ptr())
+
+            pinned_buf: Optional[torch.Tensor] = None
+            pinned_dev_base = 0
+            if n_pinned > 0:
+                pinned_buf = torch.empty((n_pinned, expert_stride), dtype=torch.uint8, pin_memory=True)
+                for slot_i, eid in enumerate(p_list):
+                    dst_np = pinned_buf[slot_i].numpy()
+                    dst_np[:] = np.frombuffer(mm, dtype=np.uint8, count=expert_stride, offset=file_off + eid * expert_stride)
+                pinned_dev_base = get_pinned_host_device_pointer(pinned_buf)
+
+            ptrs = np.full((n_experts,), vram_base, dtype=np.int64)
+            is_vram_cpu = np.zeros((n_experts,), dtype=np.bool_)
+            slot_idx_cpu = np.zeros((n_experts,), dtype=np.int32)
+            for slot_i, eid in enumerate(v_list):
+                ptrs[eid] = vram_base + slot_i * expert_stride
+                is_vram_cpu[eid] = True
+                slot_idx_cpu[eid] = slot_i
+            for slot_i, eid in enumerate(p_list):
+                ptrs[eid] = pinned_dev_base + slot_i * expert_stride
+                is_vram_cpu[eid] = False
+                slot_idx_cpu[eid] = slot_i
+
+            ptr_table = torch.from_numpy(ptrs).to(device=self.device, dtype=torch.int64)
+            het = HybridExpertTensor(
+                name=t.name,
+                ggml_type=ttype,
+                ggml_type_id=ttype_id,
+                K=K,
+                N_out=N_out,
+                n_experts=n_experts,
+                expert_stride_bytes=expert_stride,
+                n_vram=n_vram,
+                n_pinned=n_pinned,
+                vram_buf=vram_buf,
+                pinned_buf=pinned_buf,
+                ptr_table=ptr_table,
+            )
+            het.is_vram_cpu = is_vram_cpu  # type: ignore[attr-defined]
+            het.is_vram_gpu = torch.from_numpy(is_vram_cpu).to(self.device)  # type: ignore[attr-defined]
+            het.slot_idx_cpu = slot_idx_cpu  # type: ignore[attr-defined]
+            het._vram_base_ptr = vram_base  # type: ignore[attr-defined]
+            het._pinned_dev_base_ptr = pinned_dev_base  # type: ignore[attr-defined]
+            return het
 
         n_vram = max(0, min(n_experts, n_vram))
         n_pinned = 0 if drop_pinned else (n_experts - n_vram)

@@ -46,3 +46,11 @@
 - **Pure Native Rust `Qwen4-35B-A3B` (`g_step` 1-Token `CUDAGraph` + `16 KB` Pinned Staging)**:
   - Slashed `HostSubmit` `7,766 -> 188.57 µs/tok` (`41.2×` lower!), jumping Pure Rust `Qwen4-35B-A3B` from **`50.98 -> 68.62 tok/s`** (`68.30 @ 4K`, **`65.35 tok/s` AT `128K`** — `+28.2%`!).
 - **Honest Ablations**: `Nanbeige M=16` (`τ=8.312`, `230.52 / 210.56 @ 128K`) & Single-Pass `Block-12` (`τ=7.529`, `198.99 / 181.29 @ 128K`) both broke `M=8` `τ` cap but lost to `M=8 U=4` on cycle time; `Qwen4 Wave 16` (`M=3` MTP) hit `50.45 tok/s` Prose (`1.35×`) confirming `160/256` experts spill over PCIe -> Wave 17 (`194/256` VRAM via `W2_G128`) running now!
+
+
+## Round 12 Verified Update (`02:25 AM` Local Time)
+- **Qwen4-35B-A3B Wave 17 (`194/256` VRAM Experts via `W2_G128` Cold Experts, `2.585 GiB` Pinned RAM) — NEW `128K` WORLD RECORD**:
+  - **`72.06 tok/s` (`13.88 ms/tok`) AT `131,072` (`128K`)** (`73.94 tok/s @ 32K`, `73.72 tok/s @ 512`, `VRAM = 9.564 GiB`, `Pinned RAM = 2.585 GiB`, 100% flawless English & Python!).
+  - Pure Rust `qwen4 --c2f --w2-cold` (`192/256` VRAM experts) also verified end-to-end (`66.70 tok/s @ 16K`, `63.74 tok/s @ 32K`).
+- **Nanbeige `M=8` Turbo Gate+Up (`nanbeige_m8_turbo_gateup.py`)**: Verified bit-exact (`cos=1.0000001`, `+0.17 ms/cyc` on `Q3_1` Gate+Up).
+- **Pure Rust `Nanbeige Wave 13`** (fixed `Q3_1` Down on `v6`): **`98.70 tok/s` Chat (`tau=2.339`, `23.38 ms/cyc @ 512`, `25.47 ms/cyc @ 128K`)**.

@@ -32,6 +32,7 @@ struct CliArgs {
     cold_prune_tau: Option<f32>,
     u4: bool,
     c2f: bool,
+    w2_cold: bool,
     mtp: bool,
     bp_1pass: bool,
     ampere_conv: bool,
@@ -58,6 +59,7 @@ fn parse_args() -> CliArgs {
     let mut cold_prune_tau: Option<f32> = None;
     let mut u4 = false;
     let mut c2f = false;
+    let mut w2_cold = false;
     let mut mtp = false;
     let mut bp_1pass = false;
     let mut ampere_conv = false;
@@ -120,6 +122,10 @@ fn parse_args() -> CliArgs {
             }
             "--c2f" => {
                 c2f = true;
+                i += 1;
+            }
+            "--w2-cold" => {
+                w2_cold = true;
                 i += 1;
             }
             "--mtp" => {
@@ -222,6 +228,7 @@ fn parse_args() -> CliArgs {
         cold_prune_tau,
         u4,
         c2f,
+        w2_cold,
         mtp,
         bp_1pass,
         ampere_conv,
@@ -631,6 +638,7 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
         cli.max_ctx,
         cli.cold_prune_tau,
         cli.c2f,
+        cli.w2_cold,
     )?;
     eng.set_debug_sync(cli.debug_sync);
     if cli.mtp {
