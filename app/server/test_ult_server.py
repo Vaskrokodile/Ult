@@ -1,0 +1,267 @@
+"""Automated unit & end-to-end integration tests for `ult` backend + rebuilt `/orchestrator`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+APP_DIR = Path(__file__).resolve().parents[1]
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from server.hardware import GPUInfo, HardwareProfile, compute_orchestrator_capacity, detect_hardware  # noqa: E402
+from server.model_manager import inspect_reasoning_capabilities  # noqa: E402
+from server.ult_server import app, model_manager, orchestrator, vllm_manager  # noqa: E402
+
+
+class _MockVllmHandler(BaseHTTPRequestHandler):
+    """Minimal OpenAI-compatible mock vLLM server for testing real `/orchestrator` + `/goal` loops."""
+
+    call_count = 0
+
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        if self.path.endswith("/models"):
+            body = json.dumps({"object": "list", "data": [{"id": "LiquidAI/LFM3-1.7B", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="ignore")
+        req = json.loads(raw) if raw else {}
+        msgs = req.get("messages") or []
+        prompt_text = "\n".join(str(m.get("content", "")) for m in msgs)
+        _MockVllmHandler.call_count += 1
+
+        if "Lead Orchestrator" in prompt_text:
+            reply = json.dumps(
+                {
+                    "acceptance_criteria": ["Architecture posted to #decisions", "Verification complete"],
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Design spec",
+                            "role": "Architect",
+                            "handle": "@architect-1",
+                            "model_id": "lfm3-1.7b",
+                            "depends_on": [],
+                            "description": "List files and post spec to #decisions mentioning @builder-1",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Implement & review",
+                            "role": "Builder",
+                            "handle": "@builder-1",
+                            "model_id": "lfm3-1.7b",
+                            "depends_on": ["t1"],
+                            "description": "Read board, send DM to @architect-1, complete task",
+                        },
+                    ],
+                }
+            )
+        elif "verification gate" in prompt_text.lower():
+            reply = json.dumps(
+                {
+                    "goal_achieved": True,
+                    "final_summary": "Both @architect-1 and @builder-1 collaborated on the Message Board and completed all criteria.",
+                    "reopen_task_ids": [],
+                }
+            )
+        elif "You are @architect-1" in prompt_text:
+            reply = json.dumps(
+                {
+                    "actions": [
+                        {"tool": "list_files", "path": "."},
+                        {
+                            "tool": "post_board",
+                            "channel": "#decisions",
+                            "content": "Spec ready for @builder-1",
+                            "mentions": ["@builder-1"],
+                        },
+                    ],
+                    "done": True,
+                    "summary": "Posted design spec to #decisions and notified @builder-1.",
+                }
+            )
+        else:
+            reply = json.dumps(
+                {
+                    "actions": [
+                        {
+                            "tool": "send_dm",
+                            "to_handle": "@architect-1",
+                            "content": "Received spec, implementation complete!",
+                        }
+                    ],
+                    "done": True,
+                    "summary": "Implemented solution and confirmed via DM to @architect-1.",
+                }
+            )
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        chunk = {"choices": [{"delta": {"content": reply}}]}
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+@pytest.fixture(scope="module")
+def mock_vllm_url():
+    srv = HTTPServer(("127.0.0.1", 0), _MockVllmHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{port}"
+    srv.shutdown()
+
+
+def test_hardware_detection():
+    hw = detect_hardware(check_wsl=False)
+    assert hw.cpu_cores >= 1
+    assert hw.ram_total_gb > 0
+    d = hw.to_dict()
+    assert "gpus" in d and "ram_total_gb" in d
+
+
+def test_real_reasoning_introspection_on_disk():
+    # LFM3-1.7B has real enable_thinking in chat_template.jinja
+    cap_lfm3 = inspect_reasoning_capabilities(None, "LiquidAI/LFM3-1.7B")
+    assert cap_lfm3.supported is True
+    assert cap_lfm3.mode == "toggle"
+    assert cap_lfm3.levels == ["off", "thinking"]
+
+    # Non-thinking unknown model defaults honestly to none
+    cap_plain = inspect_reasoning_capabilities(None, "org/plain-base-model")
+    assert cap_plain.supported is False
+    assert cap_plain.levels == []
+
+
+def test_capacity_calculator_scales_across_gpus():
+    sample_model = {
+        "id": "lfm3-1.7b",
+        "name": "LFM3-1.7B",
+        "quant": "W4A8",
+        "context_window": 32768,
+        "backend": "vllm",
+        "vram_gb": 2.0,
+        "n_attn_layers": 8,
+        "n_kv_heads": 4,
+        "head_dim": 64,
+        "base_b1_tps_3060": 240.0,
+        "reasoning": {"levels": ["off", "thinking"]},
+    }
+    hw_3060 = HardwareProfile(
+        os_name="Windows",
+        cpu_cores=12,
+        ram_total_gb=16.0,
+        ram_available_gb=10.0,
+        ram_used_gb=6.0,
+        gpus=[GPUInfo(0, "RTX 3060", "sm_86", 12.0, 1.0, 11.0, 360.0, 3.0)],
+    )
+    hw_a100 = HardwareProfile(
+        os_name="Linux",
+        cpu_cores=32,
+        ram_total_gb=128.0,
+        ram_available_gb=100.0,
+        ram_used_gb=28.0,
+        gpus=[GPUInfo(0, "A100 80GB", "sm_80", 80.0, 1.0, 79.0, 2039.0, 40.0)],
+    )
+    c3060 = compute_orchestrator_capacity(hw_3060, [sample_model], {"gpu_memory_utilization": 0.88, "kv_cache_dtype": "fp8"})
+    ca100 = compute_orchestrator_capacity(hw_a100, [sample_model], {"gpu_memory_utilization": 0.88, "kv_cache_dtype": "fp8"})
+    assert c3060["max_total_concurrent_subagents"] >= 1
+    assert ca100["max_total_concurrent_subagents"] >= c3060["max_total_concurrent_subagents"]
+    assert ca100["models"][0]["est_tps_single"] > c3060["models"][0]["est_tps_single"]
+
+
+def test_loaded_only_model_selector_and_security():
+    client = TestClient(app)
+
+    # Starts with 0 loaded models
+    r0 = client.get("/api/models/loaded")
+    assert r0.status_code == 200
+    assert r0.json()["models"] == []
+
+    # Load one model explicitly -> appears in /api/models/loaded with real reasoning
+    r_load = client.post("/api/models/load", json={"model_id": "lfm3-1.7b", "context_window": 32768})
+    assert r_load.status_code == 200
+    loaded = client.get("/api/models/loaded").json()["models"]
+    assert len(loaded) == 1
+    assert loaded[0]["id"] == "lfm3-1.7b"
+    assert loaded[0]["reasoning"]["levels"] == ["off", "thinking"]
+
+    # Unload -> disappears from /api/models/loaded
+    client.post("/api/models/lfm3-1.7b/unload")
+    assert client.get("/api/models/loaded").json()["models"] == []
+
+    # Security: path traversal blocked
+    r_trav = client.get("/api/harness/fs/read", params={"path": "../../Windows/System32/drivers/etc/hosts"})
+    assert r_trav.status_code == 403
+
+    # Security: proxied headers rejected
+    r_prox = client.get("/api/hardware", headers={"X-Forwarded-For": "8.8.8.8"})
+    assert r_prox.status_code == 403
+
+
+def test_full_orchestrator_goal_and_message_board_e2e(mock_vllm_url):
+    with TestClient(app) as client:
+        # Point vLLM manager to our local mock vLLM endpoint
+        r_cfg = client.post("/api/vllm/start", json={"mode": "external", "endpoint": mock_vllm_url})
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["ok"] is True
+
+        # Enable /orchestrator -> auto-enables /goal and returns hardware capacity banner
+        r_en = client.post("/api/orchestrator/enable")
+        assert r_en.status_code == 200
+        data = r_en.json()
+        assert data["ok"] is True
+        assert data["enabled"] is True
+        assert data["goal_enabled"] is True
+        assert "concurrent subagents" in data["message"].lower()
+
+        # Launch a /goal session and wait for @coordinator + @architect-1 + @builder-1 to finish
+        r_run = client.post("/api/orchestrator/run", json={"goal": "Verify multi-agent board collaboration"})
+        assert r_run.status_code == 200
+        assert r_run.json()["ok"] is True
+
+        deadline = time.time() + 10.0
+        final_status = None
+        while time.time() < deadline:
+            st = client.get("/api/orchestrator/status").json()
+            sess = st.get("session")
+            if sess and sess["status"] in ("achieved", "failed", "stopped"):
+                final_status = sess
+                break
+            time.sleep(0.15)
+
+        assert final_status is not None
+        assert final_status["status"] == "achieved"
+        channels = {m["channel"] for m in final_status["messages"]}
+        assert "#all" in channels
+        assert "#decisions" in channels
+        assert "#dm" in channels
+        assert any(m["to_handle"] == "@architect-1" for m in final_status["messages"])
+
+        # Human interjection on the Shared Message Board
+        r_hum = client.post("/api/orchestrator/message", json={"content": "@all great work!", "channel": "#all"})
+        assert r_hum.status_code == 200 and r_hum.json()["ok"] is True
+
+        # Cleanup
+        client.post("/api/orchestrator/disable")
+        client.post("/api/vllm/stop")
