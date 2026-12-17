@@ -25,12 +25,18 @@
 
 Every number below is **end-to-end verified on a single consumer NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** and scales forward-compatibly onto **RTX 3080/3090, RTX 4070–4090, and RTX 5070–5090** via `compute_86` virtual PTX JIT (see [`GPU_PORTABILITY.md`](GPU_PORTABILITY.md)).
 
-| Track / Model | Peak Speed (`B = 1`) | At `128K` Context | VRAM / RAM | Fidelity | Key Breakthrough |
-|---|---:|---:|---:|---|---|
-| **[`LFM3-1.7B`](inference/) + [Pure Rust](rust_polyinfer/)** | **`710.0 tok/s`** (`--suffix-m5`; `410.2` non-spec) | **`355.69 tok/s`** (`Quest-32` Rust) / **`192.37`** (`Exact Full`) | `1.39 GB` wt / `2.62 GiB` @ 128K | `cos=0.9411` (`100%` needle @ 128K) | Zero-crate `nvcuda.dll` Rust + `<0.4 µs` Suffix-Trie + `uint4`/`__dp4a` Quest `128K` |
-| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`90.50 tok/s`** (`C2F @ 512`) | **`80.97 tok/s`** (`Full Q5_K`; `85.70` C2F) | `9.58 / 2.59 GB` | **100% Flawless** (`75.77` Code) | 3-Tier VRAM + Pinned RAM + 10.7 GB SSD Engram + `W2_G128 v2` (`194–206/256` VRAM) |
-| **[`Nanbeige4.3-3B`](nanbeige_engine/) (44L Looped)** | **`278.65 tok/s`** (Code W16; `126.25` Chat) | **`250.47 tok/s`** (Code W16; `24.25 ms/c` W22) | **`9.11 GiB`** | **`100% EXACT=True`** | `DFlash2` Block-8 Diffusion + `sm_86` INT8 TC (`mma.sync.m16n8k32`) + `128K` INT4 KV |
-| **[`FlashFactor v3`](training/) (Training)** | **`5.43×` MLP** / `19,651 tok/s` | — | **`-73.8%` VRAM** | `1.2669` loss (`4.4×` TTQ) | Zero-materialization Monarch + 3D Batched Polar Express + Spectral Bridges |
+| Track / Model | Non-Spec (`B = 1`) | Speculative Peak (`B = 1`) | At `128K` Context (`B = 1`) | VRAM / RAM | Fidelity |
+|---|---:|---:|---:|---:|---|
+| **[`LFM3-1.7B`](inference/) + [Pure Rust](rust_polyinfer/)** | **`410.2 tok/s`** (Rust `U=16`; `370–377` Py) | **`710.0 tok/s`** (`--suffix-m5` code-edit; `374–573` JSON/Hash/Fib) | **`355.69 tok/s`** (`Quest-32` Rust, `330.12` Q64) / **`192.37`** (`Exact Full`) | `1.39 GB` wt / `2.62 GiB` @ 128K | `cos=0.9411` vs BF16 · `1.0000` Full-Scan · `100%` needle (`0.997–0.999`) |
+| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`90.50 tok/s`** (`C2F @ 512`; `75.77` `Q5_K` Code; `69.98` Prose) | `44.38 tok/s` (`blk.40` MTP `K=3`, `tau=3.37`, W12) | **`80.97 tok/s`** (`Full Q5_K`) / **`85.70`** (`C2F` W22B) / **`76.91`** (Rust) | `9.58 / 2.59 GB` (+ `10.73 GB` SSD) | **100% Flawless** (`cos=1.0000` vs native GGUF) |
+| **[`Nanbeige4.3-3B`](nanbeige_engine/) (44L Looped)** | **`79.10 tok/s`** (Rust `U=16`; `63.1` Py) | **`278.65 tok/s`** (`DFlash2` Direct Code W16; `178.77` Hash; `126.25` Chat) | **`250.47 tok/s`** (`DFlash2` Code W16; `151.54` Hash; `72.17` Rust base) | **`9.11 GiB`** | **`100% EXACT=True`** (`DFlash2` lossless exact verify) |
+| **[`FlashFactor v3`](training/) (Training)** | **`5.43×` MLP** / `19,651 tok/s` (`1.48×` 122.6M LM) | — | — | **`-73.8%` VRAM** | `1.2669` loss (`>4.4×` TTQ vs Dense `1.5442`) |
+
+> [!NOTE]
+> **Benchmark Transparency & Methodology (RTX 3060 12 GB, `sm_86`, `217 GB/s` measured WDDM ceiling):**
+> - **Non-Speculative vs. Speculative `B = 1`:** Non-speculative speeds (`410.2 tok/s` LFM3 Rust, `90.50 / 75.77 tok/s` Qwen4, `79.10 tok/s` Nanbeige Rust) hold on **any** open-ended prose/chat prompt. LFM3's `710.0 tok/s` peak (`689.2` live repro, `v_tau=4.88, alpha=97%`) uses zero-VRAM `--suffix-m5` n-gram speculation on code-refactoring prompts (`QuickSort`), hitting `374–573 tok/s` on structured JSON/HashTable/Fib and falling back to `~399–410 tok/s` on zero-overlap creative prose. Nanbeige's `278.65 tok/s` uses lossless `DFlash2` block-8 diffusion (`126.25 tok/s` on `Chat_Code`, `178.77` on `HashTable`, `278.65` on `Direct Code`).
+> - **`128K` Exact Full-Scan vs. Sparse Page Attention:** For `LFM3-1.7B @ 128K`, we report **both** 100% brute-force zero-page-skip full-scan (`192.37 tok/s` Rust / `190.72` Py, `cos=1.0000000`) and 64-token Super-Page Quest (`355.69 tok/s` Rust Top-32 / `330.12` Top-64, verified `100%` 3-needle recall at `131,072` tokens, `cos=0.9973–0.9990`).
+> - **FP Determinism Note (`LFM3`):** `B = 1` `alien_v8` uses `atomicAdd` compaction (~1-ULP FP order variance across runs), whereas the `M = 5` 1-read BitPlane-LOP3 FFN is 100% deterministic with zero `atomicAdd`.
 
 ---
 
@@ -119,7 +125,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 | Wave 6B + Exp 1/5: `alien_v6_w4a8_spec` (Code, `W2 __dp4a` `M=5`) | **289.3–301.3** | 3.32–3.46 | **1,723.8** | **`EXACT=True`** (**96.5%**) | 43.8–45.7× | 1.76–1.84× |
 | Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1`) | **370.1** *(idle)* | **2.70** | 2,003.6 | **`cos=0.9411` (94.1%)** | **56.1×** | **2.26×** |
 | **Exp 9: `rust_polyinfer.exe` (Pure Rust + `nvcuda.dll`, `U=16`)** | **`410.2`** | **`2.44`** | **`1,388` wt** | **`cos=0.9411` (`+11.7%` vs Py)** | **`62.2×`** | **`2.50×`** |
-| **Exp 10 + Round 23: `rust_polyinfer.exe --suffix-m5`** | **`507.1–710.0`** | **`1.41–1.97`** | **`1,388` wt** | **`v_tau=4.04–4.88`, `0.34 µs` match** | **`76.8–107.6×`** | **`3.09–4.33×`** |
+| **Exp 10 + Round 23: `rust_polyinfer.exe --suffix-m5` (Code-Edit Spec)** | **`689–710.0`** QSort (`401–677` Hash, `374–507` JSON, `349–561` Fib) | **`1.41–2.67`** | **`1,388` wt** | **`v_tau=2.83–4.88`, `alpha=46–97%`**, deterministic 0-`atomicAdd` FFN | **`56.7–107.6×`** | **`2.28–4.33×`** |
 | **Exp 11: `alien_v8` + GQA-4 Split-KV (`128K` Exact, Non-Spec)** | `97.54` @ `128K` (`155.9` @ `64K`, `213.4` @ `32K`) | `10.25` @ `128K` | `2,661` alloc | `cos=1.0000000` (`8.62×` vs `11.32`) | `14.8×` @ `128K` | — |
 | **Exp 12A: `uint4`+`__dp4a` Exact Full-Scan (`128K`, Non-Spec)** | **`192.37`** Rust / **`190.72`** Py @ `128K` (`0` page skip) | **`5.20`** @ `128K` | **`2,661` alloc** | **`cos=1.0000000`** (`255 GB/s` eff.) | **`29.1×`** @ `128K` | **`1.17×`** @ `128K` |
 | **Exp 12B: 64-Tok Super-Page Quest (`128K`, Non-Spec)** | **`355.69`** Rust / **`348.62`** Py (`Q32`); **`330.12`** Rust (`Q64`) | **`2.81`** @ `128K` | **`2,683` alloc** | **`100%` needle recall**, `cos=0.9973–0.9990` | **`53.9×`** @ `128K` | **`2.17×`** @ `128K` |

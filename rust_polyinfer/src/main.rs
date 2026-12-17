@@ -452,7 +452,7 @@ fn run_lfm3(cli: &CliArgs) -> Result<(), String> {
         };
 
         println!(
-            "\n=== Pure Rust LFM3-1.7B Zero-VRAM Suffix-Trie M=5 (EXACT=True, {} new tokens) ===",
+            "\n=== Pure Rust LFM3-1.7B Zero-VRAM Suffix-Trie M=5 (0-atomicAdd M=5 FFN, {} new tokens) ===",
             cli.tokens
         );
         println!(

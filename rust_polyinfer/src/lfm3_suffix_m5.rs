@@ -1,4 +1,5 @@
-//! Pure Native Rust `LFM3-1.7B` Zero-VRAM `Suffix-Trie M=5` (`EXACT=True`, 0-ULP vs `B=1`)
+//! Pure Native Rust `LFM3-1.7B` Zero-VRAM `Suffix-Trie M=5` (deterministic 0-`atomicAdd` M=5 FFN;
+//! note `B=1` `v8` uses `atomicAdd` compaction with ~1-ULP FP order variance across runs)
 //! Speculative Decoder!
 //!
 //! - `< 2 us` Native Rust `SuffixTrieMatcher` (`n = 8..2`, longest-match-first, periodic continuation)
@@ -1014,7 +1015,7 @@ impl Lfm3SuffixM5Runner {
                 check_dbg(&format!("L{}_post_op", layer_idx))?;
             }
 
-            // 1d. 1-Read M=5 BitPlane-LOP3 FFN (3 launches/layer, ZERO atomicAdd, 0-ULP EXACT=True vs v8 B=1!)
+            // 1d. 1-Read M=5 BitPlane-LOP3 FFN (3 launches/layer, deterministic ZERO atomicAdd)
             let is_outer = layer_idx == 0 || layer_idx + 1 == num_layers;
             let mut gate_thresh = if is_outer {
                 cfg.outer_gate_thresh
