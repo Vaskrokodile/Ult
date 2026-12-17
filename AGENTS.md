@@ -14,6 +14,7 @@
 | **3. Qwen4-35B-A3B** | `qwen4_moe/` | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) | **`90.50 tok/s`** (`C2F @ 512`), **`80.97 tok/s`** (`Full Q5_K @ 128K`), **`75.77 tok/s`** Real Code; **`82.41 / 76.91 @ 128K`** Pure Rust | `qwen4_moe/engine_qwen4.py`, `qwen4_moe/qwen4_wave17_w2cold_2graph.py`, `qwen4_moe/gguf_loader.py` |
 | **4. Nanbeige4.3-3B** | `nanbeige_engine/` | `Nanbeige/Nanbeige4.3-3B` Looped Transformer (`22L × 2 = 44L`, `128K` in `9.11 GiB`) | **`278.65 tok/s`** Direct Code (`250.47 @ 128K`), **`22.68 ms/cyc`** Py / `22.71 ms/cyc` Rust, **`126.25`** Chat-Code, **`178.77`** HashTable (`100% EXACT=True`) | `nanbeige_engine/engine_nanbeige.py`, `nanbeige_engine/nanbeige_dflash2_engine.py`, `nanbeige_engine/nanbeige_dflash2_turbo_t8.py` |
 | **5. Pure Rust Runtime** | `rust_polyinfer/` | Zero-crate `rustc 1.95.0` + direct `nvcuda.dll` FFI (`~0.7–1.1 MB` exe, ZERO Python/PyTorch) | `710.0 tok/s` LFM3, `82.41 / 76.91 @ 128K` Qwen4, `22.71 ms/cyc` / `79.10` non-spec Nanbeige | `rust_polyinfer/src/main.rs`, `rust_polyinfer/src/cuda_driver.rs` |
+| **6. Dashboard, Desktop & API Gateway** | `app/` | Localhost Web UI + Tauri 2 Desktop App (`ult-desktop` branch), Auto-vLLM, Rebuilt `/orchestrator` + `/goal` + Shared Message Board, and OpenAI `/v1` Gateway | `http://127.0.0.1:8765` + `http://127.0.0.1:8765/v1` (6/6 `pytest` + real RTX 3060 GPU E2E verified) | `app/server/ult_server.py`, `app/src/App.tsx`, `app/src-tauri/src/main.rs` |
 | **Docs & Reports** | `experiments/`, `docs/` | 44 reproducible experiment logs + architecture & portability guides | See [docs/EXPERIMENTS_INDEX.md](docs/EXPERIMENTS_INDEX.md) | [ARCHITECTURE.md](ARCHITECTURE.md), [GPU_PORTABILITY.md](GPU_PORTABILITY.md) |
 
 ---
@@ -33,6 +34,7 @@ Use this table to jump straight to the right files without scanning the whole re
 | **Modify Pure Rust `nvcuda.dll` runtime** | `rust_polyinfer/src/cuda_driver.rs`, `rust_polyinfer/src/main.rs`, and model module (`lfm3*.rs`, `qwen4*.rs`, `nanbeige*.rs`) | `cd rust_polyinfer ; cargo build --release` (or `rustc -O`) |
 | **Port to another RTX GPU (3090/4090/5090) or Linux** | `inference/cuda_runtime.py`, `qwen4_moe/gguf_loader.py`, `rust_polyinfer/src/cuda_driver.rs` | Read [GPU_PORTABILITY.md](GPU_PORTABILITY.md) first |
 | **Modify FlashFactor v3 training** | `training/flashfactor/*.py` | `python -u training/tests/test_flashfactor.py` |
+| **Modify Localhost Dashboard / Desktop App / Auto-vLLM / `/orchestrator` / OpenAI `/v1` Gateway** | `app/server/{ult_server,hardware,model_manager,vllm_manager,orchestrator,api_keys}.py`, `app/src/components/*.tsx`, `app/src/styles/t3-ult.css` | `python -m pytest -v app/server/test_ult_server.py` + `cd app && npm run build` |
 
 ---
 
@@ -62,8 +64,9 @@ Every agent modifying kernels or runtime code MUST preserve these 8 invariants:
 7. **Rust `.ptx` + `.bin` Binary Contract:**
    - `rust_polyinfer` does NOT invoke NVRTC at runtime. It loads pre-compiled `.ptx` files + flat binary weight/manifest dumps produced by `export_rust_*.py`.
    - Whenever you change a kernel signature or tensor layout in Python, you MUST update the matching `export_rust_*.py` exporter AND the `cuLaunchKernel` parameter array in `rust_polyinfer/src/*.rs`.
-8. **Storage Hygiene:**
+8. **Storage & Secret Hygiene:**
    - Never write large model checkpoints, `.bin` dumps, `.ptx` caches, or logs to `C:`. Keep heavy artifacts on `E:`.
+   - Never store plaintext API keys on disk or commit `.ult_api_keys.json` — `app/server/api_keys.py` hashes all `sk-ult-...` keys with SHA-256 and `.ult_api_keys.json` is gitignored. Keep all `/api/*` endpoints strictly loopback-only (`127.0.0.1`/`::1`, rejecting `X-Forwarded-For`).
 
 ---
 

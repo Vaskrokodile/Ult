@@ -125,3 +125,17 @@ flowchart TD
   - `lfm3.rs`, `lfm3_suffix_m5.rs`, `lfm3_suffix_m8.rs` — LFM3 `U=16` non-spec (`410.2 tok/s`) & Suffix-Trie `M=5` (`710.0 tok/s`).
   - `qwen4.rs`, `qwen4_mtp.rs` — Qwen4-35B-A3B `g_step` `CUDAGraph` + `W2_G128 v2` (`82.41 / 76.91 @ 128K`).
   - `nanbeige.rs`, `nanbeige_dflash2.rs` — Nanbeige4.3-3B `U=16` non-spec (`79.10 / 72.17 @ 128K`) & `DFlash2` (`22.71 ms/cyc`).
+
+### Track 6: `app/` — Localhost Dashboard, Tauri 2 Desktop App, Auto-vLLM, Rebuilt `/orchestrator` & OpenAI `/v1` Gateway (`ult-desktop` Branch)
+- **Backend (`app/server/`, FastAPI + Uvicorn on `127.0.0.1:8765`):**
+  - `hardware.py` — Live GPU (`torch.cuda` / `nvidia-smi`), RAM, CPU, WSL2 CUDA detection + physics-grounded `compute_orchestrator_capacity()` & `/orchestrator` banner generator.
+  - `model_manager.py` — Built-in catalog (`LFM3-1.7B`, `Qwen4-35B-A3B`, `Nanbeige4.3-3B`) + custom models, dynamic on-disk reasoning introspection (`chat_template.jinja` / `tokenizer_config.json` / GGUF headers), real `eager_init` GPU loading (`PolyInferEngine`, `NanbeigeEngine`, `Qwen4Wave17W2ColdEngine`), and live streaming (`ult_native` + `vLLM`).
+  - `vllm_manager.py` — Automated vLLM setup (Linux native `.venv-vllm` + Windows WSL2 CUDA `~/ult-vllm-venv`) with streaming logs over `/ws/events`, plus `Start`/`Stop` and external vLLM endpoint support.
+  - `orchestrator.py` — Rebuilt multi-agent orchestrator: `/orchestrator` verifies vLLM, auto-enables `/goal`, plans DAG tasks, enforces per-model concurrency semaphores, runs parallel subagents with sandboxed workspace tools (`list_files`, `read_file`, `search_code`, `write_file`, `edit_file`, `run_command`), and coordinates via a real Shared Message Board (`#all`, `#decisions`, `#reviews`, `#dm`) with `@mention` inbox wakeups & `send_dm`.
+  - `api_keys.py` — Cryptographic `sk-ult-...` key generator storing only SHA-256 hashes (`.ult_api_keys.json`), per-key `allowed_models`, and sliding-window RPM rate limiting (`429`).
+  - `ult_server.py` — Loopback-secured REST + WebSocket (`/ws/chat`, `/ws/orchestrator`, `/ws/events`) + OpenAI-compatible gateway (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) + static SPA serving of `app/dist/` at `/`.
+- **Frontend (`app/src/`, React 18 + Vite + TypeScript) & Desktop Shell (`app/src-tauri/`):**
+  - `AsciiBlackHole.tsx` — Animated navy-blue ASCII black hole `<canvas>` backdrop.
+  - `T3Sidebar.tsx` + `T3Composer.tsx` + `T3RightPanel.tsx` + `ReasoningOrb.tsx` — Liquid-glass collapsible sidebar with galaxy blue-purple bottom bloom, unified loaded-models + real reasoning picker, animated orbital reasoning breakdown, bottom terminal drawer, and right `Orchestrator` / `Files` inspector.
+  - `ParametersView.tsx`, `BoardView.tsx`, `ApiGatewayView.tsx` — Dribbble-inspired compute/model/vLLM studio, 4-column liquid-glass Kanban board, and OpenAI API Keys manager + live gateway tester.
+  - `app/src-tauri/src/main.rs` — Lean Tauri 2 native desktop shell auto-spawning `ult_server.py` on port `8765`.

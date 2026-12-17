@@ -22,6 +22,7 @@ High-speed **polynomial, factorization, custom CUDA megakernel, native hardware 
 - **[`qwen4_moe/`](qwen4_moe/)** — **Qwen4-MoE (`unsloth/Qwen4-35B-A3B-GGUF`, `UD-IQ2_S`, Waves 1–3)**: Dedicated 3-tier **VRAM (`9.0 GB`) + CUDA-Pinned RAM (`4.1 GB`) + NVMe/SSD `mmap` (`10.73 GB` Layer-1 PLE Engram @ `0 MB` VRAM/RAM)** custom NVRTC 12.4 CUDA engine for the `35B-A3B` (`qwen4exp`) hybrid architecture (15 exact GGUF quant GEMV kernels, 4-branch Hyper-Connections, 30× Gated DeltaNet, 10× Qwen Sparse Attention w/ `kpool=4` MQA Indexer + Native INT8 Paged KV `325 MB` @ `32K` ctx, Zipfian Global-Knapsack Expert Pinning, Bulk `stream_dma` Ring Staging `58×` faster than Zero-Copy PCIe, `C2F-64` `248K`-vocab LM Head, **Zero-Sync 23-Graph `CUDAGraph`**, and Native `blk.40` MTP `EXACT=True` Expert-Coalesced Speculative Decoding).
 - **[`nanbeige_engine/`](nanbeige_engine/)** — **Nanbeige4.3-3B Looped Transformer (`22L × 2 Loops = 44 Logical Layers`, `V = 166,144`, `128K` 100% in `8.37–9.01 GiB` VRAM)**: Dedicated NVRTC 12.4 `sm_86` Asymmetric Group-32 `Q4_1` & Group-64 `Q3_1` (`3.50 bpw`) `__dp4a` + **Native `sm_86` INT8 Tensor Core (`mma.sync.aligned.m16n8k32`)** megakernels (**`303.9 GB/s`** Full Exact `166K`-vocab `Q3_1` LM Head in `734.7 µs` / `1.19 ms` `T=8`), Zero-Glue Fusions, `128K` Group-32 `INT4` KV Cache + Cross-Loop Shared `Every-4-Tok` `40pg` Quest `INT8`, `U=16` Autonomous `CUDAGraph` (**`75.36 tok/s` short & `67.60 tok/s` Non-Speculative AT `128K`!**), and **Wave 6B Official `Nanbeige4.3-3B-Dflash2` Block-8 Parallel Diffusion + `M=8` INT8 Tensor Core Verifier (`120.08–136.24 tok/s` Code, `98.89 tok/s` Chat-Code, `9.010 GiB` @ `128K`!)**.
 - **[`rust_polyinfer/`](rust_polyinfer/)** — **Pure Rust (`rustc 1.95.0`) + Direct `nvcuda.dll` Zero-Crate Native Runtime (`700 KB` exe, ZERO Python, ZERO PyTorch)**: Loads our exact compiled NVRTC `.ptx` megakernels directly via Win32 FFI (`cuGraphLaunch` + Ampere L2 pinning), hitting **`410.2 tok/s` (`2.438 ms/tok`, `+11.7%` vs Python)** on `LFM3-1.7B` and **`79.10 tok/s` short / `72.17 tok/s` Non-Speculative AT `131,072` (`128K`)** on `Nanbeige4.3-3B`!
+- **[`app/`](app/)** — **Localhost Dashboard, Tauri 2 Desktop App, Auto-vLLM, Rebuilt `/orchestrator` & OpenAI `/v1` API Gateway**: Full local coding-agent harness (`http://127.0.0.1:8765`) with real native `ult` GPU engine loading, dynamic reasoning-level introspection, 1-click vLLM provisioning, multi-agent `/orchestrator` + `/goal` + Shared Message Board, Kanban Board, and SHA-256 Bearer-authenticated OpenAI-compatible `/v1` endpoint (`http://127.0.0.1:8765/v1`). See [`app/README.md`](app/README.md).
 - **[`experiments/`](experiments/)** — Reproducible experiment artifacts (`exp01`–`exp09` for `LFM3-1.7B` & Rust, `qwen4_exp01`–`qwen4_exp10` for `Qwen4-35B-A3B`, and `nanbeige_exp01`–`nanbeige_exp08` for `Nanbeige4.3-3B`).
 
 ---
@@ -107,6 +108,18 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** (`Full Exact Q4_1 LM He
 | **Wave 21–22 Cycle-Latency & Chat Champion** (Wave 16 + **`2.39×` Fused 2-Slice Top-16 Shortlist** + Fixed `quest_cycle_stride=2` for `ctx>=1024`, Python & Pure Rust) | **`126.25`** *(Chat Code)* / **`178.77`** *(HashTable `U=8`)* | **`22.68 ms/cyc`** *(Py!)* / **`22.71 ms/cyc`** *(Rust!)* | **`24.19 ms/c`** *(Rust)* | — | **`24.69 ms/c`** *(Rust)* | **`24.25 ms/cyc`** *(Py, `151.54` Hash)* / **`24.75 ms/cyc`** *(Rust!)* | **`9.109 GiB`** | **`100% EXACT=True`, NEW `22.68 ms/c`, `126.25` Chat-Code & `178.77` HashTable!** ✅ |
 
 ---
+
+## Quick Launch — Localhost Dashboard & OpenAI `/v1` Gateway (`app/`)
+
+```powershell
+# 1. Install backend deps & build frontend (once)
+pip install -r app/server/requirements.txt
+cd app; npm install; npm run build; cd ..
+
+# 2. Launch dashboard at http://127.0.0.1:8765 (OpenAI API at http://127.0.0.1:8765/v1)
+python -u app/server/ult_server.py
+# Or double-click Launch-ULT-Web.cmd (Windows) / ./launch-ult.sh (Linux/macOS)
+```
 
 ## Quick Reproduce (`inference/`)
 
