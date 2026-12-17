@@ -254,23 +254,21 @@ export function T3Composer({
             {isStreaming && onStopStreaming ? (
               <button
                 type="button"
-                className="t3-send-modern stop"
+                className="t3-send-circle stop"
                 aria-label="Stop"
                 onClick={onStopStreaming}
               >
-                <Square size={12} fill="currentColor" />
-                <span>Stop</span>
+                <Square size={11} fill="currentColor" />
               </button>
             ) : (
               <button
                 type="button"
-                className="t3-send-modern"
+                className="t3-send-circle"
                 aria-label="Send"
                 disabled={!value.trim()}
                 onClick={submitNow}
               >
-                <span>Send</span>
-                <ArrowUp size={14} strokeWidth={2.4} />
+                <ArrowUp size={15} strokeWidth={2.2} />
               </button>
             )}
           </div>

@@ -64,9 +64,9 @@ export function AsciiBlackHole({ theme }: AsciiBlackHoleProps) {
         bgGrad.addColorStop(0, '#eef3ff');
         bgGrad.addColorStop(1, '#f8fafc');
       } else {
-        bgGrad.addColorStop(0, '#040b20');
-        bgGrad.addColorStop(0.45, '#020614');
-        bgGrad.addColorStop(1, '#01030a');
+        bgGrad.addColorStop(0, '#020612');
+        bgGrad.addColorStop(0.45, '#01030a');
+        bgGrad.addColorStop(1, '#000104');
       }
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
@@ -131,12 +131,12 @@ export function AsciiBlackHole({ theme }: AsciiBlackHoleProps) {
           if (intensity < 0.07) {
             const hsh = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
             const frac = hsh - Math.floor(hsh);
-            if (frac > 0.992) {
-              const twinkle = 0.25 + 0.2 * Math.sin(t * 1.8 + frac * 100.0);
+            if (frac > 0.993) {
+              const twinkle = 0.12 + 0.1 * Math.sin(t * 1.6 + frac * 100.0);
               ctx.fillStyle = isLight
-                ? `rgba(30, 58, 138, ${twinkle * 0.35})`
-                : `rgba(147, 197, 253, ${twinkle})`;
-              ctx.fillText(frac > 0.997 ? '+' : '·', x * cellW, y * cellH);
+                ? `rgba(30, 58, 138, ${twinkle * 0.3})`
+                : `rgba(147, 197, 253, ${twinkle.toFixed(3)})`;
+              ctx.fillText(frac > 0.998 ? '+' : '·', x * cellW, y * cellH);
             }
             continue;
           }
@@ -146,18 +146,18 @@ export function AsciiBlackHole({ theme }: AsciiBlackHoleProps) {
           const ch = RAMP[chIdx];
           if (ch === ' ') continue;
 
-          // Navy blue -> royal cobalt -> luminous electric sapphire -> ice-blue photon highlight
+          // Moody dark navy -> deep royal cobalt -> restrained sapphire highlights
           if (isLight) {
-            const alpha = Math.min(0.28, intensity * 0.28);
+            const alpha = Math.min(0.22, intensity * 0.22);
             ctx.fillStyle = `rgba(29, 78, 216, ${alpha.toFixed(3)})`;
           } else if (intensity > 0.82) {
-            ctx.fillStyle = `rgba(186, 230, 253, ${(0.58 * intensity).toFixed(3)})`;
+            ctx.fillStyle = `rgba(147, 197, 253, ${(0.32 * intensity).toFixed(3)})`;
           } else if (intensity > 0.55) {
-            ctx.fillStyle = `rgba(96, 165, 250, ${(0.50 * intensity).toFixed(3)})`;
+            ctx.fillStyle = `rgba(59, 130, 246, ${(0.28 * intensity).toFixed(3)})`;
           } else if (intensity > 0.3) {
-            ctx.fillStyle = `rgba(37, 99, 235, ${(0.45 * intensity).toFixed(3)})`;
+            ctx.fillStyle = `rgba(29, 78, 216, ${(0.24 * intensity).toFixed(3)})`;
           } else {
-            ctx.fillStyle = `rgba(23, 56, 140, ${(0.42 * intensity).toFixed(3)})`;
+            ctx.fillStyle = `rgba(18, 42, 108, ${(0.22 * intensity).toFixed(3)})`;
           }
 
           ctx.fillText(ch, x * cellW, y * cellH);

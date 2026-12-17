@@ -486,7 +486,7 @@ export function ParametersView({
               ) : (
                 <button
                   type="button"
-                  className="t3-send-modern"
+                  className="t3-btn t3-btn-primary"
                   disabled={vllmBusy}
                   onClick={async () => {
                     setVllmBusy(true);

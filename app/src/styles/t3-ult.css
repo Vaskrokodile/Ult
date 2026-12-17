@@ -11,23 +11,23 @@
   --composer-radius: 20px;
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  /* Deep Navy Glass Dark Palette */
+  /* Moody Deep Navy Glass Dark Palette */
   --bg: transparent;
-  --sidebar-glass: rgba(8, 12, 26, 0.58);
-  --surface: rgba(10, 15, 30, 0.74);
-  --surface-raised: rgba(13, 19, 38, 0.80);
-  --surface-hover: rgba(255, 255, 255, 0.065);
-  --surface-active: rgba(96, 165, 250, 0.14);
-  --user-bubble: rgba(22, 33, 62, 0.82);
-  --code-bg: rgba(5, 9, 20, 0.86);
+  --sidebar-glass: rgba(8, 12, 24, 0.28);
+  --surface: rgba(8, 11, 20, 0.54);
+  --surface-raised: rgba(11, 15, 26, 0.64);
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --surface-active: rgba(148, 180, 255, 0.13);
+  --user-bubble: rgba(18, 24, 42, 0.66);
+  --code-bg: rgba(4, 7, 16, 0.82);
 
-  --fg: #f4f6fb;
-  --fg-soft: #cbd5e1;
-  --fg-muted: #8b9bb8;
-  --fg-subtle: #64748b;
+  --fg: #eef1f7;
+  --fg-soft: #b8c2d4;
+  --fg-muted: #7c8aa3;
+  --fg-subtle: #55627a;
 
-  --border: rgba(148, 180, 255, 0.11);
-  --border-strong: rgba(148, 180, 255, 0.22);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
   --composer-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.10);
   --composer-shadow: 0 20px 50px -20px rgba(0, 0, 0, 0.88);
 
@@ -104,18 +104,27 @@ html, body, #root {
   overflow: hidden;
 }
 
-/* ===== Liquid Glass Sidebar + Galaxy Blue-Purple Bottom Gradient ===== */
+/* ===== True Liquid-Glass Sidebar + Higher Galaxy Blue-Purple Gradient ===== */
 
 .t3-sidebar {
   position: relative;
   width: var(--sidebar-w);
   min-width: var(--sidebar-w);
   height: 100%;
-  background: var(--sidebar-glass);
-  backdrop-filter: blur(26px) saturate(165%);
-  -webkit-backdrop-filter: blur(26px) saturate(165%);
-  border-right: 1px solid var(--border);
-  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.075) 0%,
+    rgba(12, 17, 32, 0.26) 24%,
+    rgba(8, 12, 24, 0.34) 68%,
+    rgba(14, 16, 36, 0.38) 100%
+  );
+  backdrop-filter: blur(34px) saturate(190%);
+  -webkit-backdrop-filter: blur(34px) saturate(190%);
+  border-right: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    inset -1px 0 0 rgba(255, 255, 255, 0.08),
+    8px 0 32px rgba(0, 0, 0, 0.45);
   display: flex;
   flex-direction: column;
   transition: width 220ms var(--ease-drawer), min-width 220ms var(--ease-drawer), opacity 180ms ease;
@@ -124,21 +133,26 @@ html, body, #root {
   overflow: hidden;
 }
 
-/* Bright Galaxy Blue-Purple Nebula Bloom at the bottom of the Liquid Glass Sidebar */
+html.light .t3-sidebar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(240, 244, 252, 0.68) 100%);
+  border-right-color: rgba(15, 23, 42, 0.10);
+}
+
+/* Higher Galaxy Blue-Indigo-Purple Nebula Gradient Rising Through Liquid Glass (~64% height) */
 .t3-sidebar::after {
   content: "";
   position: absolute;
-  left: -25%;
-  right: -25%;
-  bottom: -48px;
-  height: 270px;
+  left: -30%;
+  right: -30%;
+  bottom: -24px;
+  height: 64%;
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(ellipse 75% 65% at 28% 100%, rgba(56, 139, 255, 0.56) 0%, rgba(56, 139, 255, 0.18) 48%, transparent 76%),
-    radial-gradient(ellipse 75% 70% at 78% 100%, rgba(168, 85, 247, 0.52) 0%, rgba(124, 58, 237, 0.22) 45%, transparent 75%),
-    radial-gradient(ellipse 65% 55% at 52% 94%, rgba(99, 102, 241, 0.42) 0%, transparent 72%);
-  filter: blur(18px);
+    radial-gradient(ellipse 85% 58% at 22% 96%, rgba(37, 99, 235, 0.42) 0%, rgba(37, 99, 235, 0.16) 46%, transparent 78%),
+    radial-gradient(ellipse 85% 62% at 82% 94%, rgba(147, 51, 234, 0.40) 0%, rgba(124, 58, 237, 0.18) 46%, transparent 78%),
+    radial-gradient(ellipse 80% 72% at 50% 68%, rgba(99, 102, 241, 0.24) 0%, rgba(139, 92, 246, 0.12) 45%, transparent 80%);
+  filter: blur(24px);
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -674,33 +688,23 @@ html.light .t3-topbar { background: rgba(250, 252, 255, 0.72); }
 .t3-ghost-pill:hover, .t3-ghost-pill.open { background: var(--surface-hover); color: var(--fg); border-color: var(--border); }
 .t3-ghost-pill.active { background: var(--surface-active); color: var(--fg); border-color: var(--border); }
 
-/* Modern Tactile Send Button */
-.t3-send-modern {
-  height: 34px;
-  padding: 0 14px;
-  border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
-  color: #ffffff;
-  font-size: 12.5px;
-  font-weight: 550;
-  letter-spacing: -0.01em;
+/* Clean T3 Code Circular Send Button */
+.t3-send-circle {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: var(--send-bg);
+  color: var(--send-fg);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 18px -6px rgba(59, 130, 246, 0.65);
-  transition: transform 110ms ease, opacity 140ms ease, filter 140ms ease;
+  transition: opacity 140ms ease, transform 100ms ease;
 }
-
-.t3-send-modern:hover:not(:disabled) { filter: brightness(1.08); }
-.t3-send-modern:active:not(:disabled) { transform: scale(0.97); }
-.t3-send-modern:disabled { opacity: 0.34; cursor: not-allowed; box-shadow: none; }
-
-.t3-send-modern.stop {
-  background: linear-gradient(135deg, #dc2626, #b91c1c);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
-}
+.t3-send-circle:disabled { opacity: 0.26; cursor: not-allowed; }
+.t3-send-circle:active:not(:disabled) { transform: scale(0.94); }
+.t3-send-circle.stop { background: var(--red); color: #ffffff; }
 
 .t3-context-strip {
   display: flex;
@@ -933,22 +937,42 @@ html.light .t3-pill { background: rgba(15, 23, 42, 0.05); }
   font-weight: 550;
 }
 
+/* True Liquid-Glass Board Task Cards */
 .board-card {
-  background: rgba(15, 20, 36, 0.78);
-  backdrop-filter: blur(18px);
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.085) 0%,
+    rgba(14, 20, 36, 0.32) 40%,
+    rgba(8, 12, 24, 0.42) 100%
+  );
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+    0 12px 30px -16px rgba(0, 0, 0, 0.85);
+  border-radius: 13px;
   padding: 13px 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: border-color 140ms ease, transform 120ms ease;
+  transition: border-color 150ms ease, transform 140ms ease, background 150ms ease;
 }
-html.light .board-card { background: rgba(255, 255, 255, 0.9); }
-.board-card:hover { border-color: var(--border-strong); }
+html.light .board-card {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.88), rgba(244, 247, 255, 0.72));
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.board-card:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+  transform: translateY(-1px);
+}
 .board-card.needs-you {
   border-color: rgba(248, 113, 113, 0.45);
-  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 202, 202, 0.22),
+    inset 0 0 0 1px rgba(248, 113, 113, 0.14),
+    0 12px 30px -16px rgba(0, 0, 0, 0.85);
 }
 
 .board-card-foot {
