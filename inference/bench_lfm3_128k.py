@@ -91,7 +91,22 @@ def seed_context_kv(
                 cache.full_k_cache[li][dst_idx] = cache.full_k_cache[li][src_phys].clone().unsqueeze(0)
                 cache.full_v_cache[li][dst_idx] = cache.full_v_cache[li][src_phys].clone().unsqueeze(0)
 
-    # 3. Populate sliding-window active blocks around target_ctx (window=256 => 17 blocks)
+    # 3. Populate Quest 64-token super-page min/max bounds if enabled
+    if cache.quest_top_k_sp > 0 and cache.full_k_sp_min_i8:
+        num_sp = (target_ctx + 63) // 64
+        for li in range(len(cache.full_layer_indices)):
+            # Use realistic bounds derived from prefilled block 0 across all super-pages
+            k_blk = cache.full_k_cache_i8[li][cache.slot_full_blocks[0][0]].float()
+            s_blk = cache.full_k_scales[li][cache.slot_full_blocks[0][0]].float().unsqueeze(-1)
+            kd = k_blk * s_blk  # (16, nkv, 128)
+            sp_sc = kd.abs().amax(dim=(0, 2)).clamp(min=1e-6) / 127.0  # (nkv,)
+            kmin = torch.floor(kd.amin(dim=0) / sp_sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+            kmax = torch.ceil(kd.amax(dim=0) / sp_sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+            cache.full_k_sp_min_i8[li][:num_sp] = kmin.unsqueeze(0)
+            cache.full_k_sp_max_i8[li][:num_sp] = kmax.unsqueeze(0)
+            cache.full_k_sp_sc[li][:num_sp] = sp_sc.to(torch.bfloat16).unsqueeze(0)
+
+    # 4. Populate sliding-window active blocks around target_ctx (window=256 => 17 blocks)
     # Free old sliding blocks first so we don't leak across contexts
     for lb_old, phys_old in list(cache.slot_sliding_blocks[0].items()):
         cache._dec_sliding_ref(phys_old)
@@ -192,6 +207,7 @@ def main() -> None:
     ap.add_argument("--unroll", type=int, default=16)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--ctxs", default="512,4096,32768,65536,131072")
+    ap.add_argument("--quest-top-k-sp", type=int, default=0, help="0=Exact Full-Scan; 32/64=Quest Super-Page Top-K")
     ap.add_argument("--out", default=str(OUT_JSON))
     args = ap.parse_args()
 
@@ -214,6 +230,23 @@ def main() -> None:
         cascaded_gate_thresh=0.15,
         coarse_lm_rank=128,
     )
+    if args.quest_top_k_sp > 0:
+        engine.cache.quest_top_k_sp = int(args.quest_top_k_sp)
+        n_kv = engine.config.num_key_value_heads
+        hd = engine.config.head_dim
+        max_sp = engine.cache.max_sp_per_seq
+        engine.cache.full_k_sp_min_i8 = [
+            torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
+            for _ in engine.cache.full_layer_indices
+        ]
+        engine.cache.full_k_sp_max_i8 = [
+            torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
+            for _ in engine.cache.full_layer_indices
+        ]
+        engine.cache.full_k_sp_sc = [
+            torch.ones((max_sp, n_kv), device=engine.device, dtype=torch.bfloat16)
+            for _ in engine.cache.full_layer_indices
+        ]
     load_s = time.perf_counter() - t_load
     print(
         f"Loaded in {load_s:.2f}s | num_full_blocks={engine.cache.num_full_blocks} "

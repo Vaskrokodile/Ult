@@ -77,7 +77,7 @@ flowchart TD
 - **Key Breakthroughs:**
   - `U=16` Autonomous GPU-Feedback `CUDAGraph` (16 full tokens decoded per single `cuGraphLaunch` with zero CPU sync).
   - Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1` across all 24 layers (`370.1 tok/s` Python, `410.2 tok/s` Pure Rust).
-  - **Exact `128K` GQA-4 Shared-KV Split-K FlashDecoding (`97.54 tok/s` @ `128K`, `cos=1.0000000`, `2.60 GiB` alloc VRAM):** `grid=(4, 28, B)` loads each INT8 K/V token once for all 4 Q heads (`4×` less HBM KV traffic, `8.62×` speedup over `11.32 tok/s` baseline).
+  - **`128K` `uint4`+`__dp4a` Exact Full-Scan & 64-Tok Super-Page Quest (`192.37` Exact Full / `355.69 tok/s` Quest-32 Pure Rust @ `128K`, `2.62 GiB` alloc VRAM):** 8-lane sub-warp `LDG.E.128` + `4× __dp4a` + lossless softmax V-Skip (`255 GB/s` effective, `cos=1.0000000`) plus `12 MiB` 64-token Super-Page Quest (`dp4a(q_pos, k_max) + dp4a(q_neg, k_min)` guaranteed upper bound, `100%` needle recall at `131,072` tokens, `cos=0.9973–0.9990`).
   - ShortConv `C ⊙ y` sparse K-transposed `out_proj_T` + `W3A16` fused `conv.in_proj`.
   - Rank-128 Stride-256 Coarse-to-Fine LM Head (`coarse_lm_head_r128_top2_m5`).
   - **Pure Rust `--suffix-m5` (`710.0 tok/s`):** `<0.4 µs` CPU Suffix-Trie proposer + 1-read `M=5` BitPlane-LOP3 FFN + fused next-layer RMSNorm (`0 MB` extra weights, `v_tau = 4.04–4.88`, `alpha = 76–97%`).

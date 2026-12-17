@@ -1002,6 +1002,37 @@ class _KernelBridge:
             block_size=16,
         )
 
+    def paged_gqa_decode_gated_int8_quest(
+        self,
+        q: torch.Tensor,
+        gate: torch.Tensor,
+        k_cache_i8: torch.Tensor,
+        v_cache_i8: torch.Tensor,
+        k_scales: torch.Tensor,
+        v_scales: torch.Tensor,
+        k_sp_min_i8: torch.Tensor,
+        k_sp_max_i8: torch.Tensor,
+        k_sp_sc: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k_sp: int = 32,
+    ) -> torch.Tensor:
+        return self.ext.fused_paged_gqa_decode_gated_int8_quest(
+            q,
+            gate,
+            k_cache_i8,
+            v_cache_i8,
+            k_scales,
+            v_scales,
+            k_sp_min_i8,
+            k_sp_max_i8,
+            k_sp_sc,
+            block_tables,
+            seq_lens,
+            top_k_sp=top_k_sp,
+            block_size=16,
+        )
+
     def quantize_kv_head_int8(self, kv: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Per-head symmetric INT8 quantization for prefill KV cache writes: (N, H, D) -> (int8, bf16 scale)."""
         if self._has_quant_kv_i8:
@@ -1602,6 +1633,7 @@ class HybridPagedCacheManager:
         num_full_blocks: Optional[int] = None,
         num_sliding_blocks: Optional[int] = None,
         use_int8_kv: bool = False,
+        quest_top_k_sp: int = 0,
         device: torch.device = torch.device("cuda"),
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
@@ -1610,6 +1642,8 @@ class HybridPagedCacheManager:
         self.max_seq_len = max_seq_len
         self.block_size = block_size
         self.use_int8_kv = bool(use_int8_kv)
+        self.quest_top_k_sp = int(quest_top_k_sp)
+        self.max_sp_per_seq = (max_seq_len + 63) // 64
         self.sliding_window = config.sliding_window
         self.max_active_sliding_blocks = (self.sliding_window // block_size) + 1  # 17 blocks
         self.max_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
@@ -1667,6 +1701,23 @@ class HybridPagedCacheManager:
                 torch.ones((self.num_full_blocks, block_size, n_kv), device=device, dtype=torch.bfloat16)
                 for _ in self.full_layer_indices
             ]
+            if self.quest_top_k_sp > 0:
+                self.full_k_sp_min_i8 = [
+                    torch.zeros((self.max_sp_per_seq, n_kv, hd), device=device, dtype=torch.int8)
+                    for _ in self.full_layer_indices
+                ]
+                self.full_k_sp_max_i8 = [
+                    torch.zeros((self.max_sp_per_seq, n_kv, hd), device=device, dtype=torch.int8)
+                    for _ in self.full_layer_indices
+                ]
+                self.full_k_sp_sc = [
+                    torch.ones((self.max_sp_per_seq, n_kv), device=device, dtype=torch.bfloat16)
+                    for _ in self.full_layer_indices
+                ]
+            else:
+                self.full_k_sp_min_i8 = []
+                self.full_k_sp_max_i8 = []
+                self.full_k_sp_sc = []
             self.sliding_k_cache_i8 = [
                 torch.zeros((self.num_sliding_blocks, block_size, n_kv, hd), device=device, dtype=torch.int8)
                 for _ in self.sliding_layer_indices
@@ -3736,9 +3787,18 @@ class PolyInferEngine:
                             qkvg, layer.q_norm, layer.k_norm, full_cos_b, full_sin_b,
                             k_ci8, v_ci8, k_sc, v_sc, full_slots, eps,
                         )
-                        attn_out = self.kb.paged_gqa_decode_gated_int8(
-                            q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, full_bt, seq_lens, 0
-                        )
+                        if self.cache.quest_top_k_sp > 0 and self.cache.full_k_sp_min_i8:
+                            attn_out = self.kb.paged_gqa_decode_gated_int8_quest(
+                                q_rot, gate, k_ci8, v_ci8, k_sc, v_sc,
+                                self.cache.full_k_sp_min_i8[f_idx],
+                                self.cache.full_k_sp_max_i8[f_idx],
+                                self.cache.full_k_sp_sc[f_idx],
+                                full_bt, seq_lens, self.cache.quest_top_k_sp,
+                            )
+                        else:
+                            attn_out = self.kb.paged_gqa_decode_gated_int8(
+                                q_rot, gate, k_ci8, v_ci8, k_sc, v_sc, full_bt, seq_lens, 0
+                            )
                     else:
                         k_cache = self.cache.full_k_cache[f_idx]
                         v_cache = self.cache.full_v_cache[f_idx]

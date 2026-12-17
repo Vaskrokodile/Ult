@@ -1,6 +1,6 @@
 # `ult` — Complete Experiments Index (`docs/EXPERIMENTS_INDEX.md`)
 
-> Machine-readable index of all **45 experiment artifacts** in [`experiments/`](../experiments/) across every track, including both verified breakthroughs and honest rejected ablations.
+> Machine-readable index of all **46 experiment artifacts** in [`experiments/`](../experiments/) across every track, including both verified breakthroughs and honest rejected ablations.
 
 ---
 
@@ -18,7 +18,8 @@
 | 08 | [exp08_lfm3_eagle1_lossless_spec.md](../experiments/exp08_lfm3_eagle1_lossless_spec.md) | `LFM3-1.7B`-Only Distilled 1-Block `LFM3-EAGLE-1` Draft Head | Lossless speculative draft head | Verified |
 | 09 | [exp09_rust_nvcuda_lfm3_nanbeige_128k.md](../experiments/exp09_rust_nvcuda_lfm3_nanbeige_128k.md) | Pure Rust `rust_polyinfer.exe` (`700 KB`, direct `nvcuda.dll`, 0 Python) | **`410.2 tok/s`** LFM3 non-spec (`+11.7%` vs Py); **`79.10 / 72.17 @ 128K`** Nanbeige | Champion |
 | 10 | [lfm3_exp10_rust_suffix_m5_591tps.md](../experiments/lfm3_exp10_rust_suffix_m5_591tps.md) | Pure Rust Zero-VRAM `Suffix-Trie M=5` + 1-Read `M=5` BitPlane-LOP3 FFN | `591.9 tok/s` HashTable, `560.9` Fib, `520.5` QSort (`89.7×` BF16) | Superseded by R23 (`710.0`) |
-| 11 | [lfm3_exp11_128k_context_benchmark.md](../experiments/lfm3_exp11_128k_context_benchmark.md) | Exact `128K` INT8 KV + `8.62×` GQA-4 Shared-KV Split-K FlashDecoding (`112` CTAs) | **`97.54 tok/s`** @ `128K` (`155.9` @ `64K`, `213.4` @ `32K`, `2.60 GiB`, `cos=1.0000000`) | Champion (`128K` Exact) |
+| 11 | [lfm3_exp11_128k_context_benchmark.md](../experiments/lfm3_exp11_128k_context_benchmark.md) | Exact `128K` INT8 KV + `8.62×` GQA-4 Shared-KV Split-K FlashDecoding (`112` CTAs) | `97.54 tok/s` @ `128K` (`2.60 GiB`, `cos=1.0000000`) | Superseded by Exp 12 |
+| 12 | [lfm3_exp12_128k_dp4a_quest_rust.md](../experiments/lfm3_exp12_128k_dp4a_quest_rust.md) | `uint4`+`__dp4a` Exact Full-Scan + 64-Tok Super-Page Quest (`dp4a` upper bound) in Python & Pure Rust | **`355.69 tok/s`** Rust Quest-32 (`330.12` Q64, `100%` needle) / **`192.37 tok/s`** Exact Full-Scan @ `128K` (`2.60 GiB`) | Champion (`128K`, `31.4×`) |
 
 ---
 
