@@ -1,8 +1,6 @@
 # `ult` — Localhost Dashboard, Desktop App, Multi-Agent Orchestrator & OpenAI API Gateway
 
-Stripped, purpose-built fork of OpenRSI redesigned with a `pingdotgg/t3code`-inspired **Liquid-Glass + Navy ASCII Black Hole** UI, focused 100% on **local GPU inference**, **automatic vLLM provisioning**, **loaded-model-only selection with real detected reasoning levels**, a **rebuilt `/orchestrator` multi-agent swarm**, and an **OpenAI-compatible `/v1` API Gateway**.
-
-*(All Intelligence Factory, Post-Training, and Antigravity ACP integrations have been completely removed.)*
+Purpose-built local inference dashboard and Tauri 2 desktop harness with a `pingdotgg/t3code`-inspired **Liquid-Glass + Navy ASCII Black Hole** UI, focused 100% on **local GPU inference**, **automatic vLLM provisioning**, **loaded-model-only selection with real detected reasoning levels**, a **rebuilt `/orchestrator` multi-agent swarm**, and an **OpenAI-compatible `/v1` API Gateway**.
 
 ---
 

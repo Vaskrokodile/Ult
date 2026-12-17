@@ -14,6 +14,6 @@ __pycache__/
 src-tauri/target/
 
 data/openrsi_state.json
-.openrsi-worktrees/
+.ult-worktrees/
 
 data/openrsi_bots.json
