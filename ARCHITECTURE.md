@@ -1,6 +1,6 @@
 # `ult` — System & Kernel Architecture (`ARCHITECTURE.md`)
 
-> Deep technical reference for `ult` (remote: `Vaskrokodile/polynomial-for-AI`). Covers the zero-dependency NVRTC/Driver runtime, all 5 tracks, exact quantization bit layouts, memory hierarchies, and module catalog.
+> Deep technical reference for `ult` (GitHub: `Vaskrokodile/Ult`). Covers the zero-dependency NVRTC/Driver runtime, all 5 tracks, exact quantization bit layouts, memory hierarchies, and module catalog.
 
 ---
 
@@ -73,10 +73,11 @@ flowchart TD
 - **Modules:** `flashfactor/{__init__, linear, monarch, moonshots, optimizer, primitives}.py`, `bench_micro.py`, `bench_transformer.py`, `tests/test_flashfactor.py`.
 
 ### Track 2: `inference/` — PolyInfer (`LiquidAI/LFM3-1.7B`)
-- **Model Anatomy:** 24-layer hybrid (`ShortConv` + `GQA`), `1.7B` params.
+- **Model Anatomy:** 24-layer hybrid (`13×` ShortConv `L=7` + `5×` Sliding GQA `w=256` + `6×` Full GQA `n_kv_heads=4, head_dim=128`, `max_position_embeddings=262,144`), `1.7B` params.
 - **Key Breakthroughs:**
   - `U=16` Autonomous GPU-Feedback `CUDAGraph` (16 full tokens decoded per single `cuGraphLaunch` with zero CPU sync).
   - Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1` across all 24 layers (`370.1 tok/s` Python, `410.2 tok/s` Pure Rust).
+  - **Exact `128K` GQA-4 Shared-KV Split-K FlashDecoding (`97.54 tok/s` @ `128K`, `cos=1.0000000`, `2.60 GiB` alloc VRAM):** `grid=(4, 28, B)` loads each INT8 K/V token once for all 4 Q heads (`4×` less HBM KV traffic, `8.62×` speedup over `11.32 tok/s` baseline).
   - ShortConv `C ⊙ y` sparse K-transposed `out_proj_T` + `W3A16` fused `conv.in_proj`.
   - Rank-128 Stride-256 Coarse-to-Fine LM Head (`coarse_lm_head_r128_top2_m5`).
   - **Pure Rust `--suffix-m5` (`710.0 tok/s`):** `<0.4 µs` CPU Suffix-Trie proposer + 1-read `M=5` BitPlane-LOP3 FFN + fused next-layer RMSNorm (`0 MB` extra weights, `v_tau = 4.04–4.88`, `alpha = 76–97%`).

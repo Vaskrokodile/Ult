@@ -1,0 +1,67 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "LiquidAI/LFM3-1.7B",
+  "mode": "alien_v8_bitplane_lop3",
+  "use_int8_kv": true,
+  "unroll": 16,
+  "max_seq_len": 131328,
+  "num_full_blocks": 8272,
+  "load_s": 26.58,
+  "results": [
+    {
+      "ctx": 512,
+      "decode_tokens": 128,
+      "best_tok_s": 352.65,
+      "best_tpot_ms": 2.836,
+      "median_tok_s": 352.1,
+      "median_tpot_ms": 2.84,
+      "vram_alloc_gib": 2.601,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching is a paging KV caching (K c) is a paging KV caching and grouped-query (grouped"
+    },
+    {
+      "ctx": 4096,
+      "decode_tokens": 128,
+      "best_tok_s": 329.23,
+      "best_tpot_ms": 3.037,
+      "median_tok_s": 309.31,
+      "median_tpot_ms": 3.233,
+      "vram_alloc_gib": 2.601,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Step-by- paging KV caching: paged KV caching and grouped-query (group) K caching? (p. 1."
+    },
+    {
+      "ctx": 32768,
+      "decode_tokens": 128,
+      "best_tok_s": 213.37,
+      "best_tpot_ms": 4.687,
+      "median_tok_s": 208.44,
+      "median_tpot_ms": 4.798,
+      "vram_alloc_gib": 2.601,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching: Paged KV caching: paging KV caching: Paged KV caching: describe the process of"
+    },
+    {
+      "ctx": 65536,
+      "decode_tokens": 128,
+      "best_tok_s": 155.91,
+      "best_tpot_ms": 6.414,
+      "median_tok_s": 152.19,
+      "median_tpot_ms": 6.571,
+      "vram_alloc_gib": 2.601,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching: Paged K-paging KV: paged KV caching: a summary of the technical details. - First,"
+    },
+    {
+      "ctx": 131072,
+      "decode_tokens": 128,
+      "best_tok_s": 97.54,
+      "best_tpot_ms": 10.252,
+      "median_tok_s": 93.04,
+      "median_tpot_ms": 10.748,
+      "vram_alloc_gib": 2.601,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching: (1) Paged KV c uses grouped queries and grouped query queries (group the grouped KV KV caching"
+    }
+  ]
+}
