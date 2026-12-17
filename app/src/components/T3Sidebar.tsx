@@ -69,33 +69,28 @@ export function T3Sidebar({
 
   return (
     <aside className={`t3-sidebar ${collapsed ? 'collapsed' : ''}`} aria-label="Sidebar">
-      {/* Top Header */}
+      {/* Minimal Top Controls — NO "U" badge, NO "ult" name, NO macOS traffic lights */}
       <div className="t3-sidebar-top">
-        <div className="t3-brand">
-          <span className="t3-brand-mark">U</span>
-          <span>ult</span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-          <button
-            type="button"
-            className="t3-icon-btn"
-            title="New thread"
-            onClick={() => {
-              onNewThread();
-              onNavigate('workspace');
-            }}
-          >
-            <SquarePen size={15} />
-          </button>
-          <button
-            type="button"
-            className="t3-icon-btn"
-            title="Collapse sidebar"
-            onClick={onToggleCollapse}
-          >
-            <PanelLeftClose size={15} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="t3-icon-btn"
+          title="Collapse sidebar"
+          onClick={onToggleCollapse}
+        >
+          <PanelLeftClose size={15} />
+        </button>
+
+        <button
+          type="button"
+          className="t3-icon-btn"
+          title="New thread"
+          onClick={() => {
+            onNewThread();
+            onNavigate('workspace');
+          }}
+        >
+          <SquarePen size={15} />
+        </button>
       </div>
 
       {/* Search Threads */}
@@ -195,7 +190,7 @@ export function T3Sidebar({
         })}
       </div>
 
-      {/* Footer Navigation (T3 Code minimal rows) */}
+      {/* Footer Navigation over Galaxy Blue-Purple Gradient */}
       <div className="t3-sidebar-footer">
         <button
           type="button"
@@ -207,9 +202,7 @@ export function T3Sidebar({
             <span>Board</span>
           </span>
           {taskCount > 0 && (
-            <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-subtle)' }}>
-              {taskCount}
-            </span>
+            <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', opacity: 0.8 }}>{taskCount}</span>
           )}
         </button>
 
@@ -240,7 +233,7 @@ export function T3Sidebar({
             <KeyRound size={14} />
             <span>API Keys</span>
           </span>
-          <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-subtle)' }}>/v1</span>
+          <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', opacity: 0.75 }}>/v1</span>
         </button>
 
         <div className="t3-hw-foot">

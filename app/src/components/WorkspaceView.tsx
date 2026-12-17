@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  ChevronRight,
   FolderOpen,
   GitBranch,
   Network,
@@ -8,7 +7,6 @@ import {
   Play,
   SlidersHorizontal,
   Terminal,
-  Wrench,
   X,
 } from 'lucide-react';
 import { ultApi, WS_BASE } from '../lib/api';
@@ -23,6 +21,7 @@ import type {
   WorkspaceThreadDTO,
   WorkspaceToolCallDTO,
 } from '../types';
+import { ReasoningOrb } from './ReasoningOrb';
 import { RichMarkdown } from './RichMarkdown';
 import { T3Composer } from './T3Composer';
 import { T3RightPanel } from './T3RightPanel';
@@ -517,38 +516,21 @@ export function WorkspaceView({
                       </div>
                     ) : (
                       <div key={turn.id} className="t3-turn-assistant">
-                        {turn.thought && (
-                          <details className="t3-trace-details" open={turn.runStatus === 'running'}>
-                            <summary>
-                              <ChevronRight size={12} />
-                              <span>Thought</span>
-                            </summary>
-                            <div className="t3-trace-body">{turn.thought}</div>
-                          </details>
-                        )}
-
-                        {turn.toolCalls && turn.toolCalls.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            {turn.toolCalls.map((tc, i) => (
-                              <details key={i} className="t3-tool-row">
-                                <summary>
-                                  <span
-                                    className="t3-dot"
-                                    style={{ background: tc.ok ? 'var(--green)' : 'var(--red)' }}
-                                  />
-                                  <Wrench size={12} />
-                                  <span>{tc.tool}</span>
-                                </summary>
-                                <pre className="t3-log" style={{ marginTop: 8, maxHeight: 140 }}>
-                                  {tc.result}
-                                </pre>
-                              </details>
-                            ))}
-                          </div>
+                        {(turn.runStatus === 'running' ||
+                          Boolean(turn.thought) ||
+                          (turn.toolCalls && turn.toolCalls.length > 0)) && (
+                          <ReasoningOrb
+                            isThinking={turn.runStatus === 'running'}
+                            thought={turn.thought}
+                            toolCalls={turn.toolCalls}
+                            modelId={turn.modelId}
+                            tps={turn.tps}
+                            startedAt={turn.timestamp}
+                          />
                         )}
 
                         <div className="t3-assistant-prose">
-                          <RichMarkdown content={turn.text || (turn.runStatus === 'running' ? '_Thinking..._' : '')} />
+                          <RichMarkdown content={turn.text || ''} />
                         </div>
 
                         {turn.requiresVllmAction && (

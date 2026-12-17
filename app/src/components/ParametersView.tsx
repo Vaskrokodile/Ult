@@ -12,6 +12,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { ultApi } from '../lib/api';
 import type {
@@ -23,6 +24,51 @@ import type {
 } from '../types';
 
 const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072];
+
+function RadialGauge({ pct, color, label, value }: { pct: number; color: string; label: string; value: string }) {
+  const r = 24;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, pct));
+  const offset = circ - (clamped / 100) * circ;
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+      <svg width="60" height="60" viewBox="0 0 60 60" style={{ flexShrink: 0 }}>
+        <circle cx="30" cy="30" r={r} fill="none" stroke="rgba(148,180,255,0.14)" strokeWidth="5" />
+        <circle
+          cx="30"
+          cy="30"
+          r={r}
+          fill="none"
+          stroke={color}
+          strokeWidth="5"
+          strokeLinecap="round"
+          strokeDasharray={circ}
+          strokeDashoffset={offset}
+          transform="rotate(-90 30 30)"
+        />
+        <text
+          x="30"
+          y="33"
+          textAnchor="middle"
+          fill="var(--fg)"
+          fontSize="11"
+          fontFamily="var(--font-mono)"
+          fontWeight="600"
+        >
+          {Math.round(clamped)}%
+        </text>
+      </svg>
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--fg-muted)' }}>
+          {label}
+        </div>
+        <div style={{ fontSize: 15, fontWeight: 600, fontFamily: 'var(--font-mono)', color: 'var(--fg)', marginTop: 2 }}>
+          {value}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 interface ParametersViewProps {
   hardware: HardwareProfileDTO | null;
@@ -64,6 +110,8 @@ export function ParametersView({
   }, [vllmStatus]);
 
   const gpu = hardware?.primary_gpu ?? null;
+  const vramPct = gpu && gpu.vram_total_gb > 0 ? (gpu.vram_used_gb / gpu.vram_total_gb) * 100 : 0;
+  const ramPct = hardware && hardware.ram_total_gb > 0 ? (hardware.ram_used_gb / hardware.ram_total_gb) * 100 : 0;
   const activeLogs = vllmLogs.length > 0 ? vllmLogs : vllmStatus?.recent_logs ?? [];
 
   const handleLoadModel = async (item: ModelCatalogItemDTO) => {
@@ -126,93 +174,96 @@ export function ParametersView({
   return (
     <div className="t3-page">
       <div className="t3-page-inner">
+        {/* Header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 12 }}>
           <div>
-            <h1 className="t3-page-title">Parameters</h1>
+            <h1 className="t3-page-title">Parameters &amp; Compute Studio</h1>
             <p className="t3-page-sub">
-              Configure local models, quantization, context windows, and automated vLLM serving.
+              Load local models into VRAM/RAM, tune context windows &amp; quants, and provision vLLM automatically.
             </p>
           </div>
           <button type="button" className="t3-btn" onClick={() => void onRefreshAll()}>
             <RefreshCw size={13} />
-            <span>Refresh</span>
+            <span>Sync Hardware</span>
           </button>
         </div>
 
-        {/* Hardware Strip */}
-        <section className="t3-card">
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16 }}>
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>GPU</div>
-              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
-                {gpu ? gpu.name : 'CPU Only'}
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)', fontFamily: 'var(--font-mono)' }}>
-                {gpu ? `${gpu.sm_arch} · ${gpu.est_bandwidth_gbs} GB/s · ${gpu.l2_cache_mb}MB L2` : 'No CUDA'}
-              </div>
-            </div>
+        {/* Dribbble Bento Telemetry Hero */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 14 }}>
+          <div className="t3-card">
+            <RadialGauge
+              pct={vramPct}
+              color="#3b82f6"
+              label="GPU VRAM"
+              value={gpu ? `${gpu.vram_used_gb.toFixed(1)} / ${gpu.vram_total_gb.toFixed(0)} GiB` : '—'}
+            />
+          </div>
 
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>VRAM</div>
-              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
-                {gpu ? `${gpu.vram_used_gb.toFixed(1)} / ${gpu.vram_total_gb.toFixed(1)} GiB` : '—'}
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
-                {gpu ? `${gpu.vram_free_gb.toFixed(1)} GiB free` : '—'}
-              </div>
-            </div>
+          <div className="t3-card">
+            <RadialGauge
+              pct={ramPct}
+              color="#a855f7"
+              label="Host RAM"
+              value={hardware ? `${hardware.ram_used_gb.toFixed(1)} / ${hardware.ram_total_gb.toFixed(0)} GiB` : '—'}
+            />
+          </div>
 
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>Host RAM</div>
-              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
-                {hardware ? `${hardware.ram_used_gb.toFixed(1)} / ${hardware.ram_total_gb.toFixed(1)} GiB` : '—'}
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
-                {hardware ? `${hardware.ram_available_gb.toFixed(1)} GiB available` : '—'}
-              </div>
+          <div className="t3-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 4 }}>
+            <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--fg-muted)' }}>
+              Active Silicon
             </div>
-
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>vLLM Environment</div>
-              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
-                {vllmStatus?.platform_mode === 'windows_wsl2'
-                  ? `WSL2 (${vllmStatus.wsl_distro || 'Ubuntu'})`
-                  : vllmStatus?.platform_mode === 'linux_native'
-                    ? 'Linux Native'
-                    : vllmStatus?.platform_mode === 'external_endpoint'
-                      ? 'External URL'
-                      : 'WSL2 Required'}
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
-                {vllmStatus?.installed ? `vLLM ${vllmStatus.vllm_version || 'installed'}` : 'Not installed'}
-              </div>
+            <div style={{ fontSize: 14.5, fontWeight: 600, color: 'var(--fg)' }}>
+              {gpu ? gpu.name.replace('NVIDIA GeForce ', '') : 'CPU Mode'}
+            </div>
+            <div style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--fg-muted)' }}>
+              {gpu ? `${gpu.sm_arch} · ${gpu.est_bandwidth_gbs} GB/s · ${gpu.l2_cache_mb}MB L2` : 'No CUDA GPU'}
             </div>
           </div>
-        </section>
 
-        {/* Local Models */}
+          <div className="t3-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--fg-muted)' }}>
+                vLLM Runtime
+              </span>
+              <span className={`t3-pill ${vllmStatus?.healthy ? 'green' : ''}`}>
+                {vllmStatus?.healthy ? 'Ready' : vllmStatus?.running ? 'Starting' : 'Idle'}
+              </span>
+            </div>
+            <div style={{ fontSize: 14, fontWeight: 600, fontFamily: 'var(--font-mono)' }}>
+              {vllmStatus?.platform_mode === 'windows_wsl2'
+                ? `WSL2 · ${vllmStatus.wsl_distro || 'Ubuntu'}`
+                : vllmStatus?.platform_mode === 'linux_native'
+                  ? 'Linux Native'
+                  : vllmStatus?.platform_mode === 'external_endpoint'
+                    ? 'External URL'
+                    : 'WSL2 Needed'}
+            </div>
+          </div>
+        </div>
+
+        {/* Model Studio Bento Grid */}
         <section className="t3-card" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 7 }}>
-                <HardDrive size={15} />
-                <span>Models</span>
+              <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <HardDrive size={15} style={{ color: '#60a5fa' }} />
+                <span>Local Models</span>
               </div>
               <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--fg-muted)' }}>
-                Only models loaded here appear in the Workspace model picker, with their true detected reasoning levels.
+                Select quantization &amp; context window, then load into memory. Only loaded models appear in chat.
               </p>
             </div>
             <button type="button" className="t3-btn" onClick={() => setShowCustomForm((v) => !v)}>
               <Plus size={13} />
-              <span>Add Custom</span>
+              <span>Add Model</span>
             </button>
           </div>
 
           {showCustomForm && (
-            <form onSubmit={handleAddCustom} className="t3-card" style={{ background: 'var(--bg)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <form onSubmit={handleAddCustom} className="t3-card" style={{ background: 'rgba(4, 8, 20, 0.7)', display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
                 <div className="t3-field">
-                  <label>Name</label>
+                  <label>Display Name</label>
                   <input className="t3-input" value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="Qwen3.8-Flash" required />
                 </div>
                 <div className="t3-field">
@@ -230,12 +281,12 @@ export function ParametersView({
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="t3-btn" onClick={() => setShowCustomForm(false)}>Cancel</button>
-                <button type="submit" className="t3-btn t3-btn-primary">Register</button>
+                <button type="submit" className="t3-btn t3-btn-primary">Register Model</button>
               </div>
             </form>
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 14 }}>
             {catalog.map((item) => {
               const isLoaded = item.loaded_state?.status === 'loaded';
               const qId = selectedQuants[item.id] ?? item.quants[0]?.id ?? '';
@@ -246,6 +297,7 @@ export function ParametersView({
                 item.loaded_state?.backend ??
                 (qObj?.backend_hint === 'vllm' ? 'vllm' : 'ult_native');
               const isBusy = busyModelId === item.id;
+              const memShare = gpu && gpu.vram_total_gb > 0 ? Math.min(100, ((qObj?.vram_gb || 0) / gpu.vram_total_gb) * 100) : 25;
 
               const reasoningLabel =
                 item.reasoning.mode === 'toggle'
@@ -254,25 +306,25 @@ export function ParametersView({
                     ? item.reasoning.levels.join(' / ')
                     : item.reasoning.mode === 'always'
                       ? 'Always Thinking'
-                      : 'No Native Thinking';
+                      : 'Standard';
 
               return (
                 <div
                   key={item.id}
                   className="t3-card"
                   style={{
-                    background: 'var(--bg)',
-                    padding: 15,
+                    background: 'rgba(6, 10, 24, 0.72)',
+                    padding: 16,
                     display: 'flex',
                     flexDirection: 'column',
-                    gap: 11,
-                    borderColor: isLoaded ? 'color-mix(in srgb, var(--green) 40%, transparent)' : undefined,
+                    gap: 12,
+                    borderColor: isLoaded ? 'rgba(52, 211, 153, 0.45)' : undefined,
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: 13.5 }}>{item.name}</div>
-                      <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-subtle)' }}>
+                      <div style={{ fontWeight: 600, fontSize: 14.5 }}>{item.name}</div>
+                      <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-subtle)', marginTop: 2 }}>
                         {item.hf_id}
                       </div>
                     </div>
@@ -283,12 +335,15 @@ export function ParametersView({
 
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     <span className="t3-pill">{item.params_label}</span>
-                    <span className={`t3-pill ${item.reasoning.supported ? 'blue' : ''}`}>Reasoning: {reasoningLabel}</span>
+                    <span className={`t3-pill ${item.reasoning.supported ? 'blue' : ''}`}>
+                      Reasoning: {reasoningLabel}
+                    </span>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  {/* Quantization + Backend */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 112px', gap: 8 }}>
                     <div className="t3-field">
-                      <label>Quant</label>
+                      <label>Quantization</label>
                       <select
                         className="t3-select"
                         value={qId}
@@ -301,48 +356,71 @@ export function ParametersView({
                       </select>
                     </div>
                     <div className="t3-field">
-                      <label>Context</label>
+                      <label>Engine</label>
                       <select
                         className="t3-select"
-                        value={ctx}
-                        disabled={isLoaded}
-                        onChange={(e) => setSelectedContexts((p) => ({ ...p, [item.id]: Number(e.target.value) }))}
-                      >
-                        {CONTEXT_PRESETS.filter((c) => c <= item.max_context).map((c) => (
-                          <option key={c} value={c}>{c / 1024}K</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-muted)' }}>
-                      <span>{qObj?.vram_gb.toFixed(1)}G VRAM</span>
-                      <select
-                        className="t3-select"
-                        style={{ height: 24, width: 'auto', fontSize: 11, padding: '0 6px' }}
                         value={backend}
                         disabled={isLoaded}
                         onChange={(e) =>
                           setSelectedBackends((p) => ({ ...p, [item.id]: e.target.value as 'ult_native' | 'vllm' }))
                         }
                       >
-                        <option value="ult_native">ult Native</option>
+                        <option value="ult_native">Native</option>
                         <option value="vllm">vLLM</option>
                       </select>
                     </div>
+                  </div>
 
-                    {isLoaded ? (
-                      <button type="button" className="t3-btn t3-btn-danger" style={{ height: 28 }} disabled={isBusy} onClick={() => void handleUnloadModel(item)}>
-                        {isBusy ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
-                        <span>Unload</span>
-                      </button>
-                    ) : (
-                      <button type="button" className="t3-btn t3-btn-primary" style={{ height: 28 }} disabled={isBusy} onClick={() => void handleLoadModel(item)}>
-                        {isBusy ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                        <span>Load</span>
-                      </button>
-                    )}
+                  {/* Interactive Context Window Pill Bar */}
+                  <div className="t3-field">
+                    <label>Context Window</label>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                      {CONTEXT_PRESETS.filter((c) => c <= item.max_context).map((c) => {
+                        const active = ctx === c;
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            disabled={isLoaded}
+                            className={`t3-seg-btn ${active ? 'active' : ''}`}
+                            style={{
+                              border: `1px solid ${active ? 'rgba(96, 165, 250, 0.5)' : 'var(--border)'}`,
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: 11,
+                              padding: '3px 8px',
+                            }}
+                            onClick={() => setSelectedContexts((p) => ({ ...p, [item.id]: c }))}
+                          >
+                            {c / 1024}K
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Visual VRAM Footprint Bar + Load CTA */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-muted)' }}>
+                      <span>VRAM {qObj?.vram_gb.toFixed(1)}G · RAM {qObj?.ram_gb.toFixed(1)}G</span>
+                      <span>~{qObj?.base_b1_tps_3060} tok/s</span>
+                    </div>
+                    <div style={{ height: 4, borderRadius: 999, background: 'rgba(148,180,255,0.12)', overflow: 'hidden' }}>
+                      <div style={{ width: `${memShare}%`, height: '100%', background: 'linear-gradient(90deg, #3b82f6, #8b5cf6)' }} />
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+                      {isLoaded ? (
+                        <button type="button" className="t3-btn t3-btn-danger" style={{ width: '100%' }} disabled={isBusy} onClick={() => void handleUnloadModel(item)}>
+                          {isBusy ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+                          <span>Unload from Memory</span>
+                        </button>
+                      ) : (
+                        <button type="button" className="t3-btn t3-btn-primary" style={{ width: '100%' }} disabled={isBusy} onClick={() => void handleLoadModel(item)}>
+                          {isBusy ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
+                          <span>{isBusy ? 'Loading Weights...' : 'Load into Memory'}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -350,19 +428,19 @@ export function ParametersView({
           </div>
         </section>
 
-        {/* Automatic vLLM Setup */}
-        <section className="t3-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {/* Auto-vLLM Control Studio (2-Column Dribbble Split) */}
+        <section className="t3-card" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Server size={15} />
-                <span>Automatic vLLM Server</span>
+              <div style={{ fontWeight: 600, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Server size={15} style={{ color: '#a855f7' }} />
+                <span>Automatic vLLM Engine</span>
                 <span className={`t3-pill ${vllmStatus?.healthy ? 'green' : ''}`}>
-                  {vllmStatus?.healthy ? 'Healthy' : vllmStatus?.running ? 'Starting...' : 'Stopped'}
+                  {vllmStatus?.healthy ? 'Healthy & Serving' : vllmStatus?.running ? 'Starting...' : 'Stopped'}
                 </span>
               </div>
               <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--fg-muted)' }}>
-                Required for <code>/orchestrator</code> parallel multi-agent swarms. Auto-installs on Linux or Windows WSL2 CUDA, or connects to an external vLLM URL.
+                Powers parallel continuous-batching subagents for <code>/orchestrator</code>. One-click auto-install on Linux or Windows WSL2.
               </p>
             </div>
 
@@ -408,7 +486,7 @@ export function ParametersView({
               ) : (
                 <button
                   type="button"
-                  className="t3-btn t3-btn-primary"
+                  className="t3-send-modern"
                   disabled={vllmBusy}
                   onClick={async () => {
                     setVllmBusy(true);
@@ -422,149 +500,126 @@ export function ParametersView({
                   }}
                 >
                   <Play size={12} />
-                  <span>Start vLLM</span>
+                  <span>Launch vLLM</span>
                 </button>
               )}
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
-            <div className="t3-field">
-              <label>Mode</label>
-              <select
-                className="t3-select"
-                value={vllmDraft.mode ?? 'auto'}
-                onChange={(e) => setVllmDraft((p) => ({ ...p, mode: e.target.value as 'auto' | 'external' }))}
-              >
-                <option value="auto">Managed Local (Linux / WSL2)</option>
-                <option value="external">External vLLM Endpoint</option>
-              </select>
-            </div>
-
-            {vllmDraft.mode === 'external' ? (
-              <div className="t3-field" style={{ gridColumn: 'span 3' }}>
-                <label>External Endpoint URL</label>
-                <input
-                  className="t3-input"
-                  value={vllmDraft.endpoint ?? 'http://127.0.0.1:8000'}
-                  onChange={(e) => setVllmDraft((p) => ({ ...p, endpoint: e.target.value }))}
-                />
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="t3-field">
+                <label>Mode</label>
+                <select
+                  className="t3-select"
+                  value={vllmDraft.mode ?? 'auto'}
+                  onChange={(e) => setVllmDraft((p) => ({ ...p, mode: e.target.value as 'auto' | 'external' }))}
+                >
+                  <option value="auto">Managed Local (Linux / WSL2)</option>
+                  <option value="external">External vLLM Endpoint</option>
+                </select>
               </div>
-            ) : (
-              <>
+
+              {vllmDraft.mode === 'external' ? (
                 <div className="t3-field">
-                  <label>Model</label>
+                  <label>External Endpoint URL</label>
+                  <input
+                    className="t3-input"
+                    value={vllmDraft.endpoint ?? 'http://127.0.0.1:8000'}
+                    onChange={(e) => setVllmDraft((p) => ({ ...p, endpoint: e.target.value }))}
+                  />
+                </div>
+              ) : (
+                <div className="t3-field">
+                  <label>Served Model</label>
                   <input
                     className="t3-input"
                     value={vllmDraft.model ?? 'LiquidAI/LFM3-1.7B'}
                     onChange={(e) => setVllmDraft((p) => ({ ...p, model: e.target.value }))}
                   />
                 </div>
-                <div className="t3-field">
-                  <label>Max Context</label>
-                  <select
-                    className="t3-select"
-                    value={vllmDraft.max_model_len ?? 32768}
-                    onChange={(e) => setVllmDraft((p) => ({ ...p, max_model_len: Number(e.target.value) }))}
-                  >
-                    {CONTEXT_PRESETS.map((c) => (
-                      <option key={c} value={c}>{c / 1024}K</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="t3-field">
-                  <label>KV Dtype</label>
-                  <select
-                    className="t3-select"
-                    value={vllmDraft.kv_cache_dtype ?? 'fp8'}
-                    onChange={(e) => setVllmDraft((p) => ({ ...p, kv_cache_dtype: e.target.value }))}
-                  >
-                    <option value="fp8">FP8 (2× concurrency)</option>
-                    <option value="auto">Auto (FP16)</option>
-                  </select>
-                </div>
-              </>
-            )}
+              )}
 
-            <div className="t3-field">
-              <label>Quantization</label>
-              <select
-                className="t3-select"
-                value={vllmDraft.quantization ?? ''}
-                onChange={(e) => setVllmDraft((p) => ({ ...p, quantization: e.target.value }))}
-              >
-                <option value="">Auto</option>
-                <option value="fp8">fp8</option>
-                <option value="awq">awq</option>
-                <option value="gptq">gptq</option>
-                <option value="bitsandbytes">bitsandbytes</option>
-              </select>
-            </div>
-
-            <div className="t3-field">
-              <label>GPU Util ({Math.round((vllmDraft.gpu_memory_utilization ?? 0.88) * 100)}%)</label>
-              <input
-                type="range"
-                min="0.50"
-                max="0.95"
-                step="0.01"
-                value={vllmDraft.gpu_memory_utilization ?? 0.88}
-                onChange={(e) => setVllmDraft((p) => ({ ...p, gpu_memory_utilization: parseFloat(e.target.value) }))}
-              />
-            </div>
-
-            <div className="t3-field">
-              <label>Max Seqs</label>
-              <input
-                className="t3-input"
-                type="number"
-                value={vllmDraft.max_num_seqs ?? 32}
-                onChange={(e) => setVllmDraft((p) => ({ ...p, max_num_seqs: Number(e.target.value) }))}
-              />
-            </div>
-
-            <div className="t3-field">
-              <label>Port &amp; Prefix Cache</label>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <input
-                  className="t3-input"
-                  style={{ width: 84 }}
-                  type="number"
-                  value={vllmDraft.port ?? 8000}
-                  onChange={(e) => setVllmDraft((p) => ({ ...p, port: Number(e.target.value) }))}
-                />
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(vllmDraft.enable_prefix_caching ?? true)}
-                    onChange={(e) => setVllmDraft((p) => ({ ...p, enable_prefix_caching: e.target.checked }))}
-                  />
-                  <span>Prefix</span>
-                </label>
+              <div className="t3-field">
+                <label>Max Context</label>
+                <select
+                  className="t3-select"
+                  value={vllmDraft.max_model_len ?? 32768}
+                  onChange={(e) => setVllmDraft((p) => ({ ...p, max_model_len: Number(e.target.value) }))}
+                >
+                  {CONTEXT_PRESETS.map((c) => (
+                    <option key={c} value={c}>{c / 1024}K tokens</option>
+                  ))}
+                </select>
               </div>
+
+              <div className="t3-field">
+                <label>KV Cache Dtype</label>
+                <select
+                  className="t3-select"
+                  value={vllmDraft.kv_cache_dtype ?? 'fp8'}
+                  onChange={(e) => setVllmDraft((p) => ({ ...p, kv_cache_dtype: e.target.value }))}
+                >
+                  <option value="fp8">FP8 (2× concurrency)</option>
+                  <option value="auto">Auto (FP16)</option>
+                </select>
+              </div>
+
+              <div className="t3-field">
+                <label>GPU Utilization ({Math.round((vllmDraft.gpu_memory_utilization ?? 0.88) * 100)}%)</label>
+                <input
+                  type="range"
+                  min="0.50"
+                  max="0.95"
+                  step="0.01"
+                  value={vllmDraft.gpu_memory_utilization ?? 0.88}
+                  onChange={(e) => setVllmDraft((p) => ({ ...p, gpu_memory_utilization: parseFloat(e.target.value) }))}
+                />
+              </div>
+
+              <div className="t3-field">
+                <label>Max Seqs &amp; Port</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="t3-input"
+                    type="number"
+                    value={vllmDraft.max_num_seqs ?? 32}
+                    onChange={(e) => setVllmDraft((p) => ({ ...p, max_num_seqs: Number(e.target.value) }))}
+                  />
+                  <input
+                    className="t3-input"
+                    type="number"
+                    value={vllmDraft.port ?? 8000}
+                    onChange={(e) => setVllmDraft((p) => ({ ...p, port: Number(e.target.value) }))}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Terminal size={12} />
+                <span>Live vLLM Setup &amp; Server Console</span>
+              </div>
+              <pre className="t3-log" style={{ flex: 1, minHeight: 170, margin: 0 }}>
+                {activeLogs.length > 0 ? activeLogs.join('\n') : 'Ready — click Auto-Install vLLM or Launch vLLM to stream live output.'}
+              </pre>
             </div>
           </div>
-
-          {activeLogs.length > 0 && (
-            <div>
-              <div style={{ fontSize: 11.5, color: 'var(--fg-muted)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                <Terminal size={12} />
-                <span>vLLM Logs</span>
-              </div>
-              <pre className="t3-log" style={{ margin: 0 }}>{activeLogs.join('\n')}</pre>
-            </div>
-          )}
         </section>
 
-        {/* Orchestrator Capacity Forecast */}
+        {/* Orchestrator Capacity Visual Forecast */}
         {capacity && (
           <section className="t3-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <div style={{ fontWeight: 600, fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
-                <Network size={14} />
-                <span>Calculated `/orchestrator` Subagent Capacity</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <div style={{ fontWeight: 600, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Network size={15} style={{ color: '#60a5fa' }} />
+                <span>Orchestrator Subagent Capacity</span>
               </div>
-              <span className="t3-pill blue">Up to {capacity.max_total_concurrent_subagents} concurrent subagents</span>
+              <span className="t3-pill blue">
+                <Zap size={11} />
+                <span>Up to {capacity.max_total_concurrent_subagents} concurrent subagents</span>
+              </span>
             </div>
 
             <table className="t3-table">
@@ -581,12 +636,12 @@ export function ParametersView({
               <tbody>
                 {capacity.models.map((m) => (
                   <tr key={m.model_id}>
-                    <td style={{ fontWeight: 500, color: 'var(--fg)' }}>{m.display_name}</td>
+                    <td style={{ fontWeight: 550, color: 'var(--fg)' }}>{m.display_name}</td>
                     <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>{m.quant}</td>
                     <td style={{ fontFamily: 'var(--font-mono)' }}>{m.context_window / 1024}K</td>
-                    <td style={{ fontWeight: 600, color: 'var(--fg)' }}>{m.max_concurrent_subagents}</td>
+                    <td style={{ fontWeight: 650, color: '#60a5fa' }}>{m.max_concurrent_subagents}</td>
                     <td style={{ fontFamily: 'var(--font-mono)' }}>{m.est_tps_per_agent_rec} → {m.est_tps_per_agent_max} tok/s</td>
-                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--green)' }}>{m.est_aggregate_tps_max} tok/s</td>
+                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--green)', fontWeight: 600 }}>{m.est_aggregate_tps_max} tok/s</td>
                   </tr>
                 ))}
               </tbody>

@@ -16,6 +16,7 @@ import type {
   WorkspaceThreadDTO,
 } from './types';
 import { ApiGatewayView } from './components/ApiGatewayView';
+import { AsciiBlackHole } from './components/AsciiBlackHole';
 import { BoardView } from './components/BoardView';
 import { ParametersView } from './components/ParametersView';
 import { T3Sidebar } from './components/T3Sidebar';
@@ -212,7 +213,9 @@ export function App() {
   };
 
   return (
-    <div className="t3-app-shell">
+    <>
+      <AsciiBlackHole theme={theme} />
+      <div className="t3-app-shell">
       <T3Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
@@ -265,6 +268,7 @@ export function App() {
               <BoardView
                 tasks={state.tasks}
                 usage={state.usage}
+                orchestratorEnabled={orchestrator.enabled}
                 onRefreshAll={refreshAll}
                 onToast={showToast}
               />
@@ -309,7 +313,8 @@ export function App() {
           {toast}
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 }
 
