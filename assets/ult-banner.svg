@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="ult — Bare-Metal CUDA Megakernels, Pure Rust Driver &amp; Local Multi-Agent Harness">
+  <defs>
+    <linearGradient id="voidBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#020510" />
+      <stop offset="52%" stop-color="#040a1c" />
+      <stop offset="100%" stop-color="#01030a" />
+    </linearGradient>
+
+    <radialGradient id="galaxyBloom" cx="76%" cy="52%" r="44%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.30" />
+      <stop offset="38%" stop-color="#4f46e5" stop-opacity="0.16" />
+      <stop offset="70%" stop-color="#7c3aed" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#020510" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="leftMist" cx="12%" cy="92%" r="42%">
+      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#7c3aed" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#020510" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="diskGrad" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.88" />
+      <stop offset="35%" stop-color="#3b82f6" stop-opacity="0.72" />
+      <stop offset="72%" stop-color="#6366f1" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.30" />
+    </linearGradient>
+
+    <linearGradient id="photonRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#dbeafe" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#60a5fa" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.45" />
+    </linearGradient>
+
+    <linearGradient id="glassCard" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.38" />
+    </linearGradient>
+
+    <clipPath id="frameClip">
+      <rect x="0" y="0" width="1280" height="360" rx="18" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <!-- Deep Navy Void -->
+    <rect width="1280" height="360" fill="url(#voidBg)" />
+    <rect width="1280" height="360" fill="url(#galaxyBloom)" />
+    <rect width="1280" height="360" fill="url(#leftMist)" />
+
+    <!-- Subtle Coordinate Hairline Grid -->
+    <g stroke="#93c5fd" stroke-opacity="0.045" stroke-width="1">
+      <line x1="0" y1="90" x2="1280" y2="90" />
+      <line x1="0" y1="180" x2="1280" y2="180" />
+      <line x1="0" y1="270" x2="1280" y2="270" />
+      <line x1="256" y1="0" x2="256" y2="360" />
+      <line x1="512" y1="0" x2="512" y2="360" />
+      <line x1="768" y1="0" x2="768" y2="360" />
+      <line x1="1024" y1="0" x2="1024" y2="360" />
+    </g>
+
+    <!-- Stylized Navy/Cobalt ASCII Black Hole (Right Side) -->
+    <g transform="translate(975 182)">
+      <!-- Outer gravitational lensing orbits -->
+      <ellipse cx="0" cy="0" rx="225" ry="62" transform="rotate(-17)" fill="none" stroke="url(#diskGrad)" stroke-width="1.2" stroke-dasharray="4 6" opacity="0.55" />
+      <ellipse cx="0" cy="0" rx="186" ry="48" transform="rotate(-17)" fill="none" stroke="url(#diskGrad)" stroke-width="2" stroke-dasharray="10 5" opacity="0.72" />
+      <ellipse cx="0" cy="0" rx="146" ry="34" transform="rotate(-17)" fill="none" stroke="url(#diskGrad)" stroke-width="2.6" opacity="0.88" />
+
+      <!-- Vertical gravitational lensing halo -->
+      <circle cx="0" cy="0" r="102" fill="none" stroke="#3b82f6" stroke-opacity="0.22" stroke-width="1.5" stroke-dasharray="3 7" />
+      <circle cx="0" cy="0" r="82" fill="none" stroke="url(#photonRing)" stroke-width="2.2" />
+
+      <!-- Pitch-black Event Horizon Core -->
+      <circle cx="0" cy="0" r="71" fill="#010207" stroke="#93c5fd" stroke-opacity="0.32" stroke-width="1" />
+
+      <!-- Front Accretion Arc crossing the horizon -->
+      <path d="M -195 56 C -110 88, 110 22, 195 -56" fill="none" stroke="url(#diskGrad)" stroke-width="3.2" stroke-linecap="round" opacity="0.92" />
+
+      <!-- Delicate ASCII Density Accretion Glyphs -->
+      <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#93c5fd" opacity="0.55">
+        <text x="-215" y="48">.:-=+*#%@</text>
+        <text x="128" y="-44">@%#*+=-:.</text>
+        <text x="-152" y="-76" opacity="0.35">·  :  +  ·</text>
+        <text x="86" y="88" opacity="0.35">·  *  :  .</text>
+        <text x="-245" y="-12" opacity="0.28">+  ·  .</text>
+        <text x="195" y="28" opacity="0.28">.  ·  +</text>
+      </g>
+    </g>
+
+    <!-- Left Content Block -->
+    <g transform="translate(56 54)">
+      <!-- Eyebrow pill -->
+      <rect x="0" y="0" width="292" height="26" rx="13" fill="rgba(59,130,246,0.12)" stroke="rgba(147,197,253,0.28)" stroke-width="1" />
+      <circle cx="15" cy="13" r="3.5" fill="#34d399" />
+      <text x="27" y="17" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#bfdbfe" letter-spacing="0.4">
+        RTX 30 / 40 / 50 · sm_86+ PTX JIT
+      </text>
+
+      <!-- Main Wordmark -->
+      <text x="0" y="106" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, system-ui, sans-serif" font-size="74" font-weight="750" letter-spacing="-3" fill="#f8fafc">
+        ult
+      </text>
+      <text x="116" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#64748b">
+        / polynomial-for-AI
+      </text>
+
+      <!-- Concise Tagline -->
+      <text x="0" y="144" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, system-ui, sans-serif" font-size="17" fill="#cbd5e1">
+        Bare-metal CUDA megakernels, zero-crate Rust runtime, and local multi-agent harness.
+      </text>
+
+      <!-- 3 Liquid-Glass KPI Metric Pills (Verified RTX 3060 12 GB) -->
+      <g transform="translate(0 176)">
+        <!-- Pill 1 -->
+        <rect x="0" y="0" width="212" height="72" rx="12" fill="url(#glassCard)" stroke="rgba(148,180,255,0.20)" stroke-width="1" />
+        <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#f8fafc">710.0 tok/s</text>
+        <text x="16" y="51" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, sans-serif" font-size="12" fill="#94a3b8">LFM3-1.7B · Pure Rust (107.6×)</text>
+
+        <!-- Pill 2 -->
+        <rect x="228" y="0" width="224" height="72" rx="12" fill="url(#glassCard)" stroke="rgba(148,180,255,0.20)" stroke-width="1" />
+        <text x="244" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#93c5fd">90.5 tok/s</text>
+        <text x="244" y="51" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, sans-serif" font-size="12" fill="#94a3b8">Qwen4-35B MoE · 128K on 12 GB</text>
+
+        <!-- Pill 3 -->
+        <rect x="468" y="0" width="224" height="72" rx="12" fill="url(#glassCard)" stroke="rgba(148,180,255,0.20)" stroke-width="1" />
+        <text x="484" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#34d399">278.6 tok/s</text>
+        <text x="484" y="51" font-family="-apple-system, BlinkMacSystemFont, Inter, Segoe UI, sans-serif" font-size="12" fill="#94a3b8">Nanbeige 3B · 250.5 @ 128K</text>
+      </g>
+    </g>
+
+    <!-- Outer Specular Glass Border -->
+    <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="17.25" fill="none" stroke="rgba(148,180,255,0.22)" stroke-width="1.5" />
+  </g>
+</svg>
