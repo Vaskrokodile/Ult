@@ -1,0 +1,67 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "LiquidAI/LFM3-1.7B",
+  "mode": "alien_v8_bitplane_lop3",
+  "use_int8_kv": true,
+  "unroll": 16,
+  "max_seq_len": 131328,
+  "num_full_blocks": 8272,
+  "load_s": 4.37,
+  "results": [
+    {
+      "ctx": 512,
+      "decode_tokens": 128,
+      "best_tok_s": 377.4,
+      "best_tpot_ms": 2.65,
+      "median_tok_s": 376.77,
+      "median_tpot_ms": 2.654,
+      "vram_alloc_gib": 2.62,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching: Paged KV caching is a paged KV caching (c) cation KV c is a K"
+    },
+    {
+      "ctx": 4096,
+      "decode_tokens": 128,
+      "best_tok_s": 360.34,
+      "best_tpot_ms": 2.775,
+      "median_tok_s": 358.53,
+      "median_tpot_ms": 2.789,
+      "vram_alloc_gib": 2.62,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV caching: KV caching: paging KV caching is a grouped KV caching mechanism: p. p. K"
+    },
+    {
+      "ctx": 32768,
+      "decode_tokens": 128,
+      "best_tok_s": 355.86,
+      "best_tpot_ms": 2.81,
+      "median_tok_s": 354.8,
+      "median_tpot_ms": 2.819,
+      "vram_alloc_gib": 2.62,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV capping: Paged KV caching: paging KV caching: a page: paging KV caching: p"
+    },
+    {
+      "ctx": 65536,
+      "decode_tokens": 128,
+      "best_tok_s": 353.69,
+      "best_tpot_ms": 2.827,
+      "median_tok_s": 351.28,
+      "median_tpot_ms": 2.847,
+      "vram_alloc_gib": 2.62,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " **Paged KV caching: Paged KV caching: describe the steps step by KV K - **Paged KV caching"
+    },
+    {
+      "ctx": 131072,
+      "decode_tokens": 128,
+      "best_tok_s": 348.62,
+      "best_tpot_ms": 2.868,
+      "median_tok_s": 346.1,
+      "median_tpot_ms": 2.889,
+      "vram_alloc_gib": 2.62,
+      "vram_peak_gib": 4.073,
+      "sample_preview": " Paged KV c KV caching: p.1) p.1) KV caching and grouped query processing for KV K. c"
+    }
+  ]
+}

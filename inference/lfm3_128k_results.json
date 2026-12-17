@@ -6,62 +6,62 @@
   "unroll": 16,
   "max_seq_len": 131328,
   "num_full_blocks": 8272,
-  "load_s": 26.58,
+  "load_s": 3.59,
   "results": [
     {
       "ctx": 512,
       "decode_tokens": 128,
-      "best_tok_s": 352.65,
-      "best_tpot_ms": 2.836,
-      "median_tok_s": 352.1,
-      "median_tpot_ms": 2.84,
+      "best_tok_s": 377.08,
+      "best_tpot_ms": 2.652,
+      "median_tok_s": 372.55,
+      "median_tpot_ms": 2.684,
       "vram_alloc_gib": 2.601,
       "vram_peak_gib": 4.073,
-      "sample_preview": " Paged KV caching is a paging KV caching (K c) is a paging KV caching and grouped-query (grouped"
+      "sample_preview": " Paged KV caching and grouped-query KV caching: paging KV caching and grouped KV c is the key KV c is"
     },
     {
       "ctx": 4096,
       "decode_tokens": 128,
-      "best_tok_s": 329.23,
-      "best_tpot_ms": 3.037,
-      "median_tok_s": 309.31,
-      "median_tpot_ms": 3.233,
+      "best_tok_s": 368.53,
+      "best_tpot_ms": 2.713,
+      "median_tok_s": 356.72,
+      "median_tpot_ms": 2.803,
       "vram_alloc_gib": 2.601,
       "vram_peak_gib": 4.073,
-      "sample_preview": " Step-by- paging KV caching: paged KV caching and grouped-query (group) K caching? (p. 1."
+      "sample_preview": " Step-by-step step-by-step: paged KV caching: paged KV caching: paging KV c caching and grouped KV"
     },
     {
       "ctx": 32768,
       "decode_tokens": 128,
-      "best_tok_s": 213.37,
-      "best_tpot_ms": 4.687,
-      "median_tok_s": 208.44,
-      "median_tpot_ms": 4.798,
+      "best_tok_s": 303.86,
+      "best_tpot_ms": 3.291,
+      "median_tok_s": 297.28,
+      "median_tpot_ms": 3.364,
       "vram_alloc_gib": 2.601,
       "vram_peak_gib": 4.073,
-      "sample_preview": " Paged KV caching: Paged KV caching: paging KV caching: Paged KV caching: describe the process of"
+      "sample_preview": " Paged KV caching: Paged KV caching: Paged KV caching is a paged KV KV caching (p"
     },
     {
       "ctx": 65536,
       "decode_tokens": 128,
-      "best_tok_s": 155.91,
-      "best_tpot_ms": 6.414,
-      "median_tok_s": 152.19,
-      "median_tpot_ms": 6.571,
+      "best_tok_s": 256.13,
+      "best_tpot_ms": 3.904,
+      "median_tok_s": 250.15,
+      "median_tpot_ms": 3.998,
       "vram_alloc_gib": 2.601,
       "vram_peak_gib": 4.073,
-      "sample_preview": " Paged KV caching: Paged K-paging KV: paged KV caching: a summary of the technical details. - First,"
+      "sample_preview": " Paged KV KV caching: paged K- K: paged K.   - Paged KV caching - KV c"
     },
     {
       "ctx": 131072,
       "decode_tokens": 128,
-      "best_tok_s": 97.54,
-      "best_tpot_ms": 10.252,
-      "median_tok_s": 93.04,
-      "median_tpot_ms": 10.748,
+      "best_tok_s": 190.72,
+      "best_tpot_ms": 5.243,
+      "median_tok_s": 185.88,
+      "median_tpot_ms": 5.38,
       "vram_alloc_gib": 2.601,
       "vram_peak_gib": 4.073,
-      "sample_preview": " Paged KV caching: (1) Paged KV c uses grouped queries and grouped query queries (group the grouped KV KV caching"
+      "sample_preview": " Paged KV caching: KV caching is a special variant of the paged KV c is a KV capping? (i)"
     }
   ]
 }

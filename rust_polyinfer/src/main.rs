@@ -28,6 +28,7 @@ struct CliArgs {
     max_ctx: Option<usize>,
     max_draft_ctx: Option<usize>,
     quest_stride: Option<usize>,
+    quest_sp: usize,
     vram_budget_gb: f64,
     cold_prune_tau: Option<f32>,
     top6_mass: f32,
@@ -61,6 +62,7 @@ fn parse_args() -> CliArgs {
     let mut max_ctx: Option<usize> = None;
     let mut max_draft_ctx: Option<usize> = None;
     let mut quest_stride: Option<usize> = None;
+    let mut quest_sp: usize = 0;
     let mut vram_budget_gb: f64 = 7.50;
     let mut cold_prune_tau: Option<f32> = None;
     let mut top6_mass: f32 = 0.0;
@@ -118,6 +120,10 @@ fn parse_args() -> CliArgs {
             }
             "--quest-stride" if i + 1 < args.len() => {
                 quest_stride = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--quest-sp" if i + 1 < args.len() => {
+                quest_sp = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
             "--vram-budget-gb" if i + 1 < args.len() => {
@@ -261,6 +267,7 @@ fn parse_args() -> CliArgs {
         max_ctx,
         max_draft_ctx,
         quest_stride,
+        quest_sp,
         vram_budget_gb,
         cold_prune_tau,
         top6_mass,
@@ -292,10 +299,71 @@ fn run_lfm3(cli: &CliArgs) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(r"E:\models\lfm3_rust_bin"));
     let max_unroll_cap = cli.unroll.max(32);
-    let mut engine = Lfm3Engine::load(&model_dir, max_unroll_cap, cli.bp_1pass, cli.ampere_conv, cli.v9_conv_sparse, cli.w3_conv)?;
+    let mut engine = Lfm3Engine::load(
+        &model_dir,
+        max_unroll_cap,
+        cli.bp_1pass,
+        cli.ampere_conv,
+        cli.v9_conv_sparse,
+        cli.w3_conv,
+        cli.max_ctx,
+        cli.quest_sp,
+    )?;
 
     engine.capture_unrolled_graph(cli.unroll)?;
     engine.capture_unrolled_graph(1)?;
+
+    if let Some(mc) = cli.max_ctx {
+        if mc > 2048 && !cli.suffix_m5 && !cli.suffix_m8 {
+            let ctxs: Vec<usize> = [512usize, 4096, 32768, 65536, 131072]
+                .into_iter()
+                .filter(|&c| c <= mc)
+                .collect();
+            let mode_label = if cli.quest_sp > 0 {
+                format!("Quest Top-{} SP ({} tok)", cli.quest_sp, cli.quest_sp * 64)
+            } else {
+                "Exact Full-Scan uint4+dp4a".to_string()
+            };
+            println!(
+                "\n=== Pure Rust LFM3-1.7B Long-Context Benchmark ({}, U={}, {} decode tokens, {} runs) ===",
+                mode_label, cli.unroll, cli.tokens, cli.runs
+            );
+            println!(
+                "{:>8} | {:>12} | {:>12} | {:>10} | {:>10}",
+                "ctx", "best tok/s", "med tok/s", "tpot (ms)", "gpu tok/s"
+            );
+            println!("{}", "-".repeat(64));
+            for ctx in ctxs {
+                // Warmup
+                engine.seed_long_context(ctx)?;
+                let _ = engine.decode_steps_zero_sync_bench(cli.unroll, cli.unroll)?;
+                let mut wall_tps = Vec::with_capacity(cli.runs);
+                let mut gpu_tps = Vec::with_capacity(cli.runs);
+                let mut tpot_ms = Vec::with_capacity(cli.runs);
+                for _ in 0..cli.runs {
+                    engine.seed_long_context(ctx)?;
+                    let (_, st) = engine.decode_steps_zero_sync_bench(cli.tokens, cli.unroll)?;
+                    wall_tps.push(st.tok_per_sec_wall);
+                    gpu_tps.push(st.tok_per_sec_gpu);
+                    tpot_ms.push(st.tpot_ms_gpu);
+                }
+                let mut sorted = wall_tps.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best_i = wall_tps
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap()
+                    .0;
+                let med = sorted[sorted.len() / 2];
+                println!(
+                    "{:>8} | {:>12.2} | {:>12.2} | {:>10.3} | {:>10.2}",
+                    ctx, wall_tps[best_i], med, tpot_ms[best_i], gpu_tps[best_i]
+                );
+            }
+            return Ok(());
+        }
+    }
 
     if cli.suffix_m8 {
         let mut runner = crate::lfm3::suffix_m8::Lfm3SuffixM8Runner::load(&engine, &model_dir)?;

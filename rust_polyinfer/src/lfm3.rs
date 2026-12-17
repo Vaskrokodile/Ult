@@ -96,6 +96,11 @@ struct KernelSet {
     sandwich_norm_residual_b1_2048: CUfunction,
     fused_qk_norm_partial_rope_kv_write_int8: CUfunction,
     fused_paged_gqa_decode_gated_int8_d128: CUfunction,
+    fused_paged_gqa4_splitk_dp4a_stage1: Option<CUfunction>,
+    fused_paged_gqa4_splitk_reduce_gated: Option<CUfunction>,
+    fused_paged_gqa4_quest_scout: Option<CUfunction>,
+    fused_paged_gqa4_quest_topk: Option<CUfunction>,
+    fused_paged_gqa4_quest_attend_stage1: Option<CUfunction>,
     cascaded_w1_hi_scout_2bit_lop3: CUfunction,
     fused_w1_lo_refine_w3_w4a16: CUfunction,
     fused_bitplane_1pass: Option<CUfunction>,
@@ -160,6 +165,21 @@ impl KernelSet {
             )?,
             fused_paged_gqa_decode_gated_int8_d128: drv
                 .module_get_function(module, "fused_paged_gqa_decode_gated_int8_d128_kernel")?,
+            fused_paged_gqa4_splitk_dp4a_stage1: drv
+                .module_get_function(module, "fused_paged_gqa4_splitk_dp4a_int8_d128_stage1_kernel")
+                .ok(),
+            fused_paged_gqa4_splitk_reduce_gated: drv
+                .module_get_function(module, "fused_paged_gqa4_splitk_reduce_gated_kernel")
+                .ok(),
+            fused_paged_gqa4_quest_scout: drv
+                .module_get_function(module, "fused_paged_gqa4_quest_scout_kernel")
+                .ok(),
+            fused_paged_gqa4_quest_topk: drv
+                .module_get_function(module, "fused_paged_gqa4_quest_topk_kernel")
+                .ok(),
+            fused_paged_gqa4_quest_attend_stage1: drv
+                .module_get_function(module, "fused_paged_gqa4_quest_attend_dp4a_int8_d128_stage1_kernel")
+                .ok(),
             cascaded_w1_hi_scout_2bit_lop3: drv
                 .module_get_function(module, "cascaded_w1_hi_scout_2bit_lop3_kernel")?,
             fused_w1_lo_refine_w3_w4a16: drv
@@ -298,6 +318,16 @@ struct KvConvCache {
     sliding_slot_mapping: CUdeviceptr,// (1,) int32
     positions: CUdeviceptr,          // (1,) int32
     seq_lens: CUdeviceptr,           // (1,) int32
+    splitk_part_m: CUdeviceptr,      // (16 * 28,) FP32
+    splitk_part_l: CUdeviceptr,      // (16 * 28,) FP32
+    splitk_part_o: CUdeviceptr,      // (16 * 28 * 128,) FP32
+    max_sp_per_seq: usize,
+    quest_top_k_sp: usize,
+    full_k_sp_min_i8: Vec<CUdeviceptr>, // 6 x (max_sp, 4, 128) int8
+    full_k_sp_max_i8: Vec<CUdeviceptr>, // 6 x (max_sp, 4, 128) int8
+    full_k_sp_sc: Vec<CUdeviceptr>,     // 6 x (max_sp, 4) BF16
+    quest_sp_scores: CUdeviceptr,       // (4, max_sp) FP32
+    quest_sel_ids: CUdeviceptr,         // (4, top_k_sp) int32
     all_allocs: Vec<CUdeviceptr>,
 }
 
@@ -352,6 +382,7 @@ pub struct Lfm3Engine {
     full_sin: CUdeviceptr,
     sliding_cos: CUdeviceptr,
     sliding_sin: CUdeviceptr,
+    extra_rope_allocs: Vec<CUdeviceptr>,
     c2f: C2fLmHeadWeights,
     layers: Vec<LayerWeights>,
     scratch: ScratchBuffers,
@@ -407,6 +438,37 @@ fn parse_kv_f32(kv: &HashMap<String, String>, key: &str, default: f32) -> f32 {
 }
 
 impl Lfm3Engine {
+    fn build_rope_tables_host(
+        head_dim: usize,
+        max_seq_len: usize,
+        theta: f64,
+        partial_rotary_factor: f64,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let rot_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
+        let half_hd = head_dim / 2;
+        let half_rot = rot_dim / 2;
+        let mut inv_freq = vec![0.0f64; half_hd];
+        for i in 0..half_rot {
+            inv_freq[i] = 1.0 / theta.powf((2 * i) as f64 / (rot_dim as f64));
+        }
+        let mut cos_t = vec![1.0f32; max_seq_len * head_dim];
+        let mut sin_t = vec![0.0f32; max_seq_len * head_dim];
+        for pos in 0..max_seq_len {
+            let p = pos as f64;
+            let base = pos * head_dim;
+            for i in 0..half_rot {
+                let ang = p * inv_freq[i];
+                let c = ang.cos() as f32;
+                let s = ang.sin() as f32;
+                cos_t[base + i] = c;
+                cos_t[base + half_hd + i] = c;
+                sin_t[base + i] = s;
+                sin_t[base + half_hd + i] = s;
+            }
+        }
+        (cos_t, sin_t)
+    }
+
     pub fn load(
         model_dir: &Path,
         max_unroll_cap: usize,
@@ -414,6 +476,8 @@ impl Lfm3Engine {
         use_ampere_conv: bool,
         use_v9_conv_sparse: bool,
         use_w3_conv: bool,
+        max_ctx_override: Option<usize>,
+        quest_top_k_sp: usize,
     ) -> Result<Self, String> {
         let use_v9_conv_sparse = use_v9_conv_sparse || use_w3_conv;
         let t0 = Instant::now();
@@ -530,10 +594,34 @@ impl Lfm3Engine {
 
         let embed_tokens = ptr_of("embed_tokens")?;
         let embedding_norm = ptr_of("embedding_norm")?;
-        let full_cos = ptr_of("full_cos")?;
-        let full_sin = ptr_of("full_sin")?;
-        let sliding_cos = ptr_of("sliding_cos")?;
-        let sliding_sin = ptr_of("sliding_sin")?;
+        let mut full_cos = ptr_of("full_cos")?;
+        let mut full_sin = ptr_of("full_sin")?;
+        let mut sliding_cos = ptr_of("sliding_cos")?;
+        let mut sliding_sin = ptr_of("sliding_sin")?;
+        let mut extra_rope_allocs: Vec<CUdeviceptr> = Vec::new();
+
+        if let Some(mc) = max_ctx_override {
+            let target_seq = (mc + 256) as i32;
+            if target_seq > config.max_seq_len {
+                config.max_seq_len = target_seq;
+                let hd = config.head_dim as usize;
+                let msl = config.max_seq_len as usize;
+                let (fc, fs) = Self::build_rope_tables_host(hd, msl, 1_000_000.0, 0.5);
+                let (sc, ss) = Self::build_rope_tables_host(hd, msl, 10_000.0, 1.0);
+                let upload_f32 = |v: &[f32], allocs: &mut Vec<CUdeviceptr>| -> Result<CUdeviceptr, String> {
+                    let bytes = v.len() * 4;
+                    let p = drv.mem_alloc(bytes)?;
+                    let slice = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, bytes) };
+                    drv.memcpy_htod(p, slice)?;
+                    allocs.push(p);
+                    Ok(p)
+                };
+                full_cos = upload_f32(&fc, &mut extra_rope_allocs)?;
+                full_sin = upload_f32(&fs, &mut extra_rope_allocs)?;
+                sliding_cos = upload_f32(&sc, &mut extra_rope_allocs)?;
+                sliding_sin = upload_f32(&ss, &mut extra_rope_allocs)?;
+            }
+        }
 
         let c2f = C2fLmHeadWeights {
             v_proj: ptr_of("c2f.v_proj")?,
@@ -704,7 +792,7 @@ impl Lfm3Engine {
         }
 
         let scratch = Self::alloc_scratch(&drv, &config, max_unroll_cap)?;
-        let cache = Self::alloc_cache(&drv, &config, conv_idx, full_idx, slid_idx, stream)?;
+        let cache = Self::alloc_cache(&drv, &config, conv_idx, full_idx, slid_idx, quest_top_k_sp, stream)?;
 
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
@@ -740,6 +828,7 @@ impl Lfm3Engine {
             full_sin,
             sliding_cos,
             sliding_sin,
+            extra_rope_allocs,
             c2f,
             layers,
             scratch,
@@ -804,6 +893,7 @@ impl Lfm3Engine {
         n_conv: usize,
         n_full: usize,
         n_slid: usize,
+        quest_top_k_sp: usize,
         stream: CUstream,
     ) -> Result<KvConvCache, String> {
         let bs = cfg.block_size as usize;
@@ -857,6 +947,30 @@ impl Lfm3Engine {
         let sliding_slot_mapping = Self::alloc_zero(drv, 4, &mut all)?;
         let positions = Self::alloc_zero(drv, 4, &mut all)?;
         let seq_lens = Self::alloc_zero(drv, 4, &mut all)?;
+        let n_q = cfg.num_q_heads as usize;
+        let splitk_part_m = Self::alloc_zero(drv, n_q * 28 * 4, &mut all)?;
+        let splitk_part_l = Self::alloc_zero(drv, n_q * 28 * 4, &mut all)?;
+        let splitk_part_o = Self::alloc_zero(drv, n_q * 28 * hd * 4, &mut all)?;
+
+        let max_sp_per_seq = ((cfg.max_seq_len as usize) + 63) / 64;
+        let mut full_k_sp_min_i8 = Vec::new();
+        let mut full_k_sp_max_i8 = Vec::new();
+        let mut full_k_sp_sc = Vec::new();
+        let (quest_sp_scores, quest_sel_ids) = if quest_top_k_sp > 0 {
+            let sp_kv_bytes = max_sp_per_seq * n_kv * hd;
+            let sp_sc_bytes = max_sp_per_seq * n_kv * 2;
+            for _ in 0..n_full {
+                full_k_sp_min_i8.push(Self::alloc_zero(drv, sp_kv_bytes, &mut all)?);
+                full_k_sp_max_i8.push(Self::alloc_zero(drv, sp_kv_bytes, &mut all)?);
+                full_k_sp_sc.push(Self::alloc_zero(drv, sp_sc_bytes, &mut all)?);
+            }
+            (
+                Self::alloc_zero(drv, n_kv * max_sp_per_seq * 4, &mut all)?,
+                Self::alloc_zero(drv, n_kv * quest_top_k_sp * 4, &mut all)?,
+            )
+        } else {
+            (0, 0)
+        };
 
         Ok(KvConvCache {
             num_full_blocks,
@@ -877,6 +991,16 @@ impl Lfm3Engine {
             sliding_slot_mapping,
             positions,
             seq_lens,
+            splitk_part_m,
+            splitk_part_l,
+            splitk_part_o,
+            max_sp_per_seq,
+            quest_top_k_sp,
+            full_k_sp_min_i8,
+            full_k_sp_max_i8,
+            full_k_sp_sc,
+            quest_sp_scores,
+            quest_sel_ids,
             all_allocs: all,
         })
     }
@@ -1321,8 +1445,182 @@ impl Lfm3Engine {
                         )?;
                     }
 
-                    // Paged GQA Decode Gated (INT8 KV)
+                    // Paged GQA Decode Gated (INT8 KV — Exp 12 Quest / dp4a Split-KV for long-ctx full attn)
+                    if !*is_sliding
+                        && cfg.max_seq_len > 2048
+                        && ca.quest_top_k_sp > 0
+                        && k.fused_paged_gqa4_quest_scout.is_some()
+                        && k.fused_paged_gqa4_quest_topk.is_some()
+                        && k.fused_paged_gqa4_quest_attend_stage1.is_some()
+                        && k.fused_paged_gqa4_splitk_reduce_gated.is_some()
                     {
+                        let mut p_q = sc.q_rot_buf;
+                        let mut p_sp_min = ca.full_k_sp_min_i8[*kv_idx];
+                        let mut p_sp_max = ca.full_k_sp_max_i8[*kv_idx];
+                        let mut p_sp_sc = ca.full_k_sp_sc[*kv_idx];
+                        let mut p_sl = ca.seq_lens;
+                        let mut p_scores = ca.quest_sp_scores;
+                        let mut p_sel = ca.quest_sel_ids;
+                        let mut max_sp = ca.max_sp_per_seq as i32;
+                        let mut top_k_sp = ca.quest_top_k_sp as i32;
+                        let mut num_scout_splits: i32 = 7;
+                        let mut num_attn_splits: i32 = 7;
+
+                        let mut params_scout = [
+                            arg_ptr(&mut p_q),
+                            arg_ptr(&mut p_sp_min),
+                            arg_ptr(&mut p_sp_max),
+                            arg_ptr(&mut p_sp_sc),
+                            arg_ptr(&mut p_sl),
+                            arg_ptr(&mut p_scores),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut max_sp),
+                            arg_ptr(&mut num_scout_splits),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_quest_scout.unwrap(),
+                            (n_kv as u32, num_scout_splits as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params_scout,
+                        )?;
+
+                        let mut params_topk = [
+                            arg_ptr(&mut p_scores),
+                            arg_ptr(&mut p_sl),
+                            arg_ptr(&mut p_sel),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut max_sp),
+                            arg_ptr(&mut top_k_sp),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_quest_topk.unwrap(),
+                            (n_kv as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params_topk,
+                        )?;
+
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_bt = bt;
+                        let mut p_pm = ca.splitk_part_m;
+                        let mut p_pl = ca.splitk_part_l;
+                        let mut p_po = ca.splitk_part_o;
+                        let mut params_att = [
+                            arg_ptr(&mut p_q),
+                            arg_ptr(&mut p_ki8),
+                            arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc),
+                            arg_ptr(&mut p_vsc),
+                            arg_ptr(&mut p_bt),
+                            arg_ptr(&mut p_sl),
+                            arg_ptr(&mut p_sel),
+                            arg_ptr(&mut p_pm),
+                            arg_ptr(&mut p_pl),
+                            arg_ptr(&mut p_po),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut max_blocks),
+                            arg_ptr(&mut block_size),
+                            arg_ptr(&mut top_k_sp),
+                            arg_ptr(&mut num_attn_splits),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_quest_attend_stage1.unwrap(),
+                            (n_kv as u32, num_attn_splits as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params_att,
+                        )?;
+
+                        let mut p_g = sc.gate_buf;
+                        let mut p_out = sc.op_tmp_buf;
+                        let mut params_red = [
+                            arg_ptr(&mut p_pm),
+                            arg_ptr(&mut p_pl),
+                            arg_ptr(&mut p_po),
+                            arg_ptr(&mut p_g),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut num_attn_splits),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_splitk_reduce_gated.unwrap(),
+                            (n_q as u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            s,
+                            &mut params_red,
+                        )?;
+                    } else if !*is_sliding
+                        && cfg.max_seq_len > 2048
+                        && k.fused_paged_gqa4_splitk_dp4a_stage1.is_some()
+                        && k.fused_paged_gqa4_splitk_reduce_gated.is_some()
+                    {
+                        let mut p_q = sc.q_rot_buf;
+                        let mut p_ki8 = k_ci8;
+                        let mut p_vi8 = v_ci8;
+                        let mut p_ksc = k_sc;
+                        let mut p_vsc = v_sc;
+                        let mut p_bt = bt;
+                        let mut p_sl = ca.seq_lens;
+                        let mut p_pm = ca.splitk_part_m;
+                        let mut p_pl = ca.splitk_part_l;
+                        let mut p_po = ca.splitk_part_o;
+                        let mut num_splits: i32 = 28;
+                        let mut params1 = [
+                            arg_ptr(&mut p_q),
+                            arg_ptr(&mut p_ki8),
+                            arg_ptr(&mut p_vi8),
+                            arg_ptr(&mut p_ksc),
+                            arg_ptr(&mut p_vsc),
+                            arg_ptr(&mut p_bt),
+                            arg_ptr(&mut p_sl),
+                            arg_ptr(&mut p_pm),
+                            arg_ptr(&mut p_pl),
+                            arg_ptr(&mut p_po),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut n_kv),
+                            arg_ptr(&mut max_blocks),
+                            arg_ptr(&mut block_size),
+                            arg_ptr(&mut num_splits),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_splitk_dp4a_stage1.unwrap(),
+                            (n_kv as u32, num_splits as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &mut params1,
+                        )?;
+
+                        let mut p_g = sc.gate_buf;
+                        let mut p_out = sc.op_tmp_buf;
+                        let mut params2 = [
+                            arg_ptr(&mut p_pm),
+                            arg_ptr(&mut p_pl),
+                            arg_ptr(&mut p_po),
+                            arg_ptr(&mut p_g),
+                            arg_ptr(&mut p_out),
+                            arg_ptr(&mut n_q),
+                            arg_ptr(&mut num_splits),
+                        ];
+                        self.drv.launch_kernel(
+                            k.fused_paged_gqa4_splitk_reduce_gated.unwrap(),
+                            (n_q as u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            s,
+                            &mut params2,
+                        )?;
+                    } else {
                         let mut p_q = sc.q_rot_buf;
                         let mut p_ki8 = k_ci8;
                         let mut p_vi8 = v_ci8;
@@ -2097,6 +2395,27 @@ impl Lfm3Engine {
         let first_next = self.read_i64_slice(self.scratch.g_token_ids, 1)?[0];
         Ok(first_next)
     }
+
+    /// Seed slot 0 at exact `target_ctx` tokens for Pure Rust long-context (up to 128K) benchmarking.
+    pub fn seed_long_context(&self, target_ctx: usize) -> Result<(), String> {
+        self.reset_for_fresh_sequence()?;
+        let bs = self.config.block_size as usize;
+        let lb = target_ctx / bs;
+        let off = target_ctx % bs;
+        let full_phys = (lb + 1) as i32;
+        let full_slot = full_phys * (bs as i32) + (off as i32);
+        let num_slid_active = ((self.config.sliding_window as usize) / bs) + 1;
+        let slid_phys = ((lb % num_slid_active) + 1) as i32;
+        let slid_slot = slid_phys * (bs as i32) + (off as i32);
+
+        self.write_i32_slice(self.cache.positions, &[target_ctx as i32])?;
+        self.write_i32_slice(self.cache.seq_lens, &[(target_ctx + 1) as i32])?;
+        self.write_i32_slice(self.cache.full_slot_mapping, &[full_slot])?;
+        self.write_i32_slice(self.cache.sliding_slot_mapping, &[slid_slot])?;
+        self.write_i64_slice(self.scratch.g_token_ids, &[124894])?;
+        self.drv.stream_synchronize(self.stream)?;
+        Ok(())
+    }
 }
 
 impl Drop for Lfm3Engine {
@@ -2105,6 +2424,9 @@ impl Drop for Lfm3Engine {
         for (_, g) in self.graphs.drain() {
             let _ = self.drv.graph_exec_destroy(g.exec);
             let _ = self.drv.graph_destroy(g.graph);
+        }
+        for &p in &self.extra_rope_allocs {
+            let _ = self.drv.mem_free(p);
         }
         for &p in &self.scratch.all_allocs {
             let _ = self.drv.mem_free(p);
