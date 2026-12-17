@@ -17,3 +17,4 @@ app/src-tauri/target/
 app/dist/
 .pytest_cache/
 .venv-vllm/
+.ult_api_keys.json

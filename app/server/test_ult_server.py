@@ -265,3 +265,76 @@ def test_full_orchestrator_goal_and_message_board_e2e(mock_vllm_url):
         # Cleanup
         client.post("/api/orchestrator/disable")
         client.post("/api/vllm/stop")
+
+
+def test_openai_gateway_keys_auth_streaming_and_rate_limit(mock_vllm_url):
+    from server.ult_server import api_key_manager
+
+    with TestClient(app) as client:
+        # Ensure auth is required
+        client.post("/api/keys/settings", json={"require_auth": True})
+
+        # Connect mock vLLM so lfm3-1.7b is loaded & streamable
+        r_start = client.post("/api/vllm/start", json={"mode": "external", "endpoint": mock_vllm_url})
+        assert r_start.status_code == 200 and r_start.json()["ok"] is True
+
+        # 1. Missing Bearer key -> 401
+        r_noauth = client.get("/v1/models")
+        assert r_noauth.status_code == 401
+
+        # 2. Generate key (rate limit 2 rpm, scoped to lfm3-1.7b)
+        r_new = client.post(
+            "/api/keys",
+            json={"name": "PyTest Harness", "allowed_models": ["lfm3-1.7b"], "rate_limit_rpm": 3},
+        )
+        assert r_new.status_code == 200
+        raw_key = r_new.json()["api_key"]
+        key_id = r_new.json()["record"]["id"]
+        assert raw_key.startswith("sk-ult-")
+
+        # Verify plaintext key is NOT stored on disk (SHA-256 hash only)
+        if api_key_manager.store_path.is_file():
+            disk_txt = api_key_manager.store_path.read_text(encoding="utf-8")
+            assert raw_key not in disk_txt
+
+        auth_hdr = {"Authorization": f"Bearer {raw_key}"}
+
+        # 3. GET /v1/models with valid key -> 200 and exposes lfm3-1.7b
+        r_mod = client.get("/v1/models", headers=auth_hdr)
+        assert r_mod.status_code == 200
+        ids = [m["id"] for m in r_mod.json()["data"]]
+        assert "lfm3-1.7b" in ids
+
+        # 4. POST /v1/chat/completions (non-streaming) -> 200 OpenAI format
+        r_chat = client.post(
+            "/v1/chat/completions",
+            headers=auth_hdr,
+            json={"model": "lfm3-1.7b", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+        )
+        assert r_chat.status_code == 200
+        body = r_chat.json()
+        assert body["object"] == "chat.completion"
+        assert body["choices"][0]["message"]["content"]
+
+        # 5. POST /v1/chat/completions (streaming SSE) -> 200 with [DONE]
+        r_sse = client.post(
+            "/v1/chat/completions",
+            headers=auth_hdr,
+            json={"model": "lfm3-1.7b", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+        assert r_sse.status_code == 200
+        assert "chat.completion.chunk" in r_sse.text
+        assert "data: [DONE]" in r_sse.text
+
+        # 6. 4th request within 60s -> 429 rate limited!
+        r_429 = client.get("/v1/models", headers=auth_hdr)
+        assert r_429.status_code == 429
+
+        # 7. Revoke key -> 401
+        client.post(f"/api/keys/{key_id}/revoke")
+        r_rev = client.get("/v1/models", headers=auth_hdr)
+        assert r_rev.status_code == 401
+
+        # Cleanup
+        client.delete(f"/api/keys/{key_id}")
+        client.post("/api/vllm/stop")

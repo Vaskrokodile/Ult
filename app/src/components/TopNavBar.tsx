@@ -2,6 +2,7 @@ import {
   Cpu,
   GitBranch,
   Kanban,
+  KeyRound,
   Minus,
   Network,
   SlidersHorizontal,
@@ -97,6 +98,15 @@ export function TopNavBar({
           >
             <SlidersHorizontal size={12} style={{ marginRight: 5 }} />
             <span>Parameters</span>
+          </button>
+
+          <button
+            type="button"
+            className={`board-subview-btn ${activeView === 'api' ? 'active' : ''}`}
+            onClick={() => onNavigate('api')}
+          >
+            <KeyRound size={12} style={{ marginRight: 5 }} />
+            <span>API Keys</span>
           </button>
         </nav>
       </div>

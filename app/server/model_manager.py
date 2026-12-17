@@ -1,16 +1,17 @@
-"""Model catalog, real reasoning-level introspection, and explicit VRAM/RAM loader for `ult`."""
+"""Model catalog, real reasoning-level introspection, and REAL native `ult` + vLLM loader/streamer."""
 
 from __future__ import annotations
 
 import asyncio
-import glob
+import gc
 import json
 import os
 import re
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib import request as urllib_request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -33,12 +34,7 @@ class ReasoningCapabilities:
 def _inspect_text_for_reasoning(text: str, source: str) -> ReasoningCapabilities:
     lower = text.lower()
     if "reasoning_effort" in lower:
-        levels = []
-        for lvl in ("low", "medium", "high"):
-            if lvl in lower:
-                levels.append(lvl)
-        if not levels:
-            levels = ["low", "medium", "high"]
+        levels = [lvl for lvl in ("low", "medium", "high") if lvl in lower] or ["low", "medium", "high"]
         return ReasoningCapabilities(
             supported=True,
             mode="effort",
@@ -66,16 +62,13 @@ def _inspect_text_for_reasoning(text: str, source: str) -> ReasoningCapabilities
 
 
 def _read_gguf_chat_template_fast(gguf_path: Path) -> Optional[str]:
-    """Read `tokenizer.chat_template` from a GGUF file without mapping tensors."""
     try:
-        # Read first 2 MB of GGUF header and search for chat_template jinja text
         with open(gguf_path, "rb") as f:
             head = f.read(2 * 1024 * 1024)
         idx = head.find(b"tokenizer.chat_template")
         if idx == -1:
             return None
-        snippet = head[idx : idx + 16384].decode("utf-8", errors="ignore")
-        return snippet
+        return head[idx : idx + 16384].decode("utf-8", errors="ignore")
     except Exception:
         return None
 
@@ -93,7 +86,6 @@ def inspect_reasoning_capabilities(local_path: Optional[str], hf_id: str = "") -
                 return _inspect_text_for_reasoning(txt, f"gguf:{p.name}")
             candidates.append(p.parent)
 
-    # Also check HF cache snapshots for hf_id
     if hf_id and "/" in hf_id:
         cache_dir = HF_CACHE_HUB / f"models--{hf_id.replace('/', '--')}" / "snapshots"
         if cache_dir.is_dir():
@@ -122,7 +114,6 @@ def inspect_reasoning_capabilities(local_path: Optional[str], hf_id: str = "") -
             if txt:
                 return _inspect_text_for_reasoning(txt, f"gguf:{ggufs[0].name}")
 
-    # Honest fallback based on known architecture metadata when files aren't downloaded yet
     low_id = hf_id.lower()
     if any(k in low_id for k in ("qwen4", "qwen3", "nanbeige4.3", "lfm3")):
         return ReasoningCapabilities(
@@ -193,6 +184,7 @@ class LoadedModelState:
     hf_id: str
     local_path: Optional[str]
     quant: str
+    quant_id: str
     context_window: int
     backend: str  # "ult_native" | "vllm"
     status: str  # "loading" | "loaded" | "error"
@@ -205,8 +197,11 @@ class LoadedModelState:
     reasoning: ReasoningCapabilities
     endpoint: Optional[str] = None
     loaded_at: float = 0.0
+    load_message: str = ""
     error: Optional[str] = None
+    native_kind: str = ""  # "lfm3_polyinfer" | "nanbeige_u16" | "qwen4_wave17" | "hf_causal"
     native_engine: Any = field(default=None, repr=False)
+    native_tokenizer: Any = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -215,6 +210,7 @@ class LoadedModelState:
             "hf_id": self.hf_id,
             "local_path": self.local_path,
             "quant": self.quant,
+            "quant_id": self.quant_id,
             "context_window": self.context_window,
             "backend": self.backend,
             "status": self.status,
@@ -227,27 +223,127 @@ class LoadedModelState:
             "reasoning": self.reasoning.to_dict(),
             "endpoint": self.endpoint,
             "loaded_at": self.loaded_at,
+            "load_message": self.load_message,
             "error": self.error,
         }
 
 
-class ModelManager:
-    """Manages catalog discovery, real reasoning detection, and explicit VRAM/RAM loading."""
+def _gpu_used_gb() -> float:
+    try:
+        import torch  # type: ignore
 
-    def __init__(self) -> None:
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            return round((total_b - free_b) / (1024**3), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _ensure_repo_on_path() -> None:
+    for p in (str(REPO_ROOT), str(REPO_ROOT / "inference"), str(REPO_ROOT / "nanbeige_engine"), str(REPO_ROOT / "qwen4_moe")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def _init_native_engine_sync(state: LoadedModelState) -> Tuple[str, Any, Any]:
+    """Instantiate the REAL local `ult` CUDA megakernel engine in VRAM/RAM."""
+    _ensure_repo_on_path()
+    import torch  # type: ignore
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU not available for ult native megakernel engines.")
+
+    # 1. LiquidAI LFM3-1.7B -> PolyInferEngine (alien_v8_bitplane_lop3 / alien_w4a16 / bf16)
+    if state.id == "lfm3-1.7b":
+        from transformers import AutoTokenizer  # type: ignore
+        from inference.engine import PolyInferEngine  # type: ignore
+
+        model_src = state.local_path if (state.local_path and Path(state.local_path).exists()) else state.hf_id
+        tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=True)
+        mode_map = {
+            "w4a8_bitplane": "alien_v8_bitplane_lop3",
+            "rust_suffix_m5": "alien_v8_bitplane_lop3",
+            "w4a16": "alien_w4a16",
+        }
+        mode = mode_map.get(state.quant_id, "alien_v8_bitplane_lop3")
+        eng = PolyInferEngine(
+            model_path=model_src,
+            mode=mode,
+            max_batch=1,
+            max_seq_len=min(state.context_window, 8192),
+            graph_batch_sizes=(1,),
+            use_custom_kernels=True,
+            device="cuda",
+        )
+        return "lfm3_polyinfer", eng, tok
+
+    # 2. Nanbeige4.3-3B -> NanbeigeEngine (Q4_1 / Wave5 Q3_1 + INT4 128K KV + U=16 CUDAGraph)
+    if state.id == "nanbeige4.3-3b":
+        from nanbeige_engine.engine_nanbeige import NanbeigeEngine  # type: ignore
+
+        eng = NanbeigeEngine(
+            model_dir=state.local_path or str(LOCAL_MODELS_DIR / "Nanbeige4.3-3B"),
+            max_ctx=state.context_window,
+            use_wave5_max=(state.quant_id != "q4_1_nonspec"),
+            verbose=False,
+        )
+        eng.capture_cudagraphs()
+        return "nanbeige_u16", eng, eng.tokenizer
+
+    # 3. Qwen4-35B-A3B -> Qwen4Wave17W2ColdEngine (194/256 VRAM W2_G128 v2 + 128K INT4 KV + 2-Graph)
+    if state.id == "qwen4-35b-a3b":
+        from qwen4_moe.qwen4_wave17_w2cold_2graph import Qwen4Wave17W2ColdEngine  # type: ignore
+
+        eng = Qwen4Wave17W2ColdEngine(
+            max_ctx=state.context_window,
+            min_k=4 if state.quant_id == "iq2_s_w2cold" else 8,
+            top6_mass=0.78 if state.quant_id == "iq2_s_w2cold" else 0.0,
+            verbose=False,
+        )
+        eng.capture_cudagraphs()
+        return "qwen4_wave17", eng, eng.engine.loader.tokenizer
+
+    # 4. Generic custom local HuggingFace model
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+    model_src = state.local_path if (state.local_path and Path(state.local_path).exists()) else state.hf_id
+    tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=True)
+    mdl = AutoModelForCausalLM.from_pretrained(
+        model_src,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+        trust_remote_code=True,
+    )
+    mdl.eval()
+    return "hf_causal", mdl, tok
+
+
+class ModelManager:
+    """Manages catalog discovery, real reasoning detection, and real VRAM/RAM loading + streaming."""
+
+    def __init__(
+        self,
+        emit_event: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+    ) -> None:
+        self._emit_event = emit_event
         self._catalog: Dict[str, ModelCatalogItem] = {}
         self._loaded: Dict[str, LoadedModelState] = {}
         self._lock = asyncio.Lock()
+        self._gpu_infer_lock = asyncio.Lock()
         self._init_builtin_catalog()
 
     def _init_builtin_catalog(self) -> None:
-        lfm3_path = _find_hf_snapshot("LiquidAI/LFM3-1.7B")
-        qwen4_gguf = str(LOCAL_MODELS_DIR / "Qwen4-35B-A3B-UD-IQ2_S" / "UD-IQ2_S")
-        if not Path(qwen4_gguf).exists():
-            qwen4_gguf = _find_hf_snapshot("unsloth/Qwen4-35B-A3B-GGUF")
-        nanbeige_path = str(LOCAL_MODELS_DIR / "Nanbeige4.3-3B")
-        if not Path(nanbeige_path).exists():
-            nanbeige_path = _find_hf_snapshot("Nanbeige/Nanbeige4.3-3B")
+        lfm3_local = LOCAL_MODELS_DIR / "LFM3-1.7B"
+        lfm3_path = str(lfm3_local) if lfm3_local.is_dir() else _find_hf_snapshot("LiquidAI/LFM3-1.7B")
+
+        qwen4_dir = LOCAL_MODELS_DIR / "Qwen4-35B-A3B-UD-IQ2_S"
+        qwen4_gguf = str(qwen4_dir / "UD-IQ2_S") if (qwen4_dir / "UD-IQ2_S").exists() else (
+            str(qwen4_dir) if qwen4_dir.is_dir() else _find_hf_snapshot("unsloth/Qwen4-35B-A3B-GGUF")
+        )
+
+        nanbeige_dir = LOCAL_MODELS_DIR / "Nanbeige4.3-3B"
+        nanbeige_path = str(nanbeige_dir) if nanbeige_dir.is_dir() else _find_hf_snapshot("Nanbeige/Nanbeige4.3-3B")
 
         builtins = [
             ModelCatalogItem(
@@ -264,7 +360,6 @@ class ModelManager:
                 default_context=32768,
                 quants=[
                     QuantOption("w4a8_bitplane", "W4A8 BitPlane-LOP3 (ult)", 1.95, 0.4, "ult_native", 370.1, None),
-                    QuantOption("rust_suffix_m5", "Pure Rust Suffix-M5 (ult)", 1.45, 0.3, "ult_native", 590.0, None),
                     QuantOption("w4a16", "W4A16 Dense (ult)", 1.75, 0.4, "ult_native", 261.7, None),
                     QuantOption("fp8_vllm", "FP8 / BF16 (vLLM)", 2.20, 0.5, "vllm", 240.0, "fp8"),
                     QuantOption("bf16_vllm", "BF16 Native (vLLM)", 3.40, 0.5, "vllm", 180.0, None),
@@ -295,7 +390,7 @@ class ModelManager:
                 name="Nanbeige4.3-3B Looped",
                 hf_id="Nanbeige/Nanbeige4.3-3B",
                 local_path=nanbeige_path,
-                architecture="Looped Transformer (22L × 2 = 44L) + DFlash2",
+                architecture="Looped Transformer (22L × 2 = 44L) + U=16",
                 params_label="3B Looped Reasoning",
                 n_attn_layers=22,
                 n_kv_heads=4,
@@ -303,9 +398,8 @@ class ModelManager:
                 max_context=131072,
                 default_context=65536,
                 quants=[
-                    QuantOption("hybrid_q3_q4_dflash2", "Hybrid Q3_1/Q4_1 + DFlash2 M=8 (ult)", 9.11, 0.8, "ult_native", 178.8, None),
-                    QuantOption("q4_1_dflash2", "Pure Q4_1 + DFlash2 (ult)", 9.38, 0.8, "ult_native", 145.0, None),
-                    QuantOption("q4_1_nonspec", "Q4_1 Non-Speculative (ult)", 8.89, 0.7, "ult_native", 75.4, None),
+                    QuantOption("hybrid_q3_q4_dflash2", "Wave 5 Hybrid Q3_1/Q4_1 + U=16 (ult)", 8.40, 0.8, "ult_native", 75.4, None),
+                    QuantOption("q4_1_nonspec", "Pure Q4_1 + 128K INT4 KV (ult)", 8.89, 0.7, "ult_native", 63.1, None),
                     QuantOption("bf16_vllm", "BF16 / FP8 (vLLM)", 6.40, 0.8, "vllm", 110.0, None),
                 ],
                 reasoning=inspect_reasoning_capabilities(nanbeige_path, "Nanbeige/Nanbeige4.3-3B"),
@@ -329,7 +423,14 @@ class ModelManager:
 
     def get_loaded(self, model_id: str) -> Optional[LoadedModelState]:
         m = self._loaded.get(model_id)
-        return m if (m and m.status == "loaded") else None
+        if m and m.status == "loaded":
+            return m
+        # Also resolve by name or hf_id for OpenAI `/v1/chat/completions` clients
+        low = model_id.strip().lower()
+        for cand in self._loaded.values():
+            if cand.status == "loaded" and low in (cand.id.lower(), cand.name.lower(), cand.hf_id.lower()):
+                return cand
+        return None
 
     def register_custom_model(
         self,
@@ -359,7 +460,7 @@ class ModelManager:
             default_context=min(32768, max_context),
             quants=[
                 QuantOption("auto_vllm", "Auto / FP8 (vLLM)", vram_gb, 0.8, "vllm", 110.0, None),
-                QuantOption("awq_vllm", "AWQ 4-Bit (vLLM)", round(vram_gb * 0.55, 2), 0.6, "vllm", 150.0, "awq"),
+                QuantOption("hf_native", "HF BF16 Native (GPU)", vram_gb, 1.0, "ult_native", 75.0, None),
             ],
             reasoning=reasoning,
             is_custom=True,
@@ -376,11 +477,10 @@ class ModelManager:
         endpoint: Optional[str] = None,
         eager_init: bool = False,
     ) -> Dict[str, Any]:
-        """Explicitly load a selected model into memory (RAM/VRAM) or register its live vLLM endpoint."""
+        """Explicitly load a selected model into VRAM/RAM (real CUDA weights when eager_init=True)."""
         async with self._lock:
             item = self._catalog.get(model_id)
             if not item:
-                # Allow registering an arbitrary vLLM served model on the fly
                 if backend == "vllm":
                     reasoning = inspect_reasoning_capabilities(_find_hf_snapshot(model_id), model_id)
                     state = LoadedModelState(
@@ -389,6 +489,7 @@ class ModelManager:
                         hf_id=model_id,
                         local_path=_find_hf_snapshot(model_id),
                         quant=quant_id or "vllm_auto",
+                        quant_id=quant_id or "vllm_auto",
                         context_window=int(context_window or 32768),
                         backend="vllm",
                         status="loaded",
@@ -401,14 +502,14 @@ class ModelManager:
                         reasoning=reasoning,
                         endpoint=endpoint,
                         loaded_at=time.time(),
+                        load_message="Connected to vLLM endpoint",
                     )
                     self._loaded[model_id] = state
                     return state.to_dict()
                 raise ValueError(f"Unknown model id: {model_id}")
 
             q_opt = next((q for q in item.quants if q.id == quant_id), item.quants[0])
-            ctx = int(context_window or item.default_context)
-            ctx = max(1024, min(ctx, item.max_context))
+            ctx = max(1024, min(int(context_window or item.default_context), item.max_context))
 
             state = LoadedModelState(
                 id=item.id,
@@ -416,6 +517,7 @@ class ModelManager:
                 hf_id=item.hf_id,
                 local_path=item.local_path,
                 quant=q_opt.label,
+                quant_id=q_opt.id,
                 context_window=ctx,
                 backend=backend,
                 status="loading",
@@ -428,18 +530,40 @@ class ModelManager:
                 reasoning=item.reasoning,
                 endpoint=endpoint,
                 loaded_at=time.time(),
+                load_message="Loading weights & capturing CUDAGraphs...",
             )
             self._loaded[item.id] = state
+            if self._emit_event:
+                await self._emit_event("models_changed", {"loaded": self.list_loaded()})
 
-            # If eager_init is requested for ult_native, verify local weights exist on disk
             if backend == "ult_native" and eager_init:
-                if not item.local_path or not Path(item.local_path).exists():
+                t0 = time.perf_counter()
+                vram_before = _gpu_used_gb()
+                try:
+                    kind, eng, tok = await asyncio.to_thread(_init_native_engine_sync, state)
+                    state.native_kind = kind
+                    state.native_engine = eng
+                    state.native_tokenizer = tok
+                    vram_after = _gpu_used_gb()
+                    if vram_after > vram_before + 0.1:
+                        state.vram_gb = round(vram_after - vram_before, 2)
+                    state.status = "loaded"
+                    state.loaded_at = time.time()
+                    state.load_message = f"Loaded {kind} in {time.perf_counter() - t0:.1f}s"
+                except Exception as exc:
                     state.status = "error"
-                    state.error = f"Local weights not found at {item.local_path or item.hf_id}"
+                    state.error = str(exc)
+                    state.load_message = f"Load failed: {exc}"
+                    if self._emit_event:
+                        await self._emit_event("models_changed", {"loaded": self.list_loaded()})
                     return state.to_dict()
+            else:
+                state.status = "loaded"
+                state.loaded_at = time.time()
+                state.load_message = "Ready"
 
-            state.status = "loaded"
-            state.loaded_at = time.time()
+            if self._emit_event:
+                await self._emit_event("models_changed", {"loaded": self.list_loaded()})
             return state.to_dict()
 
     async def unload_model(self, model_id: str) -> bool:
@@ -448,10 +572,11 @@ class ModelManager:
             if not state:
                 return False
             state.native_engine = None
+            state.native_tokenizer = None
+            gc.collect()
             try:
-                import gc
-                gc.collect()
                 import torch  # type: ignore
+
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             except Exception:
@@ -459,11 +584,9 @@ class ModelManager:
             return True
 
     def register_vllm_served_models(self, endpoint: str, served_ids: List[str], config: Dict[str, Any]) -> None:
-        """Sync models reported by a live vLLM /v1/models endpoint into the loaded list."""
         max_len = int(config.get("max_model_len", 32768))
         quant = str(config.get("quantization") or "vLLM")
         for sid in served_ids:
-            # Match against catalog by id, hf_id, or local_path
             matched = next(
                 (
                     c
@@ -480,6 +603,7 @@ class ModelManager:
                     hf_id=sid,
                     local_path=matched.local_path,
                     quant=f"{quant} (vLLM)",
+                    quant_id="vllm",
                     context_window=min(max_len, matched.max_context),
                     backend="vllm",
                     status="loaded",
@@ -492,6 +616,7 @@ class ModelManager:
                     reasoning=matched.reasoning,
                     endpoint=endpoint,
                     loaded_at=time.time(),
+                    load_message="Served by vLLM",
                 )
             else:
                 reasoning = inspect_reasoning_capabilities(_find_hf_snapshot(sid), sid)
@@ -501,6 +626,7 @@ class ModelManager:
                     hf_id=sid,
                     local_path=_find_hf_snapshot(sid),
                     quant=f"{quant} (vLLM)",
+                    quant_id="vllm",
                     context_window=max_len,
                     backend="vllm",
                     status="loaded",
@@ -513,11 +639,11 @@ class ModelManager:
                     reasoning=reasoning,
                     endpoint=endpoint,
                     loaded_at=time.time(),
+                    load_message="Served by vLLM",
                 )
 
     def clear_vllm_models(self) -> None:
-        to_remove = [k for k, v in self._loaded.items() if v.backend == "vllm"]
-        for k in to_remove:
+        for k in [k for k, v in self._loaded.items() if v.backend == "vllm"]:
             self._loaded.pop(k, None)
 
     async def stream_completion(
@@ -529,7 +655,7 @@ class ModelManager:
         temperature: float = 0.6,
         vllm_endpoint: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Stream real tokens from a loaded vLLM endpoint or ult_native model."""
+        """Stream real tokens from a loaded vLLM server OR native `ult` CUDA megakernel engine."""
         state = self.get_loaded(model_id)
         if not state:
             yield {"type": "error", "error": f"Model '{model_id}' is not loaded. Load it in Parameters first."}
@@ -549,99 +675,205 @@ class ModelManager:
                 yield ev
             return
 
-        # Native ult engine path: try to invoke local engine if weights exist, else report cleanly
-        t0 = time.perf_counter()
-        if not state.local_path or not Path(state.local_path).exists():
-            yield {
-                "type": "error",
-                "error": f"Local weights for {state.name} were not found on disk ({state.local_path or state.hf_id}). Start vLLM or download the model first.",
-            }
-            return
+        # Lazy-init native engine if model was registered with eager_init=False
+        async with self._gpu_infer_lock:
+            if state.native_engine is None:
+                try:
+                    kind, eng, tok = await asyncio.to_thread(_init_native_engine_sync, state)
+                    state.native_kind = kind
+                    state.native_engine = eng
+                    state.native_tokenizer = tok
+                except Exception as exc:
+                    yield {"type": "error", "error": f"Failed to initialize native engine for {state.name}: {exc}"}
+                    return
 
-        # Run local HuggingFace/ult generation in a worker thread without blocking FastAPI event loop
+            async for ev in _stream_native_engine(
+                state=state,
+                messages=messages,
+                reasoning_level=reasoning_level,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            ):
+                yield ev
+
+
+def _format_chat_prompt(
+    tok: Any,
+    state: LoadedModelState,
+    messages: List[Dict[str, str]],
+    reasoning_level: Optional[str],
+) -> str:
+    lvl = reasoning_level or state.reasoning.default
+    enable_thinking = (lvl == "thinking") if state.reasoning.mode == "toggle" else True
+
+    if state.native_kind == "qwen4_wave17":
+        parts = []
+        if not enable_thinking:
+            parts.append("<|im_start|>system\nReasoning effort is set to off.<|im_end|>")
+        for m in messages:
+            parts.append(f"<|im_start|>{m.get('role', 'user')}\n{m.get('content', '')}<|im_end|>")
+        parts.append("<|im_start|>assistant\n<think></think>" if not enable_thinking else "<|im_start|>assistant\n<think>\n")
+        return "\n".join(parts)
+
+    if hasattr(tok, "apply_chat_template"):
+        kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        if state.reasoning.mode == "toggle":
+            kwargs["enable_thinking"] = enable_thinking
         try:
-            text, thought, n_toks = await asyncio.to_thread(
-                _run_native_local_generate,
-                state,
-                messages,
-                reasoning_level,
-                min(max_tokens, 512),
-                temperature,
-            )
-            dt = max(1e-3, time.perf_counter() - t0)
-            if thought:
-                yield {"type": "thought", "delta": thought}
-            yield {"type": "text", "delta": text}
-            yield {"type": "done", "tokens": n_toks, "tps": round(n_toks / dt, 1)}
-        except Exception as exc:
-            yield {"type": "error", "error": f"Native inference error for {state.name}: {exc}"}
+            return str(tok.apply_chat_template(messages, **kwargs))
+        except TypeError:
+            try:
+                return str(tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+            except Exception:
+                pass
+    return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant: "
 
 
-def _split_think_tags(raw: str) -> Tuple[str, str]:
-    m = re.search(r"<think>(.*?)</think>", raw, flags=re.DOTALL)
-    if not m:
-        return "", raw.strip()
-    thought = m.group(1).strip()
-    answer = (raw[: m.start()] + raw[m.end() :]).strip()
-    return thought, answer
-
-
-def _run_native_local_generate(
+async def _stream_native_engine(
     state: LoadedModelState,
     messages: List[Dict[str, str]],
     reasoning_level: Optional[str],
     max_tokens: int,
     temperature: float,
-) -> Tuple[str, str, int]:
-    """Execute real local generation using transformers / ult native engines."""
-    import sys
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Run real native `ult` GPU engine in a worker thread while streaming token chunks live."""
+    queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
 
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
+    def _emit(ev: Dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, ev)
 
-    # Lazy-load lightweight local engine/tokenizer into state.native_engine
-    if state.native_engine is None:
-        if state.id == "lfm3-1.7b" and state.local_path:
-            from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
-            import torch  # type: ignore
+    def _worker() -> None:
+        import torch  # type: ignore
 
-            tok = AutoTokenizer.from_pretrained(state.local_path, trust_remote_code=True)
-            mdl = AutoModelForCausalLM.from_pretrained(
-                state.local_path,
-                torch_dtype=torch.bfloat16,
-                device_map="cuda" if torch.cuda.is_available() else "cpu",
-                trust_remote_code=True,
-            )
-            mdl.eval()
-            state.native_engine = (tok, mdl)
-        else:
-            raise RuntimeError(
-                f"Direct native interactive chat for {state.name} requires starting vLLM in Parameters (or using the dedicated benchmark CLI in {state.id})."
-            )
+        t0 = time.perf_counter()
+        n_gen = 0
+        in_think = False
 
-    tok, mdl = state.native_engine
-    import torch  # type: ignore
+        def _push_piece(piece: str) -> None:
+            nonlocal in_think
+            if not piece:
+                return
+            if "<think>" in piece:
+                in_think = True
+                piece = piece.replace("<think>", "")
+            if "</think>" in piece:
+                a, b = piece.split("</think>", 1)
+                if a:
+                    _emit({"type": "thought", "delta": a})
+                in_think = False
+                if b:
+                    _emit({"type": "text", "delta": b})
+                return
+            if piece:
+                _emit({"type": "thought" if in_think else "text", "delta": piece})
 
-    kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
-    if state.reasoning.mode == "toggle":
-        kwargs["enable_thinking"] = (reasoning_level or state.reasoning.default) == "thinking"
-    try:
-        prompt = tok.apply_chat_template(messages, **kwargs)
-    except TypeError:
-        prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        try:
+            tok = state.native_tokenizer
+            eng = state.native_engine
+            prompt = _format_chat_prompt(tok, state, messages, reasoning_level)
+            eos_id = getattr(tok, "eos_token_id", None)
+            if state.native_kind == "lfm3_polyinfer":
+                prompt_ids = tok.encode(prompt)
+                if not prompt_ids:
+                    prompt_ids = [eos_id or 1]
+                # Generate in fast U=16 CUDAGraph bursts (up to max_tokens) and stream decoded text
+                gen_out, _stats = eng.generate_batch(
+                    [prompt_ids],
+                    max_new_tokens=max_tokens,
+                    use_cuda_graph=True,
+                    ignore_eos=False,
+                    unroll_b1=16,
+                )
+                new_ids = gen_out[0, len(prompt_ids) :].tolist()
+                # Trim at EOS if present
+                if eos_id is not None and eos_id in new_ids:
+                    new_ids = new_ids[: new_ids.index(eos_id)]
+                n_gen = len(new_ids)
+                decoded = tok.decode(new_ids, skip_special_tokens=True)
+                _push_piece(decoded)
 
-    inputs = tok(prompt, return_tensors="pt").to(mdl.device)
-    with torch.inference_mode():
-        out_ids = mdl.generate(
-            **inputs,
-            max_new_tokens=max_tokens,
-            do_sample=temperature > 0.05,
-            temperature=max(temperature, 1e-4),
-        )
-    gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
-    decoded = tok.decode(gen_ids, skip_special_tokens=True)
-    thought, answer = _split_think_tags(decoded)
-    return answer, thought, int(len(gen_ids))
+            elif state.native_kind == "nanbeige_u16":
+                eng.reset_state()
+                ids = tok.encode(prompt)
+                if not ids:
+                    ids = [eng.eos_token_id]
+                next_tok = ids[-1]
+                for tid in ids:
+                    next_tok = eng.decode_step(int(tid))
+                gen_ids: List[int] = [int(next_tok)]
+                _push_piece(tok.decode([int(next_tok)], skip_special_tokens=True))
+                n_gen = 1
+                remaining = max_tokens - 1
+                if next_tok != eng.eos_token_id:
+                    cur = int(next_tok)
+                    while remaining >= eng._u_steps and (eng.cur_pos + eng._u_steps <= eng.max_ctx):
+                        chunk = eng.decode_u16_chunk(cur)
+                        emit_ids: List[int] = []
+                        stopped = False
+                        for tid in chunk:
+                            if tid == eng.eos_token_id:
+                                stopped = True
+                                break
+                            emit_ids.append(int(tid))
+                            gen_ids.append(int(tid))
+                            n_gen += 1
+                            remaining -= 1
+                            if remaining <= 0:
+                                stopped = True
+                                break
+                        if emit_ids:
+                            _push_piece(tok.decode(emit_ids, skip_special_tokens=True))
+                        if stopped:
+                            break
+                        cur = int(chunk[-1])
+
+            elif state.native_kind == "qwen4_wave17":
+                eng.engine.reset_state()
+                ids = tok.encode(prompt)
+                if not ids:
+                    ids = [tok.eos_token_id]
+                next_id = ids[-1]
+                for tid in ids:
+                    next_id = eng.decode_step(int(tid), use_c2f=False)
+                if next_id != tok.eos_token_id:
+                    _push_piece(tok.decode([int(next_id)], skip_special_tokens=True))
+                    n_gen = 1
+                    cur = int(next_id)
+                    for _ in range(1, max_tokens):
+                        cur = eng.decode_step(cur, use_c2f=False)
+                        if cur == tok.eos_token_id:
+                            break
+                        n_gen += 1
+                        _push_piece(tok.decode([int(cur)], skip_special_tokens=True))
+
+            else:
+                inputs = tok(prompt, return_tensors="pt").to(eng.device)
+                with torch.inference_mode():
+                    out_ids = eng.generate(
+                        **inputs,
+                        max_new_tokens=max_tokens,
+                        do_sample=temperature > 0.05,
+                        temperature=max(temperature, 1e-4),
+                    )
+                gen_ids = out_ids[0][inputs["input_ids"].shape[1] :].tolist()
+                n_gen = len(gen_ids)
+                _push_piece(tok.decode(gen_ids, skip_special_tokens=True))
+
+            dt = max(1e-3, time.perf_counter() - t0)
+            _emit({"type": "done", "tokens": n_gen, "tps": round(n_gen / dt, 1)})
+        except Exception as exc:
+            _emit({"type": "error", "error": f"Native inference error ({state.name}): {exc}"})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    fut = loop.run_in_executor(None, _worker)
+    while True:
+        ev = await queue.get()
+        if ev is None:
+            break
+        yield ev
+    await fut
 
 
 async def _stream_openai_compat(
@@ -704,7 +936,6 @@ async def _stream_openai_compat(
                     content = delta.get("content")
                     if content:
                         tokens += 1
-                        # Handle inline <think>...</think> tags cleanly
                         if "<think>" in content:
                             in_think = True
                             content = content.replace("<think>", "")
@@ -716,9 +947,10 @@ async def _stream_openai_compat(
                             if parts[1]:
                                 loop.call_soon_threadsafe(queue.put_nowait, {"type": "text", "delta": parts[1]})
                             continue
-                        ev_type = "thought" if in_think else "text"
                         if content:
-                            loop.call_soon_threadsafe(queue.put_nowait, {"type": ev_type, "delta": content})
+                            loop.call_soon_threadsafe(
+                                queue.put_nowait, {"type": "thought" if in_think else "text", "delta": content}
+                            )
             dt = max(1e-3, time.perf_counter() - t0)
             loop.call_soon_threadsafe(queue.put_nowait, {"type": "done", "tokens": tokens, "tps": round(tokens / dt, 1)})
         except Exception as exc:

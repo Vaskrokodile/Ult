@@ -1,4 +1,4 @@
-export type ViewMode = 'workspace' | 'board' | 'parameters';
+export type ViewMode = 'workspace' | 'board' | 'parameters' | 'api';
 
 export type BoardColumnId = 'working' | 'needs_you' | 'in_review' | 'ready_to_merge';
 
@@ -54,6 +54,7 @@ export interface LoadedModelDTO {
   hf_id: string;
   local_path?: string | null;
   quant: string;
+  quant_id?: string;
   context_window: number;
   backend: 'ult_native' | 'vllm';
   status: 'loading' | 'loaded' | 'error';
@@ -66,6 +67,7 @@ export interface LoadedModelDTO {
   reasoning: ReasoningCapabilitiesDTO;
   endpoint?: string | null;
   loaded_at: number;
+  load_message?: string;
   error?: string | null;
 }
 
@@ -234,6 +236,27 @@ export interface OrchestratorStatusDTO {
   session: OrchestratorSessionDTO | null;
 }
 
+export interface ApiKeyRecordDTO {
+  id: string;
+  name: string;
+  prefix: string;
+  allowed_models: string[];
+  rate_limit_rpm: number;
+  created_at: number;
+  last_used_at?: number | null;
+  request_count: number;
+  revoked: boolean;
+}
+
+export interface ApiKeysStateDTO {
+  ok: boolean;
+  base_url: string;
+  require_auth: boolean;
+  allow_lan: boolean;
+  loaded_models: string[];
+  keys: ApiKeyRecordDTO[];
+}
+
 export interface TaskCard {
   id: string;
   project_id: string;
@@ -250,11 +273,19 @@ export interface TaskCard {
   updated_at: number;
 }
 
+export interface WorkspaceToolCallDTO {
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  result: string;
+}
+
 export interface ThreadTurn {
   id: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
   thought?: string;
+  toolCalls?: WorkspaceToolCallDTO[];
   modelId?: string;
   reasoningLevel?: string;
   tps?: number;

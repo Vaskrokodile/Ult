@@ -1,4 +1,6 @@
 import type {
+  ApiKeyRecordDTO,
+  ApiKeysStateDTO,
   GitStatusDTO,
   HardwareProfileDTO,
   LoadedModelDTO,
@@ -77,6 +79,7 @@ export const ultApi = {
     context_window?: number;
     backend?: 'ult_native' | 'vllm';
     endpoint?: string;
+    eager_init?: boolean;
   }) =>
     reqJson<{ ok: boolean; model: LoadedModelDTO }>('/api/models/load', {
       method: 'POST',
@@ -85,6 +88,23 @@ export const ultApi = {
   unloadModel: (modelId: string) =>
     reqJson<{ ok: boolean }>(`/api/models/${encodeURIComponent(modelId)}/unload`, {
       method: 'POST',
+    }),
+
+  // OpenAI-Compatible API Gateway & Keys
+  getApiKeys: () => reqJson<ApiKeysStateDTO>('/api/keys'),
+  createApiKey: (body: { name: string; allowed_models: string[]; rate_limit_rpm: number }) =>
+    reqJson<{ ok: boolean; api_key: string; record: ApiKeyRecordDTO }>('/api/keys', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeApiKey: (keyId: string) =>
+    reqJson<{ ok: boolean }>(`/api/keys/${encodeURIComponent(keyId)}/revoke`, { method: 'POST' }),
+  deleteApiKey: (keyId: string) =>
+    reqJson<{ ok: boolean }>(`/api/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
+  updateApiKeySettings: (require_auth: boolean) =>
+    reqJson<{ ok: boolean; require_auth: boolean }>('/api/keys/settings', {
+      method: 'POST',
+      body: JSON.stringify({ require_auth }),
     }),
 
   // Automatic vLLM Setup & Lifecycle

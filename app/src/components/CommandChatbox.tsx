@@ -6,6 +6,7 @@ import {
   Cpu,
   SlidersHorizontal,
   Square,
+  Wrench,
 } from 'lucide-react';
 import type { LoadedModelDTO } from '../types';
 
@@ -22,6 +23,8 @@ export interface CommandChatboxProps {
   isStreaming?: boolean;
   onStopStreaming?: () => void;
   orchestratorEnabled?: boolean;
+  agentMode?: boolean;
+  onToggleAgentMode?: () => void;
 }
 
 const SLASH_COMMANDS = [
@@ -46,6 +49,8 @@ export function CommandChatbox({
   isStreaming = false,
   onStopStreaming,
   orchestratorEnabled = false,
+  agentMode = true,
+  onToggleAgentMode,
 }: CommandChatboxProps) {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [reasonMenuOpen, setReasonMenuOpen] = useState(false);
@@ -295,6 +300,18 @@ export function CommandChatbox({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {onToggleAgentMode && !orchestratorEnabled && (
+              <button
+                type="button"
+                className={`ult-btn ${agentMode ? 'ult-btn-primary' : ''}`}
+                style={{ height: 28, fontSize: 11.5 }}
+                onClick={onToggleAgentMode}
+                title="Enable workspace file & terminal tool calls for local models"
+              >
+                <Wrench size={11} />
+                <span>{agentMode ? 'Agent Harness ON' : 'Direct Chat'}</span>
+              </button>
+            )}
             {isStreaming && onStopStreaming ? (
               <button type="button" className="ult-btn ult-btn-danger" style={{ height: 30 }} onClick={onStopStreaming}>
                 <Square size={12} />

@@ -83,6 +83,7 @@ export function ParametersView({
         context_window: ctx,
         backend,
         endpoint: backend === 'vllm' ? vllmStatus?.endpoint : undefined,
+        eager_init: backend === 'ult_native',
       });
       await onRefreshAll();
       onToast(`Loaded ${item.name} into memory (${ctx / 1024}K ctx)`);

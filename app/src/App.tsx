@@ -13,6 +13,7 @@ import type {
   ViewMode,
   VllmStatusDTO,
 } from './types';
+import { ApiGatewayView } from './components/ApiGatewayView';
 import { BoardView } from './components/BoardView';
 import { ParametersView } from './components/ParametersView';
 import { TopNavBar } from './components/TopNavBar';
@@ -184,6 +185,10 @@ export function App() {
           onRefreshAll={refreshAll}
           onToast={showToast}
         />
+      )}
+
+      {view === 'api' && (
+        <ApiGatewayView loadedModels={loadedModels} onToast={showToast} />
       )}
 
       {toast && (
