@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { PanelLeftOpen } from 'lucide-react';
 import { ultApi, WS_BASE } from './lib/api';
 import type {
   BoardMessageDTO,
@@ -12,11 +13,12 @@ import type {
   UltStateDTO,
   ViewMode,
   VllmStatusDTO,
+  WorkspaceThreadDTO,
 } from './types';
 import { ApiGatewayView } from './components/ApiGatewayView';
 import { BoardView } from './components/BoardView';
 import { ParametersView } from './components/ParametersView';
-import { TopNavBar } from './components/TopNavBar';
+import { T3Sidebar } from './components/T3Sidebar';
 import { WorkspaceView } from './components/WorkspaceView';
 
 const EMPTY_ORCH: OrchestratorStatusDTO = {
@@ -34,8 +36,44 @@ const EMPTY_STATE: UltStateDTO = {
   usage: { total_turns: 0, total_tokens: 0, subagents_spawned: 0, commits_created: 0 },
 };
 
+const THREADS_STORAGE_KEY = 'ult_t3_threads_v1';
+
+function createEmptyThread(): WorkspaceThreadDTO {
+  const now = Date.now();
+  return {
+    id: `th-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    title: 'New thread',
+    model_id: '',
+    reasoning_level: 'thinking',
+    turns: [],
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+function loadInitialThreads(): WorkspaceThreadDTO[] {
+  try {
+    const raw = localStorage.getItem(THREADS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as WorkspaceThreadDTO[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [createEmptyThread()];
+}
+
 export function App() {
   const [view, setView] = useState<ViewMode>('workspace');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
+    localStorage.getItem('ult_theme') === 'light' ? 'light' : 'dark'
+  );
+
+  const [threads, setThreads] = useState<WorkspaceThreadDTO[]>(loadInitialThreads);
+  const [activeThreadId, setActiveThreadId] = useState<string>(() => loadInitialThreads()[0].id);
+
   const [hardware, setHardware] = useState<HardwareProfileDTO | null>(null);
   const [gitStatus, setGitStatus] = useState<GitStatusDTO | null>(null);
   const [catalog, setCatalog] = useState<ModelCatalogItemDTO[]>([]);
@@ -47,13 +85,24 @@ export function App() {
   const [state, setState] = useState<UltStateDTO>(EMPTY_STATE);
   const [toast, setToast] = useState<string | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle('light', theme === 'light');
+    localStorage.setItem('ult_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(threads.slice(0, 30)));
+    } catch {
+      // ignore
+    }
+  }, [threads]);
+
+  const showToast = useCallback((msg: string) => setToast(msg), []);
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3500);
+    const t = window.setTimeout(() => setToast(null), 3200);
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -82,10 +131,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    refreshAll();
+    void refreshAll();
   }, [refreshAll]);
 
-  // Live backend events WebSocket (vLLM install logs, model load changes, board sync)
   useEffect(() => {
     const ws = new WebSocket(`${WS_BASE}/ws/events`);
     ws.onmessage = (ev) => {
@@ -95,7 +143,7 @@ export function App() {
           const line = (msg.data as { line?: string }).line;
           if (line) setVllmLogs((prev) => [...prev.slice(-200), line]);
         } else if (msg.type === 'models_changed' || msg.type === 'vllm_status_changed') {
-          refreshAll();
+          void refreshAll();
         } else if (msg.type === 'state_sync') {
           setState(msg.data as UltStateDTO);
         }
@@ -106,7 +154,6 @@ export function App() {
     return () => ws.close();
   }, [refreshAll]);
 
-  // Live Orchestrator WebSocket (Shared Message Board + Subagent live streaming)
   useEffect(() => {
     const ws = new WebSocket(`${WS_BASE}/ws/orchestrator`);
     ws.onmessage = (ev) => {
@@ -119,10 +166,7 @@ export function App() {
           setOrchestrator((prev) => {
             if (!prev.session) return prev;
             if (prev.session.messages.some((m) => m.id === bm.id)) return prev;
-            return {
-              ...prev,
-              session: { ...prev.session, messages: [...prev.session.messages, bm] },
-            };
+            return { ...prev, session: { ...prev.session, messages: [...prev.session.messages, bm] } };
           });
         } else if (msg.type === 'subagent_update') {
           const sub = msg.data as SubagentStateDTO;
@@ -132,10 +176,7 @@ export function App() {
             const nextSubs = exists
               ? prev.session.subagents.map((s) => (s.handle === sub.handle ? sub : s))
               : [...prev.session.subagents, sub];
-            return {
-              ...prev,
-              session: { ...prev.session, subagents: nextSubs },
-            };
+            return { ...prev, session: { ...prev.session, subagents: nextSubs } };
           });
         }
       } catch {
@@ -145,51 +186,108 @@ export function App() {
     return () => ws.close();
   }, []);
 
+  const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
+
+  const handleNewThread = () => {
+    const fresh = createEmptyThread();
+    setThreads((prev) => [fresh, ...prev]);
+    setActiveThreadId(fresh.id);
+  };
+
+  const handleDeleteThread = (id: string) => {
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (next.length === 0) {
+        const fresh = createEmptyThread();
+        setActiveThreadId(fresh.id);
+        return [fresh];
+      }
+      if (activeThreadId === id) setActiveThreadId(next[0].id);
+      return next;
+    });
+  };
+
+  const handleUpdateActiveThread = (updater: (prev: WorkspaceThreadDTO) => WorkspaceThreadDTO) => {
+    setThreads((prev) => prev.map((t) => (t.id === activeThread.id ? updater(t) : t)));
+  };
+
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--bg-deep)', color: 'var(--b-text)' }}>
-      <TopNavBar
+    <div className="t3-app-shell">
+      <T3Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         activeView={view}
         onNavigate={setView}
+        threads={threads}
+        activeThreadId={activeThread.id}
+        onSelectThread={setActiveThreadId}
+        onNewThread={handleNewThread}
+        onDeleteThread={handleDeleteThread}
         gitStatus={gitStatus}
+        hardware={hardware}
         loadedCount={loadedModels.length}
         vllmStatus={vllmStatus}
         orchestrator={orchestrator}
+        taskCount={state.tasks.length}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
       />
 
-      {view === 'workspace' && (
-        <WorkspaceView
-          loadedModels={loadedModels}
-          orchestrator={orchestrator}
-          onNavigate={setView}
-          onRefreshAll={refreshAll}
-          onToast={showToast}
-        />
-      )}
+      <main className="t3-main">
+        {view === 'workspace' && (
+          <WorkspaceView
+            thread={activeThread}
+            onUpdateThread={handleUpdateActiveThread}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={() => setSidebarCollapsed(false)}
+            loadedModels={loadedModels}
+            hardware={hardware}
+            gitStatus={gitStatus}
+            vllmStatus={vllmStatus}
+            orchestrator={orchestrator}
+            onNavigate={setView}
+            onRefreshAll={refreshAll}
+            onToast={showToast}
+          />
+        )}
 
-      {view === 'board' && (
-        <BoardView
-          tasks={state.tasks}
-          usage={state.usage}
-          onRefreshAll={refreshAll}
-          onToast={showToast}
-        />
-      )}
+        {view !== 'workspace' && (
+          <>
+            {sidebarCollapsed && (
+              <header className="t3-topbar">
+                <button type="button" className="t3-icon-btn" onClick={() => setSidebarCollapsed(false)}>
+                  <PanelLeftOpen size={15} />
+                </button>
+              </header>
+            )}
 
-      {view === 'parameters' && (
-        <ParametersView
-          hardware={hardware}
-          catalog={catalog}
-          vllmStatus={vllmStatus}
-          vllmLogs={vllmLogs}
-          capacity={capacity}
-          onRefreshAll={refreshAll}
-          onToast={showToast}
-        />
-      )}
+            {view === 'board' && (
+              <BoardView
+                tasks={state.tasks}
+                usage={state.usage}
+                onRefreshAll={refreshAll}
+                onToast={showToast}
+              />
+            )}
 
-      {view === 'api' && (
-        <ApiGatewayView loadedModels={loadedModels} onToast={showToast} />
-      )}
+            {view === 'parameters' && (
+              <ParametersView
+                hardware={hardware}
+                catalog={catalog}
+                vllmStatus={vllmStatus}
+                vllmLogs={vllmLogs}
+                capacity={capacity}
+                onRefreshAll={refreshAll}
+                onToast={showToast}
+              />
+            )}
+
+            {view === 'api' && (
+              <ApiGatewayView loadedModels={loadedModels} onToast={showToast} />
+            )}
+          </>
+        )}
+      </main>
 
       {toast && (
         <div
@@ -198,12 +296,13 @@ export function App() {
             position: 'fixed',
             right: 20,
             bottom: 20,
-            background: '#16161D',
-            border: '1px solid var(--indigo-500)',
-            color: 'var(--b-text)',
+            background: 'var(--surface-raised)',
+            border: '1px solid var(--border-strong)',
+            color: 'var(--fg)',
             padding: '9px 14px',
-            borderRadius: 8,
+            borderRadius: 10,
             fontSize: 12.5,
+            boxShadow: '0 10px 30px rgba(0,0,0,0.4)',
             zIndex: 100,
           }}
         >

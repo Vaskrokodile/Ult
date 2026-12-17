@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
-  Cpu,
   Download,
   HardDrive,
   Loader2,
@@ -65,9 +64,7 @@ export function ParametersView({
   }, [vllmStatus]);
 
   const gpu = hardware?.primary_gpu ?? null;
-  const vramPct = gpu && gpu.vram_total_gb > 0 ? Math.min(100, (gpu.vram_used_gb / gpu.vram_total_gb) * 100) : 0;
-  const ramPct =
-    hardware && hardware.ram_total_gb > 0 ? Math.min(100, (hardware.ram_used_gb / hardware.ram_total_gb) * 100) : 0;
+  const activeLogs = vllmLogs.length > 0 ? vllmLogs : vllmStatus?.recent_logs ?? [];
 
   const handleLoadModel = async (item: ModelCatalogItemDTO) => {
     setBusyModelId(item.id);
@@ -86,7 +83,7 @@ export function ParametersView({
         eager_init: backend === 'ult_native',
       });
       await onRefreshAll();
-      onToast(`Loaded ${item.name} into memory (${ctx / 1024}K ctx)`);
+      onToast(`Loaded ${item.name} (${ctx / 1024}K ctx)`);
     } catch (e) {
       onToast(`Load failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -100,8 +97,6 @@ export function ParametersView({
       await ultApi.unloadModel(item.id);
       await onRefreshAll();
       onToast(`Unloaded ${item.name}`);
-    } catch (e) {
-      onToast(`Unload failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusyModelId(null);
     }
@@ -128,195 +123,119 @@ export function ParametersView({
     }
   };
 
-  const handleAutoInstallVllm = async () => {
-    setVllmBusy(true);
-    try {
-      const res = await ultApi.setupVllm();
-      if (!res.ok) {
-        onToast(res.error || 'vLLM setup could not start');
-      } else {
-        onToast('Automated vLLM installation started — streaming logs below');
-      }
-      await onRefreshAll();
-    } catch (err) {
-      onToast(`vLLM setup error: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setVllmBusy(false);
-    }
-  };
-
-  const handleStartVllm = async () => {
-    setVllmBusy(true);
-    try {
-      const res = await ultApi.startVllm(vllmDraft);
-      if (!res.ok) {
-        onToast(res.error || 'Failed to start vLLM');
-      } else {
-        onToast(`vLLM starting on ${res.endpoint}`);
-      }
-      await onRefreshAll();
-    } catch (err) {
-      onToast(`vLLM start error: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setVllmBusy(false);
-    }
-  };
-
-  const handleStopVllm = async () => {
-    setVllmBusy(true);
-    try {
-      await ultApi.stopVllm();
-      await onRefreshAll();
-      onToast('Stopped vLLM server');
-    } finally {
-      setVllmBusy(false);
-    }
-  };
-
-  const activeLogs = vllmLogs.length > 0 ? vllmLogs : vllmStatus?.recent_logs ?? [];
-
   return (
-    <div className="ult-page-scroll">
-      <div className="ult-container">
-        {/* Section A: Live Hardware Telemetry */}
-        <section className="ult-card">
-          <div className="ult-section-header">
-            <div className="ult-section-title">
-              <Cpu size={15} style={{ color: 'var(--indigo-400)' }} />
-              <span>Detected Hardware &amp; Memory Budget</span>
-            </div>
-            <button type="button" className="ult-btn" onClick={() => onRefreshAll()}>
-              <RefreshCw size={12} />
-              <span>Refresh</span>
-            </button>
+    <div className="t3-page">
+      <div className="t3-page-inner">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 12 }}>
+          <div>
+            <h1 className="t3-page-title">Parameters</h1>
+            <p className="t3-page-sub">
+              Configure local models, quantization, context windows, and automated vLLM serving.
+            </p>
           </div>
+          <button type="button" className="t3-btn" onClick={() => void onRefreshAll()}>
+            <RefreshCw size={13} />
+            <span>Refresh</span>
+          </button>
+        </div>
 
-          <div className="ult-hw-grid">
-            <div className="ult-stat-box">
-              <span className="ult-stat-label">Primary GPU</span>
-              <span className="ult-stat-value">{gpu ? gpu.name : 'No CUDA GPU Detected'}</span>
-              <span className="ult-muted">
-                {gpu ? `${gpu.sm_arch} · ${gpu.est_bandwidth_gbs} GB/s · ${gpu.l2_cache_mb} MB L2` : 'CPU fallback'}
-              </span>
+        {/* Hardware Strip */}
+        <section className="t3-card">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16 }}>
+            <div>
+              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>GPU</div>
+              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
+                {gpu ? gpu.name : 'CPU Only'}
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)', fontFamily: 'var(--font-mono)' }}>
+                {gpu ? `${gpu.sm_arch} · ${gpu.est_bandwidth_gbs} GB/s · ${gpu.l2_cache_mb}MB L2` : 'No CUDA'}
+              </div>
             </div>
 
-            <div className="ult-stat-box">
-              <span className="ult-stat-label">GPU VRAM</span>
-              <span className="ult-stat-value">
+            <div>
+              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>VRAM</div>
+              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
                 {gpu ? `${gpu.vram_used_gb.toFixed(1)} / ${gpu.vram_total_gb.toFixed(1)} GiB` : '—'}
-              </span>
-              <div className="ult-bar-track">
-                <div className="ult-bar-fill" style={{ width: `${vramPct}%` }} />
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
+                {gpu ? `${gpu.vram_free_gb.toFixed(1)} GiB free` : '—'}
               </div>
             </div>
 
-            <div className="ult-stat-box">
-              <span className="ult-stat-label">System RAM (Expert Offload)</span>
-              <span className="ult-stat-value">
+            <div>
+              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>Host RAM</div>
+              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
                 {hardware ? `${hardware.ram_used_gb.toFixed(1)} / ${hardware.ram_total_gb.toFixed(1)} GiB` : '—'}
-              </span>
-              <div className="ult-bar-track">
-                <div className="ult-bar-fill" style={{ width: `${ramPct}%`, background: '#2CC873' }} />
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
+                {hardware ? `${hardware.ram_available_gb.toFixed(1)} GiB available` : '—'}
               </div>
             </div>
 
-            <div className="ult-stat-box">
-              <span className="ult-stat-label">vLLM Runtime Environment</span>
-              <span className="ult-stat-value">
+            <div>
+              <div style={{ fontSize: 11, color: 'var(--fg-muted)', marginBottom: 4 }}>vLLM Environment</div>
+              <div style={{ fontWeight: 600, fontFamily: 'var(--font-mono)', fontSize: 13.5 }}>
                 {vllmStatus?.platform_mode === 'windows_wsl2'
                   ? `WSL2 (${vllmStatus.wsl_distro || 'Ubuntu'})`
                   : vllmStatus?.platform_mode === 'linux_native'
                     ? 'Linux Native'
                     : vllmStatus?.platform_mode === 'external_endpoint'
-                      ? 'External Endpoint'
+                      ? 'External URL'
                       : 'WSL2 Required'}
-              </span>
-              <span className="ult-muted">
-                {vllmStatus?.installed
-                  ? `vLLM ${vllmStatus.vllm_version || 'installed'}`
-                  : 'Click Auto-Install vLLM below'}
-              </span>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-subtle)' }}>
+                {vllmStatus?.installed ? `vLLM ${vllmStatus.vllm_version || 'installed'}` : 'Not installed'}
+              </div>
             </div>
           </div>
         </section>
 
-        {/* Section B: Explicit Model Loader (Loaded Models Only Appear in Chat Selector) */}
-        <section className="ult-card">
-          <div className="ult-section-header">
+        {/* Local Models */}
+        <section className="t3-card" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <div>
-              <div className="ult-section-title">
-                <HardDrive size={15} style={{ color: 'var(--indigo-400)' }} />
-                <span>Local Models — Load into VRAM / RAM</span>
+              <div style={{ fontWeight: 600, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 7 }}>
+                <HardDrive size={15} />
+                <span>Models</span>
               </div>
-              <p className="ult-muted" style={{ marginTop: 3 }}>
-                Only models explicitly loaded here appear in the Workspace model selector, paired with their real detected reasoning levels.
+              <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--fg-muted)' }}>
+                Only models loaded here appear in the Workspace model picker, with their true detected reasoning levels.
               </p>
             </div>
-            <button type="button" className="ult-btn" onClick={() => setShowCustomForm((v) => !v)}>
+            <button type="button" className="t3-btn" onClick={() => setShowCustomForm((v) => !v)}>
               <Plus size={13} />
-              <span>Add Custom Model</span>
+              <span>Add Custom</span>
             </button>
           </div>
 
           {showCustomForm && (
-            <form
-              onSubmit={handleAddCustom}
-              className="ult-card"
-              style={{ marginBottom: 14, background: '#0B0B0F' }}
-            >
-              <div className="ult-field-grid" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
-                <div className="ult-field">
-                  <label>Display Name</label>
-                  <input
-                    className="ult-input"
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    placeholder="Qwen3.8-Flash-Next"
-                    required
-                  />
+            <form onSubmit={handleAddCustom} className="t3-card" style={{ background: 'var(--bg)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+                <div className="t3-field">
+                  <label>Name</label>
+                  <input className="t3-input" value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="Qwen3.8-Flash" required />
                 </div>
-                <div className="ult-field">
+                <div className="t3-field">
                   <label>HuggingFace Repo ID</label>
-                  <input
-                    className="ult-input"
-                    value={customHfId}
-                    onChange={(e) => setCustomHfId(e.target.value)}
-                    placeholder="org/model-name"
-                    required
-                  />
+                  <input className="t3-input" value={customHfId} onChange={(e) => setCustomHfId(e.target.value)} placeholder="org/model" required />
                 </div>
-                <div className="ult-field">
-                  <label>Local Path (Optional)</label>
-                  <input
-                    className="ult-input"
-                    value={customPath}
-                    onChange={(e) => setCustomPath(e.target.value)}
-                    placeholder="E:\models\..."
-                  />
+                <div className="t3-field">
+                  <label>Local Path (optional)</label>
+                  <input className="t3-input" value={customPath} onChange={(e) => setCustomPath(e.target.value)} placeholder="E:\models\..." />
                 </div>
-                <div className="ult-field">
+                <div className="t3-field">
                   <label>Est. VRAM (GiB)</label>
-                  <input
-                    className="ult-input"
-                    type="number"
-                    step="0.5"
-                    value={customVram}
-                    onChange={(e) => setCustomVram(e.target.value)}
-                  />
+                  <input className="t3-input" type="number" step="0.5" value={customVram} onChange={(e) => setCustomVram(e.target.value)} />
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                <button type="button" className="ult-btn" onClick={() => setShowCustomForm(false)}>
-                  Cancel
-                </button>
-                <button type="submit" className="ult-btn ult-btn-primary">
-                  Register Model
-                </button>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="t3-btn" onClick={() => setShowCustomForm(false)}>Cancel</button>
+                <button type="submit" className="t3-btn t3-btn-primary">Register</button>
               </div>
             </form>
           )}
 
-          <div className="ult-models-grid">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
             {catalog.map((item) => {
               const isLoaded = item.loaded_state?.status === 'loaded';
               const qId = selectedQuants[item.id] ?? item.quants[0]?.id ?? '';
@@ -330,98 +249,82 @@ export function ParametersView({
 
               const reasoningLabel =
                 item.reasoning.mode === 'toggle'
-                  ? 'Real Reasoning: Off / Thinking'
+                  ? 'Off / Thinking'
                   : item.reasoning.mode === 'effort'
-                    ? `Real Reasoning: ${item.reasoning.levels.join(' / ')}`
+                    ? item.reasoning.levels.join(' / ')
                     : item.reasoning.mode === 'always'
-                      ? 'Real Reasoning: Always Thinking'
-                      : 'Standard (No Native Thinking)';
+                      ? 'Always Thinking'
+                      : 'No Native Thinking';
 
               return (
-                <div key={item.id} className={`ult-model-card ${isLoaded ? 'is-loaded' : ''}`}>
+                <div
+                  key={item.id}
+                  className="t3-card"
+                  style={{
+                    background: 'var(--bg)',
+                    padding: 15,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 11,
+                    borderColor: isLoaded ? 'color-mix(in srgb, var(--green) 40%, transparent)' : undefined,
+                  }}
+                >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: 14 }}>{item.name}</div>
-                      <div className="ult-muted" style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)' }}>
+                      <div style={{ fontWeight: 600, fontSize: 13.5 }}>{item.name}</div>
+                      <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-subtle)' }}>
                         {item.hf_id}
                       </div>
                     </div>
-                    <span className={`ult-pill ${isLoaded ? 'green' : ''}`}>
-                      {isLoaded ? (
-                        <>
-                          <CheckCircle2 size={11} />
-                          <span>Loaded</span>
-                        </>
-                      ) : item.local_exists ? (
-                        <span>On Disk</span>
-                      ) : (
-                        <span>Remote / HF</span>
-                      )}
+                    <span className={`t3-pill ${isLoaded ? 'green' : ''}`}>
+                      {isLoaded ? <><CheckCircle2 size={10} /><span>Loaded</span></> : item.local_exists ? 'On Disk' : 'Remote'}
                     </span>
                   </div>
 
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    <span className="ult-pill">{item.architecture}</span>
-                    <span className={`ult-pill ${item.reasoning.supported ? 'indigo' : ''}`}>{reasoningLabel}</span>
+                    <span className="t3-pill">{item.params_label}</span>
+                    <span className={`t3-pill ${item.reasoning.supported ? 'blue' : ''}`}>Reasoning: {reasoningLabel}</span>
                   </div>
 
-                  <div className="ult-field-grid">
-                    <div className="ult-field">
-                      <label>Quantization</label>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div className="t3-field">
+                      <label>Quant</label>
                       <select
-                        className="ult-select"
+                        className="t3-select"
                         value={qId}
                         disabled={isLoaded}
                         onChange={(e) => setSelectedQuants((p) => ({ ...p, [item.id]: e.target.value }))}
                       >
                         {item.quants.map((q) => (
-                          <option key={q.id} value={q.id}>
-                            {q.label}
-                          </option>
+                          <option key={q.id} value={q.id}>{q.label}</option>
                         ))}
                       </select>
                     </div>
-
-                    <div className="ult-field">
-                      <label>Context Window</label>
+                    <div className="t3-field">
+                      <label>Context</label>
                       <select
-                        className="ult-select"
+                        className="t3-select"
                         value={ctx}
                         disabled={isLoaded}
                         onChange={(e) => setSelectedContexts((p) => ({ ...p, [item.id]: Number(e.target.value) }))}
                       >
                         {CONTEXT_PRESETS.filter((c) => c <= item.max_context).map((c) => (
-                          <option key={c} value={c}>
-                            {c / 1024}K ({c.toLocaleString()} tokens)
-                          </option>
+                          <option key={c} value={c}>{c / 1024}K</option>
                         ))}
                       </select>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      paddingTop: 4,
-                      borderTop: '1px solid var(--b-border)',
-                    }}
-                  >
-                    <div className="ult-muted" style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
-                      VRAM: <strong>{qObj?.vram_gb.toFixed(1)}G</strong> · RAM: <strong>{qObj?.ram_gb.toFixed(1)}G</strong>
-                      {' · '}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--fg-muted)' }}>
+                      <span>{qObj?.vram_gb.toFixed(1)}G VRAM</span>
                       <select
-                        className="ult-select"
-                        style={{ padding: '2px 5px', fontSize: 11 }}
+                        className="t3-select"
+                        style={{ height: 24, width: 'auto', fontSize: 11, padding: '0 6px' }}
                         value={backend}
                         disabled={isLoaded}
                         onChange={(e) =>
-                          setSelectedBackends((p) => ({
-                            ...p,
-                            [item.id]: e.target.value as 'ult_native' | 'vllm',
-                          }))
+                          setSelectedBackends((p) => ({ ...p, [item.id]: e.target.value as 'ult_native' | 'vllm' }))
                         }
                       >
                         <option value="ult_native">ult Native</option>
@@ -430,24 +333,14 @@ export function ParametersView({
                     </div>
 
                     {isLoaded ? (
-                      <button
-                        type="button"
-                        className="ult-btn ult-btn-danger"
-                        disabled={isBusy}
-                        onClick={() => handleUnloadModel(item)}
-                      >
+                      <button type="button" className="t3-btn t3-btn-danger" style={{ height: 28 }} disabled={isBusy} onClick={() => void handleUnloadModel(item)}>
                         {isBusy ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
                         <span>Unload</span>
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        className="ult-btn ult-btn-primary"
-                        disabled={isBusy}
-                        onClick={() => handleLoadModel(item)}
-                      >
+                      <button type="button" className="t3-btn t3-btn-primary" style={{ height: 28 }} disabled={isBusy} onClick={() => void handleLoadModel(item)}>
                         {isBusy ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                        <span>Load into Memory</span>
+                        <span>Load</span>
                       </button>
                     )}
                   </div>
@@ -457,40 +350,77 @@ export function ParametersView({
           </div>
         </section>
 
-        {/* Section C: Automatic vLLM Setup & Lifecycle */}
-        <section className="ult-card">
-          <div className="ult-section-header">
+        {/* Automatic vLLM Setup */}
+        <section className="t3-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
             <div>
-              <div className="ult-section-title">
-                <Server size={15} style={{ color: 'var(--indigo-400)' }} />
-                <span>Automatic vLLM Setup &amp; Continuous Batching Server</span>
-                <span className={`ult-pill ${vllmStatus?.healthy ? 'green' : 'amber'}`}>
-                  {vllmStatus?.healthy ? 'Healthy & Serving' : vllmStatus?.running ? 'Starting...' : 'Stopped'}
+              <div style={{ fontWeight: 600, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Server size={15} />
+                <span>Automatic vLLM Server</span>
+                <span className={`t3-pill ${vllmStatus?.healthy ? 'green' : ''}`}>
+                  {vllmStatus?.healthy ? 'Healthy' : vllmStatus?.running ? 'Starting...' : 'Stopped'}
                 </span>
               </div>
-              <p className="ult-muted" style={{ marginTop: 3 }}>
-                Required for <code>/orchestrator</code> parallel multi-agent swarms. Automatically provisions vLLM on Linux or via Windows WSL2 CUDA passthrough, or connects to an external vLLM server.
+              <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--fg-muted)' }}>
+                Required for <code>/orchestrator</code> parallel multi-agent swarms. Auto-installs on Linux or Windows WSL2 CUDA, or connects to an external vLLM URL.
               </p>
             </div>
 
             <div style={{ display: 'flex', gap: 8 }}>
               <button
                 type="button"
-                className="ult-btn"
+                className="t3-btn"
                 disabled={vllmBusy || Boolean(vllmStatus?.installing)}
-                onClick={handleAutoInstallVllm}
+                onClick={async () => {
+                  setVllmBusy(true);
+                  try {
+                    const r = await ultApi.setupVllm();
+                    onToast(r.ok ? 'vLLM auto-install started' : r.error || 'Setup failed');
+                    await onRefreshAll();
+                  } finally {
+                    setVllmBusy(false);
+                  }
+                }}
               >
                 {vllmStatus?.installing ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-                <span>{vllmStatus?.installed ? 'Reinstall / Update vLLM' : 'Auto-Install vLLM'}</span>
+                <span>{vllmStatus?.installed ? 'Update vLLM' : 'Auto-Install vLLM'}</span>
               </button>
 
               {vllmStatus?.running ? (
-                <button type="button" className="ult-btn ult-btn-danger" disabled={vllmBusy} onClick={handleStopVllm}>
+                <button
+                  type="button"
+                  className="t3-btn t3-btn-danger"
+                  disabled={vllmBusy}
+                  onClick={async () => {
+                    setVllmBusy(true);
+                    try {
+                      await ultApi.stopVllm();
+                      await onRefreshAll();
+                      onToast('Stopped vLLM');
+                    } finally {
+                      setVllmBusy(false);
+                    }
+                  }}
+                >
                   <Square size={12} />
-                  <span>Stop vLLM</span>
+                  <span>Stop</span>
                 </button>
               ) : (
-                <button type="button" className="ult-btn ult-btn-primary" disabled={vllmBusy} onClick={handleStartVllm}>
+                <button
+                  type="button"
+                  className="t3-btn t3-btn-primary"
+                  disabled={vllmBusy}
+                  onClick={async () => {
+                    setVllmBusy(true);
+                    try {
+                      const r = await ultApi.startVllm(vllmDraft);
+                      onToast(r.ok ? `vLLM starting on ${r.endpoint}` : r.error || 'Failed to start');
+                      await onRefreshAll();
+                    } finally {
+                      setVllmBusy(false);
+                    }
+                  }}
+                >
                   <Play size={12} />
                   <span>Start vLLM</span>
                 </button>
@@ -498,75 +428,72 @@ export function ParametersView({
             </div>
           </div>
 
-          <div className="ult-field-grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
-            <div className="ult-field">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
+            <div className="t3-field">
               <label>Mode</label>
               <select
-                className="ult-select"
+                className="t3-select"
                 value={vllmDraft.mode ?? 'auto'}
                 onChange={(e) => setVllmDraft((p) => ({ ...p, mode: e.target.value as 'auto' | 'external' }))}
               >
                 <option value="auto">Managed Local (Linux / WSL2)</option>
-                <option value="external">External vLLM Endpoint URL</option>
+                <option value="external">External vLLM Endpoint</option>
               </select>
             </div>
 
             {vllmDraft.mode === 'external' ? (
-              <div className="ult-field" style={{ gridColumn: 'span 3' }}>
-                <label>External vLLM Endpoint URL</label>
+              <div className="t3-field" style={{ gridColumn: 'span 3' }}>
+                <label>External Endpoint URL</label>
                 <input
-                  className="ult-input"
+                  className="t3-input"
                   value={vllmDraft.endpoint ?? 'http://127.0.0.1:8000'}
                   onChange={(e) => setVllmDraft((p) => ({ ...p, endpoint: e.target.value }))}
-                  placeholder="http://127.0.0.1:8000"
                 />
               </div>
             ) : (
               <>
-                <div className="ult-field">
-                  <label>Served Model (HF ID or Local Path)</label>
+                <div className="t3-field">
+                  <label>Model</label>
                   <input
-                    className="ult-input"
+                    className="t3-input"
                     value={vllmDraft.model ?? 'LiquidAI/LFM3-1.7B'}
                     onChange={(e) => setVllmDraft((p) => ({ ...p, model: e.target.value }))}
                   />
                 </div>
-                <div className="ult-field">
-                  <label>Max Context (`--max-model-len`)</label>
+                <div className="t3-field">
+                  <label>Max Context</label>
                   <select
-                    className="ult-select"
+                    className="t3-select"
                     value={vllmDraft.max_model_len ?? 32768}
                     onChange={(e) => setVllmDraft((p) => ({ ...p, max_model_len: Number(e.target.value) }))}
                   >
                     {CONTEXT_PRESETS.map((c) => (
-                      <option key={c} value={c}>
-                        {c / 1024}K ({c})
-                      </option>
+                      <option key={c} value={c}>{c / 1024}K</option>
                     ))}
                   </select>
                 </div>
-                <div className="ult-field">
-                  <label>KV Cache Dtype</label>
+                <div className="t3-field">
+                  <label>KV Dtype</label>
                   <select
-                    className="ult-select"
+                    className="t3-select"
                     value={vllmDraft.kv_cache_dtype ?? 'fp8'}
                     onChange={(e) => setVllmDraft((p) => ({ ...p, kv_cache_dtype: e.target.value }))}
                   >
                     <option value="fp8">FP8 (2× concurrency)</option>
-                    <option value="auto">Auto (FP16/BF16)</option>
+                    <option value="auto">Auto (FP16)</option>
                   </select>
                 </div>
               </>
             )}
 
-            <div className="ult-field">
-              <label>Quantization Flag</label>
+            <div className="t3-field">
+              <label>Quantization</label>
               <select
-                className="ult-select"
+                className="t3-select"
                 value={vllmDraft.quantization ?? ''}
                 onChange={(e) => setVllmDraft((p) => ({ ...p, quantization: e.target.value }))}
               >
-                <option value="">Auto / Native</option>
+                <option value="">Auto</option>
                 <option value="fp8">fp8</option>
                 <option value="awq">awq</option>
                 <option value="gptq">gptq</option>
@@ -574,8 +501,8 @@ export function ParametersView({
               </select>
             </div>
 
-            <div className="ult-field">
-              <label>GPU Memory Utilization ({Math.round((vllmDraft.gpu_memory_utilization ?? 0.88) * 100)}%)</label>
+            <div className="t3-field">
+              <label>GPU Util ({Math.round((vllmDraft.gpu_memory_utilization ?? 0.88) * 100)}%)</label>
               <input
                 type="range"
                 min="0.50"
@@ -586,93 +513,80 @@ export function ParametersView({
               />
             </div>
 
-            <div className="ult-field">
-              <label>Max Concurrent Seqs (`--max-num-seqs`)</label>
+            <div className="t3-field">
+              <label>Max Seqs</label>
               <input
-                className="ult-input"
+                className="t3-input"
                 type="number"
-                min={1}
-                max={256}
                 value={vllmDraft.max_num_seqs ?? 32}
                 onChange={(e) => setVllmDraft((p) => ({ ...p, max_num_seqs: Number(e.target.value) }))}
               />
             </div>
 
-            <div className="ult-field">
-              <label>Port &amp; Prefix Caching</label>
+            <div className="t3-field">
+              <label>Port &amp; Prefix Cache</label>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <input
-                  className="ult-input"
-                  style={{ width: 82 }}
+                  className="t3-input"
+                  style={{ width: 84 }}
                   type="number"
                   value={vllmDraft.port ?? 8000}
                   onChange={(e) => setVllmDraft((p) => ({ ...p, port: Number(e.target.value) }))}
                 />
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
                   <input
                     type="checkbox"
                     checked={Boolean(vllmDraft.enable_prefix_caching ?? true)}
                     onChange={(e) => setVllmDraft((p) => ({ ...p, enable_prefix_caching: e.target.checked }))}
                   />
-                  <span>Prefix Cache</span>
+                  <span>Prefix</span>
                 </label>
               </div>
             </div>
           </div>
 
           {activeLogs.length > 0 && (
-            <div style={{ marginTop: 14 }}>
-              <div className="ult-muted" style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+            <div>
+              <div style={{ fontSize: 11.5, color: 'var(--fg-muted)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
                 <Terminal size={12} />
-                <span>Live vLLM Setup &amp; Server Output</span>
+                <span>vLLM Logs</span>
               </div>
-              <div className="ult-log-box">{activeLogs.join('\n')}</div>
+              <pre className="t3-log" style={{ margin: 0 }}>{activeLogs.join('\n')}</pre>
             </div>
           )}
         </section>
 
-        {/* Section D: Live Orchestrator Capacity Forecast */}
+        {/* Orchestrator Capacity Forecast */}
         {capacity && (
-          <section className="ult-card">
-            <div className="ult-section-header">
-              <div className="ult-section-title">
-                <Network size={15} style={{ color: 'var(--indigo-400)' }} />
-                <span>
-                  Calculated `/orchestrator` Subagent Capacity{' '}
-                  {capacity.is_preview ? '(Preview — Load Models to Lock In)' : '(Active Loaded Models)'}
-                </span>
+          <section className="t3-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <div style={{ fontWeight: 600, fontSize: 14, display: 'flex', alignItems: 'center', gap: 7 }}>
+                <Network size={14} />
+                <span>Calculated `/orchestrator` Subagent Capacity</span>
               </div>
-              <span className="ult-pill indigo">
-                Up to {capacity.max_total_concurrent_subagents} concurrent subagents
-              </span>
+              <span className="t3-pill blue">Up to {capacity.max_total_concurrent_subagents} concurrent subagents</span>
             </div>
 
-            <table className="ult-table">
+            <table className="t3-table">
               <thead>
                 <tr>
                   <th>Model</th>
                   <th>Quant</th>
                   <th>Context</th>
                   <th>Max Subagents</th>
-                  <th>Recommended</th>
                   <th>Speed / Subagent</th>
-                  <th>Aggregate Speed</th>
+                  <th>Aggregate</th>
                 </tr>
               </thead>
               <tbody>
                 {capacity.models.map((m) => (
                   <tr key={m.model_id}>
-                    <td style={{ fontWeight: 500 }}>{m.display_name}</td>
-                    <td style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}>{m.quant}</td>
+                    <td style={{ fontWeight: 500, color: 'var(--fg)' }}>{m.display_name}</td>
+                    <td style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>{m.quant}</td>
                     <td style={{ fontFamily: 'var(--font-mono)' }}>{m.context_window / 1024}K</td>
-                    <td style={{ fontWeight: 700, color: 'var(--indigo-300)' }}>{m.max_concurrent_subagents}</td>
-                    <td>{m.recommended_subagents}</td>
-                    <td style={{ fontFamily: 'var(--font-mono)' }}>
-                      {m.est_tps_per_agent_rec} → {m.est_tps_per_agent_max} tok/s
-                    </td>
-                    <td style={{ fontFamily: 'var(--font-mono)', color: '#79E6A9', fontWeight: 600 }}>
-                      {m.est_aggregate_tps_max} tok/s
-                    </td>
+                    <td style={{ fontWeight: 600, color: 'var(--fg)' }}>{m.max_concurrent_subagents}</td>
+                    <td style={{ fontFamily: 'var(--font-mono)' }}>{m.est_tps_per_agent_rec} → {m.est_tps_per_agent_max} tok/s</td>
+                    <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--green)' }}>{m.est_aggregate_tps_max} tok/s</td>
                   </tr>
                 ))}
               </tbody>
