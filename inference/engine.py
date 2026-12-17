@@ -1627,7 +1627,7 @@ class HybridPagedCacheManager:
 
         # Pool sizes (+1 for reserved scratch block 0, +extra for prefix cache)
         if num_full_blocks is None:
-            num_full_blocks = min(max_batch * self.max_blocks_per_seq + 64, 4096)
+            num_full_blocks = min(max_batch * self.max_blocks_per_seq + 64, max(4096, self.max_blocks_per_seq + 64))
         if num_sliding_blocks is None:
             num_sliding_blocks = min(max_batch * (self.max_active_sliding_blocks + 1) + 64, 2048)
         self.num_full_blocks = max(num_full_blocks, 32)

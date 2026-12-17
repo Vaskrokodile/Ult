@@ -4315,6 +4315,223 @@ extern "C" __global__ void fused_paged_gqa_decode_gated_int8_d128_kernel(
 }
 
 // ============================================================================
+// 21B. Experiment 11 (128K Exact): GQA-4 Shared-KV Split-K FlashDecoding (INT8 KV)
+// Loads each INT8 K/V token ONCE for all 4 Q heads (4x less HBM traffic) across
+// NUM_SPLITS CTAs per KV head (e.g. 4 x 28 = 112 CTAs saturating all 28 SMs).
+// ============================================================================
+extern "C" __global__ void fused_paged_gqa4_splitk_int8_d128_stage1_kernel(
+    const unsigned short* __restrict__ q,
+    const signed char* __restrict__ k_cache_i8,
+    const signed char* __restrict__ v_cache_i8,
+    const unsigned short* __restrict__ k_scales,
+    const unsigned short* __restrict__ v_scales,
+    const int* __restrict__ block_tables,
+    const int* __restrict__ seq_lens,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int n_q_heads,
+    int n_kv_heads,
+    int max_blocks,
+    int block_size,
+    int num_splits
+) {
+    constexpr int NUM_WARPS = 8;
+    constexpr int HEAD_DIM = 128;
+
+    int kvh = blockIdx.x;
+    int split_id = blockIdx.y;
+    int b = blockIdx.z;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    int seq_len = seq_lens[b];
+    int num_lblocks = (seq_len + block_size - 1) / block_size;
+    int lb_per_split = (num_lblocks + num_splits - 1) / num_splits;
+    int lb_start = split_id * lb_per_split;
+    int lb_end = lb_start + lb_per_split;
+    if (lb_end > num_lblocks) lb_end = num_lblocks;
+
+    if (lb_start >= lb_end) {
+        if (tid == 0) {
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                int qh = kvh * 4 + g;
+                long long slot = ((long long)b * n_q_heads + qh) * num_splits + split_id;
+                part_m[slot] = -3.402823466e+38f;
+                part_l[slot] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const float inv_sqrt_d = 0.08838834764831845f;
+    float q0[4], q1[4], q2[4], q3[4];
+    float m_w[4], l_w[4];
+    float acc0[4], acc1[4], acc2[4], acc3[4];
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        int qh = kvh * 4 + g;
+        const uint2* q_vec = (const uint2*)(q + ((long long)b * n_q_heads + qh) * HEAD_DIM);
+        float t0, t1, t2, t3;
+        unpack_uint2_bf16(q_vec[lane], t0, t1, t2, t3);
+        q0[g] = t0 * inv_sqrt_d;
+        q1[g] = t1 * inv_sqrt_d;
+        q2[g] = t2 * inv_sqrt_d;
+        q3[g] = t3 * inv_sqrt_d;
+        m_w[g] = -3.402823466e+38f;
+        l_w[g] = 0.0f;
+        acc0[g] = 0.0f; acc1[g] = 0.0f; acc2[g] = 0.0f; acc3[g] = 0.0f;
+    }
+
+    const int* bt_row = block_tables + (long long)b * max_blocks;
+
+    for (int lb = lb_start; lb < lb_end; ++lb) {
+        int phys_blk = __ldg(bt_row + lb);
+        int base_pos = lb * block_size;
+        for (int blk_off = warp_id; blk_off < block_size; blk_off += NUM_WARPS) {
+            int pos = base_pos + blk_off;
+            if (pos >= seq_len) break;
+
+            long long sc_off = ((long long)phys_blk * block_size + blk_off) * n_kv_heads + kvh;
+            long long kv_base = sc_off * HEAD_DIM;
+
+            // Load K & V ONCE for all 4 Q heads (4x less HBM bandwidth!)
+            unsigned int kp = __ldg(((const unsigned int*)(k_cache_i8 + kv_base)) + lane);
+            int ik0, ik1, ik2, ik3;
+            asm("bfe.s32 %0, %1, 0, 8;"  : "=r"(ik0) : "r"(kp));
+            asm("bfe.s32 %0, %1, 8, 8;"  : "=r"(ik1) : "r"(kp));
+            asm("bfe.s32 %0, %1, 16, 8;" : "=r"(ik2) : "r"(kp));
+            asm("bfe.s32 %0, %1, 24, 8;" : "=r"(ik3) : "r"(kp));
+            float fk0 = (float)ik0, fk1 = (float)ik1, fk2 = (float)ik2, fk3 = (float)ik3;
+            float k_sc = bf16_to_f32(__ldg(k_scales + sc_off));
+
+            unsigned int vp = __ldg(((const unsigned int*)(v_cache_i8 + kv_base)) + lane);
+            int iv0, iv1, iv2, iv3;
+            asm("bfe.s32 %0, %1, 0, 8;"  : "=r"(iv0) : "r"(vp));
+            asm("bfe.s32 %0, %1, 8, 8;"  : "=r"(iv1) : "r"(vp));
+            asm("bfe.s32 %0, %1, 16, 8;" : "=r"(iv2) : "r"(vp));
+            asm("bfe.s32 %0, %1, 24, 8;" : "=r"(iv3) : "r"(vp));
+            float fv0 = (float)iv0, fv1 = (float)iv1, fv2 = (float)iv2, fv3 = (float)iv3;
+            float v_sc = bf16_to_f32(__ldg(v_scales + sc_off));
+
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float dot = fmaf(q0[g], fk0, fmaf(q1[g], fk1, fmaf(q2[g], fk2, q3[g] * fk3)));
+                float score = warp_reduce_sum_all(dot) * k_sc;
+                float new_m = fmaxf(m_w[g], score);
+                float alpha = (l_w[g] > 0.0f) ? __expf(m_w[g] - new_m) : 0.0f;
+                float p = __expf(score - new_m);
+                l_w[g] = fmaf(l_w[g], alpha, p);
+                m_w[g] = new_m;
+                float pv = p * v_sc;
+                acc0[g] = fmaf(acc0[g], alpha, pv * fv0);
+                acc1[g] = fmaf(acc1[g], alpha, pv * fv1);
+                acc2[g] = fmaf(acc2[g], alpha, pv * fv2);
+                acc3[g] = fmaf(acc3[g], alpha, pv * fv3);
+            }
+        }
+    }
+
+    __shared__ float smem_m[NUM_WARPS];
+    __shared__ float smem_l[NUM_WARPS];
+    __shared__ float smem_acc[NUM_WARPS][HEAD_DIM];
+    int d0 = lane * 4;
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        if (lane == 0) { smem_m[warp_id] = m_w[g]; smem_l[warp_id] = l_w[g]; }
+        smem_acc[warp_id][d0 + 0] = acc0[g];
+        smem_acc[warp_id][d0 + 1] = acc1[g];
+        smem_acc[warp_id][d0 + 2] = acc2[g];
+        smem_acc[warp_id][d0 + 3] = acc3[g];
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float m_g = -3.402823466e+38f;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                if (smem_l[w] > 0.0f) m_g = fmaxf(m_g, smem_m[w]);
+            }
+            float l_tot = 0.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NUM_WARPS; ++w) {
+                float lw = smem_l[w];
+                if (lw > 0.0f) {
+                    float f = __expf(smem_m[w] - m_g);
+                    l_tot = fmaf(lw, f, l_tot);
+                    o0 = fmaf(smem_acc[w][d0 + 0], f, o0);
+                    o1 = fmaf(smem_acc[w][d0 + 1], f, o1);
+                    o2 = fmaf(smem_acc[w][d0 + 2], f, o2);
+                    o3 = fmaf(smem_acc[w][d0 + 3], f, o3);
+                }
+            }
+            int qh = kvh * 4 + g;
+            long long slot = ((long long)b * n_q_heads + qh) * num_splits + split_id;
+            if (lane == 0) {
+                part_m[slot] = m_g;
+                part_l[slot] = l_tot;
+            }
+            float* po = part_o + slot * HEAD_DIM;
+            po[d0 + 0] = o0;
+            po[d0 + 1] = o1;
+            po[d0 + 2] = o2;
+            po[d0 + 3] = o3;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void fused_paged_gqa4_splitk_reduce_gated_kernel(
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const float* __restrict__ part_o,
+    const unsigned short* __restrict__ gate,
+    unsigned short* __restrict__ out,
+    int n_q_heads,
+    int num_splits
+) {
+    constexpr int HEAD_DIM = 128;
+    int qh = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int d0 = lane * 4;
+
+    long long base_slot = ((long long)b * n_q_heads + qh) * num_splits;
+
+    float m_global = -3.402823466e+38f;
+    for (int s = 0; s < num_splits; ++s) {
+        if (part_l[base_slot + s] > 0.0f) {
+            m_global = fmaxf(m_global, part_m[base_slot + s]);
+        }
+    }
+
+    float l_total = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        float ls = part_l[base_slot + s];
+        if (ls > 0.0f) {
+            float f = expf(part_m[base_slot + s] - m_global);
+            l_total = fmaf(ls, f, l_total);
+            const float* po = part_o + (base_slot + s) * HEAD_DIM;
+            o0 = fmaf(po[d0 + 0], f, o0);
+            o1 = fmaf(po[d0 + 1], f, o1);
+            o2 = fmaf(po[d0 + 2], f, o2);
+            o3 = fmaf(po[d0 + 3], f, o3);
+        }
+    }
+
+    float g_sig = fast_sigmoid(bf16_to_f32(gate[(long long)b * n_q_heads + qh]));
+    float inv_l = (l_total > 0.0f) ? (g_sig / l_total) : 0.0f;
+
+    uint2* out_vec = (uint2*)(out + ((long long)b * n_q_heads + qh) * HEAD_DIM);
+    out_vec[lane] = pack_uint2_bf16(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+}
+
+// ============================================================================
 // 22. Experiment 1 (300+ tok/s): Unrolled CUDAGraph B=1 Decode State Advance
 // ============================================================================
 extern "C" __global__ void advance_b1_decode_state_gpu_kernel(
@@ -6780,6 +6997,23 @@ def fused_qk_norm_partial_rope_kv_write_int8(
     return q_out, gate_out
 
 
+_GQA4_SPLITK_SCRATCH: dict = {}
+
+
+def _get_gqa4_splitk_scratch(device: torch.device, b: int, n_q_heads: int, num_splits: int = 28):
+    key = (device.index, num_splits)
+    entry = _GQA4_SPLITK_SCRATCH.get(key)
+    need = b * n_q_heads * num_splits
+    if entry is None or entry[0].numel() < need:
+        cap_b = max(b, 4)
+        part_m = torch.empty((cap_b * n_q_heads * num_splits,), device=device, dtype=torch.float32)
+        part_l = torch.empty((cap_b * n_q_heads * num_splits,), device=device, dtype=torch.float32)
+        part_o = torch.empty((cap_b * n_q_heads * num_splits * 128,), device=device, dtype=torch.float32)
+        entry = (part_m, part_l, part_o)
+        _GQA4_SPLITK_SCRATCH[key] = entry
+    return entry
+
+
 def fused_paged_gqa_decode_gated_int8(
     q_rot: torch.Tensor,
     gate: torch.Tensor,
@@ -6793,7 +7027,11 @@ def fused_paged_gqa_decode_gated_int8(
     out: Optional[torch.Tensor] = None,
     block_size: Optional[int] = None,
 ) -> torch.Tensor:
-    """Wave 6: FlashDecoding-style Paged GQA Decode + Output Gate reading INT8 KV Cache (2x less KV BW!)."""
+    """Wave 6 / Exp 11: FlashDecoding Paged GQA Decode + Output Gate reading INT8 KV Cache.
+
+    Automatically dispatches the 0-loss GQA-4 Shared-KV Split-K FlashDecoding pair
+    (`4x` less HBM KV traffic, 112 CTAs) on long-context full-attention tables (`max_blocks > 128`).
+    """
     if not q_rot.is_contiguous():
         q_rot = q_rot.contiguous()
     if not gate.is_contiguous():
@@ -6805,6 +7043,48 @@ def fused_paged_gqa_decode_gated_int8(
     max_blocks = int(block_tables.shape[1])
     if out is None:
         out = torch.empty((B, n_q_heads * head_dim), device=q_rot.device, dtype=q_rot.dtype)
+
+    if int(sliding_window) == 0 and max_blocks > 128 and n_q_heads == n_kv_heads * 4 and head_dim == 128:
+        num_splits = 28
+        part_m, part_l, part_o = _get_gqa4_splitk_scratch(q_rot.device, B, n_q_heads, num_splits)
+        mod = _get_module()
+        k1 = mod.get_kernel("fused_paged_gqa4_splitk_int8_d128_stage1_kernel")
+        k1.launch(
+            (n_kv_heads, num_splits, B),
+            (256,),
+            (
+                q_rot,
+                k_cache_i8,
+                v_cache_i8,
+                k_scales,
+                v_scales,
+                block_tables,
+                seq_lens,
+                part_m,
+                part_l,
+                part_o,
+                n_q_heads,
+                n_kv_heads,
+                max_blocks,
+                block_size,
+                num_splits,
+            ),
+        )
+        k2 = mod.get_kernel("fused_paged_gqa4_splitk_reduce_gated_kernel")
+        k2.launch(
+            (n_q_heads, B),
+            (32,),
+            (
+                part_m,
+                part_l,
+                part_o,
+                gate,
+                out,
+                n_q_heads,
+                num_splits,
+            ),
+        )
+        return out
 
     k = _get_module().get_kernel("fused_paged_gqa_decode_gated_int8_d128_kernel")
     k.launch(

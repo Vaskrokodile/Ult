@@ -7,7 +7,7 @@
   <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20nvcuda.dll-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
   <a href="app/README.md"><img src="https://img.shields.io/badge/OpenAI%20Gateway-%2Fv1%20Bearer%20Auth-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="OpenAI /v1 Gateway" /></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/Context-128K%20on%2012%20GB%20VRAM-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="128K Context" /></a>
-  <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-44%20Verified%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="44 Experiments" /></a>
+  <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-45%20Verified%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="45 Experiments" /></a>
 
   <p>
     <a href="#quick-launch"><strong>Quick Launch</strong></a> ·
@@ -15,7 +15,7 @@
     <a href="#system-overview"><strong>Architecture</strong></a> ·
     <a href="GPU_PORTABILITY.md"><strong>GPU Portability</strong></a> ·
     <a href="AGENTS.md"><strong>Agent Manual</strong></a> ·
-    <a href="docs/EXPERIMENTS_INDEX.md"><strong>44 Experiments</strong></a>
+    <a href="docs/EXPERIMENTS_INDEX.md"><strong>45 Experiments</strong></a>
   </p>
 </div>
 
@@ -27,9 +27,9 @@ Every number below is **end-to-end verified on a single consumer NVIDIA GeForce 
 
 | Track / Model | Peak Speed (`B = 1`) | At `128K` Context | VRAM / RAM | Fidelity | Key Breakthrough |
 |---|---:|---:|---:|---|---|
-| **[`LFM3-1.7B`](inference/) + [Pure Rust](rust_polyinfer/)** | **`710.0 tok/s`** (`107.6×` BF16) | — | `1.39 GB` wt | `cos=0.9411` (`v_tau=4.88`) | Zero-crate `nvcuda.dll` Rust + `<0.4 µs` Suffix-Trie + 1-read `M=5` BitPlane-LOP3 |
-| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`90.50 tok/s`** (`C2F @ 512`) | **`80.97 tok/s`** (`Full Q5_K`) | `9.58 / 2.59 GB` | **100% Flawless** (`75.77` Code) | 3-Tier VRAM + Pinned RAM + 10.7 GB SSD Engram + `W2_G128 v2` (`194–206/256` VRAM) |
-| **[`Nanbeige4.3-3B`](nanbeige_engine/) (44L Looped)** | **`278.65 tok/s`** (`27.7×` BF16) | **`250.47 tok/s`** (`22.68 ms/c`) | **`9.11 GiB`** | **`100% EXACT=True`** | `DFlash2` Block-8 Diffusion + `sm_86` INT8 TC (`mma.sync.m16n8k32`) + `128K` INT4 KV |
+| **[`LFM3-1.7B`](inference/) + [Pure Rust](rust_polyinfer/)** | **`710.0 tok/s`** (`--suffix-m5`; `410.2` non-spec) | **`97.54 tok/s`** (`Exact`, `2.60 GiB`) | `1.39 GB` wt / `2.60 GiB` @ 128K | `cos=0.9411` (`1.0000` Split-KV) | Zero-crate `nvcuda.dll` Rust + `<0.4 µs` Suffix-Trie + `8.62×` GQA-4 Split-KV |
+| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`90.50 tok/s`** (`C2F @ 512`) | **`80.97 tok/s`** (`Full Q5_K`; `85.70` C2F) | `9.58 / 2.59 GB` | **100% Flawless** (`75.77` Code) | 3-Tier VRAM + Pinned RAM + 10.7 GB SSD Engram + `W2_G128 v2` (`194–206/256` VRAM) |
+| **[`Nanbeige4.3-3B`](nanbeige_engine/) (44L Looped)** | **`278.65 tok/s`** (Code W16; `126.25` Chat) | **`250.47 tok/s`** (Code W16; `24.25 ms/c` W22) | **`9.11 GiB`** | **`100% EXACT=True`** | `DFlash2` Block-8 Diffusion + `sm_86` INT8 TC (`mma.sync.m16n8k32`) + `128K` INT4 KV |
 | **[`FlashFactor v3`](training/) (Training)** | **`5.43×` MLP** / `19,651 tok/s` | — | **`-73.8%` VRAM** | `1.2669` loss (`4.4×` TTQ) | Zero-materialization Monarch + 3D Batched Polar Express + Spectral Bridges |
 
 ---
@@ -69,8 +69,7 @@ flowchart LR
 
 ### 1. Localhost Dashboard, `/orchestrator` & OpenAI `/v1` Gateway
 ```powershell
-# Checkout the desktop/dashboard branch, install deps & build frontend (once)
-git checkout ult-desktop
+# Install Python backend deps & build frontend (once)
 pip install -r app/server/requirements.txt
 cd app; npm install; npm run build; cd ..
 
@@ -101,7 +100,7 @@ python -u inference/bench_b1.py --gate-thresh 0.15 --conv-keep-frac 0.50 --coars
 | **[`nanbeige_engine/`](nanbeige_engine/)** | `Nanbeige4.3-3B` Looped Transformer engine (`Q3_1`/`Q4_1` `__dp4a`, `DFlash2` Block-8 + `sm_86` INT8 TC `M=8`, `128K` in `9.11 GiB`). |
 | **[`rust_polyinfer/`](rust_polyinfer/)** | Zero-crate Pure Rust (`rustc 1.95`) + direct `nvcuda.dll` native runtime (`700 KB–1.1 MB` exe, zero Python/PyTorch). |
 | **[`training/`](training/)** | `FlashFactor v3` (Monarch tensor-core manifolds, 3D batched Polar Express, Cross-Layer Spectral Bridges). See [`training/README.md`](training/README.md). |
-| **[`docs/EXPERIMENTS_INDEX.md`](docs/EXPERIMENTS_INDEX.md)** | Complete indexed catalog of all **44 reproducible experiment reports** in [`experiments/`](experiments/). |
+| **[`docs/EXPERIMENTS_INDEX.md`](docs/EXPERIMENTS_INDEX.md)** | Complete indexed catalog of all **45 reproducible experiment reports** in [`experiments/`](experiments/). |
 
 ---
 
@@ -121,6 +120,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 | Exp 4 + 5: `alien_v8_bitplane_lop3` (All 24L BitPlane-Exact `W1`) | **370.1** *(idle)* | **2.70** | 2,003.6 | **`cos=0.9411` (94.1%)** | **56.1×** | **2.26×** |
 | **Exp 9: `rust_polyinfer.exe` (Pure Rust + `nvcuda.dll`, `U=16`)** | **`410.2`** | **`2.44`** | **`1,388` wt** | **`cos=0.9411` (`+11.7%` vs Py)** | **`62.2×`** | **`2.50×`** |
 | **Exp 10 + Round 23: `rust_polyinfer.exe --suffix-m5`** | **`507.1–710.0`** | **`1.41–1.97`** | **`1,388` wt** | **`v_tau=4.04–4.88`, `0.34 µs` match** | **`76.8–107.6×`** | **`3.09–4.33×`** |
+| **Exp 11: `alien_v8` + GQA-4 Split-KV (`128K` Exact, Non-Spec)** | **`97.54`** @ `128K` (`155.9` @ `64K`, `213.4` @ `32K`, `352.7` @ `512`) | **`10.25`** @ `128K` | **`2,661` alloc** (`4,171` peak) | **`cos=1.0000000`** (`8.62×` vs `11.32`) | **`14.8×`** @ `128K` | — |
 
 *High-concurrency batched throughput (`B = 64`, Wave 1 BF16-Megakernel): **3,202.7 tok/s**.*
 
@@ -171,5 +171,5 @@ Measured on **RTX 3060 12 GB** (`22L × 2 = 44` Logical Layers, `131,072` contex
 ---
 
 <div align="center">
-  <sub>Full archive of all 44 experiment reports in <a href="docs/EXPERIMENTS_INDEX.md"><code>docs/EXPERIMENTS_INDEX.md</code></a> · Overnight 23-round R&amp;D log in <a href="experiments/OVERNIGHT_LOG.md"><code>experiments/OVERNIGHT_LOG.md</code></a></sub>
+  <sub>Full archive of all 45 experiment reports in <a href="docs/EXPERIMENTS_INDEX.md"><code>docs/EXPERIMENTS_INDEX.md</code></a> · Overnight 23-round R&amp;D log in <a href="experiments/OVERNIGHT_LOG.md"><code>experiments/OVERNIGHT_LOG.md</code></a></sub>
 </div>
