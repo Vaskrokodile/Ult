@@ -1,0 +1,127 @@
+# `ult` — System & Kernel Architecture (`ARCHITECTURE.md`)
+
+> Deep technical reference for `ult` (remote: `Vaskrokodile/polynomial-for-AI`). Covers the zero-dependency NVRTC/Driver runtime, all 5 tracks, exact quantization bit layouts, memory hierarchies, and module catalog.
+
+---
+
+## 1. Execution Stack Overview
+
+```mermaid
+flowchart TD
+    subgraph PythonHost["Python / PyTorch Host (Optional — Training, Calibration, Export, Prototyping)"]
+        PY["Engine Modules (inference/, qwen4_moe/, nanbeige_engine/)"]
+        NVRTC["inference/cuda_runtime.py<br/>nvrtc64_120_0.dll (header-free BF16_PREAMBLE)"]
+        CACHE[".ptx_cache/ (SHA-256 PTX cache)"]
+        EXP["export_rust_*.py -> .ptx + .bin manifest"]
+        PY --> NVRTC --> CACHE
+        PY --> EXP
+    end
+
+    subgraph RustHost["Pure Rust Host (rust_polyinfer/ — ZERO Python, ZERO PyTorch, 0 Crates)"]
+        RS["rust_polyinfer.exe (700 KB - 1.1 MB)<br/>src/cuda_driver.rs -> kernel32.dll -> nvcuda.dll"]
+        EXP --> RS
+    end
+
+    subgraph GPU["NVIDIA GPU (sm_86+ Ampere / Ada / Blackwell via compute_86 PTX JIT)"]
+        DRV["CUDA Driver API (cuModuleLoadData, cuLaunchKernel, cuGraphLaunch)"]
+        L2["Ampere+ L2 Persisting Window (CU_LIMIT_PERSISTING_L2_CACHE_SIZE)"]
+        CG["Autonomous CUDAGraphs (U=16 LFM3/Nanbeige, 2-Graph d_pos Qwen4, U=4/8 DFlash2)"]
+        K["Custom Megakernels: __dp4a, LOP3 BitPlane, cp.async, mma.sync.m16n8k32"]
+        DRV --> CG --> K
+        DRV --> L2
+    end
+
+    CACHE --> DRV
+    RS --> DRV
+```
+
+---
+
+## 2. Core Runtime (`inference/cuda_runtime.py` & `rust_polyinfer/src/cuda_driver.rs`)
+
+- **Header-free NVRTC (`inference/cuda_runtime.py`)**:
+  - Compiles raw CUDA C++ strings with `--gpu-architecture=compute_86 --use_fast_math` using `nvrtc64_120_0.dll` bundled inside PyTorch's `lib/` directory.
+  - Injects `BF16_PREAMBLE` (bit-level BF16↔FP32 conversion with round-to-nearest-even, warp shuffles, `fast_sigmoid`) so zero CUDA Toolkit headers are required.
+  - Launches kernels via `nvcuda.dll` `cuLaunchKernel` directly on `torch.cuda.current_stream().cuda_stream`, making every custom kernel natively capturable inside `torch.cuda.CUDAGraph`.
+  - Exposes `pin_l2_window()` via `cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE)` + `cuStreamSetAttribute(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW)` to lock hot state (e.g., ShortConv rings, router tables) in L2.
+- **Zero-Crate Pure Rust Driver (`rust_polyinfer/src/cuda_driver.rs`)**:
+  - Dynamically resolves `nvcuda.dll` symbols through Win32 `LoadLibraryA` / `GetProcAddress`.
+  - Supports `cuModuleLoadData`, `cuGraphCreate`/`cuStreamBeginCapture`/`cuGraphLaunch`, pinned host memory (`CU_MEMHOSTALLOC_DEVICEMAP`), L2 pinning, and event timing — eliminating 100% of Python/PyTorch dispatch overhead (`+8.3%` to `+11.7%` end-to-end speedup).
+
+---
+
+## 3. Custom Quantization Bit-Layouts & Hardware Primitives
+
+| Format | Track(s) | Bit Width / Group | Core Hardware Instruction | Purpose & Key Property |
+|---|---|---|---|---|
+| **BitPlane-Split `W1` (`2b MSB` + `2b LSB`)** | LFM3 | 4-bit split (`2+2`) | `lop3.b32` + `FP16x2` | 2-bit MSB scout filters dead SwiGLU neurons (`20.46 µs`), then fused 2-bit LSB refines surviving rows to exact 4-bit (`cos=0.999995`). |
+| **1-Bit Sign Scout (`W1_b1` + `W1_r3`)** | LFM3 | `1b + 3b` | `lop3.b32` / popcount | Four-Russians 1-bit sign scout (`2.83×` `W1` speedup) with 3-bit exact refine. |
+| **`W4A8` / `Q4_1` + `Q8_1`** | LFM3, Qwen4, Nanbeige | 4-bit asym G32 + 8-bit act | `__dp4a` (1-cycle 4×INT8 dot) | Primary bandwidth-bound GEMV primitive; hits `303.9 GB/s` effective on RTX 3060. |
+| **`Q3_1` Group-64 (`3.50 bpw`)** | Nanbeige | 3-bit asym G64 | `__dp4a` | Sensitivity-guided middle-MLP & LM head compression (`166K` vocab LM head in `734.7 µs`). |
+| **`W3A16` Split-Plane** | LFM3 | 3-bit G64 | `FP16x2` FMA | Used for LFM3 `conv.in_proj` & cascaded MLP experiments. |
+| **`W2_G128 v2` (Cold Experts)** | Qwen4 | 2-bit G128 | Fused `__dp4a` / bit-unpack | Compresses cold MoE experts so **`194–206 / 256` experts fit directly in 12 GB VRAM** (`99.55–99.84%` VRAM hit rate, `3.28×` faster fused v2, `-120` launches/tok). |
+| **Native GGUF Quants (15 types)** | Qwen4 | `IQ2_S`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, etc. | `__dp4a` + custom LUT dequant | Zero-conversion loading of `unsloth/Qwen4-35B-A3B-GGUF` (`qwen4exp`). |
+| **INT8 Tensor Core `M=8`** | Nanbeige | `Q4_1`/`Q3_1` × `INT8` | `mma.sync.aligned.m16n8k32` + `cp.async` | Amortizes 1 weight read across `M=8` DFlash2 draft tokens (verifier FFN/Attn `4.69×` faster @ `128K`). |
+| **Native `INT4` / `INT8` Paged KV** | LFM3, Qwen4, Nanbeige | 4-bit G32 / 8-bit | On-the-fly quant/dequant | Fits full `131,072` (`128K`) context in `~0.3–1.8 GB` VRAM across all models. |
+
+---
+
+## 4. Track-by-Track Technical Architecture
+
+### Track 1: `training/` — FlashFactor v3
+- **Core Idea:** Zero-materialization low-rank + full-rank Monarch structured factorization (`Linear`, `Monarch`, 3D batched 4-step minimax Polar Express orthogonalization, Cross-Layer 3D Spectral Bridges, Fisher Null-Space Continual Guards, Variational Schatten-1 MDL).
+- **Modules:** `flashfactor/{__init__, linear, monarch, moonshots, optimizer, primitives}.py`, `bench_micro.py`, `bench_transformer.py`, `tests/test_flashfactor.py`.
+
+### Track 2: `inference/` — PolyInfer (`LiquidAI/LFM3-1.7B`)
+- **Model Anatomy:** 24-layer hybrid (`ShortConv` + `GQA`), `1.7B` params.
+- **Key Breakthroughs:**
+  - `U=16` Autonomous GPU-Feedback `CUDAGraph` (16 full tokens decoded per single `cuGraphLaunch` with zero CPU sync).
+  - Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1` across all 24 layers (`370.1 tok/s` Python, `410.2 tok/s` Pure Rust).
+  - ShortConv `C ⊙ y` sparse K-transposed `out_proj_T` + `W3A16` fused `conv.in_proj`.
+  - Rank-128 Stride-256 Coarse-to-Fine LM Head (`coarse_lm_head_r128_top2_m5`).
+  - **Pure Rust `--suffix-m5` (`710.0 tok/s`):** `<0.4 µs` CPU Suffix-Trie proposer + 1-read `M=5` BitPlane-LOP3 FFN + fused next-layer RMSNorm (`0 MB` extra weights, `v_tau = 4.04–4.88`, `alpha = 76–97%`).
+- **Key Modules:** `cuda_runtime.py`, `engine.py`, `kernels.py`, `quant_factor.py`, `lfm3_bitplane_1pass.py`, `lfm3_superfuse_kernels.py`, `lfm3_tc_m5_kernels.py`, `lfm3_ampere_conv_attn.py`, `lfm3_uberkernel.py`, `lfm3_v10_sign_scout.py`, `lfm3_eagle_conv1_engine.py`, `export_rust_lfm3*.py`.
+
+### Track 3: `qwen4_moe/` — Qwen4-35B-A3B (`UD-IQ2_S`, `qwen4exp`)
+- **Model Anatomy:** 40-layer hybrid MoE (`35B` total, `3B` active, `256` experts/layer, `K=8` routed + shared expert), 4-branch Hyper-Connections, 30× Gated DeltaNet (GDN), 10× Qwen Sparse Attention (QSA with `kpool=4` MQA indexer), `248K` vocab, `blk.40` native MTP head, plus `10.73 GB` Layer-1 PLE Engram table.
+- **3-Tier Memory Hierarchy (RTX 3060 12 GB + 16 GB RAM):**
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Tier 1: GPU VRAM (~9.58 GiB)                                            │
+│  • Full native backbone (GDN, QSA, HC, embeddings, LM head / C2F-128)   │
+│  • 128K Native INT4 KV Cache + QSA Indexer                              │
+│  • 194–206 / 256 Experts (64–100 Native + 94–142 W2_G128 v2) = 99.8% hit│
+├─────────────────────────────────────────────────────────────────────────┤
+│ Tier 2: CUDA-Pinned Host RAM (~2.08–2.59 GiB)                           │
+│  • Remaining 50–62 coldest experts streamed via bulk async `stream_dma` │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Tier 3: NVMe/SSD mmap (10.73 GB @ 0 MB VRAM / 0 MB RAM)                 │
+│  • Layer-1 PLE Engram lookup table (single random page read per token)  │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Key Breakthroughs (Waves 1–23):**
+  - 2-Graph Zero-Split `d_pos` `CUDAGraph` + `-680` zero-loss native fusions + 0-ULP fused split-reduce (`-40` launches/tok).
+  - 8-Domain Zipfian Global-Knapsack expert pinning + 3-Tier `W2_G128 v2` cold experts (`3.28×` faster fused kernel).
+  - Confidence-gated dynamic `K_active` (`min_k=4..5, mass=0.78..0.90`) + `C2F-128` (`127 µs`) or Full Exact `Q5_K` LM Head → **`90.50 tok/s`** (`C2F @ 512`), **`80.97 tok/s`** (`Full Q5_K @ 128K`), **`75.77 tok/s`** Real Code (`Full Q5_K`), **`82.41 / 76.91 @ 128K`** Pure Rust.
+  - Native `blk.40` MTP (`K=3/M=4`) GPU-coalesced speculative decoding (`EXACT=True`, `tau=3.37`).
+- **Key Modules:** `gguf_loader.py`, `engine_qwen4.py`, `ggml_gemv_kernels.py`, `qwen4_ops_kernels.py`, `fused_arch_kernels.py`, `fused_native_wave10_kernels.py`, `qsa_fast_int4_kernels.py`, `c2f_lm_head.py`, `expert_cache.py`, `quant_cold_experts_w2.py`, `qwen4_cold_w2_kernels.py`, `qwen4_wave17_w2cold_2graph.py`, `qwen4_wave19_w2cold_mtp.py`, `export_rust_qwen4*.py`.
+
+### Track 4: `nanbeige_engine/` — Nanbeige4.3-3B Looped Transformer
+- **Model Anatomy:** `22` physical layers looped `×2` = `44` logical layers, `V = 166,144` vocab, paired with official `Nanbeige4.3-3B-Dflash2` block-8 parallel diffusion drafter.
+- **Key Breakthroughs (Waves 1–22):**
+  - Full `131,072` (`128K`) Group-32 `INT4` KV cache + Cross-Loop Shared `Every-4-Tok` / `quest_cycle_stride=2` Quest `INT8` page index — **100% resident in `8.39–9.11 GiB` VRAM**.
+  - Sensitivity-guided Hybrid `Q3_1` Group-64 middle MLPs + Pure `Q4_1` Attn/LM Head (`cos=0.95`).
+  - `DFlash2` Block-8 parallel diffusion drafter + Native `sm_86` **INT8 Tensor Core (`mma.sync.aligned.m16n8k32` + `cp.async`) `M=8` Verifier** (`4.69×` faster `128K` shared-KV attention).
+  - 2-Slice Zero-VRAM BPE Shortlist (`[0..16K) ∪ [151552..153600)`) + `2.39×` Fused Top-16 Shortlist for the drafter, verified by the **Full Exact `166K` Verifier LM Head (`100% EXACT=True`)**.
+  - 32-Row/CTA High-Occupancy `Q4_1` QKV + Zero-Fence `O_proj + Res + 1-Pass RMSNorm` (`-4.25 ms/cyc`) → **`278.65 tok/s`** Direct Code (`250.47 @ 128K`), **`22.68 ms/cyc`** Py / `22.71 ms/cyc` Rust, **`126.25`** Chat-Code, **`178.77`** HashTable.
+- **Key Modules:** `engine_nanbeige.py`, `quant_nanbeige.py`, `quant_dflash2.py`, `nanbeige_kernels.py`, `nanbeige_wave4_kernels.py`, `nanbeige_m8_kernels.py`, `nanbeige_m8_turbo_down_qkv.py`, `nanbeige_m8_turbo_gateup.py`, `nanbeige_attn_tc_m8.py`, `nanbeige_dflash2_engine.py`, `nanbeige_dflash2_superfuse.py`, `nanbeige_dflash2_turbo_t8.py`, `nanbeige_shortlist_topk16_t7.py`, `nanbeige_fused_cycle_kernel.py`, `export_rust_nanbeige*.py`.
+
+### Track 5: `rust_polyinfer/` — Zero-Crate Pure Rust CUDA Runtime
+- **Source Files (`rust_polyinfer/src/`):**
+  - `cuda_driver.rs` — Direct `nvcuda.dll` Driver API FFI (`cuModuleLoadData`, `cuLaunchKernel`, `cuGraphLaunch`, `cuMemHostAlloc`, L2 pinning).
+  - `main.rs` — Unified CLI (`--model lfm3|qwen4|nanbeige`, `--suffix-m5`, `--c2f`, `--w2-cold`, `--top6-mass`, `--min-k`, etc.).
+  - `lfm3.rs`, `lfm3_suffix_m5.rs`, `lfm3_suffix_m8.rs` — LFM3 `U=16` non-spec (`410.2 tok/s`) & Suffix-Trie `M=5` (`710.0 tok/s`).
+  - `qwen4.rs`, `qwen4_mtp.rs` — Qwen4-35B-A3B `g_step` `CUDAGraph` + `W2_G128 v2` (`82.41 / 76.91 @ 128K`).
+  - `nanbeige.rs`, `nanbeige_dflash2.rs` — Nanbeige4.3-3B `U=16` non-spec (`79.10 / 72.17 @ 128K`) & `DFlash2` (`22.71 ms/cyc`).

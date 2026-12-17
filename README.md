@@ -1,6 +1,17 @@
-# Polynomial for AI
+# `ult`
 
-High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, and model-specialized serving** (`LiquidAI/LFM3-1.7B` + `unsloth/Qwen4-35B-A3B-GGUF` 35B MoE + `Nanbeige/Nanbeige4.3-3B` Looped Transformer) — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)**.
+> *(Currently hosted at `Vaskrokodile/polynomial-for-AI`)*
+
+High-speed **polynomial, factorization, custom CUDA megakernel, native hardware quantization, Pure Rust `nvcuda.dll` runtime, and model-specialized serving** (`LiquidAI/LFM3-1.7B` + `unsloth/Qwen4-35B-A3B-GGUF` 35B MoE + `Nanbeige/Nanbeige4.3-3B` Looped Transformer) — built, verified, and benchmarked end-to-end on a single **NVIDIA GeForce RTX 3060 (12 GB, `sm_86`)** and forward-compatible across **all RTX 30xx / 40xx / 50xx GPUs** (`compute_86` virtual PTX JIT).
+
+### Agent-First Documentation Suite
+
+| Document | Purpose |
+|---|---|
+| **[`AGENTS.md`](AGENTS.md)** | **Start here for coding agents** — repo map, task→file→test decision tree, 8 hard invariants, and rejected ablations. |
+| **[`ARCHITECTURE.md`](ARCHITECTURE.md)** | Deep technical reference — NVRTC/Rust execution stack, custom quantization bit-layouts, 3-tier MoE memory hierarchy, and module catalog. |
+| **[`GPU_PORTABILITY.md`](GPU_PORTABILITY.md)** | **RTX 30xx / 40xx / 50xx & A100/H100 compatibility matrix**, the 4 RTX-3060 defaults to unlock on 16–32 GB GPUs, and Linux porting guide. |
+| **[`docs/EXPERIMENTS_INDEX.md`](docs/EXPERIMENTS_INDEX.md)** | Complete indexed catalog of all **44 experiment reports** in `experiments/`. |
 
 ---
 
