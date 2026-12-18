@@ -1,0 +1,82 @@
+#ifndef ULT_CORE_ULT_PTX_CUH
+#define ULT_CORE_ULT_PTX_CUH
+
+#include <cstdint>
+
+namespace ult {
+namespace ptx {
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+template <uint8_t ImmLut>
+__device__ __forceinline__ uint32_t lop3_b32(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, %4;"
+        : "=r"(d)
+        : "r"(a), "r"(b), "r"(c), "n"(static_cast<int>(ImmLut)));
+    return d;
+}
+
+__device__ __forceinline__ int32_t dp4a_s32(int32_t a, int32_t b, int32_t c) {
+    int32_t d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;"
+        : "=r"(d)
+        : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :
+                 : "r"(smem_addr), "l"(gmem_ptr)
+                 : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait_group() {
+    static_assert(N >= 0 && N <= 7, "cp.async.wait_group count must be in [0, 7]");
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int32_t (&d)[4],
+    const uint32_t (&a)[4],
+    const uint32_t (&b)[2],
+    const int32_t (&c)[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3])
+    );
+}
+
+__device__ __forceinline__ uint4 ldg_u4(const void* ptr) {
+    uint4 val;
+    asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+        : "l"(ptr));
+    return val;
+}
+
+#endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
+
+} /* namespace ptx */
+} /* namespace ult */
+
+#endif /* ULT_CORE_ULT_PTX_CUH */

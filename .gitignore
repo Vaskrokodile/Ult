@@ -12,3 +12,5 @@ hf_cache/
 .env
 .vscode/
 .idea/
+build/
+out/
