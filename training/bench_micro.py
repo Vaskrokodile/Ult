@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 import sys
@@ -67,6 +68,8 @@ def clear_cuda() -> None:
 def bench_dense_adamw(kind: str, N: int, d_in: int, d_ff: int, dev: torch.device) -> Dict[str, float]:
     clear_cuda()
     mod = build_block(kind, d_in, d_ff, dev)
+    dense_params = sum(p.numel() for p in mod.parameters())
+    actual_params = dense_params
     opt = torch.optim.AdamW(mod.parameters(), lr=1e-3, fused=True)
     x = torch.randn(N, d_in, device=dev, dtype=torch.bfloat16, requires_grad=True)
     dy = torch.randn(N, d_in, device=dev, dtype=torch.bfloat16)
@@ -82,7 +85,15 @@ def bench_dense_adamw(kind: str, N: int, d_in: int, d_ff: int, dev: torch.device
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
     del mod, opt, x, dy
     clear_cuda()
-    return {"steady_ms": ms, "refresh_ms": ms, "amortized_ms": ms, "peak_mb": peak_mb}
+    return {
+        "dense_params_M": dense_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "param_reduction_x": dense_params / actual_params,
+        "steady_ms": ms,
+        "refresh_ms": ms,
+        "amortized_ms": ms,
+        "peak_mb": peak_mb,
+    }
 
 
 def bench_standard_galore(
@@ -90,6 +101,8 @@ def bench_standard_galore(
 ) -> Dict[str, float]:
     clear_cuda()
     mod = build_block(kind, d_in, d_ff, dev)
+    dense_params = sum(p.numel() for p in mod.parameters())
+    actual_params = dense_params
     linears = [m for m in mod.modules() if isinstance(m, nn.Linear)]
     state: Dict[nn.Linear, Dict[str, torch.Tensor]] = {}
     for m in linears:
@@ -140,6 +153,9 @@ def bench_standard_galore(
     del mod, state, x, dy
     clear_cuda()
     return {
+        "dense_params_M": dense_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "param_reduction_x": dense_params / actual_params,
         "steady_ms": steady_ms,
         "refresh_ms": refresh_ms,
         "amortized_ms": amortized_ms,
@@ -150,6 +166,8 @@ def bench_standard_galore(
 def bench_full_muon(kind: str, N: int, d_in: int, d_ff: int, dev: torch.device) -> Dict[str, float]:
     clear_cuda()
     mod = build_block(kind, d_in, d_ff, dev)
+    dense_params = sum(p.numel() for p in mod.parameters())
+    actual_params = dense_params
     linears = [m for m in mod.modules() if isinstance(m, nn.Linear)]
     bufs = {m: torch.zeros_like(m.weight, dtype=torch.bfloat16) for m in linears}
     x = torch.randn(N, d_in, device=dev, dtype=torch.bfloat16, requires_grad=True)
@@ -177,7 +195,15 @@ def bench_full_muon(kind: str, N: int, d_in: int, d_ff: int, dev: torch.device) 
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
     del mod, bufs, x, dy
     clear_cuda()
-    return {"steady_ms": ms, "refresh_ms": ms, "amortized_ms": ms, "peak_mb": peak_mb}
+    return {
+        "dense_params_M": dense_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "param_reduction_x": dense_params / actual_params,
+        "steady_ms": ms,
+        "refresh_ms": ms,
+        "amortized_ms": ms,
+        "peak_mb": peak_mb,
+    }
 
 
 def bench_flashfactor(
@@ -199,6 +225,7 @@ def bench_flashfactor(
 ) -> Dict[str, float]:
     clear_cuda()
     mod = build_block(kind, d_in, d_ff, dev)
+    dense_params = sum(p.numel() for p in mod.parameters())
     replace_linear_with_flashfactor(
         mod,
         rank=rank,
@@ -211,6 +238,7 @@ def bench_flashfactor(
         refresh_sample_ratio=sample_ratio,
         grad_sample_ratio=grad_sample_ratio,
     )
+    actual_params = sum(p.numel() for p in mod.parameters())
     opt = FlashFactorOptimizer(
         mod,
         lr=1e-3,
@@ -246,6 +274,9 @@ def bench_flashfactor(
     del mod, opt, x, dy
     clear_cuda()
     return {
+        "dense_params_M": dense_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "param_reduction_x": dense_params / actual_params,
         "steady_ms": steady_ms,
         "refresh_ms": refresh_ms,
         "amortized_ms": amortized_ms,
@@ -263,7 +294,9 @@ def bench_monarch(
 ) -> Dict[str, float]:
     clear_cuda()
     mod = build_block(kind, d_in, d_ff, dev)
+    dense_params = sum(p.numel() for p in mod.parameters())
     replace_linear_with_monarch(mod, min_dim=512, compute_dtype=torch.bfloat16)
+    actual_params = sum(p.numel() for p in mod.parameters())
     opt = MonarchOptimizer(mod, lr=1e-3, mode=mode, grad_clip=None)
 
     x = torch.randn(N, d_in, device=dev, dtype=torch.bfloat16, requires_grad=True)
@@ -282,7 +315,15 @@ def bench_monarch(
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
     del mod, opt, x, dy
     clear_cuda()
-    return {"steady_ms": ms, "refresh_ms": ms, "amortized_ms": ms, "peak_mb": peak_mb}
+    return {
+        "dense_params_M": dense_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "param_reduction_x": dense_params / actual_params,
+        "steady_ms": ms,
+        "refresh_ms": ms,
+        "amortized_ms": ms,
+        "peak_mb": peak_mb,
+    }
 
 
 def main() -> None:
@@ -301,6 +342,8 @@ def main() -> None:
 
     rank = 128
     gap = 100
+
+    all_results: Dict[str, Dict] = {}
 
     for label, kind, N, d_in, d_ff in configs:
         print(f"=== {label} (N={N}, d_in={d_in}, d_ff={d_ff}, rank={rank}) ===")
@@ -324,19 +367,36 @@ def main() -> None:
         base_mb = results["Dense AMP+AdamW"]["peak_mb"]
 
         header = (
-            f"{'Method':<20} | {'Steady(ms)':>10} | {'Refresh(ms)':>11} | "
-            f"{'Amort(ms)':>9} | {'vs Dense':>8} | {'Peak(MB)':>8} | {'VRAM Saved':>10}"
+            f"{'Method':<20} | {'Dense(M)':>8} | {'Actual(M)':>9} | {'ParamRed':>8} | "
+            f"{'Steady(ms)':>10} | {'Refresh(ms)':>11} | {'Amort(ms)':>9} | {'vs Dense':>8} | {'Peak(MB)':>8} | {'VRAM Saved':>10}"
         )
         print(header)
         print("-" * len(header))
         for name, r in results.items():
             speedup = base_ms / r["amortized_ms"]
             vram_saved = (1.0 - r["peak_mb"] / base_mb) * 100.0
+            r["speedup_vs_dense"] = speedup
+            r["vram_saved_pct"] = vram_saved
             print(
-                f"{name:<20} | {r['steady_ms']:>10.3f} | {r['refresh_ms']:>11.3f} | "
+                f"{name:<20} | {r['dense_params_M']:>8.2f} | {r['actual_params_M']:>9.2f} | {r['param_reduction_x']:>7.2f}x | "
+                f"{r['steady_ms']:>10.3f} | {r['refresh_ms']:>11.3f} | "
                 f"{r['amortized_ms']:>9.3f} | {speedup:>7.2f}x | {r['peak_mb']:>8.1f} | {vram_saved:>9.1f}%"
             )
+        all_results[label] = {
+            "kind": kind,
+            "N": N,
+            "d_in": d_in,
+            "d_ff": d_ff,
+            "rank": rank,
+            "gap": gap,
+            "methods": results,
+        }
         print()
+
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench_micro_results.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(all_results, f, indent=2)
+    print(f"Saved microbenchmark JSON to {out_path}")
 
 
 if __name__ == "__main__":

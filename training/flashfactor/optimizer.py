@@ -70,6 +70,7 @@ class FlashFactorOptimizer:
         self.other_params: List[nn.Parameter] = other_params_list
         self.lr = lr
         self.other_lr = lr if other_lr is None else other_lr
+        self._other_lr_ratio = (self.other_lr / self.lr) if self.lr != 0.0 else 1.0
         self.mode = mode
         self.weight_decay = weight_decay
         self.betas = betas
@@ -117,6 +118,8 @@ class FlashFactorOptimizer:
         self.lr = lr
         if other_lr is not None:
             self.other_lr = other_lr
+        else:
+            self.other_lr = lr * self._other_lr_ratio
         if self.other_optimizer is not None:
             for pg in self.other_optimizer.param_groups:
                 pg["lr"] = self.other_lr

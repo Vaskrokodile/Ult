@@ -1,0 +1,350 @@
+{
+  "Square-2048": {
+    "kind": "square",
+    "N": 2048,
+    "d_in": 2048,
+    "d_ff": 2048,
+    "rank": 128,
+    "gap": 100,
+    "methods": {
+      "Dense AMP+AdamW": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 4.194304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 4.511180877685547,
+        "refresh_ms": 4.511180877685547,
+        "amortized_ms": 4.511180877685547,
+        "peak_mb": 120.25048828125,
+        "speedup_vs_dense": 1.0,
+        "vram_saved_pct": 0.0
+      },
+      "Standard GaLore": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 4.194304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 3.515064392089844,
+        "refresh_ms": 1134.7220458984375,
+        "amortized_ms": 14.827134207153321,
+        "peak_mb": 163.8330078125,
+        "speedup_vs_dense": 0.3042517060045991,
+        "vram_saved_pct": -36.24311231844335
+      },
+      "Full Muon (NS-5)": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 4.194304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 17.57047322591146,
+        "refresh_ms": 17.57047322591146,
+        "amortized_ms": 17.57047322591146,
+        "peak_mb": 136.25,
+        "speedup_vs_dense": 0.25674783027658216,
+        "vram_saved_pct": -13.305153224267375
+      },
+      "FlashFactor-v2-Adam": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 4.194304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 5.410124969482422,
+        "refresh_ms": 14.203742980957031,
+        "amortized_ms": 5.498061149597168,
+        "peak_mb": 78.892578125,
+        "speedup_vs_dense": 0.8205039476536328,
+        "vram_saved_pct": 34.39313282414231
+      },
+      "FF-v3-DirectBF16": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 4.194304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 3.244518280029297,
+        "refresh_ms": 16.978431701660156,
+        "amortized_ms": 3.3818574142456055,
+        "peak_mb": 92.75,
+        "speedup_vs_dense": 1.3339358598274496,
+        "vram_saved_pct": 22.86933606201248
+      },
+      "FF-v3-Monarch-Adam": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 1.048576,
+        "param_reduction_x": 4.0,
+        "steady_ms": 2.8548095703125,
+        "refresh_ms": 2.8548095703125,
+        "amortized_ms": 2.8548095703125,
+        "peak_mb": 88.25048828125,
+        "speedup_vs_dense": 1.5802037812251462,
+        "vram_saved_pct": 26.611118555424262
+      },
+      "FF-v3-Monarch-Polar": {
+        "dense_params_M": 4.194304,
+        "actual_params_M": 1.048576,
+        "param_reduction_x": 4.0,
+        "steady_ms": 3.8420223236083983,
+        "refresh_ms": 3.8420223236083983,
+        "amortized_ms": 3.8420223236083983,
+        "peak_mb": 84.25146484375,
+        "speedup_vs_dense": 1.1741683149432303,
+        "vram_saved_pct": 29.93669626796279
+      }
+    }
+  },
+  "Square-4096": {
+    "kind": "square",
+    "N": 2048,
+    "d_in": 4096,
+    "d_ff": 4096,
+    "rank": 128,
+    "gap": 100,
+    "methods": {
+      "Dense AMP+AdamW": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 16.777216,
+        "param_reduction_x": 1.0,
+        "steady_ms": 13.682534790039062,
+        "refresh_ms": 13.682534790039062,
+        "amortized_ms": 13.682534790039062,
+        "peak_mb": 368.25048828125,
+        "speedup_vs_dense": 1.0,
+        "vram_saved_pct": 0.0
+      },
+      "Standard GaLore": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 16.777216,
+        "param_reduction_x": 1.0,
+        "steady_ms": 11.719598388671875,
+        "refresh_ms": 9636.4892578125,
+        "amortized_ms": 107.96729498291015,
+        "peak_mb": 536.26611328125,
+        "speedup_vs_dense": 0.12672851340959163,
+        "vram_saved_pct": -45.625363807169926
+      },
+      "Full Muon (NS-5)": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 16.777216,
+        "param_reduction_x": 1.0,
+        "steady_ms": 101.0529296875,
+        "refresh_ms": 101.0529296875,
+        "amortized_ms": 101.0529296875,
+        "peak_mb": 432.25,
+        "speedup_vs_dense": 0.13539968442628494,
+        "vram_saved_pct": -17.3793419847065
+      },
+      "FlashFactor-v2-Adam": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 16.777216,
+        "param_reduction_x": 1.0,
+        "steady_ms": 7.345998382568359,
+        "refresh_ms": 16.50483093261719,
+        "amortized_ms": 7.437586708068848,
+        "peak_mb": 157.267578125,
+        "speedup_vs_dense": 1.8396470961737132,
+        "vram_saved_pct": 57.29331443414477
+      },
+      "FF-v3-DirectBF16": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 16.777216,
+        "param_reduction_x": 1.0,
+        "steady_ms": 8.289151763916015,
+        "refresh_ms": 14.443263244628906,
+        "amortized_ms": 8.350692878723144,
+        "peak_mb": 185.25,
+        "speedup_vs_dense": 1.6384909598221482,
+        "vram_saved_pct": 49.69456772084007
+      },
+      "FF-v3-Monarch-Adam": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 2.097152,
+        "param_reduction_x": 8.0,
+        "steady_ms": 3.2050174713134765,
+        "refresh_ms": 3.2050174713134765,
+        "amortized_ms": 3.2050174713134765,
+        "peak_mb": 160.25048828125,
+        "speedup_vs_dense": 4.269098347358369,
+        "vram_saved_pct": 56.48329238361816
+      },
+      "FF-v3-Monarch-Polar": {
+        "dense_params_M": 16.777216,
+        "actual_params_M": 2.097152,
+        "param_reduction_x": 8.0,
+        "steady_ms": 4.159718322753906,
+        "refresh_ms": 4.159718322753906,
+        "amortized_ms": 4.159718322753906,
+        "peak_mb": 152.25146484375,
+        "speedup_vs_dense": 3.2892935839416784,
+        "vram_saved_pct": 58.65546151632839
+      }
+    }
+  },
+  "SwiGLU-MLP-2048": {
+    "kind": "swiglu",
+    "N": 2048,
+    "d_in": 2048,
+    "d_ff": 5504,
+    "rank": 128,
+    "gap": 100,
+    "methods": {
+      "Dense AMP+AdamW": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 33.816576,
+        "param_reduction_x": 1.0,
+        "steady_ms": 32.93027954101562,
+        "refresh_ms": 32.93027954101562,
+        "amortized_ms": 32.93027954101562,
+        "peak_mb": 664.25146484375,
+        "speedup_vs_dense": 1.0,
+        "vram_saved_pct": 0.0
+      },
+      "Standard GaLore": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 33.816576,
+        "param_reduction_x": 1.0,
+        "steady_ms": 23.375830078125,
+        "refresh_ms": 2823.22216796875,
+        "amortized_ms": 51.37429345703126,
+        "peak_mb": 560.49072265625,
+        "speedup_vs_dense": 0.6409874924811968,
+        "vram_saved_pct": 15.620702050225411
+      },
+      "Full Muon (NS-5)": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 33.816576,
+        "param_reduction_x": 1.0,
+        "steady_ms": 120.45540364583333,
+        "refresh_ms": 120.45540364583333,
+        "amortized_ms": 120.45540364583333,
+        "peak_mb": 532.25,
+        "speedup_vs_dense": 0.273381505057575,
+        "vram_saved_pct": 19.87221283355398
+      },
+      "FlashFactor-v2-Adam": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 33.816576,
+        "param_reduction_x": 1.0,
+        "steady_ms": 20.372889709472656,
+        "refresh_ms": 56.667236328125,
+        "amortized_ms": 20.73583317565918,
+        "peak_mb": 295.296875,
+        "speedup_vs_dense": 1.5880856709278954,
+        "vram_saved_pct": 55.54441493486779
+      },
+      "FF-v3-DirectBF16": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 33.816576,
+        "param_reduction_x": 1.0,
+        "steady_ms": 20.86894073486328,
+        "refresh_ms": 47.624908447265625,
+        "amortized_ms": 21.136500411987303,
+        "peak_mb": 298.625,
+        "speedup_vs_dense": 1.5579816383576737,
+        "vram_saved_pct": 55.043381037895834
+      },
+      "FF-v3-Monarch-Adam": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 5.799936,
+        "param_reduction_x": 5.830508474576271,
+        "steady_ms": 9.853153228759766,
+        "refresh_ms": 9.853153228759766,
+        "amortized_ms": 9.853153228759766,
+        "peak_mb": 270.3125,
+        "speedup_vs_dense": 3.342105697178995,
+        "vram_saved_pct": 59.30569756988269
+      },
+      "FF-v3-Monarch-Polar": {
+        "dense_params_M": 33.816576,
+        "actual_params_M": 5.799936,
+        "param_reduction_x": 5.830508474576271,
+        "steady_ms": 12.800895690917969,
+        "refresh_ms": 12.800895690917969,
+        "amortized_ms": 12.800895690917969,
+        "peak_mb": 270.3125,
+        "speedup_vs_dense": 2.5724980763946954,
+        "vram_saved_pct": 59.30569756988269
+      }
+    }
+  },
+  "SwiGLU-MLP-4096": {
+    "kind": "swiglu",
+    "N": 1024,
+    "d_in": 4096,
+    "d_ff": 11008,
+    "rank": 128,
+    "gap": 100,
+    "methods": {
+      "Dense AMP+AdamW": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 135.266304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 73.75897827148438,
+        "refresh_ms": 73.75897827148438,
+        "amortized_ms": 73.75897827148438,
+        "peak_mb": 2198.25146484375,
+        "speedup_vs_dense": 1.0,
+        "vram_saved_pct": 0.0
+      },
+      "Standard GaLore": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 135.266304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 52.8801806640625,
+        "refresh_ms": 23657.224609375,
+        "amortized_ms": 288.92362495117186,
+        "peak_mb": 2012.41796875,
+        "speedup_vs_dense": 0.2552888441848591,
+        "vram_saved_pct": 8.453695997284772
+      },
+      "Full Muon (NS-5)": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 135.266304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 708.891015625,
+        "refresh_ms": 708.891015625,
+        "amortized_ms": 708.891015625,
+        "peak_mb": 1940.25,
+        "speedup_vs_dense": 0.10404840327459099,
+        "vram_saved_pct": 11.736667481856477
+      },
+      "FlashFactor-v2-Adam": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 135.266304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 34.706048583984376,
+        "refresh_ms": 65.33197021484375,
+        "amortized_ms": 35.01230780029297,
+        "peak_mb": 909.4375,
+        "speedup_vs_dense": 2.1066585696720965,
+        "vram_saved_pct": 58.62905065482842
+      },
+      "FF-v3-DirectBF16": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 135.266304,
+        "param_reduction_x": 1.0,
+        "steady_ms": 36.673458862304685,
+        "refresh_ms": 63.8329833984375,
+        "amortized_ms": 36.94505410766602,
+        "peak_mb": 885.25,
+        "speedup_vs_dense": 1.996450676632777,
+        "vram_saved_pct": 59.72935698405537
+      },
+      "FF-v3-Monarch-Adam": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 11.599872,
+        "param_reduction_x": 11.661016949152541,
+        "steady_ms": 14.062847900390626,
+        "refresh_ms": 14.062847900390626,
+        "amortized_ms": 14.062847900390626,
+        "peak_mb": 576.5,
+        "speedup_vs_dense": 5.244953141350236,
+        "vram_saved_pct": 73.77461090235292
+      },
+      "FF-v3-Monarch-Polar": {
+        "dense_params_M": 135.266304,
+        "actual_params_M": 11.599872,
+        "param_reduction_x": 11.661016949152541,
+        "steady_ms": 18.85944366455078,
+        "refresh_ms": 18.85944366455078,
+        "amortized_ms": 18.85944366455078,
+        "peak_mb": 576.5,
+        "speedup_vs_dense": 3.910983779978924,
+        "vram_saved_pct": 73.77461090235292
+      }
+    }
+  }
+}

@@ -265,30 +265,55 @@ def get_batch(corpus: torch.Tensor, step: int, batch_size: int, seq_len: int, de
     return x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
 
 
+@torch.no_grad()
+def eval_val_loss(
+    model: nn.Module,
+    val_corpus: torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+    dev: torch.device,
+    n_batches: int = 16,
+) -> float:
+    model.eval()
+    total = 0.0
+    for b in range(n_batches):
+        vx, vy = get_batch(val_corpus, b, batch_size, seq_len, dev)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(vx, vy)
+        total += float(loss.item())
+    model.train()
+    return total / n_batches
+
+
 def run_benchmark(
     method: str,
     corpus: torch.Tensor,
+    val_corpus: torch.Tensor,
     dev: torch.device,
     steps: int = 240,
     batch_size: int = 16,
     seq_len: int = 256,
     rank: int = 64,
     gap: int = 50,
+    val_batches: int = 16,
 ) -> Dict:
     clear_cuda()
     torch.manual_seed(42)
-    model = MiniLlamaLM().to(dev)
-    total_params = sum(p.numel() for p in model.parameters())
+    if method == "Dense AMP+AdamW (22.5M)":
+        # Parameter-matched dense baseline (~22.49M params vs Monarch ~22.53M actual params)
+        model = MiniLlamaLM(d_model=512, n_layers=6, n_heads=8, d_ff=1728).to(dev)
+    else:
+        model = MiniLlamaLM().to(dev)
 
-    if method == "Dense AMP+AdamW":
-        base_lr = 1.2e-3
+    base_params = sum(p.numel() for p in model.parameters())
+    base_lr = 1.2e-3  # Strictly matched LR across all methods
+
+    if method in ("Dense AMP+AdamW", "Dense AMP+AdamW (22.5M)"):
         opt = torch.optim.AdamW(model.parameters(), lr=base_lr, weight_decay=0.01, fused=True)
     elif method == "LoRA (r=64)":
-        base_lr = 2.0e-3
         apply_lora(model, rank=rank)
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=base_lr, weight_decay=0.01, fused=True)
     elif method == "Standard GaLore":
-        base_lr = 1.5e-3
         galore_linears = []
         other_params = []
         for name, mod in model.named_modules():
@@ -311,7 +336,6 @@ def run_benchmark(
                 "v": torch.zeros(*r_shape, device=dev),
             }
     elif method == "FlashFactor-v2-Adam":
-        base_lr = 1.5e-3
         replace_linear_with_flashfactor(
             model,
             rank=rank,
@@ -330,7 +354,6 @@ def run_benchmark(
             weight_decay=0.01,
         )
     elif method == "FF-v3-DirectBF16":
-        base_lr = 1.5e-3
         replace_linear_with_flashfactor(
             model,
             rank=rank,
@@ -350,21 +373,21 @@ def run_benchmark(
             weight_decay=0.01,
         )
     elif method == "FF-v3-Monarch-Adam":
-        base_lr = 1.5e-3
         replace_linear_with_monarch(model, min_dim=512, compute_dtype=torch.bfloat16)
         opt = MonarchOptimizer(model, lr=base_lr, mode="cautious_adam", weight_decay=0.01)
     elif method == "FF-v3-Monarch-Polar":
-        base_lr = 1.5e-3
         replace_linear_with_monarch(model, min_dim=512, compute_dtype=torch.bfloat16)
         opt = MonarchOptimizer(model, lr=base_lr, mode="polar_adam", weight_decay=0.01)
     elif method == "FF-v3-CrossLayerMon":
-        base_lr = 1.5e-3
         replace_linear_with_monarch(
             model, min_dim=512, compute_dtype=torch.bfloat16, shared_bridge_rank=64
         )
         opt = MonarchOptimizer(model, lr=base_lr, mode="cautious_adam", weight_decay=0.01)
     else:
         raise ValueError(method)
+
+    actual_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     history: List[Tuple[int, float, float]] = []
     warmup_steps = 5
@@ -378,7 +401,7 @@ def run_benchmark(
         x, y = get_batch(corpus, step, batch_size, seq_len, dev)
         lr_now = cosine_lr(base_lr, step, steps)
 
-        if method in ("Dense AMP+AdamW", "LoRA (r=64)"):
+        if method in ("Dense AMP+AdamW", "Dense AMP+AdamW (22.5M)", "LoRA (r=64)"):
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
             opt.zero_grad(set_to_none=True)
@@ -438,14 +461,20 @@ def run_benchmark(
     tok_per_sec = timed_tokens / total_time
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
 
+    val_loss = eval_val_loss(model, val_corpus, batch_size, seq_len, dev, n_batches=val_batches)
+
     out = {
         "method": method,
-        "params_M": total_params / 1e6,
+        "base_params_M": base_params / 1e6,
+        "actual_params_M": actual_params / 1e6,
+        "trainable_params_M": trainable_params / 1e6,
+        "base_lr": base_lr,
         "wall_sec": total_time,
         "ms_per_step": (total_time / (steps - warmup_steps)) * 1000.0,
         "tok_per_sec": tok_per_sec,
         "peak_mb": peak_mb,
-        "final_loss": float(loss.item()),
+        "val_loss": val_loss,
+        "final_train_loss": float(loss.item()),
         "history": history,
     }
     del model
@@ -458,11 +487,16 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
     dev = torch.device("cuda")
     stoi, vocab = build_vocab()
-    corpus = generate_corpus_tensor(stoi)
-    print(f"GPU: {torch.cuda.get_device_name(0)} | Corpus tokens: {len(corpus):,} | Vocab: {vocab}")
+    corpus = generate_corpus_tensor(stoi, total_tokens=1_200_000, seed=1337)
+    val_corpus = generate_corpus_tensor(stoi, total_tokens=100_000, seed=9999)
+    print(
+        f"GPU: {torch.cuda.get_device_name(0)} | Train tokens: {len(corpus):,} | "
+        f"Val tokens: {len(val_corpus):,} (16 fixed batches) | Vocab: {vocab} (synthetic grammar/arithmetic)"
+    )
 
     methods = [
         "Dense AMP+AdamW",
+        "Dense AMP+AdamW (22.5M)",
         "LoRA (r=64)",
         "Standard GaLore",
         "FlashFactor-v2-Adam",
@@ -474,24 +508,30 @@ def main() -> None:
     results = []
     for m in methods:
         print(f"Running {m}...")
-        res = run_benchmark(m, corpus, dev)
+        res = run_benchmark(m, corpus, val_corpus, dev)
         results.append(res)
         print(
-            f"  -> {res['ms_per_step']:.2f} ms/step | {res['tok_per_sec']:,.0f} tok/s | "
-            f"Peak VRAM: {res['peak_mb']:.1f} MB | Final Loss: {res['final_loss']:.4f}"
+            f"  -> Base: {res['base_params_M']:.2f}M | Actual: {res['actual_params_M']:.2f}M | "
+            f"Trainable(autograd): {res['trainable_params_M']:.2f}M | LR: {res['base_lr']:.1e} | "
+            f"{res['ms_per_step']:.2f} ms/step | {res['tok_per_sec']:,.0f} tok/s | "
+            f"Peak VRAM: {res['peak_mb']:.1f} MB | Val Loss: {res['val_loss']:.4f} | Train Loss: {res['final_train_loss']:.4f}"
         )
 
     base = results[0]
-    print("\n=== SUMMARY TABLE (MiniLlama ~122M, seq=256, batch=16, r=64, T=50) ===")
-    hdr = f"{'Method':<20} | {'ms/step':>8} | {'Speedup':>8} | {'tok/s':>9} | {'VRAM(MB)':>9} | {'VRAM Saved':>10} | {'Final Loss':>10}"
+    print("\n=== SUMMARY TABLE (MiniLlama, seq=256, batch=16, r=64, T=50, matched LR=1.2e-3, 16-batch held-out val) ===")
+    hdr = (
+        f"{'Method':<24} | {'Base(M)':>7} | {'Actual(M)':>9} | {'ms/step':>8} | "
+        f"{'Speedup':>7} | {'tok/s':>9} | {'VRAM(MB)':>8} | {'VRAM Sav':>8} | {'Val Loss':>8} | {'Trn Loss':>8}"
+    )
     print(hdr)
     print("-" * len(hdr))
     for r in results:
         sp = base["ms_per_step"] / r["ms_per_step"]
         vs = (1.0 - r["peak_mb"] / base["peak_mb"]) * 100.0
         print(
-            f"{r['method']:<20} | {r['ms_per_step']:>8.2f} | {sp:>7.2f}x | {r['tok_per_sec']:>9,.0f} | "
-            f"{r['peak_mb']:>9.1f} | {vs:>9.1f}% | {r['final_loss']:>10.4f}"
+            f"{r['method']:<24} | {r['base_params_M']:>7.2f} | {r['actual_params_M']:>9.2f} | {r['ms_per_step']:>8.2f} | "
+            f"{sp:>6.2f}x | {r['tok_per_sec']:>9,.0f} | {r['peak_mb']:>8.1f} | {vs:>7.1f}% | "
+            f"{r['val_loss']:>8.4f} | {r['final_train_loss']:>8.4f}"
         )
 
     out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench_results.json")
