@@ -1,0 +1,629 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "w2_bin": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\cold_experts_w2_208.bin",
+  "mtp_w2_bin": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\mtp_blk40_w2.bin",
+  "n_nat_per_layer": 64,
+  "n_w2_per_layer": 136,
+  "max_ctx": 131072,
+  "top_mass": 0.78,
+  "min_k": 4,
+  "qsa_top_k": 512,
+  "cold_prune_tau": 0.14,
+  "load_time_s": 156.3,
+  "w2_tier_stats": {
+    "w2_group_size": 128,
+    "native_vram_per_layer": 64,
+    "w2_vram_per_layer": 136.0,
+    "total_vram_per_layer": 200.0,
+    "w2_vram_gb": 4.233,
+    "mtp_blk40_w2_experts": 256,
+    "mtp_blk40_w2_mib": 204.0
+  },
+  "capture_init": {
+    "w23_1tok": {
+      "capture_time_s": 1.04,
+      "n_graphs": 3,
+      "vram_delta_mb": 16.3
+    },
+    "w24_mtp_m": {
+      "capture_time_s": 1.1,
+      "n_graphs": 6,
+      "vram_delta_mb": 8.1
+    }
+  },
+  "memory_init": {
+    "vram_allocated_gb": 9.682,
+    "vram_reserved_gb": 10.014,
+    "vram_within_9_80_gb": true,
+    "pinned_ram_gb": 2.334,
+    "pinned_within_2_70_gb": true
+  },
+  "results_by_K": {
+    "K2_M3": {
+      "K": 2,
+      "M": 3,
+      "memory": {
+        "vram_allocated_gb": 9.682,
+        "vram_reserved_gb": 10.014,
+        "vram_within_9_80_gb": true,
+        "pinned_ram_gb": 2.334,
+        "pinned_within_2_70_gb": true
+      },
+      "modes": {
+        "Wave24R2_K2_M3_FullQ5K": {
+          "use_c2f": false,
+          "mean_real_tau": 2.433,
+          "prompts": [
+            {
+              "label": "prose",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.87,
+              "w24_tok_s": 78.45,
+              "w24_ms_tok": 12.75,
+              "speedup_vs_w23": 1.077,
+              "alpha": 0.7075,
+              "tau": 2.415,
+              "cycles": 53,
+              "trie_hits": 5,
+              "trie_misses": 48,
+              "trie_alpha": 0.4,
+              "k_avg": 5.94,
+              "u_nat_avg": 7.96,
+              "u_w2_avg": 4.92,
+              "w2_hits_per_cycle_layer": 6.05,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 25,
+                "prefix_match": 25,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to indices in an array using a **hash function**:\n\n```\nindex = hash(key) % table_size\n```\n\nA **collision** occurs when two distinct keys produce the same index:\n\n```\nhash(\"apple\") % 10 = 3\nhash(\"banana\") % 10 = 3  \u2190 collision!\n```\n\nThere are two major strategies to resolve this: **Chaining** and **Open Addressing**.\n\n---\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or another"
+            },
+            {
+              "label": "code",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.48,
+              "w24_tok_s": 84.71,
+              "w24_ms_tok": 11.81,
+              "speedup_vs_w23": 1.169,
+              "alpha": 0.79,
+              "tau": 2.58,
+              "cycles": 50,
+              "trie_hits": 7,
+              "trie_misses": 43,
+              "trie_alpha": 0.2857,
+              "k_avg": 5.94,
+              "u_nat_avg": 6.97,
+              "u_w2_avg": 5.97,
+              "w2_hits_per_cycle_layer": 7.69,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 86,
+                "prefix_match": 85,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 21, ...\n\n    Args:\n        n (int): The"
+            },
+            {
+              "label": "pp512",
+              "prompt_tokens": 512,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 73.4,
+              "w24_tok_s": 75.5,
+              "w24_ms_tok": 13.25,
+              "speedup_vs_w23": 1.029,
+              "alpha": 0.6518,
+              "tau": 2.304,
+              "cycles": 56,
+              "trie_hits": 6,
+              "trie_misses": 50,
+              "trie_alpha": 0.4167,
+              "k_avg": 5.97,
+              "u_nat_avg": 8.21,
+              "u_w2_avg": 4.41,
+              "w2_hits_per_cycle_layer": 5.6,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 79,
+                "prefix_match": 79,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Summary of Key Systems Engineering Points\n\n## 1. Paged Key-Value (KV) Caching\n\n- **Core Mechanism:** Decouples logical sequence positions from physical device memory blocks.\n- **Benefit:** Eliminates memory fragmentation across variable-length requests.\n- **Systems Benefit:** By decoupling logical sequence positions from physical memory blocks, the system avoids the memory fragmentation that typically arises when serving variable-length requests, leading to more efficient GPU memory utilization.\n\n## 2. Mixture-of-Experts (MoE) Routing\n\n- **Routing Mechanism:** Each token is routed to the top-k experts per"
+            }
+          ],
+          "context_sweep": [
+            {
+              "ctx": 512,
+              "seed_len": 512,
+              "cycles": 16,
+              "ms_cycle": 30.24,
+              "mean_real_tau": 2.433,
+              "eff_ms_tok": 12.43,
+              "eff_tok_s": 80.45,
+              "u_nat_avg": 8.72,
+              "u_w2_avg": 3.65,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 32768,
+              "seed_len": 32768,
+              "cycles": 16,
+              "ms_cycle": 30.93,
+              "mean_real_tau": 2.433,
+              "eff_ms_tok": 12.71,
+              "eff_tok_s": 78.67,
+              "u_nat_avg": 8.97,
+              "u_w2_avg": 4.05,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 65536,
+              "seed_len": 65536,
+              "cycles": 16,
+              "ms_cycle": 30.1,
+              "mean_real_tau": 2.433,
+              "eff_ms_tok": 12.37,
+              "eff_tok_s": 80.82,
+              "u_nat_avg": 9.02,
+              "u_w2_avg": 4.07,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 131072,
+              "seed_len": 130992,
+              "cycles": 16,
+              "ms_cycle": 30.58,
+              "mean_real_tau": 2.433,
+              "eff_ms_tok": 12.57,
+              "eff_tok_s": 79.57,
+              "u_nat_avg": 8.93,
+              "u_w2_avg": 4.11,
+              "vram_gb": 9.682
+            }
+          ]
+        },
+        "Wave24R2_K2_M3_FullQ5K_C2FDraft": {
+          "use_c2f": false,
+          "mean_real_tau": 2.221,
+          "prompts": [
+            {
+              "label": "prose",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.87,
+              "w24_tok_s": 75.95,
+              "w24_ms_tok": 13.17,
+              "speedup_vs_w23": 1.042,
+              "alpha": 0.5583,
+              "tau": 2.117,
+              "cycles": 60,
+              "trie_hits": 4,
+              "trie_misses": 56,
+              "trie_alpha": 0.5,
+              "k_avg": 5.94,
+              "u_nat_avg": 7.91,
+              "u_w2_avg": 4.93,
+              "w2_hits_per_cycle_layer": 6.07,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 25,
+                "prefix_match": 25,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to indices in an array using a **hash function**:\n\n```\nindex = hash(key) % table_size\n```\n\nA **collision** occurs when two distinct keys produce the same index:\n\n```\nhash(\"apple\") % 10 = 3\nhash(\"banana\") % 10 = 3  \u2190 collision!\n```\n\nThere are two major strategies to resolve this: **Chaining** and **Open Addressing**.\n\n---\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or another"
+            },
+            {
+              "label": "code",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.48,
+              "w24_tok_s": 87.12,
+              "w24_ms_tok": 11.48,
+              "speedup_vs_w23": 1.202,
+              "alpha": 0.7404,
+              "tau": 2.481,
+              "cycles": 52,
+              "trie_hits": 7,
+              "trie_misses": 45,
+              "trie_alpha": 0.2857,
+              "k_avg": 5.94,
+              "u_nat_avg": 6.97,
+              "u_w2_avg": 5.99,
+              "w2_hits_per_cycle_layer": 7.7,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 86,
+                "prefix_match": 85,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 21, ...\n\n    Args:\n        n (int): The"
+            },
+            {
+              "label": "pp512",
+              "prompt_tokens": 512,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 73.4,
+              "w24_tok_s": 74.15,
+              "w24_ms_tok": 13.49,
+              "speedup_vs_w23": 1.01,
+              "alpha": 0.5323,
+              "tau": 2.065,
+              "cycles": 62,
+              "trie_hits": 8,
+              "trie_misses": 54,
+              "trie_alpha": 0.3125,
+              "k_avg": 5.97,
+              "u_nat_avg": 8.2,
+              "u_w2_avg": 4.48,
+              "w2_hits_per_cycle_layer": 5.69,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 79,
+                "prefix_match": 79,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.682,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Summary of Key Systems Engineering Points\n\n## 1. Paged Key-Value (KV) Caching\n\n- **Core Mechanism:** Decouples logical sequence positions from physical device memory blocks.\n- **Benefit:** Eliminates memory fragmentation across variable-length requests.\n- **Systems Benefit:** By decoupling logical sequence positions from physical memory blocks, the system avoids the memory fragmentation that typically arises when serving variable-length requests, leading to more efficient GPU memory utilization.\n\n## 2. Mixture-of-Experts (MoE) Routing\n\n- **Routing Mechanism:** Each token is routed to the top-k experts per"
+            }
+          ],
+          "context_sweep": [
+            {
+              "ctx": 512,
+              "seed_len": 512,
+              "cycles": 16,
+              "ms_cycle": 27.58,
+              "mean_real_tau": 2.221,
+              "eff_ms_tok": 12.42,
+              "eff_tok_s": 80.53,
+              "u_nat_avg": 8.74,
+              "u_w2_avg": 3.7,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 32768,
+              "seed_len": 32768,
+              "cycles": 16,
+              "ms_cycle": 28.68,
+              "mean_real_tau": 2.221,
+              "eff_ms_tok": 12.92,
+              "eff_tok_s": 77.43,
+              "u_nat_avg": 8.82,
+              "u_w2_avg": 3.79,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 65536,
+              "seed_len": 65536,
+              "cycles": 16,
+              "ms_cycle": 28.4,
+              "mean_real_tau": 2.221,
+              "eff_ms_tok": 12.79,
+              "eff_tok_s": 78.21,
+              "u_nat_avg": 8.85,
+              "u_w2_avg": 3.89,
+              "vram_gb": 9.682
+            },
+            {
+              "ctx": 131072,
+              "seed_len": 130992,
+              "cycles": 16,
+              "ms_cycle": 28.96,
+              "mean_real_tau": 2.221,
+              "eff_ms_tok": 13.04,
+              "eff_tok_s": 76.7,
+              "u_nat_avg": 8.74,
+              "u_w2_avg": 4.07,
+              "vram_gb": 9.682
+            }
+          ]
+        }
+      }
+    },
+    "K3_M4": {
+      "K": 3,
+      "M": 4,
+      "memory": {
+        "vram_allocated_gb": 9.722,
+        "vram_reserved_gb": 10.074,
+        "vram_within_9_80_gb": true,
+        "pinned_ram_gb": 2.334,
+        "pinned_within_2_70_gb": true
+      },
+      "modes": {
+        "Wave24R2_K3_M4_FullQ5K": {
+          "use_c2f": false,
+          "mean_real_tau": 2.894,
+          "prompts": [
+            {
+              "label": "prose",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.87,
+              "w24_tok_s": 71.51,
+              "w24_ms_tok": 13.98,
+              "speedup_vs_w23": 0.981,
+              "alpha": 0.5556,
+              "tau": 2.667,
+              "cycles": 48,
+              "trie_hits": 3,
+              "trie_misses": 45,
+              "trie_alpha": 0.3333,
+              "k_avg": 5.94,
+              "u_nat_avg": 9.0,
+              "u_w2_avg": 6.38,
+              "w2_hits_per_cycle_layer": 8.64,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 25,
+                "prefix_match": 25,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to indices in an array using a **hash function**:\n\n```\nindex = hash(key) % table_size\n```\n\nA **collision** occurs when two distinct keys produce the same index:\n\n```\nhash(\"apple\") % 10 = 3\nhash(\"banana\") % 10 = 3  \u2190 collision!\n```\n\n---\n\n## Strategy 1: Separate Chaining\n\nEach bucket holds a **linked list** (or another structure) of all entries that hash to the same index.\n\n```\nBucket 0:"
+            },
+            {
+              "label": "code",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.48,
+              "w24_tok_s": 87.99,
+              "w24_ms_tok": 11.36,
+              "speedup_vs_w23": 1.214,
+              "alpha": 0.7895,
+              "tau": 3.368,
+              "cycles": 38,
+              "trie_hits": 1,
+              "trie_misses": 37,
+              "trie_alpha": 0.3333,
+              "k_avg": 5.93,
+              "u_nat_avg": 8.53,
+              "u_w2_avg": 7.26,
+              "w2_hits_per_cycle_layer": 10.06,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 18,
+                "prefix_match": 17,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 21, ...\n\n    Args:\n       "
+            },
+            {
+              "label": "pp512",
+              "prompt_tokens": 512,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 73.4,
+              "w24_tok_s": 72.7,
+              "w24_ms_tok": 13.75,
+              "speedup_vs_w23": 0.99,
+              "alpha": 0.5486,
+              "tau": 2.646,
+              "cycles": 48,
+              "trie_hits": 6,
+              "trie_misses": 42,
+              "trie_alpha": 0.4444,
+              "k_avg": 5.97,
+              "u_nat_avg": 9.92,
+              "u_w2_avg": 5.57,
+              "w2_hits_per_cycle_layer": 7.44,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 9,
+                "prefix_match": 9,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Summary of Key Systems Engineering Points\n\n## Paged Key-Value (KV) Caching\n\n- **Core Mechanism:** Decouples logical sequence positions from physical device memory blocks.\n- **Benefit:** Eliminates memory fragmentation caused by variable-length requests.\n- **Impact:** Enables efficient memory utilization across variable-length requests by decoupling logical sequence positions from physical device memory blocks.\n\n## Mixture-of-Experts (MoE) Layers\n\n- **Routing Mechanism:** Each token is routed to the top-k experts per layer.\n- **Trade-off:** Higher total parameter capacity is traded for constant active FLOPs"
+            }
+          ],
+          "context_sweep": [
+            {
+              "ctx": 512,
+              "seed_len": 512,
+              "cycles": 16,
+              "ms_cycle": 36.34,
+              "mean_real_tau": 2.894,
+              "eff_ms_tok": 12.56,
+              "eff_tok_s": 79.63,
+              "u_nat_avg": 10.03,
+              "u_w2_avg": 5.02,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 32768,
+              "seed_len": 32768,
+              "cycles": 16,
+              "ms_cycle": 37.51,
+              "mean_real_tau": 2.894,
+              "eff_ms_tok": 12.96,
+              "eff_tok_s": 77.14,
+              "u_nat_avg": 10.33,
+              "u_w2_avg": 5.62,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 65536,
+              "seed_len": 65536,
+              "cycles": 16,
+              "ms_cycle": 37.89,
+              "mean_real_tau": 2.894,
+              "eff_ms_tok": 13.09,
+              "eff_tok_s": 76.37,
+              "u_nat_avg": 10.28,
+              "u_w2_avg": 5.47,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 131072,
+              "seed_len": 130992,
+              "cycles": 16,
+              "ms_cycle": 39.21,
+              "mean_real_tau": 2.894,
+              "eff_ms_tok": 13.55,
+              "eff_tok_s": 73.81,
+              "u_nat_avg": 10.32,
+              "u_w2_avg": 5.62,
+              "vram_gb": 9.722
+            }
+          ]
+        },
+        "Wave24R2_K3_M4_FullQ5K_C2FDraft": {
+          "use_c2f": false,
+          "mean_real_tau": 2.661,
+          "prompts": [
+            {
+              "label": "prose",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.87,
+              "w24_tok_s": 70.75,
+              "w24_ms_tok": 14.13,
+              "speedup_vs_w23": 0.971,
+              "alpha": 0.4872,
+              "tau": 2.462,
+              "cycles": 52,
+              "trie_hits": 3,
+              "trie_misses": 49,
+              "trie_alpha": 0.3333,
+              "k_avg": 5.94,
+              "u_nat_avg": 9.12,
+              "u_w2_avg": 6.48,
+              "w2_hits_per_cycle_layer": 8.69,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 25,
+                "prefix_match": 25,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to indices in an array using a **hash function**:\n\n```\nindex = hash(key) % table_size\n```\n\nA **collision** occurs when two distinct keys produce the same index:\n\n```\nhash(\"apple\") % 10 = 3\nhash(\"banana\") % 10 = 3  \u2190 collision!\n```\n\n---\n\n## Strategy 1: Separate Chaining\n\nEach bucket holds a **linked list** (or another structure) of all entries that hash to the same index.\n\n```\nBucket 0:"
+            },
+            {
+              "label": "code",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 72.48,
+              "w24_tok_s": 96.74,
+              "w24_ms_tok": 10.34,
+              "speedup_vs_w23": 1.335,
+              "alpha": 0.7895,
+              "tau": 3.368,
+              "cycles": 38,
+              "trie_hits": 0,
+              "trie_misses": 38,
+              "trie_alpha": 0.0,
+              "k_avg": 5.94,
+              "u_nat_avg": 8.44,
+              "u_w2_avg": 7.4,
+              "w2_hits_per_cycle_layer": 10.29,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 18,
+                "prefix_match": 17,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 21, ...\n\n    Args:\n       "
+            },
+            {
+              "label": "pp512",
+              "prompt_tokens": 512,
+              "generated_tokens": 128,
+              "w23_non_spec_tok_s": 73.4,
+              "w24_tok_s": 62.92,
+              "w24_ms_tok": 15.89,
+              "speedup_vs_w23": 0.857,
+              "alpha": 0.3842,
+              "tau": 2.153,
+              "cycles": 59,
+              "trie_hits": 8,
+              "trie_misses": 51,
+              "trie_alpha": 0.375,
+              "k_avg": 5.98,
+              "u_nat_avg": 9.85,
+              "u_w2_avg": 5.75,
+              "w2_hits_per_cycle_layer": 7.68,
+              "parity": {
+                "exact_match": false,
+                "matched_tokens": 9,
+                "prefix_match": 9,
+                "total_tokens": 128
+              },
+              "vram_gb": 9.722,
+              "pinned_ram_gb": 2.334,
+              "generated_text": "# Summary of Key Systems Engineering Points\n\n## Paged Key-Value (KV) Caching\n\n- **Core Mechanism:** Decouples logical sequence positions from physical device memory blocks.\n- **Benefit:** Eliminates memory fragmentation caused by variable-length requests.\n- **Impact:** Enables efficient memory utilization across variable-length requests by decoupling logical sequence positions from physical device memory blocks.\n\n## Mixture-of-Experts (MoE) Layers\n\n- **Routing Mechanism:** Each token is routed to the top-k experts per layer.\n- **Trade-off:** Higher total parameter capacity is traded for constant active FLOPs"
+            }
+          ],
+          "context_sweep": [
+            {
+              "ctx": 512,
+              "seed_len": 512,
+              "cycles": 16,
+              "ms_cycle": 34.24,
+              "mean_real_tau": 2.661,
+              "eff_ms_tok": 12.87,
+              "eff_tok_s": 77.72,
+              "u_nat_avg": 10.12,
+              "u_w2_avg": 5.03,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 32768,
+              "seed_len": 32768,
+              "cycles": 16,
+              "ms_cycle": 35.12,
+              "mean_real_tau": 2.661,
+              "eff_ms_tok": 13.2,
+              "eff_tok_s": 75.76,
+              "u_nat_avg": 10.28,
+              "u_w2_avg": 5.38,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 65536,
+              "seed_len": 65536,
+              "cycles": 16,
+              "ms_cycle": 34.41,
+              "mean_real_tau": 2.661,
+              "eff_ms_tok": 12.93,
+              "eff_tok_s": 77.33,
+              "u_nat_avg": 10.37,
+              "u_w2_avg": 5.39,
+              "vram_gb": 9.722
+            },
+            {
+              "ctx": 131072,
+              "seed_len": 130992,
+              "cycles": 16,
+              "ms_cycle": 35.43,
+              "mean_real_tau": 2.661,
+              "eff_ms_tok": 13.32,
+              "eff_tok_s": 75.1,
+              "u_nat_avg": 10.38,
+              "u_w2_avg": 5.55,
+              "vram_gb": 9.722
+            }
+          ]
+        }
+      }
+    }
+  }
+}
