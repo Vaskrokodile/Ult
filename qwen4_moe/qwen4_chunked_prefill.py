@@ -654,6 +654,183 @@ extern "C" __global__ void dequant_w2_to_bf16_kernel(
     }
 }
 
+// 1J. Fused Dual Gate+Up Dequant Kernels (1 launch, 1 SMEM grid load for BOTH Gate & Up!)
+// Grid: ((M + 31) / 32, B), Block: (256,) -> 8 warps/CTA, 4 rows/warp!
+extern "C" __global__ void dequant_dual_iq2_s_to_bf16_kernel(
+    const long long* __restrict__ gate_ptrs,
+    const long long* __restrict__ up_ptrs,
+    const unsigned long long* __restrict__ iq2s_grid,
+    unsigned short* __restrict__ out_bf16,       // [B, 2*M, K] BF16
+    int M, int K
+) {
+    __shared__ uint2 sm_grid[1024];
+    const uint2* g_src = (const uint2*)iq2s_grid;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) sm_grid[threadIdx.x + i * 256] = __ldg(g_src + threadIdx.x + i * 256);
+    __syncthreads();
+
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_blk = K >> 8;
+    int il = lane >> 3;
+    int ib = lane & 7;
+    int q_off = 4 * ib + il;
+    int sc_shift = 4 * (il >> 1);
+    int qh_shift = 2 * il;
+
+    const unsigned char* W_ptrs[2] = {
+        (const unsigned char*)__ldg(gate_ptrs + slot),
+        (const unsigned char*)__ldg(up_ptrs + slot)
+    };
+
+    #pragma unroll
+    for (int which = 0; which < 2; ++which) {
+        const unsigned char* W = W_ptrs[which];
+        int row_off = which * M;
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            int row = blockIdx.x * 32 + r_it * 8 + warp;
+            if (row >= M) break;
+            const unsigned char* row_ptr = W + (long long)row * (long long)n_blk * 82;
+            unsigned short* out_row = out_bf16 + ((long long)slot * (2 * M) + (row_off + row)) * K;
+            for (int b = 0; b < n_blk; ++b) {
+                const unsigned char* blk = row_ptr + (long long)b * 82;
+                float d_all = (lane == 0) ? cp_ld_f16(blk) : 0.0f;
+                d_all = __shfl_sync(0xffffffffu, d_all, 0);
+                unsigned int qs_b = __ldg(blk + 2 + q_off);
+                unsigned int sgn  = __ldg(blk + 34 + q_off);
+                unsigned int qh_b = __ldg(blk + 66 + ib);
+                unsigned int sc_b = __ldg(blk + 74 + ib);
+                uint2 g = sm_grid[qs_b | (((qh_b >> qh_shift) & 3u) << 8)];
+                float scale = d_all * (0.5f + (float)((sc_b >> sc_shift) & 0xFu)) * 0.25f;
+                float qv[8];
+                cp_unpack_u8x4_signed_f32(g.x, sgn,      qv[0], qv[1], qv[2], qv[3]);
+                cp_unpack_u8x4_signed_f32(g.y, sgn >> 4, qv[4], qv[5], qv[6], qv[7]);
+                int k0 = (b << 8) + 32 * ib + 8 * il;
+                uint4 pack;
+                pack.x = (unsigned int)cp_f32_to_bf16(scale * qv[0]) | ((unsigned int)cp_f32_to_bf16(scale * qv[1]) << 16);
+                pack.y = (unsigned int)cp_f32_to_bf16(scale * qv[2]) | ((unsigned int)cp_f32_to_bf16(scale * qv[3]) << 16);
+                pack.z = (unsigned int)cp_f32_to_bf16(scale * qv[4]) | ((unsigned int)cp_f32_to_bf16(scale * qv[5]) << 16);
+                pack.w = (unsigned int)cp_f32_to_bf16(scale * qv[6]) | ((unsigned int)cp_f32_to_bf16(scale * qv[7]) << 16);
+                *reinterpret_cast<uint4*>(out_row + k0) = pack;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void dequant_dual_iq3_s_to_bf16_kernel(
+    const long long* __restrict__ gate_ptrs,
+    const long long* __restrict__ up_ptrs,
+    const float4* __restrict__ iq3s_grid,
+    unsigned short* __restrict__ out_bf16,
+    int M, int K
+) {
+    __shared__ float4 sm_grid[512];
+    sm_grid[threadIdx.x]       = __ldg(iq3s_grid + threadIdx.x);
+    sm_grid[threadIdx.x + 256] = __ldg(iq3s_grid + threadIdx.x + 256);
+    __syncthreads();
+
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_blk = K >> 8;
+    int il = lane >> 3;
+    int ib = lane & 7;
+    int qs_off = 8 * ib + 2 * il;
+    int sgn_off = 4 * ib + il;
+    int sc_idx = ib >> 1;
+    int sc_shift = 4 * (ib & 1);
+    int qh_shift = 2 * il;
+
+    const unsigned char* W_ptrs[2] = {
+        (const unsigned char*)__ldg(gate_ptrs + slot),
+        (const unsigned char*)__ldg(up_ptrs + slot)
+    };
+
+    #pragma unroll
+    for (int which = 0; which < 2; ++which) {
+        const unsigned char* W = W_ptrs[which];
+        int row_off = which * M;
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            int row = blockIdx.x * 32 + r_it * 8 + warp;
+            if (row >= M) break;
+            const unsigned char* row_ptr = W + (long long)row * (long long)n_blk * 110;
+            unsigned short* out_row = out_bf16 + ((long long)slot * (2 * M) + (row_off + row)) * K;
+            for (int b = 0; b < n_blk; ++b) {
+                const unsigned char* blk = row_ptr + (long long)b * 110;
+                float d_all = (lane == 0) ? cp_ld_f16(blk) : 0.0f;
+                d_all = __shfl_sync(0xffffffffu, d_all, 0);
+                unsigned int q0 = __ldg(blk + 2 + qs_off);
+                unsigned int q1 = __ldg(blk + 3 + qs_off);
+                unsigned int qh_b = __ldg(blk + 66 + ib);
+                unsigned int sgn  = __ldg(blk + 74 + sgn_off);
+                unsigned int sc_b = __ldg(blk + 106 + sc_idx);
+                float4 g0 = sm_grid[q0 | (((qh_b >> qh_shift) & 1u) << 8)];
+                float4 g1 = sm_grid[q1 | (((qh_b >> (qh_shift + 1)) & 1u) << 8)];
+                float scale = d_all * (float)(1 + 2 * (int)((sc_b >> sc_shift) & 0xFu));
+                int k0 = (b << 8) + 32 * ib + 8 * il;
+                uint4 pack;
+                pack.x = (unsigned int)cp_f32_to_bf16(((sgn & 1u) ? -g0.x : g0.x) * scale) | ((unsigned int)cp_f32_to_bf16(((sgn & 2u) ? -g0.y : g0.y) * scale) << 16);
+                pack.y = (unsigned int)cp_f32_to_bf16(((sgn & 4u) ? -g0.z : g0.z) * scale) | ((unsigned int)cp_f32_to_bf16(((sgn & 8u) ? -g0.w : g0.w) * scale) << 16);
+                pack.z = (unsigned int)cp_f32_to_bf16(((sgn & 16u) ? -g1.x : g1.x) * scale) | ((unsigned int)cp_f32_to_bf16(((sgn & 32u) ? -g1.y : g1.y) * scale) << 16);
+                pack.w = (unsigned int)cp_f32_to_bf16(((sgn & 64u) ? -g1.z : g1.z) * scale) | ((unsigned int)cp_f32_to_bf16(((sgn & 128u) ? -g1.w : g1.w) * scale) << 16);
+                *reinterpret_cast<uint4*>(out_row + k0) = pack;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void dequant_dual_w2_to_bf16_kernel(
+    const long long* __restrict__ gate_ptrs,
+    const long long* __restrict__ up_ptrs,
+    unsigned short* __restrict__ out_bf16,
+    int M, int K, int group_shift
+) {
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+
+    const long long q2_bytes = (long long)M * (K >> 2);
+    const int n_g64 = K >> 6;
+    const int n_sc = n_g64 >> group_shift;
+    int g_sub = lane >> 2;
+    int w_i   = lane & 3;
+
+    const unsigned char* bases[2] = {
+        (const unsigned char*)__ldg(gate_ptrs + slot),
+        (const unsigned char*)__ldg(up_ptrs + slot)
+    };
+    #pragma unroll
+    for (int which = 0; which < 2; ++which) {
+        const unsigned char* base = bases[which];
+        const unsigned int* row_q2_u32 = reinterpret_cast<const unsigned int*>(base + (long long)row * (K >> 2));
+        const unsigned short* row_sc = (const unsigned short*)(base + q2_bytes) + (long long)row * n_sc;
+        unsigned short* out_row = out_bf16 + ((long long)slot * (2 * M) + (which * M + row)) * K;
+        for (int g0 = 0; g0 < n_g64; g0 += 8) {
+            int g = g0 + g_sub;
+            if (g < n_g64) {
+                float sw = cp_f16_to_f32(__ldg(row_sc + (g >> group_shift)));
+                unsigned int word = __ldg(row_q2_u32 + g * 4 + w_i);
+                unsigned int b0 = word & 0xFFu, b1 = (word >> 8) & 0xFFu, b2 = (word >> 16) & 0xFFu, b3 = (word >> 24) & 0xFFu;
+                int base_k = (g << 6) + (w_i << 2);
+                #pragma unroll
+                for (int sh = 0; sh < 8; sh += 2) {
+                    uint2 p;
+                    p.x = (unsigned int)cp_f32_to_bf16(sw * (2.0f * (float)((b0 >> sh) & 3u) - 3.0f))
+                        | ((unsigned int)cp_f32_to_bf16(sw * (2.0f * (float)((b1 >> sh) & 3u) - 3.0f)) << 16);
+                    p.y = (unsigned int)cp_f32_to_bf16(sw * (2.0f * (float)((b2 >> sh) & 3u) - 3.0f))
+                        | ((unsigned int)cp_f32_to_bf16(sw * (2.0f * (float)((b3 >> sh) & 3u) - 3.0f)) << 16);
+                    *reinterpret_cast<uint2*>(out_row + base_k + (sh << 3)) = p;
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 2. Batched 4-Branch Hyper-Connection Kernels (Zero FP32 [C, 4, 2048] malloc!)
 // ============================================================================
@@ -724,7 +901,55 @@ extern "C" __global__ void hc_combine_post_batch_kernel(
 }
 
 // ============================================================================
-// 3. Register-Resident Chunked GDN Recurrence Kernel (ZERO HBM state traffic!)
+// 3. Fused GDN Causal Conv1d + SiLU + L2 Norm (Zero [C, 8192] FP32 temp VRAM!)
+//    Grid: (64, C), Block: (128,) -> 64 head blocks (16 Q + 16 K + 32 V) x C tokens!
+// ============================================================================
+extern "C" __global__ void gdn_conv_silu_l2norm_batch_kernel(
+    const unsigned short* __restrict__ qkv_mixed, // [C, conv_dim] BF16
+    const float* __restrict__ conv_state,         // [3, conv_dim] FP32 (read-only during kernel)
+    const float* __restrict__ conv_weight,        // [4, conv_dim] FP32
+    float* __restrict__ q_out,                    // [C, 16, 128] FP32
+    float* __restrict__ k_out,                    // [C, 16, 128] FP32
+    float* __restrict__ v_out,                    // [C, 32, 128] FP32
+    int num_k_heads, int num_v_heads, float eps_norm
+) {
+    int h_blk = blockIdx.x; // 0..63
+    int t = blockIdx.y;     // 0..C-1
+    int d = threadIdx.x;    // 0..127
+    int conv_dim = (2 * num_k_heads + num_v_heads) * 128;
+    int ch = h_blk * 128 + d;
+
+    float taps[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int src_t = t + k - 3;
+        taps[k] = (src_t < 0)
+            ? __ldg(conv_state + (long long)(src_t + 3) * conv_dim + ch)
+            : bf16_to_f32(__ldg(qkv_mixed + (long long)src_t * conv_dim + ch));
+    }
+    float c_val = taps[0] * __ldg(conv_weight + 0 * conv_dim + ch)
+                + taps[1] * __ldg(conv_weight + 1 * conv_dim + ch)
+                + taps[2] * __ldg(conv_weight + 2 * conv_dim + ch)
+                + taps[3] * __ldg(conv_weight + 3 * conv_dim + ch);
+    float val = cp_silu(c_val);
+
+    int k_end = 2 * num_k_heads;
+    if (h_blk < k_end) {
+        __shared__ float smem4[4];
+        float tot_sq = cp_block_reduce_sum_128(val * val, smem4);
+        float inv_norm = rsqrtf(tot_sq + eps_norm);
+        if (h_blk < num_k_heads) {
+            q_out[((long long)t * num_k_heads + h_blk) * 128 + d] = val * inv_norm * 0.08838834764831845f;
+        } else {
+            k_out[((long long)t * num_k_heads + (h_blk - num_k_heads)) * 128 + d] = val * inv_norm;
+        }
+    } else {
+        v_out[((long long)t * num_v_heads + (h_blk - k_end)) * 128 + d] = val;
+    }
+}
+
+// ============================================================================
+// 3B. Register-Resident Chunked GDN Recurrence Kernel (ZERO HBM state traffic!)
 //    Grid: (32, 4) -> 128 CTAs (4 CTAs/head, each CTA owns 32 v-rows)
 //    Block: (128,) -> 4 warps/CTA, each warp owns 8 v-rows, 32 lanes x 4 k-elems = 128!
 //    Each thread holds ONLY 8 * 4 = 32 FP32 registers for S!
@@ -1208,6 +1433,7 @@ extern "C" __global__ void moe_small_m_iq3_s_kernel(
     cp_store_small_m(acc, cnt, lane, off, row, M, out_sorted);
 }
 
+// 4 rows/warp (32 rows/CTA) amortizes 4 KB SMEM grid load 4x!
 extern "C" __global__ void moe_small_m_iq3_xxs_kernel(
     const long long* __restrict__ ptr_table,
     const float4* __restrict__ iq3xxs_grid,
@@ -1226,14 +1452,10 @@ extern "C" __global__ void moe_small_m_iq3_xxs_kernel(
     int slot = blockIdx.y;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 8 + warp;
-    if (row >= M) return;
-
     int off = __ldg(d_offs + slot);
     int cnt = __ldg(d_cnts + slot);
     const unsigned char* W = (const unsigned char*)__ldg(ptr_table + slot);
     int n_blk = K >> 8;
-    const unsigned char* row_ptr = W + (long long)row * (long long)n_blk * 98;
 
     int il = lane >> 3;
     int ib = lane & 7;
@@ -1241,28 +1463,34 @@ extern "C" __global__ void moe_small_m_iq3_xxs_kernel(
     int gas_off = 66 + 4 * ib;
     int sgn_shift = 7 * il;
 
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int b = 0; b < n_blk; ++b) {
-        const unsigned char* blk = row_ptr + (long long)b * 98;
-        float d_all = (lane == 0) ? cp_ld_f16(blk) : 0.0f;
-        d_all = __shfl_sync(0xffffffffu, d_all, 0);
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        int row = blockIdx.x * 32 + r_it * 8 + warp;
+        if (row >= M) break;
+        const unsigned char* row_ptr = W + (long long)row * (long long)n_blk * 98;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int b = 0; b < n_blk; ++b) {
+            const unsigned char* blk = row_ptr + (long long)b * 98;
+            float d_all = (lane == 0) ? cp_ld_f16(blk) : 0.0f;
+            d_all = __shfl_sync(0xffffffffu, d_all, 0);
 
-        unsigned int q0 = __ldg(blk + 2 + qs_off);
-        unsigned int q1 = __ldg(blk + 3 + qs_off);
-        unsigned int aux32 = (unsigned int)cp_ld_u16(blk + gas_off) | ((unsigned int)cp_ld_u16(blk + gas_off + 2) << 16);
+            unsigned int q0 = __ldg(blk + 2 + qs_off);
+            unsigned int q1 = __ldg(blk + 3 + qs_off);
+            unsigned int aux32 = (unsigned int)cp_ld_u16(blk + gas_off) | ((unsigned int)cp_ld_u16(blk + gas_off + 2) << 16);
 
-        float4 g0 = sm_grid[q0];
-        float4 g1 = sm_grid[q1];
-        unsigned int sgn = sm_ksigns[(aux32 >> sgn_shift) & 127u];
-        float scale = d_all * (0.5f + (float)(aux32 >> 28)) * 0.5f;
-        float qv[8];
-        qv[0] = (sgn & 1u) ? -g0.x : g0.x; qv[1] = (sgn & 2u) ? -g0.y : g0.y;
-        qv[2] = (sgn & 4u) ? -g0.z : g0.z; qv[3] = (sgn & 8u) ? -g0.w : g0.w;
-        qv[4] = (sgn & 16u) ? -g1.x : g1.x; qv[5] = (sgn & 32u) ? -g1.y : g1.y;
-        qv[6] = (sgn & 64u) ? -g1.z : g1.z; qv[7] = (sgn & 128u) ? -g1.w : g1.w;
-        cp_acc8_tokens(scale, qv, x_sorted, off, cnt, K, (b << 8) + 32 * ib + 8 * il, acc);
+            float4 g0 = sm_grid[q0];
+            float4 g1 = sm_grid[q1];
+            unsigned int sgn = sm_ksigns[(aux32 >> sgn_shift) & 127u];
+            float scale = d_all * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+            float qv[8];
+            qv[0] = (sgn & 1u) ? -g0.x : g0.x; qv[1] = (sgn & 2u) ? -g0.y : g0.y;
+            qv[2] = (sgn & 4u) ? -g0.z : g0.z; qv[3] = (sgn & 8u) ? -g0.w : g0.w;
+            qv[4] = (sgn & 16u) ? -g1.x : g1.x; qv[5] = (sgn & 32u) ? -g1.y : g1.y;
+            qv[6] = (sgn & 64u) ? -g1.z : g1.z; qv[7] = (sgn & 128u) ? -g1.w : g1.w;
+            cp_acc8_tokens(scale, qv, x_sorted, off, cnt, K, (b << 8) + 32 * ib + 8 * il, acc);
+        }
+        cp_store_small_m(acc, cnt, lane, off, row, M, out_sorted);
     }
-    cp_store_small_m(acc, cnt, lane, off, row, M, out_sorted);
 }
 
 extern "C" __global__ void moe_small_m_q4_k_kernel(
@@ -1383,6 +1611,176 @@ extern "C" __global__ void moe_small_m_w2_kernel(
         }
     }
     cp_store_small_m(acc, cnt, lane, off, row, M, out_sorted);
+}
+
+// 6B. Zero-Malloc Weighted Scatter-Add for MoE Reduce (eliminates 512 MiB FP32 temp at C=4096!)
+// Grid: ((n_embd + 255) / 256, N_valid), Block: (256,)
+extern "C" __global__ void moe_weighted_scatter_add_kernel(
+    const unsigned short* __restrict__ out_sorted, // [N_valid, n_embd] BF16
+    const long long* __restrict__ sorted_tok,      // [N_valid] int64
+    const float* __restrict__ sorted_w,            // [N_valid] FP32
+    float* __restrict__ moe_out,                   // [C, n_embd] FP32 (zero-initialized!)
+    int n_embd
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y;
+    if (d >= n_embd) return;
+    long long tok = __ldg(sorted_tok + i);
+    float w = __ldg(sorted_w + i);
+    float v = bf16_to_f32(__ldg(out_sorted + (long long)i * n_embd + d));
+    atomicAdd(moe_out + tok * n_embd + d, w * v);
+}
+
+// 6C. Fused Small-M Dual Gate+Up+SwiGLU (1 launch, shared SMEM grid & x_sorted, ZERO g_buf/u_buf!)
+__device__ __forceinline__ void cp_store_small_m_swiglu(
+    float g_acc[8], float u_acc[8], int cnt, int lane, int off, int row, int M,
+    unsigned short* __restrict__ act_out
+) {
+    for (int t = 0; t < cnt; ++t) {
+        float gs = warp_reduce_sum(g_acc[t]);
+        float us = warp_reduce_sum(u_acc[t]);
+        if (lane == 0) {
+            act_out[(long long)(off + t) * M + row] = cp_f32_to_bf16(cp_silu(gs) * us);
+        }
+    }
+}
+
+// 4 rows/warp (32 rows/CTA) amortizes 8 KB SMEM grid load 4x!
+extern "C" __global__ void moe_small_m_dual_gu_swiglu_iq2_s_kernel(
+    const long long* __restrict__ gate_ptrs,
+    const long long* __restrict__ up_ptrs,
+    const unsigned long long* __restrict__ iq2s_grid,
+    const unsigned short* __restrict__ x_sorted,
+    const int* __restrict__ d_offs,
+    const int* __restrict__ d_cnts,
+    unsigned short* __restrict__ act_out,
+    int M, int K
+) {
+    __shared__ uint2 sm_grid[1024];
+    const uint2* g_src = (const uint2*)iq2s_grid;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) sm_grid[threadIdx.x + i * 256] = __ldg(g_src + threadIdx.x + i * 256);
+    __syncthreads();
+
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int off = __ldg(d_offs + slot);
+    int cnt = __ldg(d_cnts + slot);
+    int n_blk = K >> 8;
+    const unsigned char* g_base = (const unsigned char*)__ldg(gate_ptrs + slot);
+    const unsigned char* u_base = (const unsigned char*)__ldg(up_ptrs + slot);
+
+    int il = lane >> 3, ib = lane & 7;
+    int q_off = 4 * ib + il, sc_shift = 4 * (il >> 1), qh_shift = 2 * il;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        int row = blockIdx.x * 32 + r_it * 8 + warp;
+        if (row >= M) break;
+        const unsigned char* g_row = g_base + (long long)row * (long long)n_blk * 82;
+        const unsigned char* u_row = u_base + (long long)row * (long long)n_blk * 82;
+
+        float g_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float u_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int b = 0; b < n_blk; ++b) {
+            int k0 = (b << 8) + 32 * ib + 8 * il;
+            const unsigned char* gb = g_row + (long long)b * 82;
+            const unsigned char* ub = u_row + (long long)b * 82;
+            float gd = __shfl_sync(0xffffffffu, (lane == 0) ? cp_ld_f16(gb) : 0.0f, 0);
+            float ud = __shfl_sync(0xffffffffu, (lane == 0) ? cp_ld_f16(ub) : 0.0f, 0);
+
+            uint2 gg = sm_grid[__ldg(gb + 2 + q_off) | (((__ldg(gb + 66 + ib) >> qh_shift) & 3u) << 8)];
+            uint2 ug = sm_grid[__ldg(ub + 2 + q_off) | (((__ldg(ub + 66 + ib) >> qh_shift) & 3u) << 8)];
+            unsigned int gsgn = __ldg(gb + 34 + q_off), usgn = __ldg(ub + 34 + q_off);
+            float gsc = gd * (0.5f + (float)((__ldg(gb + 74 + ib) >> sc_shift) & 0xFu)) * 0.25f;
+            float usc = ud * (0.5f + (float)((__ldg(ub + 74 + ib) >> sc_shift) & 0xFu)) * 0.25f;
+
+            float gq[8], uq[8];
+            cp_unpack_u8x4_signed_f32(gg.x, gsgn, gq[0], gq[1], gq[2], gq[3]);
+            cp_unpack_u8x4_signed_f32(gg.y, gsgn >> 4, gq[4], gq[5], gq[6], gq[7]);
+            cp_unpack_u8x4_signed_f32(ug.x, usgn, uq[0], uq[1], uq[2], uq[3]);
+            cp_unpack_u8x4_signed_f32(ug.y, usgn >> 4, uq[4], uq[5], uq[6], uq[7]);
+
+            for (int t = 0; t < cnt; ++t) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_sorted + (long long)(off + t) * K + k0));
+                float x0 = bf16_to_f32((unsigned short)(xv.x & 0xFFFFu)), x1 = bf16_to_f32((unsigned short)(xv.x >> 16));
+                float x2 = bf16_to_f32((unsigned short)(xv.y & 0xFFFFu)), x3 = bf16_to_f32((unsigned short)(xv.y >> 16));
+                float x4 = bf16_to_f32((unsigned short)(xv.z & 0xFFFFu)), x5 = bf16_to_f32((unsigned short)(xv.z >> 16));
+                float x6 = bf16_to_f32((unsigned short)(xv.w & 0xFFFFu)), x7 = bf16_to_f32((unsigned short)(xv.w >> 16));
+                float dg = gq[0]*x0 + gq[1]*x1 + gq[2]*x2 + gq[3]*x3 + gq[4]*x4 + gq[5]*x5 + gq[6]*x6 + gq[7]*x7;
+                float du = uq[0]*x0 + uq[1]*x1 + uq[2]*x2 + uq[3]*x3 + uq[4]*x4 + uq[5]*x5 + uq[6]*x6 + uq[7]*x7;
+                g_acc[t] = fmaf(gsc, dg, g_acc[t]);
+                u_acc[t] = fmaf(usc, du, u_acc[t]);
+            }
+        }
+        cp_store_small_m_swiglu(g_acc, u_acc, cnt, lane, off, row, M, act_out);
+    }
+}
+
+extern "C" __global__ void moe_small_m_dual_gu_swiglu_w2_kernel(
+    const long long* __restrict__ gate_ptrs,
+    const long long* __restrict__ up_ptrs,
+    const unsigned short* __restrict__ x_sorted,
+    const int* __restrict__ d_offs,
+    const int* __restrict__ d_cnts,
+    unsigned short* __restrict__ act_out,
+    int M, int K, int group_shift
+) {
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= M) return;
+
+    int off = __ldg(d_offs + slot);
+    int cnt = __ldg(d_cnts + slot);
+    const unsigned char* g_base = (const unsigned char*)__ldg(gate_ptrs + slot);
+    const unsigned char* u_base = (const unsigned char*)__ldg(up_ptrs + slot);
+    const long long q2_bytes = (long long)M * (K >> 2);
+    const int n_g64 = K >> 6, n_sc = n_g64 >> group_shift;
+    const unsigned int* g_q2 = reinterpret_cast<const unsigned int*>(g_base + (long long)row * (K >> 2));
+    const unsigned int* u_q2 = reinterpret_cast<const unsigned int*>(u_base + (long long)row * (K >> 2));
+    const unsigned short* g_sc = (const unsigned short*)(g_base + q2_bytes) + (long long)row * n_sc;
+    const unsigned short* u_sc = (const unsigned short*)(u_base + q2_bytes) + (long long)row * n_sc;
+
+    int g_sub = lane >> 2, w_i = lane & 3;
+    float g_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float u_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int g0 = 0; g0 < n_g64; g0 += 8) {
+        int g = g0 + g_sub;
+        if (g < n_g64) {
+            float gsw = cp_f16_to_f32(__ldg(g_sc + (g >> group_shift)));
+            float usw = cp_f16_to_f32(__ldg(u_sc + (g >> group_shift)));
+            unsigned int gw = __ldg(g_q2 + g * 4 + w_i);
+            unsigned int uw = __ldg(u_q2 + g * 4 + w_i);
+            int base_k = (g << 6) + (w_i << 2);
+
+            for (int t = 0; t < cnt; ++t) {
+                const unsigned short* xr = x_sorted + (long long)(off + t) * K + base_k;
+                float dg = 0.0f, du = 0.0f;
+                #pragma unroll
+                for (int sh = 0; sh < 8; sh += 2) {
+                    uint2 xv = __ldg(reinterpret_cast<const uint2*>(xr + (sh << 3)));
+                    float x0 = bf16_to_f32((unsigned short)(xv.x & 0xFFFFu)), x1 = bf16_to_f32((unsigned short)(xv.x >> 16));
+                    float x2 = bf16_to_f32((unsigned short)(xv.y & 0xFFFFu)), x3 = bf16_to_f32((unsigned short)(xv.y >> 16));
+                    dg = fmaf(2.0f * (float)(((gw >> 0)  >> sh) & 3u) - 3.0f, x0, dg);
+                    dg = fmaf(2.0f * (float)(((gw >> 8)  >> sh) & 3u) - 3.0f, x1, dg);
+                    dg = fmaf(2.0f * (float)(((gw >> 16) >> sh) & 3u) - 3.0f, x2, dg);
+                    dg = fmaf(2.0f * (float)(((gw >> 24) >> sh) & 3u) - 3.0f, x3, dg);
+                    du = fmaf(2.0f * (float)(((uw >> 0)  >> sh) & 3u) - 3.0f, x0, du);
+                    du = fmaf(2.0f * (float)(((uw >> 8)  >> sh) & 3u) - 3.0f, x1, du);
+                    du = fmaf(2.0f * (float)(((uw >> 16) >> sh) & 3u) - 3.0f, x2, du);
+                    du = fmaf(2.0f * (float)(((uw >> 24) >> sh) & 3u) - 3.0f, x3, du);
+                }
+                g_acc[t] = fmaf(gsw, dg, g_acc[t]);
+                u_acc[t] = fmaf(usw, du, u_acc[t]);
+            }
+        }
+    }
+    cp_store_small_m_swiglu(g_acc, u_acc, cnt, lane, off, row, M, act_out);
 }
 """
 
@@ -1751,24 +2149,22 @@ class Qwen4ChunkedPrefill:
         beta_raw = ba[:, : eng.ssm_num_v_heads].contiguous()
         alpha_raw = ba[:, eng.ssm_num_v_heads :].contiguous()
 
-        # 2. Causal Depthwise Conv1d (K=4) + SiLU + L2 Norm on Q/K
+        # 2. Fused Causal Depthwise Conv1d (K=4) + SiLU + L2 Norm (ZERO [C, 8192] FP32 temp alloc!)
         conv_w = eng.ssm_conv_w_f32[il]  # [4, 8192] FP32
-        padded = torch.cat([st.conv_state, qkv_mixed.float()], dim=0)  # [3 + C, 8192]
-        st.conv_state.copy_(padded[-3:])
-
-        c_val = padded[0:C] * conv_w[0]
-        c_val.addcmul_(padded[1 : 1 + C], conv_w[1])
-        c_val.addcmul_(padded[2 : 2 + C], conv_w[2])
-        c_val.addcmul_(padded[3 : 3 + C], conv_w[3])
-        c_val = F.silu(c_val)
-
-        qk_dim = eng.ssm_num_k_heads * eng.ssm_head_dim  # 2048
-        q = c_val[:, :qk_dim].view(C, eng.ssm_num_k_heads, eng.ssm_head_dim)
-        k = c_val[:, qk_dim : 2 * qk_dim].view(C, eng.ssm_num_k_heads, eng.ssm_head_dim)
-        v = c_val[:, 2 * qk_dim :].view(C, eng.ssm_num_v_heads, eng.ssm_head_dim).contiguous()
-
-        q = (q * torch.rsqrt((q * q).sum(dim=-1, keepdim=True) + eng.eps) * (1.0 / math.sqrt(float(eng.ssm_head_dim)))).contiguous()
-        k = (k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + eng.eps)).contiguous()
+        q = torch.empty((C, eng.ssm_num_k_heads, eng.ssm_head_dim), device=self.device, dtype=torch.float32)
+        k = torch.empty((C, eng.ssm_num_k_heads, eng.ssm_head_dim), device=self.device, dtype=torch.float32)
+        v = torch.empty((C, eng.ssm_num_v_heads, eng.ssm_head_dim), device=self.device, dtype=torch.float32)
+        self._mod.get_kernel("gdn_conv_silu_l2norm_batch_kernel").launch(
+            (2 * eng.ssm_num_k_heads + eng.ssm_num_v_heads, C),
+            (128,),
+            (qkv_mixed.contiguous(), st.conv_state, conv_w, q, k, v, eng.ssm_num_k_heads, eng.ssm_num_v_heads, float(eng.eps)),
+        )
+        if C >= 3:
+            st.conv_state.copy_(qkv_mixed[-3:].float())
+        else:
+            st.conv_state[: 3 - C].copy_(st.conv_state[C:].clone())
+            st.conv_state[3 - C :].copy_(qkv_mixed.float())
+        del qkv_mixed, qkvz
 
         # 3. Register-resident chunked recurrence (ZERO global S traffic in time loop!)
         out_raw = torch.empty((C, eng.ssm_num_v_heads, eng.ssm_head_dim), device=self.device, dtype=torch.float32)
@@ -1912,7 +2308,14 @@ class Qwen4ChunkedPrefill:
         attn_gated = (attn_out.float() * torch.sigmoid(gate.float())).to(torch.bfloat16).reshape(C, -1)
         return self._linear_gguf(attn_gated, bb["attn_output.weight"])
 
-    def _run_moe_ffn_batch(self, il: int, cur: torch.Tensor) -> torch.Tensor:
+    def _run_moe_ffn_batch(
+        self,
+        il: int,
+        cur: torch.Tensor,
+        adaptive_top_mass: float = 0.0,
+        adaptive_min_k: int = 4,
+        moe_prof: Optional[Dict[str, float]] = None,
+    ) -> torch.Tensor:
         """Expert-Grouped Bucketed Tensor-Core MoE + Shared Expert for C tokens."""
         eng = self.eng
         lw = eng.loader.layers[il]
@@ -1921,7 +2324,14 @@ class Qwen4ChunkedPrefill:
         C = int(cur.shape[0])
         K_top = eng.top_k
 
-        # 1. Batched Router (FP32 softmax + Top-K + optional Wave 17 cold_prune_tau!)
+        def _mt() -> float:
+            if moe_prof is not None:
+                torch.cuda.synchronize(self.device)
+                return time.perf_counter()
+            return 0.0
+
+        t_m0 = _mt()
+        # 1. Batched Router (FP32 softmax + Top-K + optional Wave 17 cold_prune_tau & adaptive_k!)
         w_router = eng.router_w_bf16.get(il)
         if w_router is not None:
             router_logits = F.linear(cur, w_router).float()
@@ -1930,17 +2340,25 @@ class Qwen4ChunkedPrefill:
 
         probs = torch.softmax(router_logits, dim=-1)
         topk_w, topk_ids = torch.topk(probs, k=K_top, dim=-1, largest=True, sorted=True)
+        topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+
+        # Optional confidence-gated adaptive K (e.g. min_k=4, top_mass=0.80)
+        if adaptive_top_mass > 0.0 and adaptive_top_mass < 1.0:
+            cum = torch.cumsum(topk_w, dim=-1)
+            # Keep slot k if k < min_k OR cumulative mass BEFORE slot k is < top_mass
+            prev_cum = torch.cat([torch.zeros((C, 1), device=self.device, dtype=topk_w.dtype), cum[:, :-1]], dim=-1)
+            k_arange = torch.arange(K_top, device=self.device).unsqueeze(0)
+            keep_adapt = (k_arange < int(adaptive_min_k)) | (prev_cum < float(adaptive_top_mass))
+            topk_w = topk_w * keep_adapt.to(topk_w.dtype)
+            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
         # Honor Wave 17's exact cold_prune_tau (prune low-weight Tier-3 Pinned RAM experts!)
         if eng.cold_prune_tau > 0.0:
             is_vram_sel = eng._is_vram_u8[il][topk_ids] > 0  # [C, K_top] bool
-            w_norm = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
-            keep_mask = is_vram_sel | (w_norm >= eng.cold_prune_tau)
+            keep_mask = is_vram_sel | (topk_w >= eng.cold_prune_tau)
             if eng.keep_exact_top > 0:
                 keep_mask[:, : eng.keep_exact_top] = True
             topk_w = topk_w * keep_mask.to(topk_w.dtype)
-            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
-        else:
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
         # 2. Group all active (token, expert) pairs by expert_id on GPU via argsort!
@@ -1948,7 +2366,7 @@ class Qwen4ChunkedPrefill:
         flat_w = topk_w.reshape(-1)
         tok_idx = torch.arange(C, device=self.device, dtype=torch.int64).unsqueeze(1).expand(C, K_top).reshape(-1)
 
-        if eng.cold_prune_tau > 0.0:
+        if eng.cold_prune_tau > 0.0 or (adaptive_top_mass > 0.0 and adaptive_top_mass < 1.0):
             valid = flat_w > 0.0
             flat_eids = flat_eids[valid]
             flat_w = flat_w[valid]
@@ -1963,11 +2381,10 @@ class Qwen4ChunkedPrefill:
         out_sorted = torch.empty_like(x_sorted)
 
         counts_list = torch.bincount(sorted_eids, minlength=eng.n_experts).cpu().tolist()
+        if moe_prof is not None:
+            moe_prof["sort_ms"] += (_mt() - t_m0) * 1000.0
 
-        # Build (eid, start, count) lists partitioned into 3 tiers:
-        #   1. Native VRAM (100% GDDR6, GPU index_select)
-        #   2. W2_G128 VRAM (100% GDDR6, GPU index_select)
-        #   3. Tier-3 Pinned RAM (bulk cudaMemcpyAsync on _dma_stream overlapped with Tier 1+2!)
+        # Build (eid, start, count) lists partitioned into 3 tiers with tight buckets!
         is_w2_layer = self._is_w2_cpu[il]
         is_nat_vram = self._is_nat_vram_cpu[il]
 
@@ -1980,8 +2397,9 @@ class Qwen4ChunkedPrefill:
         n_u4 = n_emb // 8     # 256 uint4 per 2048-BF16 row
         w2_gshift = 1 if self.w17.w2_group_size == 128 else 0
 
-        buckets_nat: Dict[int, List[Tuple[int, int, int]]] = {8: [], 16: [], 32: [], 64: [], 128: [], 256: [], 0: []}
-        buckets_w2: Dict[int, List[Tuple[int, int, int]]] = {8: [], 16: [], 32: [], 64: [], 128: [], 256: [], 0: []}
+        _TIGHT_BUCKETS = (8, 24, 48, 96, 192, 0)
+        buckets_nat: Dict[int, List[Tuple[int, int, int]]] = {b: [] for b in _TIGHT_BUCKETS}
+        buckets_w2: Dict[int, List[Tuple[int, int, int]]] = {b: [] for b in _TIGHT_BUCKETS}
         cold_items: List[Tuple[int, int, int]] = []
 
         off = 0
@@ -1996,24 +2414,17 @@ class Qwen4ChunkedPrefill:
                 cold_items.append((eid, off, cnt))
                 off += cnt
                 continue
-            if cnt <= 8:
-                target[8].append((eid, off, cnt))
-            elif cnt <= 16:
-                target[16].append((eid, off, cnt))
-            elif cnt <= 32:
-                target[32].append((eid, off, cnt))
-            elif cnt <= 64:
-                target[64].append((eid, off, cnt))
-            elif cnt <= 128:
-                target[128].append((eid, off, cnt))
-            elif cnt <= 256:
-                target[256].append((eid, off, cnt))
-            else:
+            placed = False
+            for b_cap in (8, 24, 48, 96, 192):
+                if cnt <= b_cap:
+                    target[b_cap].append((eid, off, cnt))
+                    placed = True
+                    break
+            if not placed:
                 target[0].append((eid, off, cnt))
             off += cnt
 
         # 3A. Start async bulk DMA staging for Tier-3 Pinned RAM experts IMMEDIATELY on _dma_stream
-        #     so PCIe H2D overlaps 100% with Tier-1 + Tier-2 GDDR6 compute!
         n_cold_prestage = min(len(cold_items), self._max_cold_stage)
         if n_cold_prestage > 0 and ht_g.pinned_buf is not None:
             g_stride = ht_g.expert_stride_bytes
@@ -2027,10 +2438,26 @@ class Qwen4ChunkedPrefill:
                     self._cold_stage_buf[s_i, 1, :u_stride].copy_(ht_u.pinned_buf[int(ht_u.slot_idx_cpu[eid])], non_blocking=True)
                     self._cold_stage_buf[s_i, 2, :d_stride].copy_(ht_d.pinned_buf[int(ht_d.slot_idx_cpu[eid])], non_blocking=True)
 
-        # 3B. Build ONE contiguous GPU pointer & offset/count table per tier (ZERO DMA race!)
         B_max = self.moe_batch_experts
         pack_k = self._mod.get_kernel("moe_pack_x_batch_kernel")
         unpack_k = self._mod.get_kernel("moe_unpack_y_batch_kernel")
+
+        def _dequant_dual_gu(is_w2: bool, g_ptrs: torch.Tensor, u_ptrs: torch.Tensor, W_gu: torch.Tensor, B: int) -> None:
+            if is_w2:
+                self._mod.get_kernel("dequant_dual_w2_to_bf16_kernel").launch(
+                    ((n_ff + 7) // 8, B), (256,), (g_ptrs, u_ptrs, W_gu, n_ff, n_emb, w2_gshift)
+                )
+            elif ht_g.ggml_type_id == GGML_TYPE_IQ2_S and ht_u.ggml_type_id == GGML_TYPE_IQ2_S:
+                self._mod.get_kernel("dequant_dual_iq2_s_to_bf16_kernel").launch(
+                    ((n_ff + 31) // 32, B), (256,), (g_ptrs, u_ptrs, self._iq2s_grid, W_gu, n_ff, n_emb)
+                )
+            elif ht_g.ggml_type_id == GGML_TYPE_IQ3_S and ht_u.ggml_type_id == GGML_TYPE_IQ3_S:
+                self._mod.get_kernel("dequant_dual_iq3_s_to_bf16_kernel").launch(
+                    ((n_ff + 31) // 32, B), (256,), (g_ptrs, u_ptrs, self._iq3s_grid, W_gu, n_ff, n_emb)
+                )
+            else:
+                self._dequant_ggml_to_buf(ht_g.ggml_type_id, None, g_ptrs, W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=0)
+                self._dequant_ggml_to_buf(ht_u.ggml_type_id, None, u_ptrs, W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=n_ff)
 
         def _launch_small_m(ggml_type_id: int, is_w2: bool, ptrs: torch.Tensor, x_in: torch.Tensor, d_offs: torch.Tensor, d_cnts: torch.Tensor, out_buf: torch.Tensor, M: int, K: int, B: int) -> None:
             grid = ((M + 7) // 8, B)
@@ -2048,7 +2475,7 @@ class Qwen4ChunkedPrefill:
                 )
             elif ggml_type_id == GGML_TYPE_IQ3_XXS:
                 self._mod.get_kernel("moe_small_m_iq3_xxs_kernel").launch(
-                    grid, (256,), (ptrs, self._iq3xxs_grid, x_in, d_offs, d_cnts, out_buf, M, K)
+                    ((M + 31) // 32, B), (256,), (ptrs, self._iq3xxs_grid, x_in, d_offs, d_cnts, out_buf, M, K)
                 )
             elif ggml_type_id == GGML_TYPE_Q4_K:
                 self._mod.get_kernel("moe_small_m_q4_k_kernel").launch(
@@ -2057,12 +2484,31 @@ class Qwen4ChunkedPrefill:
             else:
                 raise ValueError(f"Unsupported small_m ggml_type_id={ggml_type_id}")
 
+        def _launch_small_m_gu_swiglu(is_w2: bool, g_ptrs: torch.Tensor, u_ptrs: torch.Tensor, d_offs: torch.Tensor, d_cnts: torch.Tensor, act_out: torch.Tensor, B: int) -> None:
+            grid = ((n_ff + 7) // 8, B)
+            if is_w2:
+                self._mod.get_kernel("moe_small_m_dual_gu_swiglu_w2_kernel").launch(
+                    grid, (256,), (g_ptrs, u_ptrs, x_sorted, d_offs, d_cnts, act_out, n_ff, n_emb, w2_gshift)
+                )
+            elif ht_g.ggml_type_id == GGML_TYPE_IQ2_S and ht_u.ggml_type_id == GGML_TYPE_IQ2_S:
+                self._mod.get_kernel("moe_small_m_dual_gu_swiglu_iq2_s_kernel").launch(
+                    ((n_ff + 31) // 32, B), (256,), (g_ptrs, u_ptrs, self._iq2s_grid, x_sorted, d_offs, d_cnts, act_out, n_ff, n_emb)
+                )
+            else:
+                # Fallback for IQ3_S / Q4_K gate+up: reuse second half of _w_scratch
+                n_tok_sm = int(x_sorted.shape[0])
+                g_buf = self._w_scratch[: n_tok_sm * n_ff].view(n_tok_sm, n_ff)
+                u_buf = self._w_scratch[n_tok_sm * n_ff : 2 * n_tok_sm * n_ff].view(n_tok_sm, n_ff)
+                _launch_small_m(ht_g.ggml_type_id, False, g_ptrs, x_sorted, d_offs, d_cnts, g_buf, n_ff, n_emb, B)
+                _launch_small_m(ht_u.ggml_type_id, False, u_ptrs, x_sorted, d_offs, d_cnts, u_buf, n_ff, n_emb, B)
+                act_out.copy_(F.silu(g_buf) * u_buf)
+
         def _run_vram_tier(bmap: Dict[int, List[Tuple[int, int, int]]], is_w2: bool) -> None:
             ordered_eids: List[int] = []
             ordered_offs: List[int] = []
             ordered_cnts: List[int] = []
-            bucket_ranges: List[Tuple[int, int, int]] = []  # (m_pad, start_idx, end_idx)
-            for m_pad in (8, 16, 32, 64, 128, 256, 0):
+            bucket_ranges: List[Tuple[int, int, int]] = []
+            for m_pad in _TIGHT_BUCKETS:
                 items = bmap[m_pad]
                 if not items:
                     continue
@@ -2076,7 +2522,6 @@ class Qwen4ChunkedPrefill:
             if not ordered_eids:
                 return
 
-            # Single GPU gather of all pointers & metadata for this tier (zero CPU overwrite race!)
             eids_gpu = torch.tensor(ordered_eids, device=self.device, dtype=torch.int64)
             offs_gpu = torch.tensor(ordered_offs, device=self.device, dtype=torch.int32)
             cnts_gpu = torch.tensor(ordered_cnts, device=self.device, dtype=torch.int32)
@@ -2089,43 +2534,39 @@ class Qwen4ChunkedPrefill:
                 ptrs_u = ht_u.ptr_table.index_select(0, eids_gpu)
                 ptrs_d = ht_d.ptr_table.index_select(0, eids_gpu)
 
+            deq_key = "w2_deq_ms" if is_w2 else "nat_deq_ms"
+            bmm_key = "w2_bmm_ms" if is_w2 else "nat_bmm_ms"
+
             for m_pad, s0, s1 in bucket_ranges:
                 if m_pad == 8:
-                    # Direct-quantized Small-M GEMM (1 <= cnt <= 8): ZERO BF16 weight expansion!
-                    # ONE launch for ALL small experts in this tier!
+                    # Fused Dual Gate+Up+SwiGLU Small-M GEMM (ZERO extra VRAM: reuses _w_scratch!)
+                    ts = _mt()
                     B_sm = s1 - s0
                     n_tok_sm = int(x_sorted.shape[0])
-                    g_buf = torch.empty((n_tok_sm, n_ff), device=self.device, dtype=torch.bfloat16)
-                    u_buf = torch.empty((n_tok_sm, n_ff), device=self.device, dtype=torch.bfloat16)
-                    _launch_small_m(ht_g.ggml_type_id, is_w2, ptrs_g[s0:], x_sorted, offs_gpu[s0:], cnts_gpu[s0:], g_buf, n_ff, n_emb, B_sm)
-                    _launch_small_m(ht_u.ggml_type_id, is_w2, ptrs_u[s0:], x_sorted, offs_gpu[s0:], cnts_gpu[s0:], u_buf, n_ff, n_emb, B_sm)
-                    act_sm = F.silu(g_buf) * u_buf
+                    act_sm = self._w_scratch[: n_tok_sm * n_ff].view(n_tok_sm, n_ff)
+                    _launch_small_m_gu_swiglu(is_w2, ptrs_g[s0:], ptrs_u[s0:], offs_gpu[s0:], cnts_gpu[s0:], act_sm, B_sm)
                     _launch_small_m(ht_d.ggml_type_id, is_w2, ptrs_d[s0:], act_sm, offs_gpu[s0:], cnts_gpu[s0:], out_sorted, n_emb, n_ff, B_sm)
+                    if moe_prof is not None:
+                        moe_prof["small_m_ms"] += (_mt() - ts) * 1000.0
                 elif m_pad > 0:
-                    # Batched Tensor-Core bmm over up to B_max=16 experts!
                     for b0 in range(s0, s1, B_max):
                         b1 = min(b0 + B_max, s1)
                         B = b1 - b0
                         x_pad = self._x_pad_buf[: B * m_pad * n_emb].view(B, m_pad, n_emb)
                         y_pad = self._y_pad_buf[: B * m_pad * n_emb].view(B, m_pad, n_emb)
 
+                        td = _mt()
                         pack_k.launch((B, m_pad), (256,), (x_sorted, offs_gpu[b0:], cnts_gpu[b0:], x_pad, m_pad, n_u4))
-
                         W_gu = self._w_scratch[: B * (2 * n_ff) * n_emb].view(B, 2 * n_ff, n_emb)
-                        if is_w2:
-                            self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
-                                ((n_ff + 7) // 8, B), (256,), (ptrs_g[b0:], W_gu, n_ff, n_emb, w2_gshift, 2 * n_ff, 0)
-                            )
-                            self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
-                                ((n_ff + 7) // 8, B), (256,), (ptrs_u[b0:], W_gu, n_ff, n_emb, w2_gshift, 2 * n_ff, n_ff)
-                            )
-                        else:
-                            self._dequant_ggml_to_buf(ht_g.ggml_type_id, None, ptrs_g[b0:], W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=0)
-                            self._dequant_ggml_to_buf(ht_u.ggml_type_id, None, ptrs_u[b0:], W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=n_ff)
+                        _dequant_dual_gu(is_w2, ptrs_g[b0:], ptrs_u[b0:], W_gu, B)
+                        if moe_prof is not None: moe_prof[deq_key] += (_mt() - td) * 1000.0
 
+                        tb = _mt()
                         gu = torch.bmm(x_pad, W_gu.transpose(1, 2))
                         act = F.silu(gu[:, :, :n_ff]) * gu[:, :, n_ff:]
+                        if moe_prof is not None: moe_prof[bmm_key] += (_mt() - tb) * 1000.0
 
+                        td = _mt()
                         W_d = self._w_scratch[: B * n_emb * n_ff].view(B, n_emb, n_ff)
                         if is_w2:
                             self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
@@ -2133,28 +2574,28 @@ class Qwen4ChunkedPrefill:
                             )
                         else:
                             self._dequant_ggml_to_buf(ht_d.ggml_type_id, None, ptrs_d[b0:], W_d, n_emb, n_ff, B=B, out_row_stride=n_emb, out_row_off=0)
+                        if moe_prof is not None: moe_prof[deq_key] += (_mt() - td) * 1000.0
 
+                        tb = _mt()
                         torch.bmm(act, W_d.transpose(1, 2), out=y_pad)
                         unpack_k.launch((B, m_pad), (256,), (y_pad, offs_gpu[b0:], cnts_gpu[b0:], out_sorted, m_pad, n_u4))
+                        if moe_prof is not None: moe_prof[bmm_key] += (_mt() - tb) * 1000.0
                 else:
-                    # Heavy hot experts (cnt > 128): direct Tensor-Core F.linear (zero padding waste!)
                     for idx in range(s0, s1):
                         st_off = ordered_offs[idx]
                         cnt = ordered_cnts[idx]
                         x_e = x_sorted[st_off : st_off + cnt]
+                        td = _mt()
                         W_gu = self._w_scratch[: (2 * n_ff) * n_emb].view(2 * n_ff, n_emb)
-                        if is_w2:
-                            self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
-                                ((n_ff + 7) // 8, 1), (256,), (ptrs_g[idx:], W_gu, n_ff, n_emb, w2_gshift, 2 * n_ff, 0)
-                            )
-                            self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
-                                ((n_ff + 7) // 8, 1), (256,), (ptrs_u[idx:], W_gu, n_ff, n_emb, w2_gshift, 2 * n_ff, n_ff)
-                            )
-                        else:
-                            self._dequant_ggml_to_buf(ht_g.ggml_type_id, None, ptrs_g[idx:], W_gu, n_ff, n_emb, B=1, out_row_stride=2 * n_ff, out_row_off=0)
-                            self._dequant_ggml_to_buf(ht_u.ggml_type_id, None, ptrs_u[idx:], W_gu, n_ff, n_emb, B=1, out_row_stride=2 * n_ff, out_row_off=n_ff)
+                        _dequant_dual_gu(is_w2, ptrs_g[idx:], ptrs_u[idx:], W_gu, 1)
+                        if moe_prof is not None: moe_prof[deq_key] += (_mt() - td) * 1000.0
+
+                        tb = _mt()
                         gu = F.linear(x_e, W_gu)
                         act = F.silu(gu[:, :n_ff]) * gu[:, n_ff:]
+                        if moe_prof is not None: moe_prof[bmm_key] += (_mt() - tb) * 1000.0
+
+                        td = _mt()
                         W_d = self._w_scratch[: n_emb * n_ff].view(n_emb, n_ff)
                         if is_w2:
                             self._mod.get_kernel("dequant_w2_to_bf16_kernel").launch(
@@ -2162,13 +2603,18 @@ class Qwen4ChunkedPrefill:
                             )
                         else:
                             self._dequant_ggml_to_buf(ht_d.ggml_type_id, None, ptrs_d[idx:], W_d, n_emb, n_ff, B=1, out_row_stride=n_emb, out_row_off=0)
+                        if moe_prof is not None: moe_prof[deq_key] += (_mt() - td) * 1000.0
+
+                        tb = _mt()
                         out_sorted[st_off : st_off + cnt].copy_(F.linear(act, W_d))
+                        if moe_prof is not None: moe_prof[bmm_key] += (_mt() - tb) * 1000.0
 
         _run_vram_tier(buckets_nat, is_w2=False)
         _run_vram_tier(buckets_w2, is_w2=True)
 
         # 3C. Run Tier-3 Pinned RAM experts from bulk-staged GPU buffer (100% GDDR6 speed!)
         if cold_items and ht_g.pinned_buf is not None:
+            tc = _mt()
             g_stride = ht_g.expert_stride_bytes
             u_stride = ht_u.expert_stride_bytes
             d_stride = ht_d.expert_stride_bytes
@@ -2179,13 +2625,11 @@ class Qwen4ChunkedPrefill:
                 sub_cold = cold_items[c0 : c0 + self._max_cold_stage]
                 n_sub = len(sub_cold)
                 if c0 > 0:
-                    # Stage additional cold experts if > 32 were hit in one layer
                     for s_i, (eid, _, _) in enumerate(sub_cold):
                         self._cold_stage_buf[s_i, 0, :g_stride].copy_(ht_g.pinned_buf[int(ht_g.slot_idx_cpu[eid])], non_blocking=True)
                         self._cold_stage_buf[s_i, 1, :u_stride].copy_(ht_u.pinned_buf[int(ht_u.slot_idx_cpu[eid])], non_blocking=True)
                         self._cold_stage_buf[s_i, 2, :d_stride].copy_(ht_d.pinned_buf[int(ht_d.slot_idx_cpu[eid])], non_blocking=True)
 
-                # Process staged cold experts in batches of B_max=16 using padded bmm!
                 for b0 in range(0, n_sub, B_max):
                     b1 = min(b0 + B_max, n_sub)
                     B = b1 - b0
@@ -2195,28 +2639,21 @@ class Qwen4ChunkedPrefill:
                         offs_t = torch.tensor([x[1] for x in batch_items], device=self.device, dtype=torch.int32)
                         cnts_t = torch.tensor([x[2] for x in batch_items], device=self.device, dtype=torch.int32)
                         n_tok_sm = int(x_sorted.shape[0])
-                        g_buf = torch.empty((n_tok_sm, n_ff), device=self.device, dtype=torch.bfloat16)
-                        u_buf = torch.empty((n_tok_sm, n_ff), device=self.device, dtype=torch.bfloat16)
-                        _launch_small_m(ht_g.ggml_type_id, False, self._cold_stage_ptrs_g[b0:], x_sorted, offs_t, cnts_t, g_buf, n_ff, n_emb, B)
-                        _launch_small_m(ht_u.ggml_type_id, False, self._cold_stage_ptrs_u[b0:], x_sorted, offs_t, cnts_t, u_buf, n_ff, n_emb, B)
-                        act_sm = F.silu(g_buf) * u_buf
+                        act_sm = self._w_scratch[: n_tok_sm * n_ff].view(n_tok_sm, n_ff)
+                        _launch_small_m_gu_swiglu(False, self._cold_stage_ptrs_g[b0:], self._cold_stage_ptrs_u[b0:], offs_t, cnts_t, act_sm, B)
                         _launch_small_m(ht_d.ggml_type_id, False, self._cold_stage_ptrs_d[b0:], act_sm, offs_t, cnts_t, out_sorted, n_emb, n_ff, B)
                         continue
-                    m_pad = 16 if max_cnt <= 16 else (32 if max_cnt <= 32 else (64 if max_cnt <= 64 else max_cnt))
-
-                    if m_pad <= 128:
+                    m_pad = 16 if max_cnt <= 16 else (32 if max_cnt <= 32 else (64 if max_cnt <= 64 else (128 if max_cnt <= 128 else max_cnt)))
+                    if m_pad <= 256:
                         offs_t = torch.tensor([x[1] for x in batch_items], device=self.device, dtype=torch.int32)
                         cnts_t = torch.tensor([x[2] for x in batch_items], device=self.device, dtype=torch.int32)
                         x_pad = self._x_pad_buf[: B * m_pad * n_emb].view(B, m_pad, n_emb)
                         y_pad = self._y_pad_buf[: B * m_pad * n_emb].view(B, m_pad, n_emb)
                         pack_k.launch((B, m_pad), (256,), (x_sorted, offs_t, cnts_t, x_pad, m_pad, n_u4))
-
                         W_gu = self._w_scratch[: B * (2 * n_ff) * n_emb].view(B, 2 * n_ff, n_emb)
-                        self._dequant_ggml_to_buf(ht_g.ggml_type_id, None, self._cold_stage_ptrs_g[b0:], W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=0)
-                        self._dequant_ggml_to_buf(ht_u.ggml_type_id, None, self._cold_stage_ptrs_u[b0:], W_gu, n_ff, n_emb, B=B, out_row_stride=2 * n_ff, out_row_off=n_ff)
+                        _dequant_dual_gu(False, self._cold_stage_ptrs_g[b0:], self._cold_stage_ptrs_u[b0:], W_gu, B)
                         gu = torch.bmm(x_pad, W_gu.transpose(1, 2))
                         act = F.silu(gu[:, :, :n_ff]) * gu[:, :, n_ff:]
-
                         W_d = self._w_scratch[: B * n_emb * n_ff].view(B, n_emb, n_ff)
                         self._dequant_ggml_to_buf(ht_d.ggml_type_id, None, self._cold_stage_ptrs_d[b0:], W_d, n_emb, n_ff, B=B, out_row_stride=n_emb, out_row_off=0)
                         torch.bmm(act, W_d.transpose(1, 2), out=y_pad)
@@ -2226,17 +2663,26 @@ class Qwen4ChunkedPrefill:
                             s_idx = b0 + loc_i
                             x_e = x_sorted[st_off : st_off + cnt]
                             W_gu = self._w_scratch[: (2 * n_ff) * n_emb].view(2 * n_ff, n_emb)
-                            self._dequant_ggml_to_buf(ht_g.ggml_type_id, None, self._cold_stage_ptrs_g[s_idx:], W_gu, n_ff, n_emb, B=1, out_row_stride=2 * n_ff, out_row_off=0)
-                            self._dequant_ggml_to_buf(ht_u.ggml_type_id, None, self._cold_stage_ptrs_u[s_idx:], W_gu, n_ff, n_emb, B=1, out_row_stride=2 * n_ff, out_row_off=n_ff)
+                            _dequant_dual_gu(False, self._cold_stage_ptrs_g[s_idx:], self._cold_stage_ptrs_u[s_idx:], W_gu, 1)
                             gu = F.linear(x_e, W_gu)
                             act = F.silu(gu[:, :n_ff]) * gu[:, n_ff:]
                             W_d = self._w_scratch[: n_emb * n_ff].view(n_emb, n_ff)
                             self._dequant_ggml_to_buf(ht_d.ggml_type_id, None, self._cold_stage_ptrs_d[s_idx:], W_d, n_emb, n_ff, B=1, out_row_stride=n_emb, out_row_off=0)
                             out_sorted[st_off : st_off + cnt].copy_(F.linear(act, W_d))
+            if moe_prof is not None:
+                moe_prof["cold_ms"] += (_mt() - tc) * 1000.0
 
-        # 4. Weighted scatter-add routed expert outputs back to [C, 2048]
+        # 4. Zero-Malloc Weighted Scatter-Add back to [C, 2048] FP32 (saves 512 MiB at C=4096!)
+        tr = _mt()
         moe_out = torch.zeros((C, n_emb), device=self.device, dtype=torch.float32)
-        moe_out.index_add_(0, sorted_tok, out_sorted.float() * sorted_w.unsqueeze(-1))
+        n_valid = int(out_sorted.shape[0])
+        if n_valid > 0:
+            self._mod.get_kernel("moe_weighted_scatter_add_kernel").launch(
+                ((n_emb + 255) // 256, n_valid),
+                (256,),
+                (out_sorted, sorted_tok, sorted_w, moe_out, n_emb),
+            )
+        del x_sorted, out_sorted
 
         # 5. Gated Shared Expert (3 fast Tensor-Core GEMMs)
         sh_g = self._linear_gguf(cur, bb["ffn_gate_shexp.weight"])
@@ -2245,6 +2691,8 @@ class Qwen4ChunkedPrefill:
         sh_down = self._linear_gguf(sh_act, bb["ffn_down_shexp.weight"])
         sh_gate = torch.sigmoid(F.linear(cur.float(), bb["ffn_gate_inp_shexp.weight"].data.unsqueeze(0)))  # [C, 1]
         moe_out.addcmul_(sh_down.float(), sh_gate)
+        if moe_prof is not None:
+            moe_prof["reduce_shexp_ms"] += (_mt() - tr) * 1000.0
 
         return moe_out.to(torch.bfloat16)
 
@@ -2259,10 +2707,16 @@ class Qwen4ChunkedPrefill:
         ple_future: Optional[Future],
         compute_final_hidden: bool = False,
         profile: bool = False,
+        adaptive_top_mass: float = 0.0,
+        adaptive_min_k: int = 4,
     ) -> Optional[torch.Tensor]:
         eng = self.eng
         C = len(chunk_ids)
         prof: Dict[str, float] = {"embed_ms": 0.0, "ple_wait_ms": 0.0, "ple_gpu_ms": 0.0, "hc_ms": 0.0, "gdn_ms": 0.0, "qsa_ms": 0.0, "moe_ms": 0.0}
+        moe_prof: Optional[Dict[str, float]] = (
+            {"sort_ms": 0.0, "small_m_ms": 0.0, "nat_deq_ms": 0.0, "nat_bmm_ms": 0.0, "w2_deq_ms": 0.0, "w2_bmm_ms": 0.0, "cold_ms": 0.0, "reduce_shexp_ms": 0.0}
+            if profile else None
+        )
 
         def _t() -> float:
             if profile:
@@ -2289,7 +2743,7 @@ class Qwen4ChunkedPrefill:
         cur, ffn_inj = self._hc_pre_batch(res_hc, xn_buf, eng.hc_ffn_norm_bf16[0], 0, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
         if profile: prof["hc_ms"] += (_t() - t0) * 1000.0
         t0 = _t()
-        ffn_out = self._run_moe_ffn_batch(0, cur)
+        ffn_out = self._run_moe_ffn_batch(0, cur, adaptive_top_mass=adaptive_top_mass, adaptive_min_k=adaptive_min_k, moe_prof=moe_prof)
         if profile: prof["moe_ms"] += (_t() - t0) * 1000.0
         t0 = _t()
         self._hc_combine_post_batch(res_hc, ffn_out, ffn_inj)
@@ -2324,7 +2778,7 @@ class Qwen4ChunkedPrefill:
             cur, ffn_inj = self._hc_pre_batch(res_hc, xn_buf, eng.hc_ffn_norm_bf16[il], il, "hc_ffn_down_inject.weight", "hc_ffn_up.weight")
             if profile: prof["hc_ms"] += (_t() - t0) * 1000.0
             t0 = _t()
-            ffn_out = self._run_moe_ffn_batch(il, cur)
+            ffn_out = self._run_moe_ffn_batch(il, cur, adaptive_top_mass=adaptive_top_mass, adaptive_min_k=adaptive_min_k, moe_prof=moe_prof)
             if profile: prof["moe_ms"] += (_t() - t0) * 1000.0
             t0 = _t()
             self._hc_combine_post_batch(res_hc, ffn_out, ffn_inj)
@@ -2332,6 +2786,8 @@ class Qwen4ChunkedPrefill:
 
         if profile:
             self._last_profile = {k: round(v, 2) for k, v in prof.items()}
+            if moe_prof is not None:
+                self._last_moe_profile = {k: round(v, 2) for k, v in moe_prof.items()}
 
         if not compute_final_hidden:
             return None
@@ -2368,6 +2824,8 @@ class Qwen4ChunkedPrefill:
         chunk_size: Optional[int] = None,
         use_c2f: bool = False,
         profile: bool = False,
+        adaptive_top_mass: float = 0.0,
+        adaptive_min_k: int = 4,
     ) -> Tuple[int, torch.Tensor, Dict[str, Any]]:
         """Prefill `token_ids` in chunks, updating all engine states identically to token-by-token.
 
@@ -2414,7 +2872,10 @@ class Qwen4ChunkedPrefill:
                 )
             is_last = (idx == len(chunks) - 1)
             final_hidden = self._prefill_chunk(
-                c_ids, pos0=c_pos0, ple_future=cur_ple_fut, compute_final_hidden=is_last, profile=(profile and is_last)
+                c_ids, pos0=c_pos0, ple_future=cur_ple_fut, compute_final_hidden=is_last,
+                profile=(profile and is_last),
+                adaptive_top_mass=adaptive_top_mass,
+                adaptive_min_k=adaptive_min_k,
             )
             cur_ple_fut = next_ple_fut
 
