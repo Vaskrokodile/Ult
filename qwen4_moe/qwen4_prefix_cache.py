@@ -223,6 +223,8 @@ class Qwen4PrefixCache:
         chunk_size: Optional[int] = None,
         use_c2f: bool = False,
         auto_save: bool = True,
+        adaptive_top_mass: float = 0.0,
+        adaptive_min_k: int = 4,
     ) -> Tuple[int, torch.Tensor, Dict[str, Any]]:
         """Prefill `token_ids` using cached prefix state if available, delta-prefilling only new tokens!"""
         eng = prefiller.eng
@@ -248,7 +250,8 @@ class Qwen4PrefixCache:
             delta_ids = token_ids[snap.cur_pos :]
             t_delta0 = time.perf_counter()
             next_id, final_hidden, delta_stats = prefiller.prefill(
-                delta_ids, reset=False, chunk_size=chunk_size, use_c2f=use_c2f
+                delta_ids, reset=False, chunk_size=chunk_size, use_c2f=use_c2f,
+                adaptive_top_mass=adaptive_top_mass, adaptive_min_k=adaptive_min_k,
             )
             delta_ms = (time.perf_counter() - t_delta0) * 1000.0
             total_s = time.perf_counter() - t_total0
@@ -268,7 +271,8 @@ class Qwen4PrefixCache:
 
         # Cache miss -> full chunked prefill + optional snapshot
         next_id, final_hidden, stats = prefiller.prefill(
-            token_ids, reset=True, chunk_size=chunk_size, use_c2f=use_c2f
+            token_ids, reset=True, chunk_size=chunk_size, use_c2f=use_c2f,
+            adaptive_top_mass=adaptive_top_mass, adaptive_min_k=adaptive_min_k,
         )
         total_s = time.perf_counter() - t_total0
         snap_mb = 0.0

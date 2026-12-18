@@ -1,0 +1,196 @@
+{
+  "strata_baseline": {
+    "pp512_tok_s": 16.84,
+    "pp512_s": 30.35,
+    "pp4096_tok_s": 782.38,
+    "pp4096_s": 5.23,
+    "multiturn_followup_ttft_s": 0.5,
+    "wave23_tok_by_tok_pp512_tok_s": 70.96,
+    "wave23_tok_by_tok_pp4096_tok_s": 75.01
+  },
+  "optimal_chunk_size": 2048,
+  "fidelity": {
+    "prose": {
+      "n_tokens": 34,
+      "cos_hidden": 0.982359,
+      "ref_top1_id": 2,
+      "chunked_top1_id": 2,
+      "top1_match": true,
+      "ref_tok_s": 75.35,
+      "chunked_tok_s": 131.77,
+      "speedup_vs_ref": 1.75,
+      "sample_decode_32tok": "# Hash Table Collision Handling\n\n## The Core Problem\n\nA hash table maps keys to slots in a fixed-size array using a hash function. When two distinct keys"
+    },
+    "pp512": {
+      "n_tokens": 512,
+      "cos_hidden": 0.963966,
+      "ref_top1_id": 2,
+      "chunked_top1_id": 2,
+      "top1_match": true,
+      "ref_tok_s": 68.05,
+      "chunked_tok_s": 767.17,
+      "speedup_vs_ref": 11.27,
+      "sample_decode_32tok": "# Summary of Key Systems Engineering Points\n\n## 1. Paged Key-Value (KV) Caching\n\n- **Decoupling of logical and physical"
+    }
+  },
+  "pp4096_chunk_sweep": {
+    "chunk_1024": {
+      "n_tokens": 4096,
+      "chunk_size": 1024,
+      "n_chunks": 4,
+      "prefill_s": 4.2552,
+      "tok_s": 962.6,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 9.926
+    },
+    "chunk_2048": {
+      "n_tokens": 4096,
+      "chunk_size": 2048,
+      "n_chunks": 2,
+      "prefill_s": 3.2942,
+      "tok_s": 1243.4,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.523
+    }
+  },
+  "fresh_prefill": {
+    "prose": {
+      "n_tokens": 34,
+      "chunk_size": 2048,
+      "n_chunks": 1,
+      "prefill_s": 0.2661,
+      "tok_s": 127.77,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 9.473
+    },
+    "pp512": {
+      "n_tokens": 512,
+      "chunk_size": 2048,
+      "n_chunks": 1,
+      "prefill_s": 0.671,
+      "tok_s": 762.98,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 9.672
+    },
+    "pp4096": {
+      "n_tokens": 4096,
+      "chunk_size": 2048,
+      "n_chunks": 2,
+      "prefill_s": 3.2799,
+      "tok_s": 1248.82,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.523
+    },
+    "pp16384": {
+      "n_tokens": 16384,
+      "chunk_size": 2048,
+      "n_chunks": 8,
+      "prefill_s": 14.6091,
+      "tok_s": 1121.49,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.523
+    }
+  },
+  "profile_pp512_ms": {
+    "embed_ms": 20.3,
+    "ple_wait_ms": 0.43,
+    "ple_gpu_ms": 3.97,
+    "hc_ms": 67.36,
+    "gdn_ms": 103.51,
+    "qsa_ms": 31.54,
+    "moe_ms": 665.25
+  },
+  "moe_subprofile_pp512_ms": {
+    "sort_ms": 75.56,
+    "small_m_ms": 66.14,
+    "nat_deq_ms": 126.85,
+    "nat_bmm_ms": 141.07,
+    "w2_deq_ms": 56.71,
+    "w2_bmm_ms": 59.9,
+    "cold_ms": 22.1,
+    "reduce_shexp_ms": 29.39
+  },
+  "adaptive_k_prefill": {
+    "pp512": {
+      "n_tokens": 512,
+      "chunk_size": 512,
+      "n_chunks": 1,
+      "prefill_s": 0.6986,
+      "tok_s": 732.92,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.523,
+      "cos_vs_exact_k8": 0.854107,
+      "top1_match_vs_exact": true,
+      "top1_id": 2
+    },
+    "pp4096": {
+      "n_tokens": 4096,
+      "chunk_size": 2048,
+      "n_chunks": 2,
+      "prefill_s": 3.4606,
+      "tok_s": 1183.61,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.449
+    },
+    "pp16384": {
+      "n_tokens": 16384,
+      "chunk_size": 2048,
+      "n_chunks": 8,
+      "prefill_s": 15.1363,
+      "tok_s": 1082.43,
+      "vram_allocated_gb": 9.122,
+      "vram_reserved_gb": 10.449
+    }
+  },
+  "multiturn_prefix_cache": {
+    "turn1_4096": {
+      "cache_hit": false,
+      "prefix_hit_tokens": 0,
+      "delta_tokens": 4096,
+      "hit_ratio": 0.0,
+      "restore_ms": 0.0,
+      "delta_prefill_ms": 3404.5,
+      "ttft_s": 3.4058,
+      "snapshot_mb": 57.22,
+      "snapshot_ms": 28.21,
+      "tok_s": 1203.12
+    },
+    "turn2_4096_plus_64": {
+      "cache_hit": true,
+      "prefix_hit_tokens": 4096,
+      "delta_tokens": 64,
+      "hit_ratio": 0.9846,
+      "restore_ms": 12.99,
+      "delta_prefill_ms": 358.04,
+      "ttft_s": 0.3723,
+      "snapshot_mb": 57.22,
+      "delta_tok_s": 178.9
+    },
+    "turn2_adaptive_4096_plus_64": {
+      "cache_hit": true,
+      "prefix_hit_tokens": 4096,
+      "delta_tokens": 64,
+      "hit_ratio": 0.9846,
+      "restore_ms": 11.88,
+      "delta_prefill_ms": 331.01,
+      "ttft_s": 0.3432,
+      "snapshot_mb": 57.22,
+      "delta_tok_s": 193.52,
+      "cos_vs_exact": 0.955503,
+      "top1_match": true
+    },
+    "turn2_cos_vs_fresh": 1.0,
+    "turn2_top1_match": true
+  },
+  "memory": {
+    "peak_vram_allocated_gb": 9.95,
+    "peak_vram_reserved_gb": 10.523,
+    "process_rss_gb": 3.513,
+    "vram_within_10_5_gb": true
+  },
+  "speedups_vs_strata": {
+    "pp512_vs_strata": 45.31,
+    "pp4096_vs_strata": 1.6,
+    "multiturn_ttft_vs_strata": 1.34
+  }
+}

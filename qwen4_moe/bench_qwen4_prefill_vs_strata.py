@@ -32,7 +32,7 @@ from qwen4_chunked_prefill import Qwen4ChunkedPrefill  # noqa: E402
 from qwen4_prefix_cache import Qwen4PrefixCache  # noqa: E402
 
 PROMPTS_DIR = r"E:\strata_bench\prompts"
-RESULTS_JSON = os.path.join(_THIS_DIR, "qwen4_chunked_prefill_results.json")
+RESULTS_JSON = os.path.join(_THIS_DIR, "qwen4_chunked_prefill_r2_results.json")
 
 STRATA_BASELINE = {
     "pp512_tok_s": 16.84,
@@ -87,8 +87,28 @@ def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(F.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item())
 
 
+def _wait_for_free_vram(min_free_mib: int = 9800, timeout_s: float = 900.0) -> None:
+    import subprocess
+    t0 = time.perf_counter()
+    while True:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                text=True, timeout=5,
+            ).strip()
+            free_mib = int(out.splitlines()[0].strip())
+            if free_mib >= min_free_mib:
+                return
+        except Exception:
+            return
+        if (time.perf_counter() - t0) > timeout_s:
+            return
+        time.sleep(5.0)
+
+
 def main() -> None:
-    print("[Bench] Acquiring GPU lock (prefill-titan)...", flush=True)
+    print("[Bench] Waiting for GPU VRAM >= 9.8 GiB free & acquiring GPU lock (prefill-titan)...", flush=True)
+    _wait_for_free_vram(min_free_mib=9800)
     with gpu_lock("prefill-titan"):
         print("[Bench] GPU lock acquired! Loading Qwen4Wave17W2ColdEngine...", flush=True)
         w17 = Qwen4Wave17W2ColdEngine(
@@ -176,11 +196,11 @@ def main() -> None:
         print("\n=== 2. FRESH CHUNKED PREFILL BENCHMARKS ===", flush=True)
         fresh_results: Dict[str, Any] = {}
 
-        # Test chunk_size=512 vs 1024 vs 2048 on pp4096 to pick optimal chunk size (keeps VRAM <= 10.5 GiB!)
+        # Test chunk_size=1024 vs 2048 on pp4096 (keeps peak VRAM <= 10.5 GiB!)
         pp4096_sweep: Dict[str, Any] = {}
         best_cs = 2048
         best_tps = -1.0
-        for cs in (512, 1024, 2048):
+        for cs in (1024, 2048):
             gc.collect()
             torch.cuda.empty_cache()
             _, _, st = prefiller.prefill(pp4096_ids, reset=True, chunk_size=cs, use_c2f=False)
@@ -211,10 +231,47 @@ def main() -> None:
                 flush=True,
             )
 
-        # Quick 1-chunk profile on pp512 (512 tok)
+        # Quick 1-chunk profile on pp512 (512 tok) including MoE sub-breakdown!
         prefiller.prefill(pp512_ids, reset=True, chunk_size=512, use_c2f=False, profile=True)
         prof_512 = getattr(prefiller, "_last_profile", {})
+        moe_prof_512 = getattr(prefiller, "_last_moe_profile", {})
         print(f"  [Profile pp512 ms] {prof_512}", flush=True)
+        print(f"  [MoE Sub-Profile pp512 ms] {moe_prof_512}", flush=True)
+
+        # =====================================================================
+        # 2B. Optional Adaptive-K Prefill Mode (min_k=4, top_mass=0.80)
+        # =====================================================================
+        print("\n=== 2B. ADAPTIVE-K PREFILL MODE (min_k=4, top_mass=0.80) ===", flush=True)
+        adaptive_results: Dict[str, Any] = {}
+        # Verify fidelity on pp512 vs Exact K=8 chunked prefill
+        exact_512_next, exact_512_h, _ = prefiller.prefill(pp512_ids, reset=True, chunk_size=512, use_c2f=False)
+        adapt_512_next, adapt_512_h, adapt_512_st = prefiller.prefill(
+            pp512_ids, reset=True, chunk_size=512, use_c2f=False, adaptive_top_mass=0.80, adaptive_min_k=4
+        )
+        adapt_512_cos = _cosine(exact_512_h, adapt_512_h)
+        adaptive_results["pp512"] = {
+            **adapt_512_st,
+            "cos_vs_exact_k8": round(adapt_512_cos, 6),
+            "top1_match_vs_exact": bool(adapt_512_next == exact_512_next),
+            "top1_id": adapt_512_next,
+        }
+        print(
+            f"  [adapt pp512  ] {adapt_512_st['tok_s']:8.2f} tok/s | TTFT={adapt_512_st['prefill_s']:.4f} s | "
+            f"cos={adapt_512_cos:.6f} | top1_match={adapt_512_next == exact_512_next} ({adapt_512_next} vs {exact_512_next})",
+            flush=True,
+        )
+        for name, ids in (("pp4096", pp4096_ids), ("pp16384", pp16384_ids)):
+            gc.collect()
+            torch.cuda.empty_cache()
+            _, _, ast = prefiller.prefill(
+                ids, reset=True, chunk_size=best_cs, use_c2f=False, adaptive_top_mass=0.80, adaptive_min_k=4
+            )
+            adaptive_results[name] = ast
+            print(
+                f"  [adapt {name:7s}] {ast['tok_s']:8.2f} tok/s | TTFT={ast['prefill_s']:7.4f} s | "
+                f"VRAM={ast['vram_allocated_gb']:.3f} GiB",
+                flush=True,
+            )
 
         # =====================================================================
         # 3. Multi-Turn Prefix Cache Benchmark (4,096 cached + 64 new tokens)
@@ -234,14 +291,28 @@ def main() -> None:
             flush=True,
         )
 
-        # Turn 2: restore 4,096 state + delta-prefill 64 new tokens!
+        # Turn 2 (Exact K=8): restore 4,096 state + delta-prefill 64 new tokens!
         t2_next, t2_hidden, t2_stats = prefix_cache.prefill_with_cache(
             prefiller, turn2_ids, chunk_size=best_cs, use_c2f=True, auto_save=False
         )
         print(
-            f"  [Turn 2 (4096 hit + 64 new)] hit={t2_stats['hit_ratio']*100:.2f}% | "
+            f"  [Turn 2 Exact K=8 (4096+64)] hit={t2_stats['hit_ratio']*100:.2f}% | "
             f"restore={t2_stats['restore_ms']:.2f} ms | delta_prefill={t2_stats['delta_prefill_ms']:.2f} ms | "
             f"TOTAL TTFT={t2_stats['ttft_s']:.4f} s ({t2_stats['ttft_s']*1000:.1f} ms!)",
+            flush=True,
+        )
+
+        # Turn 2 (Adaptive-K min_k=4, mass=0.80): restore 4,096 state + delta-prefill 64 new tokens!
+        t2a_next, t2a_hidden, t2a_stats = prefix_cache.prefill_with_cache(
+            prefiller, turn2_ids, chunk_size=best_cs, use_c2f=True, auto_save=False,
+            adaptive_top_mass=0.80, adaptive_min_k=4,
+        )
+        t2a_cos = _cosine(t2_hidden, t2a_hidden)
+        print(
+            f"  [Turn 2 Adapt-K   (4096+64)] hit={t2a_stats['hit_ratio']*100:.2f}% | "
+            f"restore={t2a_stats['restore_ms']:.2f} ms | delta_prefill={t2a_stats['delta_prefill_ms']:.2f} ms | "
+            f"TOTAL TTFT={t2a_stats['ttft_s']:.4f} s ({t2a_stats['ttft_s']*1000:.1f} ms!) | "
+            f"cos={t2a_cos:.5f} | top1_match={t2a_next == t2_next}",
             flush=True,
         )
 
@@ -269,9 +340,13 @@ def main() -> None:
             "fidelity": fidelity_results,
             "pp4096_chunk_sweep": pp4096_sweep,
             "fresh_prefill": fresh_results,
+            "profile_pp512_ms": prof_512,
+            "moe_subprofile_pp512_ms": moe_prof_512,
+            "adaptive_k_prefill": adaptive_results,
             "multiturn_prefix_cache": {
                 "turn1_4096": t1_stats,
                 "turn2_4096_plus_64": t2_stats,
+                "turn2_adaptive_4096_plus_64": {**t2a_stats, "cos_vs_exact": round(t2a_cos, 6), "top1_match": bool(t2a_next == t2_next)},
                 "turn2_cos_vs_fresh": round(t2_cos, 6),
                 "turn2_top1_match": bool(t2_next == fresh_t2_next),
             },
