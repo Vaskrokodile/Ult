@@ -1,0 +1,272 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "Qwen4-35B-A3B-UD-IQ2_S",
+  "qsa_fix_verified": true,
+  "qsa_top_k": 2048,
+  "lm_head": "Full_Q5_K",
+  "ppl_eval_source": "E:\\strata_bench\\prompts\\pp512.tok[:256]",
+  "tiers": {
+    "tier1_exact_native": {
+      "config": {
+        "mode": "Exact Native UD-IQ2_S (Apples-to-Apples vs Strata q4_lite)",
+        "top_k": 8,
+        "w2_g128": false,
+        "cold_prune_tau": 0.0,
+        "top_mass": 1.0,
+        "min_k": 8,
+        "qsa_top_k": 2048,
+        "lm_head": "Full_Q5_K",
+        "max_ctx": 8192
+      },
+      "load_time_s": 92.4,
+      "vram_allocated_gb": 8.284,
+      "pinned_ram_gb": 4.085,
+      "quality": {
+        "eval_tokens": 256,
+        "n_predictions": 255,
+        "mean_nll": 5.933958,
+        "ppl": 377.6464,
+        "eval_s": 16.32
+      },
+      "prose": {
+        "label": "prose",
+        "prompt_tokens": 34,
+        "generated_tokens": 128,
+        "prefill_s": 2.277,
+        "prefill_tok_s": 14.93,
+        "decode_s": 9.132,
+        "decode_tok_s": 13.91,
+        "decode_ms_tok": 71.91,
+        "k_avg": 8.0,
+        "w2_hits_per_layer": 0.0,
+        "repetition": {
+          "unique_token_ratio": 0.7031,
+          "max_4gram_repeat": 1,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Hash Table Collision Handling\n\n## The Core Problem\n\nA hash table maps keys to array indices using a **hash function** `h(key)`. Since the hash function maps an infinite (or very large) key space to a finite number of slots, collisions are mathematically inevitable \u2014 this is the **Pigeonhole Principle**.\n\n```\nh(key) \u2192 index in array of size M\n```\n\nWhen two distinct keys produce the same index, a **collision** occurs.\n\n---\n\n## Strategy 1: Chaining (Separate Chaining)\n\nEach slot holds a **linked list** (or another container"
+      },
+      "code": {
+        "label": "code",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "prefill_s": 3.357,
+        "prefill_tok_s": 11.91,
+        "decode_s": 10.235,
+        "decode_tok_s": 12.41,
+        "decode_ms_tok": 80.59,
+        "k_avg": 8.0,
+        "w2_hits_per_layer": 0.0,
+        "repetition": {
+          "unique_token_ratio": 0.5703,
+          "max_4gram_repeat": 3,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Overview\n\nThe Fibonacci sequence is defined as:\n- `F(0) = 0`\n- `F(1) = 1`\n- `F(n) = F(n-1) + F(n-2)` for `n >= 2`\n\nBelow are two implementations: an **iterative** approach (recommended for performance) and a **memoized recursive** approach (for educational clarity).\n\n---\n\n## Implementation\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.",
+        "python_ast": {
+          "has_code_block": true,
+          "complete_code_block": false,
+          "truncated_at_128": true,
+          "ast_valid": false,
+          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 3))",
+          "code_lines": 3
+        }
+      },
+      "prefill": {
+        "pp512": {
+          "label": "pp512",
+          "prompt_tokens": 512,
+          "prefill_s": 34.087,
+          "prefill_tok_s": 15.02
+        },
+        "pp4096": {
+          "label": "pp4096",
+          "prompt_tokens": 4096,
+          "prefill_s": 287.996,
+          "prefill_tok_s": 14.22
+        }
+      }
+    },
+    "tier2_w2_exact_k8": {
+      "config": {
+        "mode": "High-Fidelity W2_G128 + Exact K=8 + Zero Pruning",
+        "w2_bin": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\cold_experts_w2_208.bin",
+        "n_nat_per_layer": 64,
+        "n_w2_per_layer": 144,
+        "top_k": 8,
+        "cold_prune_tau": 0.0,
+        "top_mass": 1.0,
+        "min_k": 8,
+        "qsa_top_k": 2048,
+        "lm_head": "Full_Q5_K",
+        "max_ctx": 131072
+      },
+      "load_time_s": 109.68,
+      "vram_allocated_gb": 9.625,
+      "pinned_ram_gb": 2.001,
+      "quality": {
+        "eval_tokens": 256,
+        "n_predictions": 255,
+        "mean_nll": 5.641006,
+        "ppl": 281.7459,
+        "eval_s": 7.71,
+        "mean_kl_vs_tier1": 0.834884,
+        "max_kl_vs_tier1": 14.424036,
+        "mean_cos_vs_tier1": 0.804969,
+        "min_cos_vs_tier1": 0.053662,
+        "top1_agreement_vs_tier1": 0.8039,
+        "delta_ppl_vs_tier1": -95.9005,
+        "delta_ppl_pct_vs_tier1": -25.39
+      },
+      "prose": {
+        "label": "prose",
+        "prompt_tokens": 34,
+        "generated_tokens": 128,
+        "prefill_s": 0.595,
+        "prefill_tok_s": 57.14,
+        "decode_s": 2.68,
+        "decode_tok_s": 47.39,
+        "decode_ms_tok": 21.1,
+        "k_avg": 8.0,
+        "w2_hits_per_layer": 2.83,
+        "repetition": {
+          "unique_token_ratio": 0.6562,
+          "max_4gram_repeat": 1,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to array indices via a hash function:\n\n```\nindex = hash(key) % table_size\n```\n\nWhen two distinct keys produce the same index, a **collision** occurs. Since collisions are inevitable (by the Pigeonhole Principle), we need a strategy to resolve them.\n\n---\n\n## 1. Separate Chaining\n\nEach bucket holds a **linked list** (or another container) of all entries that hash to that bucket.\n\n```\nBucket 0 \u2192 [A] \u2192 [B] \u2192 NULL\nBucket 1 \u2192 NULL",
+        "vs_tier1_parity": {
+          "exact_match": false,
+          "matched_tokens": 9,
+          "prefix_match": 8,
+          "total_tokens": 128
+        }
+      },
+      "code": {
+        "label": "code",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "prefill_s": 0.665,
+        "prefill_tok_s": 60.14,
+        "decode_s": 2.816,
+        "decode_tok_s": 45.11,
+        "decode_ms_tok": 22.17,
+        "k_avg": 8.0,
+        "w2_hits_per_layer": 3.0,
+        "repetition": {
+          "unique_token_ratio": 0.5781,
+          "max_4gram_repeat": 2,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Approach\n\nI'll provide two implementations: an **iterative** version (efficient and recommended) and a **memoized recursive** version (for educational purposes).\n\n---\n\n## Iterative Solution (Recommended)\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= ",
+        "python_ast": {
+          "has_code_block": true,
+          "complete_code_block": false,
+          "truncated_at_128": true,
+          "ast_valid": false,
+          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 8))",
+          "code_lines": 8
+        },
+        "vs_tier1_parity": {
+          "exact_match": false,
+          "matched_tokens": 10,
+          "prefix_match": 9,
+          "total_tokens": 128
+        }
+      }
+    },
+    "tier3_lossy_speed": {
+      "config": {
+        "mode": "Lossy Speed Mode (W2_G128 + min_k=4, top_mass=0.78 + cold_prune=0.14)",
+        "w2_bin": "E:\\models\\Qwen4-35B-A3B-UD-IQ2_S\\cold_experts_w2_208.bin",
+        "n_nat_per_layer": 64,
+        "n_w2_per_layer": 144,
+        "top_k": 8,
+        "cold_prune_tau": 0.14,
+        "top_mass": 0.78,
+        "min_k": 4,
+        "qsa_top_k": 2048,
+        "lm_head": "Full_Q5_K",
+        "max_ctx": 131072
+      },
+      "vram_allocated_gb": 9.633,
+      "pinned_ram_gb": 2.001,
+      "quality": {
+        "eval_tokens": 256,
+        "n_predictions": 255,
+        "mean_nll": 5.243845,
+        "ppl": 189.3969,
+        "eval_s": 3.62,
+        "mean_kl_vs_tier1": 1.078314,
+        "max_kl_vs_tier1": 14.657061,
+        "mean_cos_vs_tier1": 0.769699,
+        "min_cos_vs_tier1": 0.045134,
+        "top1_agreement_vs_tier1": 0.7686,
+        "delta_ppl_vs_tier1": -188.2495,
+        "delta_ppl_pct_vs_tier1": -49.85
+      },
+      "prose": {
+        "label": "prose",
+        "prompt_tokens": 34,
+        "generated_tokens": 128,
+        "prefill_s": 0.429,
+        "prefill_tok_s": 79.33,
+        "decode_s": 2.3,
+        "decode_tok_s": 55.23,
+        "decode_ms_tok": 18.11,
+        "k_avg": 5.86,
+        "w2_hits_per_layer": 2.29,
+        "repetition": {
+          "unique_token_ratio": 0.6797,
+          "max_4gram_repeat": 1,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Hash Table Collision Handling\n\n## The Core Problem\n\nA hash table maps keys to indices in an array using a **hash function** `h(key)`. Since the hash function maps an potentially infinite (or very large) key space to a finite array of `m` slots, the **Pigeonhole Principle** guarantees that collisions *must* occur \u2014 two distinct keys mapping to the same index.\n\n```\nKey Space (large)          Array (m slots)\n  key A \ufffd\u2500\u2510\n  key B \u2500\u2524\n  key C \u2500\u253c\u2500\u2500\u25ba h(key) \u2500\u2500",
+        "vs_tier1_parity": {
+          "exact_match": false,
+          "matched_tokens": 17,
+          "prefix_match": 17,
+          "total_tokens": 128
+        }
+      },
+      "code": {
+        "label": "code",
+        "prompt_tokens": 40,
+        "generated_tokens": 128,
+        "prefill_s": 0.507,
+        "prefill_tok_s": 78.86,
+        "decode_s": 1.928,
+        "decode_tok_s": 65.87,
+        "decode_ms_tok": 15.18,
+        "k_avg": 5.83,
+        "w2_hits_per_layer": 2.16,
+        "repetition": {
+          "unique_token_ratio": 0.5859,
+          "max_4gram_repeat": 2,
+          "max_8gram_repeat": 1,
+          "degenerated": false
+        },
+        "generated_text": "# Computing the Nth Fibonacci Number\n\nHere are two approaches \u2014 a clean iterative solution (recommended) and a recursive one with memoization for comparison.\n\n## Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Args:\n        n: A non-negative integer representing the position in the",
+        "python_ast": {
+          "has_code_block": true,
+          "complete_code_block": false,
+          "truncated_at_128": true,
+          "ast_valid": false,
+          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 11))",
+          "code_lines": 11
+        },
+        "vs_tier1_parity": {
+          "exact_match": false,
+          "matched_tokens": 9,
+          "prefix_match": 8,
+          "total_tokens": 128
+        }
+      }
+    }
+  }
+}

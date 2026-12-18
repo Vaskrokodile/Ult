@@ -635,7 +635,7 @@ class Qwen4Wave24MTPW2TurboEngine:
         top_mass: float = 0.78,
         min_k: int = 4,
         keep_exact_top: int = 1,
-        qsa_top_k: int = 512,
+        qsa_top_k: int = 2048,
         c2f_lm_head_path: str = C2F_128_PATH,
         freqs_path: Optional[str] = None,
         device: str = "cuda:0",
@@ -879,7 +879,7 @@ class Qwen4Wave24MTPW2TurboEngine:
             if hasattr(self, "_mtp_w2_bufs") else 204.0,
         }
 
-    def set_routing_config(self, top_mass: float, min_k: int = 4, qsa_top_k: int = 1024) -> None:
+    def set_routing_config(self, top_mass: float, min_k: int = 4, qsa_top_k: int = 2048) -> None:
         self.engine.adaptive_topk_tau = float(top_mass) if float(top_mass) > 0.0 else 1.0
         self.engine.adaptive_topk_min_k = int(min_k)
         self.engine.qsa_top_k = int(qsa_top_k)

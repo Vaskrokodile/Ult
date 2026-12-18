@@ -1121,12 +1121,11 @@ __device__ __forceinline__ float dp4a_mqa_score_warp(
     return tot * 0.08838834764831845f; // 1 / sqrt(128)
 }
 
-// 6d. 2-Level Hierarchical __dp4a MQA Indexer — Stage 1 (Grid: (256,), Block: (128,))
-// - If seq_len <= 2048: fills sel_tokens_out[0..seq_len-1] = 0..seq_len-1, d_n_sel_out[0] = seq_len.
-// - If 2048 < seq_len and n_blocks <= 4096 (<= 16K): single-pass stride-256 __dp4a scan over
-//   k_pool_int8 -> Top-2 per block (512 blocks = 2048 tokens) + tail directly to sel_tokens_out!
-// - If n_blocks > 4096 (32K, 64K, 128K!): stride-256 __dp4a scan over k_super_int8 ->
-//   Top-4 per block (1024 super-blocks = 4096 pool blocks) written to top_super_out[1024]!
+// 6d. 2-Level Hierarchical __dp4a MQA Indexer — Stage 1 (Grid: (n_sel_blocks,), Block: (128,))
+// n_sel_blocks = clamp(qsa_top_k / 8, 8, 256) -> n_sel_tokens = n_sel_blocks * 8 (default 256 -> 2048).
+// - If seq_len <= n_sel_tokens + 16: fills sel_tokens_out[0..seq_len-1] = 0..seq_len-1, d_n_sel_out[0] = seq_len.
+// - Otherwise excludes the recent >=16 tokens from pooled search and appends them verbatim immediately
+//   at sel_tokens_out[n_sel_tokens .. n_sel_tokens + tail - 1] (NEVER hardcoded offset 2048, ZERO duplicates!).
 extern "C" __global__ void qsa_idx_hier_stage1_kernel(
     const signed char* __restrict__ q_int8,      // [4, 128] INT8
     const float* __restrict__ q_scale,           // [4] FP32
@@ -1136,21 +1135,25 @@ extern "C" __global__ void qsa_idx_hier_stage1_kernel(
     const float* __restrict__ k_super_scale,     // [max_super] FP32
     const int* __restrict__ d_pos,               // [1] INT32
     int* __restrict__ top_super_out,             // [1024] INT32
-    int* __restrict__ sel_tokens_out,            // [2064] INT32
+    int* __restrict__ sel_tokens_out,            // [2080] INT32
     int* __restrict__ d_n_sel_out                // [1] INT32
 ) {
-    int blk = blockIdx.x;  // 0..255
-    int tid = threadIdx.x; // 0..127
-    int warp = tid >> 5;   // 0..3
-    int lane = tid & 31;   // 0..31
+    int blk = blockIdx.x;          // 0..n_sel_blocks-1
+    int n_sel_blocks = gridDim.x;  // 8..256 (default 256 -> 2048 tokens)
+    int n_sel_tokens = n_sel_blocks * 8;
+    int tid = threadIdx.x;         // 0..127
+    int warp = tid >> 5;           // 0..3
+    int lane = tid & 31;           // 0..31
 
     int pos = d_pos[0];
     int seq_len = pos + 1;
 
-    // Fast dense path when seq_len <= 2048
-    if (seq_len <= 2048) {
-        int gtid = blk * blockDim.x + tid;
-        if (gtid < seq_len) sel_tokens_out[gtid] = gtid;
+    // Fast dense path when seq_len <= n_sel_tokens + 16 (covers all seq_len <= qsa_top_k)
+    if (seq_len <= n_sel_tokens + 16) {
+        int total_threads = n_sel_blocks * blockDim.x;
+        for (int gtid = blk * blockDim.x + tid; gtid < seq_len; gtid += total_threads) {
+            sel_tokens_out[gtid] = gtid;
+        }
         if (blk == 0 && tid == 0) d_n_sel_out[0] = seq_len;
         return;
     }
@@ -1161,34 +1164,34 @@ extern "C" __global__ void qsa_idx_hier_stage1_kernel(
     if (tid < 4) smem_qsc[tid] = q_scale[tid];
     __syncthreads();
 
-    int n_blocks = seq_len >> 2; // kpool = 4
-    __shared__ float smem_scores[64];
-    __shared__ int smem_ids[64];
-    __shared__ int smem_cnt;
-    if (tid == 0) smem_cnt = 0;
-    __syncthreads();
+    // Exclude at least the 16 most recent tokens from pooled search so they are always appended verbatim with 0 duplicates.
+    int n_blocks_search = (seq_len - 16) >> 2; // guaranteed >= n_sel_blocks * 2
 
-    if (n_blocks <= 4096) {
-        // Single-pass stride-256 __dp4a scan over k_pool_int8 (<= 16 blocks per CTA!)
-        for (int b = blk + warp * 256; b < n_blocks; b += 256 * 4) {
+    if (n_blocks_search <= 4096) {
+        // Single-pass strided __dp4a scan over k_pool_int8 with per-warp streaming Top-2
+        float wv1 = -1e38f, wv2 = -1e38f;
+        int wid1 = -1, wid2 = -1;
+        for (int b = blk + warp * n_sel_blocks; b < n_blocks_search; b += n_sel_blocks * 4) {
             float sc = dp4a_mqa_score_warp(smem_q, smem_qsc, k_pool_int8 + (long long)b * 128, k_pool_scale[b], lane);
             if (lane == 0) {
-                int slot = atomicAdd(&smem_cnt, 1);
-                if (slot < 64) {
-                    smem_scores[slot] = sc;
-                    smem_ids[slot] = b;
-                }
+                if (sc > wv1) { wv2 = wv1; wid2 = wid1; wv1 = sc; wid1 = b; }
+                else if (sc > wv2) { wv2 = sc; wid2 = b; }
             }
+        }
+        __shared__ float smem_v[8];
+        __shared__ int smem_id[8];
+        if (lane == 0) {
+            smem_v[warp * 2 + 0] = wv1;  smem_id[warp * 2 + 0] = wid1;
+            smem_v[warp * 2 + 1] = wv2;  smem_id[warp * 2 + 1] = wid2;
         }
         __syncthreads();
         if (tid == 0) {
-            int cnt = min(smem_cnt, 64);
-            // Pick Top-2 blocks -> 8 tokens
             float v1 = -1e38f, v2 = -1e38f;
             int id1 = 0, id2 = 0;
-            for (int i = 0; i < cnt; ++i) {
-                float v = smem_scores[i];
-                int id = smem_ids[i];
+            for (int i = 0; i < 8; ++i) {
+                int id = smem_id[i];
+                if (id < 0) continue;
+                float v = smem_v[i];
                 if (v > v1) { v2 = v1; id2 = id1; v1 = v; id1 = id; }
                 else if (v > v2) { v2 = v; id2 = id; }
             }
@@ -1202,49 +1205,62 @@ extern "C" __global__ void qsa_idx_hier_stage1_kernel(
             sel_tokens_out[out_base + 6] = id2 * 4 + 2;
             sel_tokens_out[out_base + 7] = id2 * 4 + 3;
             if (blk == 0) {
-                int tail_start = n_blocks * 4;
-                int tail = seq_len - tail_start;
+                int tail_start = n_blocks_search * 4;
+                int tail = seq_len - tail_start; // always in [16, 19]
                 for (int t = 0; t < tail; ++t) {
-                    sel_tokens_out[2048 + t] = tail_start + t;
+                    sel_tokens_out[n_sel_tokens + t] = tail_start + t;
                 }
-                d_n_sel_out[0] = 2048 + tail;
+                d_n_sel_out[0] = n_sel_tokens + tail;
             }
         }
         return;
     }
 
-    // 2-Level Hierarchical Path (ctx > 16K: 32K, 64K, 128K!)
-    // Stage 1: stride-256 __dp4a scan over k_super_int8 (<= 32 super-blocks per CTA at 128K!)
-    int n_super = n_blocks >> 2; // kpool = 16
-    for (int s = blk + warp * 256; s < n_super; s += 256 * 4) {
+    // 2-Level Hierarchical Path (n_blocks_search > 4096 -> seq_len > 16400: 32K, 64K, 128K!)
+    int n_super_search = (seq_len - 16) >> 4; // guaranteed >= 1024 >= n_sel_blocks * 4
+    float wv[4] = {-1e38f, -1e38f, -1e38f, -1e38f};
+    int wid[4] = {-1, -1, -1, -1};
+    for (int s = blk + warp * n_sel_blocks; s < n_super_search; s += n_sel_blocks * 4) {
         float sc = dp4a_mqa_score_warp(smem_q, smem_qsc, k_super_int8 + (long long)s * 128, k_super_scale[s], lane);
         if (lane == 0) {
-            int slot = atomicAdd(&smem_cnt, 1);
-            if (slot < 64) {
-                smem_scores[slot] = sc;
-                smem_ids[slot] = s;
+            if (sc > wv[3]) {
+                int pos_ins = 3;
+                while (pos_ins > 0 && sc > wv[pos_ins - 1]) {
+                    wv[pos_ins] = wv[pos_ins - 1];
+                    wid[pos_ins] = wid[pos_ins - 1];
+                    --pos_ins;
+                }
+                wv[pos_ins] = sc;
+                wid[pos_ins] = s;
             }
+        }
+    }
+    __shared__ float smem_sv[16];
+    __shared__ int smem_sid[16];
+    if (lane == 0) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            smem_sv[warp * 4 + k] = wv[k];
+            smem_sid[warp * 4 + k] = wid[k];
         }
     }
     __syncthreads();
     if (tid == 0) {
-        int cnt = min(smem_cnt, 64);
-        // Pick Top-4 super-blocks for this CTA (256 * 4 = 1024 super-blocks = 4096 kpool=4 blocks!)
         for (int pick = 0; pick < 4; ++pick) {
             float bv = -1e38f;
-            int bi = 0;
-            for (int i = 0; i < cnt; ++i) {
-                if (smem_scores[i] > bv) { bv = smem_scores[i]; bi = i; }
+            int bi = -1;
+            for (int i = 0; i < 16; ++i) {
+                if (smem_sid[i] >= 0 && smem_sv[i] > bv) { bv = smem_sv[i]; bi = i; }
             }
-            top_super_out[blk * 4 + pick] = (cnt > 0) ? smem_ids[bi] : 0;
-            if (cnt > 0) smem_scores[bi] = -2e38f;
+            top_super_out[blk * 4 + pick] = (bi >= 0) ? smem_sid[bi] : 0;
+            if (bi >= 0) { smem_sv[bi] = -2e38f; smem_sid[bi] = -1; }
         }
     }
 }
 
-// 6e. 2-Level Hierarchical __dp4a MQA Indexer — Stage 2 (Grid: (256,), Block: (128,))
-// Only executes when n_blocks > 4096 (32K, 64K, 128K): scores the 4*4 = 16 kpool=4 blocks
-// inside each CTA's 4 top super-blocks -> picks Top-2 (512 blocks = 2048 tokens) + tail!
+// 6e. 2-Level Hierarchical __dp4a MQA Indexer — Stage 2 (Grid: (n_sel_blocks,), Block: (128,))
+// Only executes when n_blocks_search > 4096 (32K, 64K, 128K): scores the 4*4 = 16 kpool=4 blocks
+// inside each CTA's 4 top super-blocks -> picks Top-2 (n_sel_blocks * 8 tokens) + recent tail!
 extern "C" __global__ void qsa_idx_hier_stage2_kernel(
     const signed char* __restrict__ q_int8,      // [4, 128] INT8
     const float* __restrict__ q_scale,           // [4] FP32
@@ -1252,15 +1268,18 @@ extern "C" __global__ void qsa_idx_hier_stage2_kernel(
     const float* __restrict__ k_pool_scale,      // [max_blocks] FP32
     const int* __restrict__ d_pos,               // [1] INT32
     const int* __restrict__ top_super_in,        // [1024] INT32
-    int* __restrict__ sel_tokens_out,            // [2064] INT32
+    int* __restrict__ sel_tokens_out,            // [2080] INT32
     int* __restrict__ d_n_sel_out                // [1] INT32
 ) {
+    int n_sel_blocks = gridDim.x;
+    int n_sel_tokens = n_sel_blocks * 8;
     int pos = d_pos[0];
     int seq_len = pos + 1;
-    int n_blocks = seq_len >> 2;
-    if (n_blocks <= 4096) return;
+    if (seq_len <= n_sel_tokens + 16) return;
+    int n_blocks_search = (seq_len - 16) >> 2;
+    if (n_blocks_search <= 4096) return;
 
-    int blk = blockIdx.x;  // 0..255
+    int blk = blockIdx.x;  // 0..n_sel_blocks-1
     int tid = threadIdx.x; // 0..127
     int warp = tid >> 5;   // 0..3 -> 1 super-block per warp!
     int lane = tid & 31;
@@ -1306,12 +1325,13 @@ extern "C" __global__ void qsa_idx_hier_stage2_kernel(
         sel_tokens_out[out_base + 6] = id2 * 4 + 2;
         sel_tokens_out[out_base + 7] = id2 * 4 + 3;
         if (blk == 0) {
-            int tail_start = (n_blocks >> 2) * 16;
-            int tail = seq_len - tail_start;
+            int n_super_search = (seq_len - 16) >> 4;
+            int tail_start = n_super_search * 16;
+            int tail = seq_len - tail_start; // always in [16, 31]
             for (int t = 0; t < tail; ++t) {
-                sel_tokens_out[2048 + t] = tail_start + t;
+                sel_tokens_out[n_sel_tokens + t] = tail_start + t;
             }
-            d_n_sel_out[0] = 2048 + tail;
+            d_n_sel_out[0] = n_sel_tokens + tail;
         }
     }
 }
@@ -2225,10 +2245,13 @@ def qsa_mqa_indexer_select_dpos(
     q_int8_buf: Optional[torch.Tensor] = None,
     q_scale_buf: Optional[torch.Tensor] = None,
     top_super_buf: Optional[torch.Tensor] = None,
+    qsa_top_k: int = 2048,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """2-Level Hierarchical `__dp4a` MQA Indexer (100% ON GPU, 100% CUDAGraph-safe up to 128K!).
 
-    Writes selected token IDs into `sel_tokens_out[:2064]` and count into `d_n_sel_out[0]`.
+    Writes selected token IDs + verbatim recent tail into `sel_tokens_out[:2080]` and count into `d_n_sel_out[0]`.
+    `qsa_top_k` defaults to 2048 (native Qwen4 QSA). Smaller values launch `n_sel_blocks = clamp(qsa_top_k // 8, 8, 256)`
+    CTAs so the recent tail is ALWAYS written immediately after `n_sel_blocks * 8` (never truncated!).
     """
     dev = q_idx.device
     if q_int8_buf is None:
@@ -2242,6 +2265,7 @@ def qsa_mqa_indexer_select_dpos(
     qn = q_norm_w if do_norm_rope else q_idx
     rc = rope_cos_table if do_norm_rope else q_idx
     rs = rope_sin_table if do_norm_rope else q_idx
+    n_sel_blocks = max(8, min(256, int(qsa_top_k) // 8))
 
     mod = _get_module()
     mod.get_kernel("qsa_idx_prep_q_int8_dpos_kernel").launch(
@@ -2250,7 +2274,7 @@ def qsa_mqa_indexer_select_dpos(
         (q_idx, qn, rc, rs, d_pos, q_int8_buf, q_scale_buf, do_norm_rope, rope_dim, float(eps)),
     )
     mod.get_kernel("qsa_idx_hier_stage1_kernel").launch(
-        (256,),
+        (n_sel_blocks,),
         (128,),
         (
             q_int8_buf,
@@ -2266,7 +2290,7 @@ def qsa_mqa_indexer_select_dpos(
         ),
     )
     mod.get_kernel("qsa_idx_hier_stage2_kernel").launch(
-        (256,),
+        (n_sel_blocks,),
         (128,),
         (
             q_int8_buf,

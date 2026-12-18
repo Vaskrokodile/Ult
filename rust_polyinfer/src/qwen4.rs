@@ -686,6 +686,7 @@ struct Q4Kernels {
     gemv_f32_bf16_small: CUfunction,
     gemv_f32_bf16_to_bf16: Option<CUfunction>,
     seed_qsa_128k: CUfunction,
+    count_vram_hits: Option<CUfunction>,
     embed_lookup_hc4_and_record: Option<CUfunction>,
 }
 
@@ -758,6 +759,9 @@ impl Q4Kernels {
             gemv_f32_bf16_small: drv.module_get_function(m_aux, "gemv_f32_bf16_small_kernel")?,
             gemv_f32_bf16_to_bf16: None,
             seed_qsa_128k: drv.module_get_function(m_aux, "seed_qsa_128k_kernel")?,
+            count_vram_hits: drv
+                .module_get_function(m_aux, "count_vram_hits_kernel")
+                .ok(),
             embed_lookup_hc4_and_record: drv
                 .module_get_function(m_aux, "embed_lookup_hc4_and_record_kernel")
                 .ok(),
@@ -873,7 +877,7 @@ struct Q4Scratch {
     idx_q_i8: CUdeviceptr,       // [4, 128] int8
     idx_q_sc: CUdeviceptr,       // [4] FP32
     idx_top_super: CUdeviceptr,  // [1024] int32
-    sel_tokens: CUdeviceptr,     // [2064] int32
+    sel_tokens: CUdeviceptr,     // [2080] int32
     d_n_sel: CUdeviceptr,        // [1] int32
     qsa_qfull: CUdeviceptr,      // [16, 2, 256] BF16
     qsa_q_in: CUdeviceptr,       // [16, 256] BF16
@@ -893,6 +897,7 @@ struct Q4Scratch {
     topk_weights: CUdeviceptr,   // [8] FP32
     d_k_active: CUdeviceptr,     // [1] int32
     d_k_accum: CUdeviceptr,      // [1] int32
+    d_vram_hits_accum: CUdeviceptr, // [1] int32 (live runtime VRAM expert hit counter)
     moe_ptrs_g: CUdeviceptr,     // [8] u64
     moe_ptrs_u: CUdeviceptr,     // [8] u64
     moe_ptrs_d: CUdeviceptr,     // [8] u64
@@ -919,6 +924,7 @@ pub struct Qwen4Stats {
     pub tok_s_wall: f64,
     pub k_avg: f64,
     pub w2_hits_per_layer: f64,
+    pub vram_hit_rate: f64,
     pub vram_experts_per_layer: usize,
     pub host_us_per_token: f64,
 }
@@ -2165,7 +2171,7 @@ impl Qwen4RustEngine {
             idx_q_i8: Self::alloc_zero(drv, 4 * 128, &mut all)?,
             idx_q_sc: Self::alloc_zero(drv, 4 * 4, &mut all)?,
             idx_top_super: Self::alloc_zero(drv, 1024 * 4, &mut all)?,
-            sel_tokens: Self::alloc_zero(drv, 2064 * 4, &mut all)?,
+            sel_tokens: Self::alloc_zero(drv, 2080 * 4, &mut all)?,
             d_n_sel: Self::alloc_zero(drv, 4, &mut all)?,
             qsa_qfull: Self::alloc_zero(drv, 16 * 2 * 256 * 2, &mut all)?,
             qsa_q_in: Self::alloc_zero(drv, 16 * 256 * 2, &mut all)?,
@@ -2185,6 +2191,7 @@ impl Qwen4RustEngine {
             topk_weights: Self::alloc_zero(drv, 8 * 4, &mut all)?,
             d_k_active: Self::alloc_zero(drv, 4, &mut all)?,
             d_k_accum: Self::alloc_zero(drv, 4, &mut all)?,
+            d_vram_hits_accum: Self::alloc_zero(drv, 4, &mut all)?,
             moe_ptrs_g: Self::alloc_zero(drv, 8 * 8, &mut all)?,
             moe_ptrs_u: Self::alloc_zero(drv, 8 * 8, &mut all)?,
             moe_ptrs_d: Self::alloc_zero(drv, 8 * 8, &mut all)?,
@@ -2615,6 +2622,14 @@ impl Qwen4RustEngine {
                 arg_ptr(&mut vbonus), arg_ptr(&mut ctau), arg_ptr(&mut ke),
             ];
             self.drv.launch_kernel(self.k.moe_router_topk_vram_aware, (1, 1, 1), (256, 1, 1), 0, s, &mut ptk)?;
+
+            if let Some(f_vh) = self.k.count_vram_hits {
+                let mut p_vh_acc = sc.d_vram_hits_accum;
+                let mut pvh = [
+                    arg_ptr(&mut p_ids), arg_ptr(&mut p_dk), arg_ptr(&mut p_mask), arg_ptr(&mut p_vh_acc),
+                ];
+                self.drv.launch_kernel(f_vh, (1, 1, 1), (32, 1, 1), 0, s, &mut pvh)?;
+            }
 
             if let Some(ref w2) = self.w2_cold {
                 let wl = &w2.layers[il];
@@ -3221,6 +3236,7 @@ impl Qwen4RustEngine {
         self.capture_graphs()?;
         let e_step = self.g_step.as_ref().unwrap().1;
         self.drv.memset_d8(self.sc.d_k_accum, 0, 4)?;
+        self.drv.memset_d8(self.sc.d_vram_hits_accum, 0, 4)?;
         if let Some(ref w2) = self.w2_cold {
             self.drv.memset_d8(w2.d_w2_hits_accum, 0, 4)?;
         }
@@ -3260,6 +3276,19 @@ impl Qwen4RustEngine {
         let k_acc = i32::from_le_bytes(k_acc_b) as f64;
         let k_avg = k_acc / ((n_steps.max(1) * self.config.n_layers) as f64);
 
+        let mut vh_acc_b = [0u8; 4];
+        self.drv.memcpy_dtoh(&mut vh_acc_b, self.sc.d_vram_hits_accum)?;
+        let vram_hits = i32::from_le_bytes(vh_acc_b) as f64;
+        let vram_hit_rate = if k_acc > 0.0 { vram_hits / k_acc } else { 0.0 };
+        println!(
+            "[rust_polyinfer::qwen4] Live VRAM expert hit rate: {:.2}% ({:.0}/{:.0} routed slots across {} steps x {}L)",
+            vram_hit_rate * 100.0,
+            vram_hits,
+            k_acc,
+            n_steps,
+            self.config.n_layers,
+        );
+
         let w2_hits_per_layer = if let Some(ref w2) = self.w2_cold {
             let mut w2_b = [0u8; 4];
             self.drv.memcpy_dtoh(&mut w2_b, w2.d_w2_hits_accum)?;
@@ -3278,6 +3307,7 @@ impl Qwen4RustEngine {
                 tok_s_wall: (n_steps as f64) / (wall_ms / 1000.0).max(1e-9),
                 k_avg,
                 w2_hits_per_layer,
+                vram_hit_rate,
                 vram_experts_per_layer: self.vram_experts_per_layer,
                 host_us_per_token: (host_sub_ns as f64 / 1000.0) / (n_steps.max(1) as f64),
             },
@@ -3323,6 +3353,7 @@ impl Qwen4RustEngine {
                     tok_s_wall: 0.0,
                     k_avg: 0.0,
                     w2_hits_per_layer: 0.0,
+                    vram_hit_rate: 0.0,
                     vram_experts_per_layer: self.vram_experts_per_layer,
                     host_us_per_token: 0.0,
                 },

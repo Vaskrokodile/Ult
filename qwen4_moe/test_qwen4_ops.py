@@ -567,7 +567,7 @@ def test_wave45_int4_kv_and_hier_indexer_128k(device: torch.device) -> None:
     q_idx = torch.randn(4, 128, device=device, dtype=torch.float32) * 0.5
 
     d_pos = torch.zeros((1,), device=device, dtype=torch.int32)
-    sel_tokens = torch.empty((2064,), device=device, dtype=torch.int32)
+    sel_tokens = torch.empty((2080,), device=device, dtype=torch.int32)
     d_n_sel = torch.empty((1,), device=device, dtype=torch.int32)
     q_int8_buf = torch.empty((4, 128), device=device, dtype=torch.int8)
     q_scale_buf = torch.empty((4,), device=device, dtype=torch.float32)
@@ -702,7 +702,7 @@ def test_wave45_dpos_cudagraph_8steps(device: torch.device) -> None:
             "v_int4": torch.full((max_ctx, n_hkv, 128), 0x88, device=device, dtype=torch.uint8),
             "k_sc_f16": torch.ones((max_ctx, n_hkv, 8), device=device, dtype=torch.float16) * 0.05,
             "v_sc_f16": torch.ones((max_ctx, n_hkv, 8), device=device, dtype=torch.float16) * 0.05,
-            "sel_tokens": torch.empty((2064,), device=device, dtype=torch.int32),
+            "sel_tokens": torch.empty((2080,), device=device, dtype=torch.int32),
             "d_n_sel": torch.empty((1,), device=device, dtype=torch.int32),
             "q_int8_buf": torch.empty((4, 128), device=device, dtype=torch.int8),
             "q_scale_buf": torch.empty((4,), device=device, dtype=torch.float32),

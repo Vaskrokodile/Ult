@@ -174,7 +174,7 @@ extern "C" __global__ void argmax_f32_i32_stage2_kernel(
     if (tid == 0) out_idx[0] = s_idx[0];
 }
 
-// Fast GPU 128K QSA INT4 KV + 2-level Indexer seeder
+// Fast GPU 128K QSA INT4 KV + 2-level Indexer seeder (initializes ALL bytes via 32-bit vectorized stores)
 extern "C" __global__ void seed_qsa_128k_kernel(
     unsigned char* __restrict__ k_int4,
     unsigned char* __restrict__ v_int4,
@@ -190,11 +190,16 @@ extern "C" __global__ void seed_qsa_128k_kernel(
 ) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < n_ctx) {
-        unsigned char pat = (unsigned char)((t * 73 + 19) & 0xFF);
-        int base_kv = t * 256;
-        for (int i = 0; i < 256; i += 4) {
-            k_int4[base_kv + i] = pat;
-            v_int4[base_kv + i] = (unsigned char)(pat ^ 0x55);
+        unsigned int pat = (unsigned int)((t * 73 + 19) & 0xFF);
+        unsigned int pat4 = pat | (((pat ^ 0x13u) & 0xFFu) << 8)
+                                | (((pat ^ 0x27u) & 0xFFu) << 16)
+                                | (((pat ^ 0x3Bu) & 0xFFu) << 24);
+        unsigned int vpat4 = pat4 ^ 0x55555555u;
+        unsigned int* k4 = reinterpret_cast<unsigned int*>(k_int4 + (long long)t * 256);
+        unsigned int* v4 = reinterpret_cast<unsigned int*>(v_int4 + (long long)t * 256);
+        for (int i = 0; i < 64; ++i) {
+            k4[i] = pat4;
+            v4[i] = vpat4;
         }
         int base_sc = t * 16;
         for (int i = 0; i < 16; ++i) {
@@ -204,11 +209,38 @@ extern "C" __global__ void seed_qsa_128k_kernel(
     }
     if (t < n_blocks) {
         k_pool_sc[t] = 0.05f;
-        k_pool_i8[t * 128] = (signed char)((t * 31) & 127);
+        unsigned int kp = (unsigned int)((t * 31) & 127);
+        unsigned int kp4 = kp | (kp << 8) | (kp << 16) | (kp << 24);
+        unsigned int* dst = reinterpret_cast<unsigned int*>(k_pool_i8 + (long long)t * 128);
+        for (int i = 0; i < 32; ++i) dst[i] = kp4;
     }
     if (t < n_super) {
         k_super_sc[t] = 0.05f;
-        k_super_i8[t * 128] = (signed char)((t * 17) & 127);
+        unsigned int ks = (unsigned int)((t * 17) & 127);
+        unsigned int ks4 = ks | (ks << 8) | (ks << 16) | (ks << 24);
+        unsigned int* dst = reinterpret_cast<unsigned int*>(k_super_i8 + (long long)t * 128);
+        for (int i = 0; i < 32; ++i) dst[i] = ks4;
+    }
+}
+
+// Count live runtime VRAM expert hits (native VRAM + W2 VRAM via is_vram_u8[eid]) into d_vram_hits_accum!
+// Grid: (1, 1, 1), Block: (32, 1, 1)
+extern "C" __global__ void count_vram_hits_kernel(
+    const int* __restrict__ topk_ids,
+    const int* __restrict__ d_k_active,
+    const unsigned char* __restrict__ is_vram_u8,
+    int* __restrict__ d_vram_hits_accum
+) {
+    int lane = threadIdx.x;
+    int k = d_k_active[0];
+    int hit = (lane < k) ? (int)(is_vram_u8[topk_ids[lane]] != 0) : 0;
+    hit += __shfl_down_sync(0xffffffffu, hit, 16);
+    hit += __shfl_down_sync(0xffffffffu, hit, 8);
+    hit += __shfl_down_sync(0xffffffffu, hit, 4);
+    hit += __shfl_down_sync(0xffffffffu, hit, 2);
+    hit += __shfl_down_sync(0xffffffffu, hit, 1);
+    if (lane == 0 && hit > 0) {
+        atomicAdd(d_vram_hits_accum, hit);
     }
 }
 

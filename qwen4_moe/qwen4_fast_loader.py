@@ -1392,7 +1392,7 @@ class FastQwen4Wave25Engine:
         keep_exact_top: int = 1,
         top6_mass: float = 0.80,
         min_k: int = 4,
-        qsa_top_k: int = 1024,
+        qsa_top_k: int = 2048,
         use_w2_v3: bool = True,
         async_pinned: bool = True,
         c2f_lm_head_path: str = C2F_128_PATH,
@@ -1803,7 +1803,7 @@ class FastQwen4Wave25Engine:
             )
         return {"capture_time_s": round(elapsed_s, 3), "n_graphs": n_graphs, "vram_delta_mb": round(vram_delta_mb, 1)}
 
-    def set_routing(self, top_mass: float, min_k: int = 4, qsa_top_k: int = 1024) -> None:
+    def set_routing(self, top_mass: float, min_k: int = 4, qsa_top_k: int = 2048) -> None:
         self.engine.adaptive_topk_min_k = int(min_k)
         self.engine.adaptive_topk_tau = float(top_mass) if float(top_mass) > 0.0 else 1.0
         self.engine.qsa_top_k = int(qsa_top_k)
