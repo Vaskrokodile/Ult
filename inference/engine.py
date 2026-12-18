@@ -2570,7 +2570,9 @@ class PolyInferEngine:
             "alien_v6_hybrid_cascaded",
         )
         self.is_w4a16 = mode != "bf16_megakernel"
-        self.use_int8_kv = (self.is_v6 or self.is_v7_w3 or self.is_v8_bp_lop3) if use_int8_kv is None else bool(use_int8_kv)
+        self.use_int8_kv = (
+            self.is_v6 or self.is_v7_w3 or self.is_v8_bp_lop3 or mode == "alien_w4a16"
+        ) if use_int8_kv is None else bool(use_int8_kv)
         self.outer_gate_thresh = float(outer_gate_thresh)
         self.scout_1bit_thresh = float(scout_1bit_thresh)
         # Default conv_keep_frac: 0.50 for ultra (crystal-clear English), 0.35 for conv_sparse
@@ -2580,7 +2582,9 @@ class PolyInferEngine:
             self.conv_keep_frac = float(conv_keep_frac)
         self.target_keep_frac = float(target_keep_frac)
         self.draft_target_layers = int(draft_target_layers)
-        self.use_poly_swiglu = self.is_w4a16 if use_poly_swiglu is None else use_poly_swiglu
+        self.use_poly_swiglu = (
+            self.is_w4a16 and mode != "alien_w4a16"
+        ) if use_poly_swiglu is None else use_poly_swiglu
         # Default Hadamard OFF in alien_* modes (saves 48 PyTorch matmul launches -> ~0.60 ms/tok!)
         if use_hadamard_w4a16 is None:
             self.use_hadamard_w4a16 = self.is_w4a16 and (not self.is_alien)

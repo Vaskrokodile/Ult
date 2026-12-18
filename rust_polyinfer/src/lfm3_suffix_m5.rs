@@ -285,10 +285,14 @@ impl Lfm3SuffixM5Runner {
         let c2f_cand_sc = Self::alloc_zero(eng, M_VERIFY * 768 * 4, &mut all)?;
 
         // Pre-populate static block tables [5, max_blocks] matching reset_for_fresh_sequence()
-        // (logical b -> physical b + 1 for full; (b % max_slid) + 1 for sliding; block 0 is scratch sink).
+        // (logical b -> physical b + 1 for full; (b % slid_ring_blocks) + 1 for sliding; block 0 is scratch sink).
+        // slid_ring_blocks = (sliding_window / bs) + 2 = 18 blocks (288 slots > 256 + M_VERIFY) so rejected
+        // speculative draft tokens NEVER overwrite live in-window KV slots past cur_len >= 256!
         let mut fbt_5 = vec![0i32; M_VERIFY * max_blks];
         let mut sbt_5 = vec![0i32; M_VERIFY * max_blks];
-        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
+        let max_slid = (((eng.config.sliding_window / eng.config.block_size) as usize) + 2)
+            .min(eng.cache.num_sliding_blocks.saturating_sub(1))
+            .max(1);
         for m in 0..M_VERIFY {
             for b in 0..max_blks {
                 fbt_5[m * max_blks + b] = (b + 1) as i32;
@@ -1448,7 +1452,9 @@ impl Lfm3SuffixM5Runner {
         let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
         eng.reset_for_fresh_sequence()?;
         let bs = eng.config.block_size as usize;
-        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
+        let max_slid = (((eng.config.sliding_window / eng.config.block_size) as usize) + 2)
+            .min(eng.cache.num_sliding_blocks.saturating_sub(1))
+            .max(1);
         let hp = self.pinned_meta_host as *mut u8;
         let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
         let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
@@ -1487,7 +1493,9 @@ impl Lfm3SuffixM5Runner {
         let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
         let first_tok = self.prefill_det(eng, prompt_ids)?;
         let bs = eng.config.block_size as usize;
-        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
+        let max_slid = (((eng.config.sliding_window / eng.config.block_size) as usize) + 2)
+            .min(eng.cache.num_sliding_blocks.saturating_sub(1))
+            .max(1);
         let hp = self.pinned_meta_host as *mut u8;
         let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
         let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
@@ -1544,7 +1552,9 @@ impl Lfm3SuffixM5Runner {
         let prompt_len = prompt_ids.len();
         let mut cur_len = prompt_len; // KV cache currently holds positions 0..prompt_len-1
         let bs = eng.config.block_size as usize;
-        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
+        let max_slid = (((eng.config.sliding_window / eng.config.block_size) as usize) + 2)
+            .min(eng.cache.num_sliding_blocks.saturating_sub(1))
+            .max(1);
         let conv_bytes = (eng.config.hidden_size as usize) * (eng.config.conv_l_cache as usize) * 2;
 
         let mut seq: Vec<i64> = Vec::with_capacity(prompt_len + max_new_tokens);
@@ -1773,4 +1783,41 @@ pub fn load_suffix_prompts(path: &Path) -> Result<Vec<(String, Vec<i64>)>, Strin
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_sliding_ring_headroom_past_256() {
+        let bs = 16usize;
+        let sliding_window = 256usize;
+        let max_slid = (sliding_window / bs) + 2; // 18 blocks = 288 slots
+        assert_eq!(max_slid * bs, 288);
+
+        // Verify at cur_len = 300 > 256 (and every cur_len in 256..=1024) that M=5 speculative
+        // writes [cur_len .. cur_len + 4] NEVER collide with ANY live in-window slot [cur_len - 255 .. cur_len - 1].
+        for cur_len in 256usize..=1024 {
+            let mut live_slots: HashSet<i32> = HashSet::with_capacity(sliding_window);
+            let win_start = cur_len.saturating_sub(sliding_window - 1);
+            for p in win_start..cur_len {
+                let (_, s_slot) = Lfm3SuffixM5Runner::slot_mappings_for_pos(p, bs, max_slid);
+                assert!(s_slot >= (bs as i32), "block 0 is scratch sink");
+                live_slots.insert(s_slot);
+            }
+            for m in 0..M_VERIFY {
+                let (_, spec_slot) =
+                    Lfm3SuffixM5Runner::slot_mappings_for_pos(cur_len + m, bs, max_slid);
+                assert!(
+                    !live_slots.contains(&spec_slot),
+                    "Speculative write at cur_len={} m={} clobbered live sliding slot {}",
+                    cur_len,
+                    m,
+                    spec_slot
+                );
+            }
+        }
+    }
 }

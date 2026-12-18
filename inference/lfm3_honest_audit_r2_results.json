@@ -1,0 +1,274 @@
+{
+  "audit_round": "Round 2: Red-Team HIGH #5 + CRITICAL #5 + SOTA Lossless INT8 Split-KV Upgrade",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "LiquidAI/LFM3-1.7B",
+  "llama_cpp_local_gguf_found": false,
+  "red_team_high_5_syncthreads_fix": {
+    "file": "inference/kernels.py",
+    "kernels_fixed": [
+      "fused_qk_norm_partial_rope_kv_write_kernel (BF16)",
+      "fused_qk_norm_partial_rope_kv_write_int8_kernel (INT8)"
+    ],
+    "verified_recompiled_and_executed": true
+  },
+  "red_team_critical_5_sliding_ring_headroom": {
+    "files": [
+      "rust_polyinfer/src/lfm3_suffix_m5.rs",
+      "rust_polyinfer/src/lfm3.rs"
+    ],
+    "slid_ring_blocks": 18,
+    "slid_ring_slots": 288,
+    "sliding_window": 256,
+    "headroom_slots": 32,
+    "unit_test_passed": true,
+    "cargo_build_returncode": 0,
+    "cargo_build_errors": 0,
+    "cargo_build_warnings": 0
+  },
+  "alien_w4a16_int8_splitkv_quality": {
+    "mode": "alien_w4a16",
+    "use_poly_swiglu": false,
+    "coarse_lm_rank": 0,
+    "use_int8_kv": true,
+    "bf16_ref_ppl": 26.9454,
+    "ppl": 31.4339,
+    "delta_ppl_vs_bf16": 4.4885,
+    "ppl_metrics": {
+      "n_tokens": 1024,
+      "ppl": 31.4339,
+      "avg_nll": 3.44789,
+      "eval_s": 19.7,
+      "ppl_mean_logit_cos": 1.0,
+      "ppl_max_abs_diff": 0.0,
+      "ppl_top1_match_rate": 1.0,
+      "ppl_full_lm_top1_match_rate": 1.0
+    },
+    "median_tok_s_avg": 224.34,
+    "degen_all_pass": true,
+    "vram_peak_mb": 3633.4,
+    "prose": {
+      "prompt_logit_cos": 1.0,
+      "prompt_max_abs_diff": 0.0,
+      "prompt_top1_match": true,
+      "greedy_32_pos_match": 32,
+      "greedy_32_prefix_match": 32,
+      "greedy_32_pct": 100.0,
+      "median_tok_s": 225.46,
+      "median_tpot_ms": 4.435,
+      "all_run_tok_s": [
+        225.46,
+        227.86,
+        223.53
+      ],
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 635,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 1,
+        "max_4gram_repeat": 1,
+        "worst_word_4gram": "- **Paged KV Caching**:"
+      },
+      "text_preview": "- **Paged KV Caching**: Stores key-value pairs for each token in a paged structure (e.g., a list of pages). When decoding, only the pages needed for the current token are loaded into GPU memory. This avoids loading the entire KV cache for t",
+      "full_text": "- **Paged KV Caching**: Stores key-value pairs for each token in a paged structure (e.g., a list of pages). When decoding, only the pages needed for the current token are loaded into GPU memory. This avoids loading the entire KV cache for the whole sequence, reducing memory bandwidth usage.\n- **Grouped-Query Attention**: Computes attention weights for all tokens in a single pass, then groups tokens by their query keys. This reduces the number of attention computations, lowering the memory bandwidth required for reading and writing attention scores.\n\nBoth techniques together minimize the amount of data that must be moved between"
+    },
+    "code": {
+      "prompt_logit_cos": 1.0,
+      "prompt_max_abs_diff": 0.0,
+      "prompt_top1_match": true,
+      "greedy_32_pos_match": 32,
+      "greedy_32_prefix_match": 32,
+      "greedy_32_pct": 100.0,
+      "median_tok_s": 223.22,
+      "median_tpot_ms": 4.48,
+      "all_run_tok_s": [
+        224.45,
+        221.92,
+        223.22
+      ],
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 455,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 3,
+        "max_4gram_repeat": 3,
+        "worst_word_4gram": "class _Node: __slots__ ="
+      },
+      "text_preview": "class _Node:\n    __slots__ = ('_prev', '_next', '_key', '_value')\n    def __init__(self, key, value):\n        self._prev = None\n        self._next = None\n        self._key = key\n        self._value = value\n\nclass LRUCache:\n    \"\"\"\n    LRU c",
+      "full_text": "class _Node:\n    __slots__ = ('_prev', '_next', '_key', '_value')\n    def __init__(self, key, value):\n        self._prev = None\n        self._next = None\n        self._key = key\n        self._value = value\n\nclass LRUCache:\n    \"\"\"\n    LRU cache with O(1) get and put operations.\n    Implemented using a doubly linked list and a hash map.\n    \"\"\"\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.map = {}  # key -> _Node"
+    }
+  },
+  "real_needle_in_a_haystack_512_4k_16k": [
+    {
+      "target_ctx": 512,
+      "actual_prefill_tokens": 512,
+      "prefill_s": 0.105,
+      "prefill_tok_s": 4896.0,
+      "median_decode_tok_s": 202.02,
+      "all_run_decode_tok_s": [
+        202.02,
+        201.93,
+        208.11
+      ],
+      "exact_needle_pass": true,
+      "output_text": " OBSIDIAN-7492-DELTA. \nThus, the exact code is OBSIDIAN-7492-DELTA. \n\nNow,"
+    },
+    {
+      "target_ctx": 4096,
+      "actual_prefill_tokens": 4096,
+      "prefill_s": 0.814,
+      "prefill_tok_s": 5031.9,
+      "median_decode_tok_s": 200.55,
+      "all_run_decode_tok_s": [
+        200.55,
+        164.14,
+        213.35
+      ],
+      "exact_needle_pass": true,
+      "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.\nSection 28: The"
+    },
+    {
+      "target_ctx": 16384,
+      "actual_prefill_tokens": 16384,
+      "prefill_s": 4.2,
+      "prefill_tok_s": 3900.5,
+      "median_decode_tok_s": 202.26,
+      "all_run_decode_tok_s": [
+        202.26,
+        205.51,
+        199.63
+      ],
+      "exact_needle_pass": true,
+      "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.Section 107:"
+    }
+  ],
+  "synthetic_kv_attention_bandwidth_128k": {
+    "exact_full_scan": {
+      "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+      "mode": "alien_w4a16",
+      "use_int8_kv": true,
+      "use_poly_swiglu": false,
+      "coarse_lm_rank": 0,
+      "quest_top_k_sp": 0,
+      "runs": 5,
+      "results": [
+        {
+          "ctx": 512,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 252.56,
+          "median_tpot_ms": 3.959,
+          "all_run_tok_s": [
+            252.56,
+            254.36,
+            252.49,
+            253.22,
+            252.36
+          ],
+          "vram_alloc_gib": 2.455,
+          "vram_peak_gib": 3.804
+        },
+        {
+          "ctx": 32768,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 215.87,
+          "median_tpot_ms": 4.632,
+          "all_run_tok_s": [
+            216.49,
+            216.96,
+            214.86,
+            214.99,
+            215.87
+          ],
+          "vram_alloc_gib": 2.455,
+          "vram_peak_gib": 3.804
+        },
+        {
+          "ctx": 131072,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 150.23,
+          "median_tpot_ms": 6.656,
+          "all_run_tok_s": [
+            149.64,
+            150.56,
+            150.23,
+            150.65,
+            150.02
+          ],
+          "vram_alloc_gib": 2.455,
+          "vram_peak_gib": 3.804
+        }
+      ]
+    },
+    "quest_top32_sp": {
+      "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+      "mode": "alien_w4a16",
+      "use_int8_kv": true,
+      "use_poly_swiglu": false,
+      "coarse_lm_rank": 0,
+      "quest_top_k_sp": 32,
+      "runs": 5,
+      "results": [
+        {
+          "ctx": 512,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 252.16,
+          "median_tpot_ms": 3.966,
+          "all_run_tok_s": [
+            254.7,
+            251.95,
+            250.53,
+            252.16,
+            253.6
+          ],
+          "vram_alloc_gib": 2.473,
+          "vram_peak_gib": 3.804
+        },
+        {
+          "ctx": 32768,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 243.62,
+          "median_tpot_ms": 4.105,
+          "all_run_tok_s": [
+            243.76,
+            243.32,
+            245.13,
+            243.62,
+            241.38
+          ],
+          "vram_alloc_gib": 2.473,
+          "vram_peak_gib": 3.804
+        },
+        {
+          "ctx": 131072,
+          "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+          "decode_tokens": 128,
+          "runs": 5,
+          "median_tok_s": 240.41,
+          "median_tpot_ms": 4.16,
+          "all_run_tok_s": [
+            242.12,
+            240.41,
+            239.79,
+            240.59,
+            239.38
+          ],
+          "vram_alloc_gib": 2.473,
+          "vram_peak_gib": 3.804
+        }
+      ]
+    }
+  }
+}
