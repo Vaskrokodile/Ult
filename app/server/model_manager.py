@@ -170,6 +170,7 @@ class ModelCatalogItem:
     quants: List[QuantOption]
     reasoning: ReasoningCapabilities
     is_custom: bool = False
+    trust_remote_code: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -202,6 +203,7 @@ class LoadedModelState:
     native_kind: str = ""  # "lfm3_polyinfer" | "nanbeige_u16" | "qwen4_wave17" | "hf_causal"
     native_engine: Any = field(default=None, repr=False)
     native_tokenizer: Any = field(default=None, repr=False)
+    trust_remote_code: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -246,6 +248,13 @@ def _ensure_repo_on_path() -> None:
             sys.path.insert(0, p)
 
 
+def _allow_trust_remote_code(state: Optional[LoadedModelState] = None) -> bool:
+    """Default trust_remote_code=False; enable only via explicit opt-in flag or ULT_TRUST_REMOTE_CODE=1."""
+    if state is not None and bool(getattr(state, "trust_remote_code", False)):
+        return True
+    return os.environ.get("ULT_TRUST_REMOTE_CODE", "0") == "1"
+
+
 def _init_native_engine_sync(state: LoadedModelState) -> Tuple[str, Any, Any]:
     """Instantiate the REAL local `ult` CUDA megakernel engine in VRAM/RAM."""
     _ensure_repo_on_path()
@@ -254,13 +263,15 @@ def _init_native_engine_sync(state: LoadedModelState) -> Tuple[str, Any, Any]:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU not available for ult native megakernel engines.")
 
+    trust_rc = _allow_trust_remote_code(state)
+
     # 1. LiquidAI LFM3-1.7B -> PolyInferEngine (alien_v8_bitplane_lop3 / alien_w4a16 / bf16)
     if state.id == "lfm3-1.7b":
         from transformers import AutoTokenizer  # type: ignore
         from inference.engine import PolyInferEngine  # type: ignore
 
         model_src = state.local_path if (state.local_path and Path(state.local_path).exists()) else state.hf_id
-        tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=True)
+        tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=trust_rc)
         mode_map = {
             "w4a8_bitplane": "alien_v8_bitplane_lop3",
             "rust_suffix_m5": "alien_v8_bitplane_lop3",
@@ -295,25 +306,54 @@ def _init_native_engine_sync(state: LoadedModelState) -> Tuple[str, Any, Any]:
     if state.id == "qwen4-35b-a3b":
         from qwen4_moe.qwen4_wave17_w2cold_2graph import Qwen4Wave17W2ColdEngine  # type: ignore
 
-        eng = Qwen4Wave17W2ColdEngine(
-            max_ctx=state.context_window,
-            min_k=4 if state.quant_id == "iq2_s_w2cold" else 8,
-            top6_mass=0.78 if state.quant_id == "iq2_s_w2cold" else 0.0,
-            verbose=False,
-        )
-        eng.capture_cudagraphs()
+        qwen4_kwargs: Dict[str, Any] = {
+            "max_ctx": state.context_window,
+            "min_k": 4 if state.quant_id == "iq2_s_w2cold" else 8,
+            "top6_mass": 0.78 if state.quant_id == "iq2_s_w2cold" else 0.0,
+            "verbose": False,
+        }
+        search_dirs: List[Path] = []
+        if state.local_path:
+            lp = Path(state.local_path)
+            if lp.is_dir():
+                search_dirs.extend([lp, lp.parent])
+            elif lp.is_file():
+                search_dirs.extend([lp.parent, lp.parent.parent])
+
+        w2_env = os.environ.get("ULT_QWEN4_W2_BIN")
+        if w2_env:
+            qwen4_kwargs["w2_bin_path"] = w2_env
+        else:
+            for d in search_dirs:
+                cand = d / "cold_experts_w2.bin"
+                if cand.is_file():
+                    qwen4_kwargs["w2_bin_path"] = str(cand)
+                    break
+
+        c2f_env = os.environ.get("ULT_QWEN4_C2F_PATH")
+        if c2f_env:
+            qwen4_kwargs["c2f_lm_head_path"] = c2f_env
+        else:
+            for d in search_dirs:
+                cand = d / "c2f_lm_head_r128.pt"
+                if cand.is_file():
+                    qwen4_kwargs["c2f_lm_head_path"] = str(cand)
+                    break
+
+        eng = Qwen4Wave17W2ColdEngine(**qwen4_kwargs)
+        eng.capture_graphs()
         return "qwen4_wave17", eng, eng.engine.loader.tokenizer
 
     # 4. Generic custom local HuggingFace model
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 
     model_src = state.local_path if (state.local_path and Path(state.local_path).exists()) else state.hf_id
-    tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(model_src, trust_remote_code=trust_rc)
     mdl = AutoModelForCausalLM.from_pretrained(
         model_src,
         torch_dtype=torch.bfloat16,
         device_map="auto",
-        trust_remote_code=True,
+        trust_remote_code=trust_rc,
     )
     mdl.eval()
     return "hf_causal", mdl, tok
@@ -439,6 +479,7 @@ class ModelManager:
         local_path: Optional[str] = None,
         vram_gb: float = 4.0,
         max_context: int = 32768,
+        trust_remote_code: bool = False,
     ) -> Dict[str, Any]:
         slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-") or f"custom-{int(time.time())}"
         if local_path and not Path(local_path).exists():
@@ -464,6 +505,7 @@ class ModelManager:
             ],
             reasoning=reasoning,
             is_custom=True,
+            trust_remote_code=bool(trust_remote_code),
         )
         self._catalog[slug] = item
         return item.to_dict()
@@ -476,6 +518,7 @@ class ModelManager:
         backend: str = "ult_native",
         endpoint: Optional[str] = None,
         eager_init: bool = False,
+        trust_remote_code: bool = False,
     ) -> Dict[str, Any]:
         """Explicitly load a selected model into VRAM/RAM (real CUDA weights when eager_init=True)."""
         async with self._lock:
@@ -531,6 +574,7 @@ class ModelManager:
                 endpoint=endpoint,
                 loaded_at=time.time(),
                 load_message="Loading weights & capturing CUDAGraphs...",
+                trust_remote_code=bool(trust_remote_code or item.trust_remote_code),
             )
             self._loaded[item.id] = state
             if self._emit_event:

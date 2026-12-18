@@ -12,6 +12,8 @@ import asyncio
 import json
 import os
 import platform
+import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -26,6 +28,25 @@ from .hardware import HardwareProfile, detect_hardware
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LINUX_VENV_DIR = REPO_ROOT / ".venv-vllm"
 WSL_VENV_PATH = "$HOME/ult-vllm-venv"
+
+_SHELL_META_RE = re.compile(r"[;|&$`><\r\n\x00]")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9_./:\\ -]+$")
+_SAFE_DISTRO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_QUANTIZATIONS = frozenset({
+    "",
+    "fp8",
+    "awq",
+    "gptq",
+    "bitsandbytes",
+    "marlin",
+    "gptq_marlin",
+    "awq_marlin",
+    "fp8_e4m3",
+    "compressed-tensors",
+    "experts_int8",
+    "gguf",
+})
+_ALLOWED_KV_CACHE_DTYPES = frozenset({"auto", "fp8", "fp8_e5m2", "fp8_e4m3"})
 
 
 def _win_to_wsl_path(win_path: str) -> str:
@@ -51,7 +72,7 @@ class VllmConfig:
     kv_cache_dtype: str = "fp8"  # "auto" | "fp8"
     enable_prefix_caching: bool = True
     max_num_seqs: int = 32
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     wsl_distro: Optional[str] = None
     extra_args: str = ""
 
@@ -111,6 +132,8 @@ class VllmManager:
                 if res.returncode == 0 and res.stdout.strip():
                     return True, res.stdout.strip().splitlines()[-1]
             elif platform_mode == "windows_wsl2" and distro:
+                if not _SAFE_DISTRO_RE.fullmatch(distro):
+                    return False, None
                 res = subprocess.run(
                     [
                         "wsl",
@@ -244,6 +267,8 @@ class VllmManager:
                 ]
             else:
                 assert distro is not None
+                if not _SAFE_DISTRO_RE.fullmatch(distro):
+                    raise ValueError(f"Invalid WSL distro name: {distro!r}")
                 cmd = [
                     "wsl",
                     "-d",
@@ -296,6 +321,91 @@ class VllmManager:
             if self._emit_event:
                 await self._emit_event("vllm_status_changed", {"installed": self._installed, "ok": self._install_ok})
 
+    def _build_serve_command(self, pmode: str, distro: Optional[str]) -> List[str]:
+        """Validate all vLLM launch arguments and construct an injection-proof argv list."""
+        model_arg = self.config.model.strip()
+        if not model_arg or model_arg.startswith("-"):
+            raise ValueError(f"Invalid model identifier: {model_arg!r}")
+        if _SHELL_META_RE.search(model_arg) or not _SAFE_MODEL_RE.fullmatch(model_arg):
+            raise ValueError(f"Unsafe characters in model identifier: {model_arg!r}")
+        if pmode == "windows_wsl2" and (":\\" in model_arg or ":/" in model_arg):
+            model_arg = _win_to_wsl_path(model_arg)
+
+        port = int(self.config.port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Invalid port: {port}")
+        max_model_len = int(self.config.max_model_len)
+        if not (128 <= max_model_len <= 1048576):
+            raise ValueError(f"Invalid max_model_len: {max_model_len}")
+        gpu_util = float(self.config.gpu_memory_utilization)
+        if not (0.05 <= gpu_util <= 1.0):
+            raise ValueError(f"Invalid gpu_memory_utilization: {gpu_util}")
+        max_num_seqs = int(self.config.max_num_seqs)
+        if not (1 <= max_num_seqs <= 1024):
+            raise ValueError(f"Invalid max_num_seqs: {max_num_seqs}")
+
+        quant = self.config.quantization.strip().lower()
+        if quant not in _ALLOWED_QUANTIZATIONS:
+            raise ValueError(f"Unsupported or unsafe quantization value: {self.config.quantization!r}")
+
+        kv_dtype = self.config.kv_cache_dtype.strip().lower()
+        if kv_dtype not in _ALLOWED_KV_CACHE_DTYPES:
+            raise ValueError(f"Unsupported or unsafe kv_cache_dtype value: {self.config.kv_cache_dtype!r}")
+
+        vllm_argv: List[str] = [
+            "serve",
+            model_arg,
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(port),
+            "--max-model-len",
+            str(max_model_len),
+            "--gpu-memory-utilization",
+            f"{gpu_util:.2f}",
+            "--max-num-seqs",
+            str(max_num_seqs),
+        ]
+        if quant:
+            vllm_argv.extend(["--quantization", quant])
+        if kv_dtype and kv_dtype != "auto":
+            vllm_argv.extend(["--kv-cache-dtype", kv_dtype])
+        if self.config.enable_prefix_caching:
+            vllm_argv.append("--enable-prefix-caching")
+        if self.config.trust_remote_code or os.environ.get("ULT_TRUST_REMOTE_CODE", "0") == "1":
+            vllm_argv.append("--trust-remote-code")
+
+        raw_extra = self.config.extra_args.strip()
+        if raw_extra:
+            if _SHELL_META_RE.search(raw_extra):
+                raise ValueError("Shell metacharacters are forbidden in extra_args")
+            try:
+                extra_tokens = shlex.split(raw_extra, posix=True)
+            except ValueError as exc:
+                raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
+            for tok in extra_tokens:
+                if _SHELL_META_RE.search(tok):
+                    raise ValueError(f"Unsafe token in extra_args: {tok!r}")
+            vllm_argv.extend(extra_tokens)
+
+        if pmode == "linux_native":
+            venv_bin = LINUX_VENV_DIR / "bin" / "vllm"
+            vllm_bin = str(venv_bin) if venv_bin.exists() else (shutil.which("vllm") or "vllm")
+            return [vllm_bin, *vllm_argv]
+
+        if not distro or not _SAFE_DISTRO_RE.fullmatch(distro):
+            raise ValueError(f"Invalid WSL distro name: {distro!r}")
+
+        # Pass all vLLM args as positional parameters ("$@") — NEVER interpolate into bash -lc!
+        hf_home_wsl = os.environ.get("ULT_WSL_HF_HOME", "").strip()
+        if hf_home_wsl:
+            if _SHELL_META_RE.search(hf_home_wsl):
+                raise ValueError("Unsafe characters in ULT_WSL_HF_HOME")
+            wsl_script = f'export HF_HOME={shlex.quote(hf_home_wsl)}; exec "$HOME/ult-vllm-venv/bin/vllm" "$@"'
+        else:
+            wsl_script = 'exec "$HOME/ult-vllm-venv/bin/vllm" "$@"'
+        return ["wsl", "-d", distro, "--", "bash", "-lc", wsl_script, "--", *vllm_argv]
+
     async def start_server(
         self,
         override_config: Optional[Dict[str, Any]] = None,
@@ -328,45 +438,16 @@ class VllmManager:
         await self.stop_server()
         self._last_error = None
 
-        model_arg = self.config.model.strip()
-        if pmode == "windows_wsl2" and (":\\" in model_arg or ":/" in model_arg):
-            model_arg = _win_to_wsl_path(model_arg)
+        try:
+            cmd = self._build_serve_command(pmode, distro)
+        except ValueError as exc:
+            self._last_error = str(exc)
+            await self._log(f"ERROR validating vLLM launch config: {exc}")
+            return {"ok": False, "error": str(exc)}
 
-        vllm_flags = [
-            f"--host 0.0.0.0",
-            f"--port {self.config.port}",
-            f"--max-model-len {self.config.max_model_len}",
-            f"--gpu-memory-utilization {self.config.gpu_memory_utilization:.2f}",
-            f"--max-num-seqs {self.config.max_num_seqs}",
-        ]
-        if self.config.quantization:
-            vllm_flags.append(f"--quantization {self.config.quantization}")
-        if self.config.kv_cache_dtype and self.config.kv_cache_dtype != "auto":
-            vllm_flags.append(f"--kv-cache-dtype {self.config.kv_cache_dtype}")
-        if self.config.enable_prefix_caching:
-            vllm_flags.append("--enable-prefix-caching")
-        if self.config.trust_remote_code:
-            vllm_flags.append("--trust-remote-code")
-        if self.config.extra_args.strip():
-            vllm_flags.append(self.config.extra_args.strip())
-
-        flags_str = " ".join(vllm_flags)
-        await self._log(f"Launching vLLM: model={model_arg} port={self.config.port} ctx={self.config.max_model_len}")
-
-        if pmode == "linux_native":
-            vllm_bin = f"'{LINUX_VENV_DIR}/bin/vllm'" if (LINUX_VENV_DIR / "bin" / "vllm").exists() else "vllm"
-            cmd = ["bash", "-lc", f"exec {vllm_bin} serve '{model_arg}' {flags_str}"]
-        else:
-            assert distro is not None
-            cmd = [
-                "wsl",
-                "-d",
-                distro,
-                "--",
-                "bash",
-                "-lc",
-                f"export HF_HOME=/mnt/e/hf_cache; exec {WSL_VENV_PATH}/bin/vllm serve '{model_arg}' {flags_str}",
-            ]
+        await self._log(
+            f"Launching vLLM: model={self.config.model.strip()} port={self.config.port} ctx={self.config.max_model_len}"
+        )
 
         try:
             self._proc = await asyncio.create_subprocess_exec(

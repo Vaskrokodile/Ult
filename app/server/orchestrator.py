@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -32,15 +33,43 @@ from .hardware import (
 )
 from .model_manager import ModelManager
 
-_BLOCKED_CMD_PATTERNS = (
-    "rm -rf /",
-    "del /s /q c:\\",
-    "format ",
-    "shutdown",
-    "reboot",
-    "mkfs",
-    ":(){:|:&};:",
-)
+_ALLOWED_TERMINAL_COMMANDS = frozenset({
+    "python",
+    "python3",
+    "pytest",
+    "git",
+    "cargo",
+    "npm",
+    "ls",
+    "dir",
+})
+
+_SHELL_META_RE = re.compile(r"[;|&$`><\r\n\x00]")
+
+
+def _parse_safe_terminal_command(cmd: str) -> List[str]:
+    """Parse and validate a terminal command against the strict allowlist (never shell=True)."""
+    raw = cmd.strip()
+    if not raw:
+        raise ValueError("Empty command")
+    if _SHELL_META_RE.search(raw):
+        raise ValueError("Shell metacharacters are forbidden")
+    try:
+        argv = shlex.split(raw, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"Invalid command syntax: {exc}") from exc
+    if not argv:
+        raise ValueError("Empty command")
+    exe_name = Path(argv[0]).name.lower()
+    if exe_name.endswith(".exe"):
+        exe_name = exe_name[:-4]
+    if exe_name not in _ALLOWED_TERMINAL_COMMANDS:
+        raise PermissionError(
+            f"Command '{exe_name}' is not in the allowed command list: {sorted(_ALLOWED_TERMINAL_COMMANDS)}"
+        )
+    if exe_name in ("python", "python3") and any(a == "-c" or a.startswith("-c") for a in argv[1:]):
+        raise PermissionError("Inline python -c execution is forbidden")
+    return argv
 
 
 def _now_ms() -> int:
@@ -506,13 +535,19 @@ class OrchestratorEngine:
                 return {"ok": True, "path": rel}
 
             if tool_name == "run_command":
+                if os.environ.get("ULT_ALLOW_TERMINAL", "0") != "1":
+                    return {
+                        "ok": False,
+                        "error": "Terminal execution is disabled (set ULT_ALLOW_TERMINAL=1 to enable)",
+                    }
                 cmd = str(args.get("command", "")).strip()
-                low = cmd.lower()
-                if any(bad in low for bad in _BLOCKED_CMD_PATTERNS):
-                    return {"ok": False, "error": "Command blocked by safety denylist"}
+                try:
+                    argv = _parse_safe_terminal_command(cmd)
+                except (ValueError, PermissionError) as exc:
+                    return {"ok": False, "error": str(exc)}
                 res = subprocess.run(
-                    cmd,
-                    shell=True,
+                    argv,
+                    shell=False,
                     cwd=str(self.workspace_root),
                     capture_output=True,
                     text=True,

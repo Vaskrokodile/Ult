@@ -338,3 +338,198 @@ def test_openai_gateway_keys_auth_streaming_and_rate_limit(mock_vllm_url):
         # Cleanup
         client.delete(f"/api/keys/{key_id}")
         client.post("/api/vllm/stop")
+
+
+def test_cors_origin_and_websocket_security(monkeypatch):
+    """CRITICAL-1: Cross-origin requests & WebSockets are rejected; terminal is gated & injection-proof."""
+    from starlette.websockets import WebSocketDisconnect
+
+    client = TestClient(app)
+
+    # 1. Cross-origin POST /api/harness/terminal -> 403
+    r_evil_term = client.post(
+        "/api/harness/terminal",
+        json={"command": "git status"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert r_evil_term.status_code == 403
+    assert r_evil_term.headers.get("access-control-allow-origin") != "*"
+    assert r_evil_term.headers.get("access-control-allow-origin") != "https://evil.example"
+
+    # 2. Cross-origin GET /api/keys -> 403
+    r_evil_keys = client.get("/api/keys", headers={"Origin": "https://evil.example"})
+    assert r_evil_keys.status_code == 403
+
+    # 3. Cross-origin WebSocket /ws/chat -> rejected before accept
+    with pytest.raises((WebSocketDisconnect, Exception)):
+        with client.websocket_connect("/ws/chat", headers={"Origin": "https://evil.example"}):
+            pass
+
+    # 4. Allowed loopback Origin on /ws/chat -> accepted
+    with client.websocket_connect("/ws/chat", headers={"Origin": "http://127.0.0.1:8765"}) as ws:
+        assert ws is not None
+
+    # 5. Terminal endpoint disabled by default (even from loopback)
+    monkeypatch.delenv("ULT_ALLOW_TERMINAL", raising=False)
+    r_disabled = client.post(
+        "/api/harness/terminal",
+        json={"command": "git --version"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_disabled.status_code == 403
+
+    # 6. When ULT_ALLOW_TERMINAL=1, shell metacharacters & disallowed commands are blocked
+    monkeypatch.setenv("ULT_ALLOW_TERMINAL", "1")
+    r_inject = client.post(
+        "/api/harness/terminal",
+        json={"command": "git status; touch /tmp/pwned"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_inject.status_code == 200
+    assert r_inject.json()["ok"] is False
+
+    r_bypass = client.post(
+        "/api/harness/terminal",
+        json={"command": "powershell -EncodedCommand ZQBjAGgAbwAgADIA"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_bypass.status_code == 200
+    assert r_bypass.json()["ok"] is False
+
+    r_py_c = client.post(
+        "/api/harness/terminal",
+        json={"command": 'python -c "print(123)"'},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_py_c.status_code == 200
+    assert r_py_c.json()["ok"] is False
+
+    # Safe allowlisted command executes with shell=False
+    r_ok = client.post(
+        "/api/harness/terminal",
+        json={"command": "python --version"},
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+    assert "python" in r_ok.json()["output"].lower()
+
+
+def test_vllm_manager_blocks_command_injection():
+    """CRITICAL-2: vllm_manager rejects shell metacharacters and never interpolates user input into bash -lc."""
+    from server.vllm_manager import VllmManager
+
+    mgr = VllmManager()
+
+    # 1. Injection in model name
+    mgr.update_config({"model": "foo; touch /tmp/pwned"})
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("linux_native", None)
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("windows_wsl2", "Ubuntu-24.04")
+
+    # 2. Single-quote escape payload in model name
+    mgr.update_config({"model": "'; id; #"})
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("windows_wsl2", "Ubuntu-24.04")
+
+    # 3. Injection in quantization
+    mgr.update_config({"model": "LiquidAI/LFM3-1.7B", "quantization": "fp8; touch /tmp/pwned"})
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("linux_native", None)
+
+    # 4. Injection in kv_cache_dtype
+    mgr.update_config({"quantization": "", "kv_cache_dtype": "fp8 && id"})
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("linux_native", None)
+
+    # 5. Injection in extra_args
+    mgr.update_config({"kv_cache_dtype": "fp8", "extra_args": "--dtype float16; touch /tmp/pwned"})
+    with pytest.raises(ValueError):
+        mgr._build_serve_command("linux_native", None)
+
+    # 6. Clean config produces safe argv with ZERO bash -lc interpolation
+    mgr.update_config({"model": "LiquidAI/LFM3-1.7B", "quantization": "fp8", "kv_cache_dtype": "fp8", "extra_args": "--dtype bfloat16"})
+    cmd_linux = mgr._build_serve_command("linux_native", None)
+    assert cmd_linux[0] != "bash"
+    assert "serve" in cmd_linux
+    assert "LiquidAI/LFM3-1.7B" in cmd_linux
+    assert "--dtype" in cmd_linux and "bfloat16" in cmd_linux
+
+    cmd_wsl = mgr._build_serve_command("windows_wsl2", "Ubuntu-24.04")
+    assert cmd_wsl[:4] == ["wsl", "-d", "Ubuntu-24.04", "--"]
+    # The bash -lc script must NOT contain the model name directly (passed via "$@" positional args)
+    bash_idx = cmd_wsl.index("-lc")
+    script = cmd_wsl[bash_idx + 1]
+    assert "LiquidAI/LFM3-1.7B" not in script
+    assert '"$@"' in script
+    assert "LiquidAI/LFM3-1.7B" in cmd_wsl[bash_idx + 3 :]
+
+
+def test_model_manager_trust_remote_code_and_qwen4_loader(monkeypatch, tmp_path):
+    """HIGH-3 & HIGH-7: trust_remote_code defaults False; Qwen4 calls capture_graphs() & respects local_path."""
+    import types
+    from server.model_manager import LoadedModelState, ReasoningCapabilities, _allow_trust_remote_code, _init_native_engine_sync
+
+    # HIGH-7: default False, opt-in via env or state flag
+    monkeypatch.delenv("ULT_TRUST_REMOTE_CODE", raising=False)
+    st = LoadedModelState(
+        id="qwen4-35b-a3b",
+        name="Qwen4",
+        hf_id="unsloth/Qwen4-35B-A3B-GGUF",
+        local_path=str(tmp_path),
+        quant="UD-IQ2_S",
+        quant_id="iq2_s_w2cold",
+        context_window=65536,
+        backend="ult_native",
+        status="loading",
+        vram_gb=9.5,
+        ram_gb=2.5,
+        n_attn_layers=10,
+        n_kv_heads=2,
+        head_dim=256,
+        base_b1_tps_3060=85.7,
+        reasoning=ReasoningCapabilities(True, "toggle", ["off", "thinking"], "thinking", "test"),
+    )
+    assert _allow_trust_remote_code(st) is False
+    st.trust_remote_code = True
+    assert _allow_trust_remote_code(st) is True
+    st.trust_remote_code = False
+    monkeypatch.setenv("ULT_TRUST_REMOTE_CODE", "1")
+    assert _allow_trust_remote_code(st) is True
+    monkeypatch.delenv("ULT_TRUST_REMOTE_CODE", raising=False)
+
+    # HIGH-3: Qwen4 calls capture_graphs() and resolves w2_bin_path / c2f_lm_head_path from state.local_path
+    w2_file = tmp_path / "cold_experts_w2.bin"
+    c2f_file = tmp_path / "c2f_lm_head_r128.pt"
+    w2_file.write_bytes(b"mock")
+    c2f_file.write_bytes(b"mock")
+
+    captured: dict = {}
+
+    class _FakeQwen4Engine:
+        def __init__(self, **kwargs):
+            captured["kwargs"] = kwargs
+            captured["capture_graphs_called"] = False
+            self.engine = types.SimpleNamespace(loader=types.SimpleNamespace(tokenizer="fake_tok"))
+
+        def capture_graphs(self, capture_c2f: bool = True):
+            captured["capture_graphs_called"] = True
+
+    fake_mod = types.ModuleType("qwen4_moe.qwen4_wave17_w2cold_2graph")
+    fake_mod.Qwen4Wave17W2ColdEngine = _FakeQwen4Engine
+    fake_pkg = types.ModuleType("qwen4_moe")
+    fake_pkg.qwen4_wave17_w2cold_2graph = fake_mod
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "qwen4_moe", fake_pkg)
+    monkeypatch.setitem(sys.modules, "qwen4_moe.qwen4_wave17_w2cold_2graph", fake_mod)
+
+    kind, eng, tok = _init_native_engine_sync(st)
+    assert kind == "qwen4_wave17"
+    assert tok == "fake_tok"
+    assert captured["capture_graphs_called"] is True
+    assert captured["kwargs"]["w2_bin_path"] == str(w2_file)
+    assert captured["kwargs"]["c2f_lm_head_path"] == str(c2f_file)

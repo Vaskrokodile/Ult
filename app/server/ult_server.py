@@ -154,30 +154,52 @@ orchestrator = OrchestratorEngine(
     sync_board_task=_sync_orchestrator_task_to_board,
 )
 
+ALLOWED_ORIGINS = [
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "tauri://localhost",
+    "https://tauri.localhost",
+]
+_ALLOWED_ORIGINS_SET = frozenset(ALLOWED_ORIGINS)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient", "localhost"})
+_PROXY_HEADERS = ("x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip")
+
 app = FastAPI(title="ult Local Inference, Harness & OpenAI Gateway", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-ULT-Token"],
 )
+
+
+def _is_allowed_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return True
+    return origin.rstrip("/") in _ALLOWED_ORIGINS_SET
 
 
 @app.middleware("http")
 async def loopback_only_middleware(request: Request, call_next):
-    """Enforce loopback-only access on internal `/api/*` routes; `/v1/*` uses Bearer API key auth."""
+    """Enforce loopback-only & same-origin access on internal `/api/*` routes; `/v1/*` uses Bearer API key auth."""
     path = request.url.path
-    if path.startswith("/api/") and path != "/api/health":
-        host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "::1", "testclient", "localhost"):
-            return JSONResponse({"detail": "Loopback access only"}, status_code=403)
-        for hdr in ("x-forwarded-for", "cf-connecting-ip", "forwarded", "x-real-ip"):
-            if hdr in request.headers:
-                return JSONResponse({"detail": "Proxied access forbidden"}, status_code=403)
+    if path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if not _is_allowed_origin(origin):
+            return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+        if path != "/api/health":
+            host = request.client.host if request.client else ""
+            if host not in _LOOPBACK_HOSTS:
+                return JSONResponse({"detail": "Loopback access only"}, status_code=403)
+            for hdr in _PROXY_HEADERS:
+                if hdr in request.headers:
+                    return JSONResponse({"detail": "Proxied access forbidden"}, status_code=403)
     elif path.startswith("/v1/") and not ALLOW_LAN_V1:
         host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "::1", "testclient", "localhost"):
+        if host not in _LOOPBACK_HOSTS:
             return JSONResponse(
                 {"error": {"message": "Loopback access only (set ULT_ALLOW_LAN=1 to expose /v1 on LAN)", "type": "access_denied"}},
                 status_code=403,
@@ -195,6 +217,7 @@ class LoadModelReq(BaseModel):
     backend: str = "ult_native"
     endpoint: Optional[str] = None
     eager_init: bool = False
+    trust_remote_code: bool = False
 
 
 class CustomModelReq(BaseModel):
@@ -203,6 +226,7 @@ class CustomModelReq(BaseModel):
     local_path: Optional[str] = None
     vram_gb: float = 4.0
     max_context: int = 32768
+    trust_remote_code: bool = False
 
 
 class VllmConfigPatch(BaseModel):
@@ -294,6 +318,7 @@ async def add_custom_model(req: CustomModelReq) -> Dict[str, Any]:
         local_path=req.local_path,
         vram_gb=req.vram_gb,
         max_context=req.max_context,
+        trust_remote_code=req.trust_remote_code,
     )
     return {"ok": True, "model": item}
 
@@ -308,6 +333,7 @@ async def load_model(req: LoadModelReq) -> Dict[str, Any]:
             backend=req.backend,
             endpoint=req.endpoint,
             eager_init=req.eager_init,
+            trust_remote_code=req.trust_remote_code,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -841,6 +867,11 @@ async def fs_read(path: str) -> Dict[str, Any]:
 
 @app.post("/api/harness/terminal")
 async def run_terminal(req: TerminalReq) -> Dict[str, Any]:
+    if os.environ.get("ULT_ALLOW_TERMINAL", "0") != "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Terminal execution is disabled (set ULT_ALLOW_TERMINAL=1 to enable)",
+        )
     return orchestrator._exec_workspace_tool("run_command", {"command": req.command})
 
 
@@ -870,8 +901,27 @@ def _extract_tool_block(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+async def _enforce_ws_security(ws: WebSocket) -> bool:
+    """Validate loopback client, reject proxy headers, and enforce loopback Origin allowlist."""
+    host = ws.client.host if ws.client else ""
+    if host not in _LOOPBACK_HOSTS:
+        await ws.close(code=1008, reason="Loopback access only")
+        return False
+    for hdr in _PROXY_HEADERS:
+        if hdr in ws.headers:
+            await ws.close(code=1008, reason="Proxied access forbidden")
+            return False
+    origin = ws.headers.get("origin")
+    if not _is_allowed_origin(origin):
+        await ws.close(code=1008, reason="Cross-origin WebSocket blocked")
+        return False
+    return True
+
+
 @app.websocket("/ws/events")
 async def ws_events(ws: WebSocket) -> None:
+    if not await _enforce_ws_security(ws):
+        return
     await event_hub.connect(ws)
     try:
         while True:
@@ -882,6 +932,8 @@ async def ws_events(ws: WebSocket) -> None:
 
 @app.websocket("/ws/orchestrator")
 async def ws_orchestrator(ws: WebSocket) -> None:
+    if not await _enforce_ws_security(ws):
+        return
     await orch_hub.connect(ws)
     try:
         await ws.send_text(json.dumps({"type": "orchestrator_state", "data": orchestrator.get_status()}))
@@ -893,6 +945,8 @@ async def ws_orchestrator(ws: WebSocket) -> None:
 
 @app.websocket("/ws/chat")
 async def ws_chat(ws: WebSocket) -> None:
+    if not await _enforce_ws_security(ws):
+        return
     await ws.accept()
     try:
         while True:
