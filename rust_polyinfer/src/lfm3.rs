@@ -1032,7 +1032,8 @@ impl Lfm3Engine {
             *v = (i + 1) as i32;
         }
         let mut sbt = vec![0i32; self.cache.max_blocks_per_seq];
-        let max_slid = (self.config.sliding_window / self.config.block_size) as usize;
+        // +2 headroom blocks (18 blocks = 288 slots for w=256) so speculative M=5 writes never clobber live window!
+        let max_slid = ((self.config.sliding_window / self.config.block_size) as usize) + 2;
         for (i, v) in sbt.iter_mut().enumerate() {
             *v = ((i % max_slid) + 1) as i32;
         }
@@ -2404,7 +2405,8 @@ impl Lfm3Engine {
         let bs = self.config.block_size as usize;
         let n_kv = self.config.num_kv_heads as usize;
         let hd = self.config.head_dim as usize;
-        let max_slid = (self.config.sliding_window / self.config.block_size) as usize;
+        // +2 headroom blocks (18 blocks = 288 slots for w=256) so speculative M=5 writes never clobber live window!
+        let max_slid = ((self.config.sliding_window / self.config.block_size) as usize) + 2;
         let target_blocks = ((target_ctx + bs - 1) / bs)
             .max(1)
             .min(self.cache.max_blocks_per_seq);

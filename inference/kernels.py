@@ -455,7 +455,7 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_bf16_kernel(
     int head_idx = blockIdx.y;
     int tid = threadIdx.x;
     int half_d = head_dim >> 1;
-    if (tid >= half_d) return;
+    bool active = (tid < half_d);
 
     int warp_id = tid >> 5;
     int lane = tid & 31;
@@ -474,12 +474,12 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_bf16_kernel(
     if (head_idx < n_q_heads) {
         int qh = head_idx;
         const unsigned short* q_in = row_ptr + qh * head_dim;
-        float x1 = bf16_to_f32(q_in[tid]);
-        float x2 = bf16_to_f32(q_in[tid + half_d]);
+        float x1 = active ? bf16_to_f32(q_in[tid]) : 0.0f;
+        float x2 = active ? bf16_to_f32(q_in[tid + half_d]) : 0.0f;
 
         float ss = fmaf(x1, x1, x2 * x2);
         ss = warp_reduce_sum(ss);
-        if (lane == 0) smem[warp_id] = ss;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = ss;
         __syncthreads();
 
         if (warp_id == 0) {
@@ -490,20 +490,22 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_bf16_kernel(
         __syncthreads();
         float inv_rms = smem[0];
 
-        float n1 = x1 * inv_rms * bf16_to_f32(q_norm_w[tid]);
-        float n2 = x2 * inv_rms * bf16_to_f32(q_norm_w[tid + half_d]);
+        if (active) {
+            float n1 = x1 * inv_rms * bf16_to_f32(q_norm_w[tid]);
+            float n2 = x2 * inv_rms * bf16_to_f32(q_norm_w[tid + half_d]);
 
-        float c1 = cos_row[tid];
-        float s1 = sin_row[tid];
-        float c2 = cos_row[tid + half_d];
-        float s2 = sin_row[tid + half_d];
+            float c1 = cos_row[tid];
+            float s1 = sin_row[tid];
+            float c2 = cos_row[tid + half_d];
+            float s2 = sin_row[tid + half_d];
 
-        float r1 = fmaf(n1, c1, -n2 * s1);
-        float r2 = fmaf(n2, c2,  n1 * s2);
+            float r1 = fmaf(n1, c1, -n2 * s1);
+            float r2 = fmaf(n2, c2,  n1 * s2);
 
-        unsigned short* qo = q_out + ((long long)b * n_q_heads + qh) * head_dim;
-        qo[tid] = f32_to_bf16(r1);
-        qo[tid + half_d] = f32_to_bf16(r2);
+            unsigned short* qo = q_out + ((long long)b * n_q_heads + qh) * head_dim;
+            qo[tid] = f32_to_bf16(r1);
+            qo[tid + half_d] = f32_to_bf16(r2);
+        }
 
         if (tid == 0) {
             gate_out[(long long)b * n_q_heads + qh] = row_ptr[q_size + 2 * kv_size + qh];
@@ -516,12 +518,12 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_bf16_kernel(
         const unsigned short* k_in = row_ptr + q_size + kvh * head_dim;
         const unsigned short* v_in = row_ptr + q_size + kv_size + kvh * head_dim;
 
-        float x1 = bf16_to_f32(k_in[tid]);
-        float x2 = bf16_to_f32(k_in[tid + half_d]);
+        float x1 = active ? bf16_to_f32(k_in[tid]) : 0.0f;
+        float x2 = active ? bf16_to_f32(k_in[tid + half_d]) : 0.0f;
 
         float ss = fmaf(x1, x1, x2 * x2);
         ss = warp_reduce_sum(ss);
-        if (lane == 0) smem[warp_id] = ss;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = ss;
         __syncthreads();
 
         if (warp_id == 0) {
@@ -532,23 +534,25 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_bf16_kernel(
         __syncthreads();
         float inv_rms = smem[0];
 
-        float n1 = x1 * inv_rms * bf16_to_f32(k_norm_w[tid]);
-        float n2 = x2 * inv_rms * bf16_to_f32(k_norm_w[tid + half_d]);
+        if (active) {
+            float n1 = x1 * inv_rms * bf16_to_f32(k_norm_w[tid]);
+            float n2 = x2 * inv_rms * bf16_to_f32(k_norm_w[tid + half_d]);
 
-        float c1 = cos_row[tid];
-        float s1 = sin_row[tid];
-        float c2 = cos_row[tid + half_d];
-        float s2 = sin_row[tid + half_d];
+            float c1 = cos_row[tid];
+            float s1 = sin_row[tid];
+            float c2 = cos_row[tid + half_d];
+            float s2 = sin_row[tid + half_d];
 
-        float r1 = fmaf(n1, c1, -n2 * s1);
-        float r2 = fmaf(n2, c2,  n1 * s2);
+            float r1 = fmaf(n1, c1, -n2 * s1);
+            float r2 = fmaf(n2, c2,  n1 * s2);
 
-        long long cache_off = ((long long)slot * n_kv_heads + kvh) * head_dim;
-        k_cache[cache_off + tid] = f32_to_bf16(r1);
-        k_cache[cache_off + tid + half_d] = f32_to_bf16(r2);
+            long long cache_off = ((long long)slot * n_kv_heads + kvh) * head_dim;
+            k_cache[cache_off + tid] = f32_to_bf16(r1);
+            k_cache[cache_off + tid + half_d] = f32_to_bf16(r2);
 
-        v_cache[cache_off + tid] = v_in[tid];
-        v_cache[cache_off + tid + half_d] = v_in[tid + half_d];
+            v_cache[cache_off + tid] = v_in[tid];
+            v_cache[cache_off + tid + half_d] = v_in[tid + half_d];
+        }
     }
 }
 
@@ -4073,7 +4077,7 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
     int head_idx = blockIdx.y;
     int tid = threadIdx.x;
     int half_d = head_dim >> 1;
-    if (tid >= half_d) return;
+    bool active = (tid < half_d);
 
     int warp_id = tid >> 5;
     int lane = tid & 31;
@@ -4092,12 +4096,12 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
     if (head_idx < n_q_heads) {
         int qh = head_idx;
         const unsigned short* q_in = row_ptr + qh * head_dim;
-        float x1 = bf16_to_f32(q_in[tid]);
-        float x2 = bf16_to_f32(q_in[tid + half_d]);
+        float x1 = active ? bf16_to_f32(q_in[tid]) : 0.0f;
+        float x2 = active ? bf16_to_f32(q_in[tid + half_d]) : 0.0f;
 
         float ss = fmaf(x1, x1, x2 * x2);
         ss = warp_reduce_sum(ss);
-        if (lane == 0) smem[warp_id] = ss;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = ss;
         __syncthreads();
 
         if (warp_id == 0) {
@@ -4108,14 +4112,16 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
         __syncthreads();
         float inv_rms = smem[0];
 
-        float n1 = x1 * inv_rms * bf16_to_f32(q_norm_w[tid]);
-        float n2 = x2 * inv_rms * bf16_to_f32(q_norm_w[tid + half_d]);
-        float r1 = fmaf(n1, cos_row[tid],          -n2 * sin_row[tid]);
-        float r2 = fmaf(n2, cos_row[tid + half_d],  n1 * sin_row[tid + half_d]);
+        if (active) {
+            float n1 = x1 * inv_rms * bf16_to_f32(q_norm_w[tid]);
+            float n2 = x2 * inv_rms * bf16_to_f32(q_norm_w[tid + half_d]);
+            float r1 = fmaf(n1, cos_row[tid],          -n2 * sin_row[tid]);
+            float r2 = fmaf(n2, cos_row[tid + half_d],  n1 * sin_row[tid + half_d]);
 
-        unsigned short* qo = q_out + ((long long)b * n_q_heads + qh) * head_dim;
-        qo[tid] = f32_to_bf16(r1);
-        qo[tid + half_d] = f32_to_bf16(r2);
+            unsigned short* qo = q_out + ((long long)b * n_q_heads + qh) * head_dim;
+            qo[tid] = f32_to_bf16(r1);
+            qo[tid + half_d] = f32_to_bf16(r2);
+        }
 
         if (tid == 0) {
             gate_out[(long long)b * n_q_heads + qh] = row_ptr[q_size + 2 * kv_size + qh];
@@ -4128,11 +4134,11 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
         const unsigned short* k_in = row_ptr + q_size + kvh * head_dim;
         const unsigned short* v_in = row_ptr + q_size + kv_size + kvh * head_dim;
 
-        float x1 = bf16_to_f32(k_in[tid]);
-        float x2 = bf16_to_f32(k_in[tid + half_d]);
+        float x1 = active ? bf16_to_f32(k_in[tid]) : 0.0f;
+        float x2 = active ? bf16_to_f32(k_in[tid + half_d]) : 0.0f;
         float ss = fmaf(x1, x1, x2 * x2);
         ss = warp_reduce_sum(ss);
-        if (lane == 0) smem[warp_id] = ss;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = ss;
         __syncthreads();
 
         if (warp_id == 0) {
@@ -4143,14 +4149,17 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
         __syncthreads();
         float inv_rms = smem[0];
 
-        float n1 = x1 * inv_rms * bf16_to_f32(k_norm_w[tid]);
-        float n2 = x2 * inv_rms * bf16_to_f32(k_norm_w[tid + half_d]);
-        float r1 = fmaf(n1, cos_row[tid],          -n2 * sin_row[tid]);
-        float r2 = fmaf(n2, cos_row[tid + half_d],  n1 * sin_row[tid + half_d]);
+        float r1 = 0.0f, r2 = 0.0f;
+        if (active) {
+            float n1 = x1 * inv_rms * bf16_to_f32(k_norm_w[tid]);
+            float n2 = x2 * inv_rms * bf16_to_f32(k_norm_w[tid + half_d]);
+            r1 = fmaf(n1, cos_row[tid],          -n2 * sin_row[tid]);
+            r2 = fmaf(n2, cos_row[tid + half_d],  n1 * sin_row[tid + half_d]);
+        }
 
         // Native in-register INT8 quantization of K head (128 dims)
         float k_amax = warp_reduce_max(fmaxf(fabsf(r1), fabsf(r2)));
-        if (lane == 0) smem[warp_id] = k_amax;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = k_amax;
         __syncthreads();
         if (warp_id == 0) {
             float val = (lane < num_warps) ? smem[lane] : 0.0f;
@@ -4164,15 +4173,17 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
 
         long long scale_off = (long long)slot * n_kv_heads + kvh;
         long long cache_off = scale_off * head_dim;
-        k_cache_i8[cache_off + tid]          = (signed char)quant_i8_clamp(r1, k_inv);
-        k_cache_i8[cache_off + tid + half_d] = (signed char)quant_i8_clamp(r2, k_inv);
+        if (active) {
+            k_cache_i8[cache_off + tid]          = (signed char)quant_i8_clamp(r1, k_inv);
+            k_cache_i8[cache_off + tid + half_d] = (signed char)quant_i8_clamp(r2, k_inv);
+        }
         if (tid == 0) k_scales[scale_off] = f32_to_bf16(k_sc);
 
         // Native in-register INT8 quantization of V head (128 dims)
-        float v1 = bf16_to_f32(v_in[tid]);
-        float v2 = bf16_to_f32(v_in[tid + half_d]);
+        float v1 = active ? bf16_to_f32(v_in[tid]) : 0.0f;
+        float v2 = active ? bf16_to_f32(v_in[tid + half_d]) : 0.0f;
         float v_amax = warp_reduce_max(fmaxf(fabsf(v1), fabsf(v2)));
-        if (lane == 0) smem[warp_id] = v_amax;
+        if (lane == 0 && warp_id < num_warps) smem[warp_id] = v_amax;
         __syncthreads();
         if (warp_id == 0) {
             float val = (lane < num_warps) ? smem[lane] : 0.0f;
@@ -4184,8 +4195,10 @@ extern "C" __global__ void fused_qk_norm_partial_rope_kv_write_int8_kernel(
         float v_sc = (gv_amax > 1e-8f) ? (gv_amax / 127.0f) : 0.0f;
         float v_inv = (gv_amax > 1e-8f) ? (127.0f / gv_amax) : 0.0f;
 
-        v_cache_i8[cache_off + tid]          = (signed char)quant_i8_clamp(v1, v_inv);
-        v_cache_i8[cache_off + tid + half_d] = (signed char)quant_i8_clamp(v2, v_inv);
+        if (active) {
+            v_cache_i8[cache_off + tid]          = (signed char)quant_i8_clamp(v1, v_inv);
+            v_cache_i8[cache_off + tid + half_d] = (signed char)quant_i8_clamp(v2, v_inv);
+        }
         if (tid == 0) v_scales[scale_off] = f32_to_bf16(v_sc);
     }
 }
