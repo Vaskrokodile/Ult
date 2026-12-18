@@ -1,0 +1,195 @@
+#ifndef ULT_QUANT_Q8_1_CUH
+#define ULT_QUANT_Q8_1_CUH
+
+#include <cstdint>
+
+#include "ult/core/ult_math.cuh"
+#include "ult/core/ult_ptx.cuh"
+#include "ult/core/ult_status.h"
+#include "ult/core/ult_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Vectorized uint4 Group-32 BlockQ8_1 quantizer with finite_or_zero() NaN/Inf clamping.
+ * Input:  x_bf16   [rows, hidden_dim] BF16 (hidden_dim must be a positive multiple of 32)
+ * Output: out_q8_1 [rows, hidden_dim / 32] BlockQ8_1
+ */
+ULT_API ult_status_t ult_quantize_bf16_to_q8_1(
+    const uint16_t* x_bf16,
+    BlockQ8_1*      out_q8_1,
+    int             rows,
+    int             hidden_dim,
+    void*           stream
+);
+
+/* Fused IEEE-exact RMSNorm + Group-32 BlockQ8_1 quantizer with finite_or_zero() clamping.
+ * Input:  x_bf16      [rows, hidden_dim] BF16 (hidden_dim must be a positive multiple of 32)
+ *         weight_bf16 [hidden_dim] BF16
+ * Output: out_q8_1    [rows, hidden_dim / 32] BlockQ8_1
+ */
+ULT_API ult_status_t ult_rmsnorm_q8_1_bf16(
+    const uint16_t* x_bf16,
+    const uint16_t* weight_bf16,
+    BlockQ8_1*      out_q8_1,
+    int             rows,
+    int             hidden_dim,
+    float           eps,
+    void*           stream
+);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#if defined(__CUDACC__)
+
+namespace ult {
+namespace quant {
+
+/* Pack 4 signed int8 values in [-127, 127] into one uint32_t (little-endian). */
+__device__ __forceinline__ uint32_t pack_i8x4(int q0, int q1, int q2, int q3) {
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1)));
+    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2)));
+    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3)));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ int clamp_q8(float val) {
+    int q = __float2int_rn(val);
+    if (q > 127) {
+        q = 127;
+    }
+    if (q < -127) {
+        q = -127;
+    }
+    return q;
+}
+
+/* Warp-level Group-32 BlockQ8_1 quantization (1 lane = 1 element, full 32-lane warp).
+ * Clamps any NaN/Inf to 0.0f via ult::finite_or_zero() before computing amax/d/s.
+ */
+__device__ __forceinline__ void warp_quantize_q8_1(
+    float      v,
+    int        lane,
+    BlockQ8_1* dst_blk
+) {
+    const float vf = ult::finite_or_zero(v);
+    const float amax = ult::warp_reduce_max(fabsf(vf));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = clamp_q8(vf * inv_d);
+
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    int q_sum = q;
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 8);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
+
+    if (lane == 0) {
+        dst_blk->d_f16 = ult::f32_to_f16(d);
+        dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
+    }
+    dst_blk->qs[lane] = static_cast<int8_t>(q);
+}
+
+/* Sub-warp-4 vectorized Group-32 BlockQ8_1 quantization (4 lanes x 8 elements = 32 elements).
+ * All 32 lanes in the warp MUST execute this collectively (mask = 0xffffffffu).
+ * When active == false, the lane passes zeros through the shuffles and does not write.
+ */
+__device__ __forceinline__ void subwarp4_quantize_q8_1_vec8(
+    const float (&vals)[8],
+    int        sub_lane,
+    bool       active,
+    BlockQ8_1* dst_blk
+) {
+    float v[8];
+    float local_amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = active ? ult::finite_or_zero(vals[i]) : 0.0f;
+        local_amax = fmaxf(local_amax, fabsf(v[i]));
+    }
+
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    float amax = local_amax;
+    amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 2, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 1, 4));
+
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int q[8];
+    int local_sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q[i] = clamp_q8(v[i] * inv_d);
+        local_sum += q[i];
+    }
+
+    int q_sum = local_sum;
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2, 4);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1, 4);
+
+    if (active) {
+        if (sub_lane == 0) {
+            dst_blk->d_f16 = ult::f32_to_f16(d);
+            dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
+        }
+        const uint32_t p0 = pack_i8x4(q[0], q[1], q[2], q[3]);
+        const uint32_t p1 = pack_i8x4(q[4], q[5], q[6], q[7]);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_blk->qs);
+        dst_u32[sub_lane * 2 + 0] = p0;
+        dst_u32[sub_lane * 2 + 1] = p1;
+    }
+}
+
+/* Load 8 consecutive BF16 values using 128-bit uint4 when 16B-aligned, else safe scalar loads. */
+__device__ __forceinline__ void load_bf16x8(const uint16_t* ptr, float (&out)[8]) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const uint4 v = ult::ptx::ldg_u4(ptr);
+#else
+        const uint4 v = *reinterpret_cast<const uint4*>(ptr);
+#endif
+        out[0] = ult::bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
+        out[1] = ult::bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
+        out[2] = ult::bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
+        out[3] = ult::bf16_to_f32(static_cast<uint16_t>(v.y >> 16));
+        out[4] = ult::bf16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu));
+        out[5] = ult::bf16_to_f32(static_cast<uint16_t>(v.z >> 16));
+        out[6] = ult::bf16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu));
+        out[7] = ult::bf16_to_f32(static_cast<uint16_t>(v.w >> 16));
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = ult::bf16_to_f32(__ldg(ptr + i));
+        }
+    }
+}
+
+/* Stage BlockQ8_1 from global memory into pre-scaled SMEM BlockQ8_1_Pre (d2=2*d, neg_s3=-3*s). */
+__device__ __forceinline__ void stage_q8_1_pre(
+    const BlockQ8_1& src,
+    BlockQ8_1_Pre&   dst
+) {
+    dst.d2 = 2.0f * ult::f16_to_f32(__ldg(&src.d_f16));
+    dst.neg_s3 = -3.0f * ult::f16_to_f32(__ldg(&src.s_f16));
+    const int32_t* src_u32 = reinterpret_cast<const int32_t*>(src.qs);
+    int32_t* dst_u32 = reinterpret_cast<int32_t*>(dst.qs);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst_u32[i] = __ldg(src_u32 + i);
+    }
+}
+
+} /* namespace quant */
+} /* namespace ult */
+
+#endif /* defined(__CUDACC__) */
+
+#endif /* ULT_QUANT_Q8_1_CUH */
