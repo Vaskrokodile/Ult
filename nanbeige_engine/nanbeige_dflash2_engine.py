@@ -125,7 +125,7 @@ class NanbeigeDFlash2Engine:
         use_fused_lm_argmax: bool = True,
         use_tc_attn_m8: bool = False,
         use_dflash2_superfuse: bool = False,
-        use_turbo_o_qkv: bool = True,
+        use_turbo_o_qkv: bool = False,
         use_wave14_down_fusion: bool = False,
         loop0_down_skip_thresh: float = 0.0,
         device: str = "cuda:0",
@@ -1122,6 +1122,66 @@ class NanbeigeDFlash2Engine:
         return next_tok, self._prefill_feat_1.clone()
 
     # -------------------------------------------------------------------------
+    # 3B. Exact Non-Speculative Greedy Target Decoding (for Real Exactness Audit)
+    # -------------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def generate_greedy_exact(
+        self,
+        prompt_text: str,
+        max_new_tokens: int = 128,
+        prompt_ids: Optional[Sequence[int]] = None,
+        stop_on_eos: bool = True,
+    ) -> Dict[str, Any]:
+        """Non-speculative 1-token-at-a-time greedy decoding using the exact target verifier (m=0).
+
+        Used as the ground-truth target reference for real token-by-token `exact_match` verification
+        of `DFlash2` (`generate_dflash2` / `generate_dflash2_u4`).
+        """
+        eng = self.engine
+        ids = list(prompt_ids) if prompt_ids is not None else eng.format_prompt(prompt_text)
+        if not ids:
+            ids = [eng.eos_token_id]
+
+        self.reset_state()
+        t_pf0 = time.perf_counter()
+        tok = int(ids[-1])
+        for tid in ids:
+            tok, _ = self._prefill_step_capture_5layers(int(tid))
+        torch.cuda.synchronize(self.device)
+        prefill_s = time.perf_counter() - t_pf0
+
+        gen_ids: List[int] = [int(tok)]
+        t_dec0 = time.perf_counter()
+        while len(gen_ids) < max_new_tokens:
+            if stop_on_eos and gen_ids[-1] == eng.eos_token_id:
+                break
+            if eng.cur_pos + self.block_size >= eng.max_ctx:
+                break
+            self._d_block_ids_8.fill_(int(gen_ids[-1]))
+            self._run_verify_m8_in_graph(skip_quest_select=False)
+            nxt = int(self._argmax_m8[0].item())
+            eng.cur_pos += 1
+            eng._d_pos.fill_(eng.cur_pos)
+            gen_ids.append(nxt)
+        torch.cuda.synchronize(self.device)
+        decode_s = time.perf_counter() - t_dec0
+
+        gen_ids = gen_ids[:max_new_tokens]
+        n_dec = max(1, len(gen_ids) - 1)
+        return {
+            "prompt": prompt_text,
+            "generated_text": eng.tokenizer.decode(gen_ids, skip_special_tokens=True),
+            "generated_ids": gen_ids,
+            "prompt_tokens": len(ids),
+            "generated_tokens": len(gen_ids),
+            "prefill_s": round(prefill_s, 3),
+            "decode_s": round(decode_s, 3),
+            "tok_s": round(n_dec / max(decode_s, 1e-9), 2),
+            "ms_tok": round((decode_s * 1000.0) / n_dec, 2),
+        }
+
+    # -------------------------------------------------------------------------
     # 4. Lossless `EXACT=True` Generation Loop (`generate_dflash2`)
     # -------------------------------------------------------------------------
 
@@ -1559,3 +1619,58 @@ class NanbeigeDFlash2Engine:
             "tok_s_effective": round(tok_s_eff, 2),
             "vram_gib": round(vram_gib, 3),
         }
+
+
+def verify_exact_match(base_ids: Sequence[int], spec_ids: Sequence[int]) -> Dict[str, Any]:
+    """Real token-by-token equality check comparing speculative IDs against non-speculative greedy target."""
+    b = [int(x) for x in base_ids]
+    s = [int(x) for x in spec_ids]
+    total = max(len(b), len(s))
+    n_min = min(len(b), len(s))
+    matched = sum(1 for i in range(n_min) if b[i] == s[i])
+    prefix = 0
+    for i in range(n_min):
+        if b[i] == s[i]:
+            prefix += 1
+        else:
+            break
+    exact = (b == s) and (len(b) > 0)
+    return {
+        "exact_match": bool(exact),
+        "matched_tokens": int(matched),
+        "prefix_match": int(prefix),
+        "total_tokens": int(total),
+    }
+
+
+def degeneration_gate(
+    text: str,
+    min_stripped_chars: int = 40,
+    max_4gram_repeat: int = 3,
+) -> Dict[str, Any]:
+    """Automated Degeneration Gate rejecting whitespace or 4-gram repetition collapse."""
+    stripped = text.strip()
+    stripped_len = len(stripped)
+    words = stripped.split()
+    max_rep = 0
+    if len(words) >= 4:
+        counts: Dict[Tuple[str, str, str, str], int] = {}
+        for i in range(len(words) - 3):
+            ng = (words[i], words[i + 1], words[i + 2], words[i + 3])
+            c = counts.get(ng, 0) + 1
+            counts[ng] = c
+            if c > max_rep:
+                max_rep = c
+
+    reasons: List[str] = []
+    if stripped_len < min_stripped_chars:
+        reasons.append(f"whitespace_or_short_collapse(stripped_len={stripped_len}<{min_stripped_chars})")
+    if max_rep > max_4gram_repeat:
+        reasons.append(f"repetition_collapse(max_4gram_repeat={max_rep}>{max_4gram_repeat})")
+
+    return {
+        "degeneration_passed": len(reasons) == 0,
+        "stripped_len": int(stripped_len),
+        "max_4gram_repeat": int(max_rep),
+        "degeneration_reason": "; ".join(reasons) if reasons else None,
+    }
