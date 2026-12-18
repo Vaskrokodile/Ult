@@ -265,19 +265,19 @@ extern "C" __global__ void moe_batched_gemv_w2_dp4a_kernel(
         const int sub_r = lane >> 3;   // 0..3
         const int g = lane & 7;        // 0..7
         const int row = blockIdx.x * 16 + warp * 4 + sub_r;
-        if (row >= N_out) return;
-
-        const uint4* row_q2 = (const uint4*)(base + (long long)row * 128);
-        const unsigned short* row_sc = (const unsigned short*)(base + q2_bytes) + (long long)row * n_sc;
-
-        uint4 v = __ldg(row_q2 + g);
-        float sw = w2_f16_to_f32(__ldg(row_sc + (g >> group_shift)));
-        float acc = w2_dot_g64_smem(v, sw, s_x16[g << 1], s_x16[(g << 1) + 1]);
+        float acc = 0.0f;
+        if (row < N_out) {
+            const uint4* row_q2 = (const uint4*)(base + (long long)row * 128);
+            const unsigned short* row_sc = (const unsigned short*)(base + q2_bytes) + (long long)row * n_sc;
+            uint4 v = __ldg(row_q2 + g);
+            float sw = w2_f16_to_f32(__ldg(row_sc + (g >> group_shift)));
+            acc = w2_dot_g64_smem(v, sw, s_x16[g << 1], s_x16[(g << 1) + 1]);
+        }
 
         acc += __shfl_down_sync(0xffffffffu, acc, 4);
         acc += __shfl_down_sync(0xffffffffu, acc, 2);
         acc += __shfl_down_sync(0xffffffffu, acc, 1);
-        if (g == 0) {
+        if (g == 0 && row < N_out) {
             long long idx = (long long)slot * N_out + row;
             if (out_is_bf16) ((unsigned short*)out_ptr)[idx] = w2_f32_to_bf16(acc);
             else ((float*)out_ptr)[idx] = acc;

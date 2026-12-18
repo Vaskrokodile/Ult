@@ -280,6 +280,9 @@ fn f16_to_f32(h: u16) -> f32 {
 
 #[inline(always)]
 fn f32_to_bf16(x: f32) -> u16 {
+    if x.is_nan() {
+        return 0x7FC0;
+    }
     let bits = x.to_bits();
     let lsb = (bits >> 16) & 1;
     let rounding_bias = 0x7FFF + lsb;
@@ -288,18 +291,23 @@ fn f32_to_bf16(x: f32) -> u16 {
 
 const PLE_N_WORKERS: usize = 8;
 
-struct PleJobBatch {
-    generation: u64,
-    shutdown: bool,
+struct PleBatchState {
     n_jobs: usize,
     offsets: [u64; 16],
     dst_addrs: [usize; 16],
+    next_idx: AtomicUsize,
+    done_cnt: AtomicUsize,
+    read_errors: AtomicUsize,
+}
+
+struct PleJobBatch {
+    generation: u64,
+    shutdown: bool,
+    batch: Option<Arc<PleBatchState>>,
 }
 
 struct PleParallelPool {
     shared: Arc<(Mutex<PleJobBatch>, Condvar)>,
-    next_idx: Arc<AtomicUsize>,
-    done_cnt: Arc<AtomicUsize>,
     done_lock: Arc<(Mutex<()>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -333,26 +341,20 @@ impl PleParallelPool {
             Mutex::new(PleJobBatch {
                 generation: 0,
                 shutdown: false,
-                n_jobs: 0,
-                offsets: [0u64; 16],
-                dst_addrs: [0usize; 16],
+                batch: None,
             }),
             Condvar::new(),
         ));
-        let next_idx = Arc::new(AtomicUsize::new(0));
-        let done_cnt = Arc::new(AtomicUsize::new(0));
         let done_lock = Arc::new((Mutex::new(()), Condvar::new()));
 
         let mut workers = Vec::with_capacity(PLE_N_WORKERS);
         for h_raw in handles {
             let sh = Arc::clone(&shared);
-            let ni = Arc::clone(&next_idx);
-            let dc = Arc::clone(&done_cnt);
             let dl = Arc::clone(&done_lock);
             workers.push(std::thread::spawn(move || {
                 let mut seen_gen = 0u64;
                 loop {
-                    let (n_jobs, offsets, dst_addrs) = {
+                    let batch = {
                         let (mtx, cv) = &*sh;
                         let mut g = mtx.lock().unwrap();
                         while g.generation == seen_gen && !g.shutdown {
@@ -362,33 +364,50 @@ impl PleParallelPool {
                             break;
                         }
                         seen_gen = g.generation;
-                        (g.n_jobs, g.offsets, g.dst_addrs)
+                        match g.batch.as_ref() {
+                            Some(b) => Arc::clone(b),
+                            None => continue,
+                        }
                     };
                     loop {
-                        let idx = ni.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n_jobs {
+                        let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= batch.n_jobs {
                             break;
                         }
-                        let off = offsets[idx];
-                        let dst = dst_addrs[idx] as *mut c_void;
-                        let mut ov = Win32Overlapped {
-                            internal: 0,
-                            internal_high: 0,
-                            offset: (off & 0xFFFF_FFFF) as u32,
-                            offset_high: (off >> 32) as u32,
-                            h_event: std::ptr::null_mut(),
-                        };
-                        let mut nread: u32 = 0;
-                        unsafe {
-                            ReadFile(
-                                h_raw as *mut c_void,
-                                dst,
-                                PLE_ROW_BYTES as u32,
-                                &mut nread,
-                                &mut ov,
-                            );
+                        let off = batch.offsets[idx];
+                        let dst = batch.dst_addrs[idx] as *mut u8;
+                        let mut done_bytes = 0usize;
+                        let mut read_ok = true;
+                        while done_bytes < PLE_ROW_BYTES {
+                            let cur_off = off + done_bytes as u64;
+                            let mut ov = Win32Overlapped {
+                                internal: 0,
+                                internal_high: 0,
+                                offset: (cur_off & 0xFFFF_FFFF) as u32,
+                                offset_high: (cur_off >> 32) as u32,
+                                h_event: std::ptr::null_mut(),
+                            };
+                            let mut nread: u32 = 0;
+                            let ok = unsafe {
+                                ReadFile(
+                                    h_raw as *mut c_void,
+                                    dst.add(done_bytes) as *mut c_void,
+                                    (PLE_ROW_BYTES - done_bytes) as u32,
+                                    &mut nread,
+                                    &mut ov,
+                                )
+                            };
+                            if ok == 0 || nread == 0 {
+                                read_ok = false;
+                                break;
+                            }
+                            done_bytes += nread as usize;
                         }
-                        if dc.fetch_add(1, Ordering::Release) + 1 == n_jobs {
+                        if !read_ok || done_bytes != PLE_ROW_BYTES {
+                            unsafe { std::ptr::write_bytes(dst, 0, PLE_ROW_BYTES) };
+                            batch.read_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if batch.done_cnt.fetch_add(1, Ordering::Release) + 1 == batch.n_jobs {
                             let (dm, dcv) = &*dl;
                             let _guard = dm.lock().unwrap();
                             dcv.notify_one();
@@ -401,8 +420,6 @@ impl PleParallelPool {
 
         Some(Self {
             shared,
-            next_idx,
-            done_cnt,
             done_lock,
             workers,
         })
@@ -412,21 +429,29 @@ impl PleParallelPool {
         if n_jobs == 0 {
             return;
         }
-        self.next_idx.store(0, Ordering::Relaxed);
-        self.done_cnt.store(0, Ordering::Relaxed);
+        let batch = Arc::new(PleBatchState {
+            n_jobs,
+            offsets,
+            dst_addrs,
+            next_idx: AtomicUsize::new(0),
+            done_cnt: AtomicUsize::new(0),
+            read_errors: AtomicUsize::new(0),
+        });
         {
             let (mtx, cv) = &*self.shared;
             let mut g = mtx.lock().unwrap();
-            g.n_jobs = n_jobs;
-            g.offsets = offsets;
-            g.dst_addrs = dst_addrs;
+            g.batch = Some(Arc::clone(&batch));
             g.generation += 1;
             cv.notify_all();
         }
         let (dm, dcv) = &*self.done_lock;
         let mut dg = dm.lock().unwrap();
-        while self.done_cnt.load(Ordering::Acquire) < n_jobs {
+        while batch.done_cnt.load(Ordering::Acquire) < n_jobs {
             dg = dcv.wait(dg).unwrap();
+        }
+        let errs = batch.read_errors.load(Ordering::Relaxed);
+        if errs > 0 {
+            eprintln!("[rust_polyinfer::qwen4] WARNING: PleParallelPool had {} ReadFile error(s); zeroed affected rows", errs);
         }
     }
 }

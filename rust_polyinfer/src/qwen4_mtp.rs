@@ -107,6 +107,12 @@ pub struct Qwen4MtpRunner {
     ckpt_gdn_conv: Vec<[CUdeviceptr; 2]>, // [30][2] x (3*8192*4)
     ckpt_gdn_s: Vec<[CUdeviceptr; 2]>,    // [30][2] x (32*128*128*2)
     ckpt_qsa_ring: Vec<[CUdeviceptr; 2]>, // [10][2] x (4*128*4)
+    ckpt_ple_conv: [CUdeviceptr; 2],      // [2] x ((ple_kern-1)*ple_ngram*8192*4)
+    ckpt_b40_ring: CUdeviceptr,           // [4*128*4] blk.40 idx_k_ring rollback after k=0
+    ple_emb_m: CUdeviceptr,               // [M, 2048] BF16 Layer-1 PLE embeddings
+    // Pinned host staging buffer (eliminates dangling pageable Vecs in HtoDAsync)
+    stage_host: *mut c_void,
+    stage_dptr: CUdeviceptr,
     // Graphs
     g_draft: Option<(CUgraph, CUgraphExec)>,
     g_verify: Option<(CUgraph, CUgraphExec)>,
@@ -312,6 +318,19 @@ impl Qwen4MtpRunner {
             MTP_K, MTP_M
         );
 
+        let ple_conv_bytes = ((eng.config.ple_kern as usize).saturating_sub(1).max(1))
+            * (eng.config.ple_ngram as usize).max(1)
+            * 8192
+            * 4;
+        let ckpt_ple_conv = [
+            Qwen4RustEngine::alloc_zero(drv, ple_conv_bytes, &mut allocs)?,
+            Qwen4RustEngine::alloc_zero(drv, ple_conv_bytes, &mut allocs)?,
+        ];
+        let ckpt_b40_ring = Qwen4RustEngine::alloc_zero(drv, 4 * 128 * 4, &mut allocs)?;
+        let ple_emb_m = Qwen4RustEngine::alloc_zero(drv, MTP_M * d * 2, &mut allocs)?;
+        let (stage_host, stage_dptr) = drv.mem_host_alloc_mapped(96 * 1024)?;
+        pinned_hosts.push(stage_host);
+
         Ok(Self {
             mk,
             b40,
@@ -344,6 +363,11 @@ impl Qwen4MtpRunner {
             ckpt_gdn_conv,
             ckpt_gdn_s,
             ckpt_qsa_ring,
+            ckpt_ple_conv,
+            ckpt_b40_ring,
+            ple_emb_m,
+            stage_host,
+            stage_dptr,
             g_draft: None,
             g_verify: None,
             allocs,
@@ -883,6 +907,73 @@ impl Qwen4MtpRunner {
         for il in 0..cfg.n_layers {
             let lw = &eng.layers[il];
 
+            // CRITICAL-4 fix: Layer-1 PLE Engram per token m=0..M + conv_state rollback checkpoints!
+            if il == 1 {
+                if let Some(ref ple) = eng.ple1 {
+                    let ple_conv_bytes = ((cfg.ple_kern as usize).saturating_sub(1).max(1))
+                        * (cfg.ple_ngram as usize).max(1)
+                        * 8192
+                        * 4;
+                    let f_ple_gemv = eng.k.gemv_f32_bf16_to_bf16.unwrap_or(eng.k.gemv_f32_bf16_small);
+                    for m in 0..MTP_M {
+                        let rh_m = self.res_hc_m + (m * hc_bytes) as u64;
+                        let xn_m = self.hc_xn_m + (m * hc_bytes) as u64;
+                        let q8_8k_m = self.x_q8_8192_m + (m * q8_8192_bytes) as u64;
+                        let mut p_emb = self.ple_emb_m + (m * cur_bytes) as u64;
+                        let mut p_pk = ple.ple_key.ptr;
+                        let mut p_pv = ple.ple_value.ptr;
+                        let mut p_ko = sc.ple_key;
+                        let mut p_vo = sc.ple_val;
+                        let mut m8: i32 = 8192;
+                        let mut m2: i32 = 2048;
+                        let mut p1 = [arg_ptr(&mut p_pk), arg_ptr(&mut p_emb), arg_ptr(&mut p_ko), arg_ptr(&mut m8), arg_ptr(&mut d)];
+                        eng.drv.launch_kernel(f_ple_gemv, (1024, 1, 1), (256, 1, 1), 0, s, &mut p1)?;
+                        let mut p2 = [arg_ptr(&mut p_pv), arg_ptr(&mut p_emb), arg_ptr(&mut p_vo), arg_ptr(&mut m2), arg_ptr(&mut d)];
+                        eng.drv.launch_kernel(f_ple_gemv, (256, 1, 1), (256, 1, 1), 0, s, &mut p2)?;
+
+                        let mut p_h = rh_m;
+                        let mut p_nk = ple.norm_key;
+                        let mut p_nq = ple.norm_query;
+                        let mut p_nc = ple.norm_conv;
+                        let mut p_gb = ple.gated_buf;
+                        let mut p_nb = ple.normed_buf;
+                        let mut p3 = [
+                            arg_ptr(&mut p_h), arg_ptr(&mut p_ko), arg_ptr(&mut p_vo),
+                            arg_ptr(&mut p_nk), arg_ptr(&mut p_nq), arg_ptr(&mut p_nc),
+                            arg_ptr(&mut p_gb), arg_ptr(&mut p_nb), arg_ptr(&mut d), arg_ptr(&mut eps),
+                        ];
+                        eng.drv.launch_kernel(eng.k.ple_gate_norm, (cfg.hc as u32, 1, 1), (256, 1, 1), 0, s, &mut p3)?;
+
+                        let mut p_cs = ple.conv_state;
+                        let mut p_cw = ple.conv_w;
+                        let mut hc_dim: i32 = 8192;
+                        let mut kern = cfg.ple_kern;
+                        let mut dil = cfg.ple_ngram;
+                        let mut p4 = [
+                            arg_ptr(&mut p_h), arg_ptr(&mut p_gb), arg_ptr(&mut p_nb),
+                            arg_ptr(&mut p_cs), arg_ptr(&mut p_cw),
+                            arg_ptr(&mut hc_dim), arg_ptr(&mut kern), arg_ptr(&mut dil),
+                        ];
+                        eng.drv.launch_kernel(eng.k.ple_dilated_conv_silu_add, ((hc_dim as u32) / 256, 1, 1), (256, 1, 1), 0, s, &mut p4)?;
+
+                        if m < MTP_M - 1 {
+                            eng.drv.memcpy_dtod_async(self.ckpt_ple_conv[m], ple.conv_state, ple_conv_bytes, s)?;
+                        }
+
+                        // Refresh Layer-1 pre-attn RMSNorm + Q8_1 after PLE residual update
+                        let mut p_nw = lw.hc_attn_norm;
+                        let mut p_ox = xn_m;
+                        let mut p5 = [arg_ptr(&mut p_h), arg_ptr(&mut p_nw), arg_ptr(&mut p_ox), arg_ptr(&mut d), arg_ptr(&mut eps)];
+                        eng.drv.launch_kernel(eng.k.hc_rms_norm, (cfg.hc as u32, 1, 1), (256, 1, 1), 0, s, &mut p5)?;
+                        let mut p_q8 = q8_8k_m;
+                        let mut nb: i32 = 8192 / 32;
+                        let mut is_bf16: i32 = 1;
+                        let mut p6 = [arg_ptr(&mut p_ox), arg_ptr(&mut p_q8), arg_ptr(&mut nb), arg_ptr(&mut is_bf16)];
+                        eng.drv.launch_kernel(eng.k.quantize_x_q8_1, (((nb as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, s, &mut p6)?;
+                    }
+                }
+            }
+
             // For QSA layers, initialize working pos = sc.d_pos (advancing +1 per token m=0,1,2)
             let is_qsa = matches!(lw.block, Qwen4BlockW::Qsa { .. });
             if is_qsa {
@@ -1130,22 +1221,66 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
-    fn upload_tok_to(&self, eng: &mut Qwen4RustEngine, tok: i32, dst_emb_only: CUdeviceptr, dst_hc_4x: Option<CUdeviceptr>) -> Result<(), String> {
-        let row_bytes = (eng.config.n_embd as usize) * 2;
-        let mut row = vec![0u8; row_bytes];
+    fn upload_tok_to(
+        &self,
+        eng: &mut Qwen4RustEngine,
+        tok: i32,
+        stage_slot: usize,
+        dst_emb_only: CUdeviceptr,
+        dst_hc_4x: Option<CUdeviceptr>,
+    ) -> Result<(), String> {
+        // HIGH-1 fix: use pinned mapped staging buffer (slot 0..3 x 16 KiB) — zero dangling pageable Vecs!
+        let row_bytes = (eng.config.n_embd as usize) * 2; // 4096 bytes
+        let slot_stride = row_bytes * 4; // 16384 bytes
+        let slot_off = (stage_slot % 4) * slot_stride;
+        let stage = unsafe {
+            std::slice::from_raw_parts_mut((self.stage_host as *mut u8).add(slot_off), slot_stride)
+        };
         if let Some(ref mut f) = eng.emb_file {
             let off = (tok.max(0) as u64) * (row_bytes as u64);
-            let _ = f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut row));
+            if f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut stage[..row_bytes])).is_err() {
+                stage[..row_bytes].fill(0);
+            }
+        } else {
+            stage[..row_bytes].fill(0);
         }
+        let src_dptr = self.stage_dptr + slot_off as u64;
         if dst_emb_only != 0 {
-            eng.drv.memcpy_htod_async(dst_emb_only, &row, eng.stream)?;
+            eng.drv.memcpy_dtod_async(dst_emb_only, src_dptr, row_bytes, eng.stream)?;
         }
         if let Some(hc_dst) = dst_hc_4x {
-            let mut hc_buf = Vec::with_capacity(row_bytes * 4);
-            for _ in 0..4 {
-                hc_buf.extend_from_slice(&row);
+            for c in 1..4 {
+                stage.copy_within(0..row_bytes, c * row_bytes);
             }
-            eng.drv.memcpy_htod_async(hc_dst, &hc_buf, eng.stream)?;
+            eng.drv.memcpy_dtod_async(hc_dst, src_dptr, slot_stride, eng.stream)?;
+        }
+        Ok(())
+    }
+
+    fn upload_ple_batch(&self, eng: &mut Qwen4RustEngine, in_toks: &[i32; MTP_M]) -> Result<(), String> {
+        let row_bytes = (eng.config.n_embd as usize) * 2;
+        let ple_base_off = 64 * 1024; // slots 4..5 in the 96 KiB pinned staging buffer
+        let total_bytes = MTP_M * row_bytes;
+        if let Some(ref mut ple) = eng.ple_ssd {
+            let mut hist = eng.prev_tokens.clone();
+            for (m, &tok) in in_toks.iter().enumerate() {
+                let dst_u16 = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (self.stage_host as *mut u8).add(ple_base_off + m * row_bytes) as *mut u16,
+                        eng.config.n_embd as usize,
+                    )
+                };
+                ple.fill_ple_bf16(tok, &hist, eng.config.ple_eos_id, dst_u16);
+                hist.push(tok);
+            }
+            eng.drv.memcpy_dtod_async(
+                self.ple_emb_m,
+                self.stage_dptr + ple_base_off as u64,
+                total_bytes,
+                eng.stream,
+            )?;
+        } else {
+            eng.drv.memset_d8(self.ple_emb_m, 0, total_bytes)?;
         }
         Ok(())
     }
@@ -1156,6 +1291,10 @@ impl Qwen4MtpRunner {
         let ev = self.g_verify.unwrap().1;
         let s = eng.stream;
         let hc_bytes = ((eng.config.hc * eng.config.n_embd) as usize) * 2;
+        let ple_conv_bytes = ((eng.config.ple_kern as usize).saturating_sub(1).max(1))
+            * (eng.config.ple_ngram as usize).max(1)
+            * 8192
+            * 4;
 
         // Seed blk.40 pos to 0 (safe local 4K window)
         let mut cur_pos = eng.cur_pos;
@@ -1179,12 +1318,19 @@ impl Qwen4MtpRunner {
         let mut total_acc_drafts = 0usize;
 
         while emitted < target_tokens {
-            // 1. Draft K=2 tokens via blk.40 graph
+            // HIGH-4 fix: guard against max_ctx OOB KV writes
+            if cur_pos + MTP_M >= eng.config.max_ctx {
+                break;
+            }
+            // 1. Draft K=2 tokens via blk.40 graph (snapshot idx_k_ring after k=0 for rollback!)
             let mut drafts = [0i32; MTP_K];
             let mut prev_d_tok = last_tok;
             for k in 0..MTP_K {
-                self.upload_tok_to(eng, prev_d_tok, self.mtp_emb_in, None)?;
+                self.upload_tok_to(eng, prev_d_tok, k, self.mtp_emb_in, None)?;
                 eng.drv.graph_launch(ed, s)?;
+                if k == 0 {
+                    eng.drv.memcpy_dtod_async(self.ckpt_b40_ring, self.b40_qsa.idx_k_ring, 4 * 128 * 4, s)?;
+                }
                 let mut tb = [0u8; 4];
                 eng.drv.memcpy_dtoh_async(&mut tb, self.mtp_out_tok, s)?;
                 eng.drv.stream_synchronize(s)?;
@@ -1196,12 +1342,13 @@ impl Qwen4MtpRunner {
                 }
             }
 
-            // 2. Upload M=3 embeddings [last_tok, d0, d1] and launch M=3 coalesced verify graph!
+            // 2. Upload M=3 embeddings [last_tok, d0, d1] + Layer-1 PLE batch and launch M=3 verify graph!
             let in_toks = [last_tok, drafts[0], drafts[1]];
             for m in 0..MTP_M {
-                self.upload_tok_to(eng, in_toks[m], 0, Some(self.res_hc_m + (m * hc_bytes) as u64))?;
+                self.upload_tok_to(eng, in_toks[m], m, 0, Some(self.res_hc_m + (m * hc_bytes) as u64))?;
             }
-            eng.drv.memcpy_htod_async(eng.sc.d_pos, &(cur_pos as i32).to_le_bytes(), s)?;
+            self.upload_ple_batch(eng, &in_toks)?;
+            eng.drv.memcpy_htod(eng.sc.d_pos, &(cur_pos as i32).to_le_bytes())?;
             eng.drv.graph_launch(ev, s)?;
 
             let mut vb = [0u8; MTP_M * 4];
@@ -1213,7 +1360,7 @@ impl Qwen4MtpRunner {
                 i32::from_le_bytes([vb[8], vb[9], vb[10], vb[11]]),
             ];
 
-            // 3. Exact lossless greedy verification
+            // 3. Greedy verification
             let mut n_acc = 1usize;
             if vtoks[0] == drafts[0] {
                 n_acc = 2;
@@ -1222,7 +1369,7 @@ impl Qwen4MtpRunner {
                 }
             }
 
-            // 4. Exact < 0.1 ms GPU state rollback if n_acc < M
+            // 4. Exact < 0.1 ms GPU state rollback (GDN + QSA ring + Layer-1 PLE conv_state!)
             if n_acc < MTP_M {
                 let ck = n_acc - 1;
                 for (gi, gs) in eng.gdn_states.iter().enumerate() {
@@ -1232,13 +1379,32 @@ impl Qwen4MtpRunner {
                 for (qi, qs) in eng.qsa_states.iter().enumerate() {
                     eng.drv.memcpy_dtod_async(qs.idx_k_ring, self.ckpt_qsa_ring[qi][ck], 4 * 128 * 4, s)?;
                 }
+                if let Some(ref ple) = eng.ple1 {
+                    eng.drv.memcpy_dtod_async(ple.conv_state, self.ckpt_ple_conv[ck], ple_conv_bytes, s)?;
+                }
+            }
+
+            // HIGH-4 fix: keep blk.40 KV & idx_k_ring synchronized with n_acc!
+            if n_acc == 1 {
+                eng.drv.memcpy_dtod_async(self.b40_qsa.idx_k_ring, self.ckpt_b40_ring, 4 * 128 * 4, s)?;
+            } else if n_acc == 3 {
+                // Draft loop wrote mtp_pos+0 and mtp_pos+1; sync bonus slot mtp_pos+2 before advancing by 3!
+                self.upload_tok_to(eng, drafts[1], 3, self.mtp_emb_in, None)?;
+                eng.drv.memcpy_dtod_async(self.mtp_h_in, self.res_hc_m + hc_bytes as u64, hc_bytes, s)?;
+                eng.drv.graph_launch(ed, s)?;
+            }
+
+            // Update host token history for Layer-1 PLE n-gram hashing
+            for &t in &in_toks[..n_acc] {
+                eng.prev_tokens.push(t);
             }
 
             // 5. Commit accepted hidden state & positions for next cycle
             eng.drv.memcpy_dtod_async(self.mtp_h_in, self.res_hc_m + ((n_acc - 1) * hc_bytes) as u64, hc_bytes, s)?;
             cur_pos += n_acc;
             mtp_pos = (mtp_pos + n_acc) % (MTP_MAX_CTX - 16);
-            eng.drv.memcpy_htod_async(self.d_pos_mtp, &(mtp_pos as i32).to_le_bytes(), s)?;
+            eng.drv.stream_synchronize(s)?;
+            eng.drv.memcpy_htod(self.d_pos_mtp, &(mtp_pos as i32).to_le_bytes())?;
             last_tok = vtoks[n_acc - 1];
 
             cycles += 1;

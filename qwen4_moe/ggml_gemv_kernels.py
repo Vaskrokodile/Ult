@@ -1744,27 +1744,33 @@ __device__ __forceinline__ const unsigned char* resolve_expert_ptr_dp4a(
     return W_base;
 }
 
-// Branchless, zero-carry SWAR negation of 4 positive int8 lanes (0..127) using 4 sign bits s4
+// Branchless, zero-carry SWAR negation of 4 positive int8 lanes (0..127, including 0) using 4 sign bits s4
 __device__ __forceinline__ int apply_signs_i8x4(unsigned int g, unsigned int s4) {
     unsigned int u = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
-    unsigned int mask = (0x80808080u - u) ^ 0x80808080u;
+    unsigned int mask = u * 0xFFu;
     unsigned int neg_g = (0x80808080u - g) ^ 0x80808080u;
     return (int)((g & ~mask) | (neg_g & mask));
 }
 
+// 100% branchless Q4_K/Q5_K scale & min unpack (Strata native_mmvq.cu style)
 __device__ __forceinline__ void get_scale_min_k4_dp4a(
     int j,
     const unsigned char* __restrict__ sc,
     unsigned char& d_out,
     unsigned char& m_out
 ) {
-    if (j < 4) {
-        d_out = __ldg(sc + j) & 63;
-        m_out = __ldg(sc + j + 4) & 63;
-    } else {
-        d_out = (__ldg(sc + j + 4) & 0xF) | ((__ldg(sc + j - 4) >> 6) << 4);
-        m_out = (__ldg(sc + j + 4) >>  4) | ((__ldg(sc + j)     >> 6) << 4);
-    }
+    unsigned int hi_mask = (unsigned int)(-(j >= 4));
+    unsigned int lo_mask = ~hi_mask;
+    int j_lo = j & 3;
+    unsigned int b0 = __ldg(sc + j_lo);
+    unsigned int b4 = __ldg(sc + j_lo + 4);
+    unsigned int b8 = __ldg(sc + j_lo + 8);
+    unsigned int d_lo = b0 & 63u;
+    unsigned int m_lo = b4 & 63u;
+    unsigned int d_hi = (b8 & 0xFu) | ((b0 >> 6) << 4);
+    unsigned int m_hi = (b8 >> 4)   | ((b4 >> 6) << 4);
+    d_out = (unsigned char)((d_lo & lo_mask) | (d_hi & hi_mask));
+    m_out = (unsigned char)((m_lo & lo_mask) | (m_hi & hi_mask));
 }
 
 template <int BT>
@@ -1817,6 +1823,7 @@ extern "C" __global__ void quantize_x_q8_1_kernel(
     float val = x_is_bf16
         ? bf16_to_f32(__ldg(((const unsigned short*)x_ptr) + elem_idx))
         : __ldg(((const float*)x_ptr) + elem_idx);
+    if (!isfinite(val)) val = 0.0f;
 
     float amax = fabsf(val);
     #pragma unroll
@@ -1892,8 +1899,10 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
             unsigned int qh_b  = blk[66 + ib];
             unsigned int sc_b  = blk[74 + ib];
 
-            float s0 = d_all * (0.25f * (0.5f + (float)(sc_b & 0xFu)));
-            float s1 = d_all * (0.25f * (0.5f + (float)(sc_b >> 4)));
+            // Pure int32 scale fold (llama.cpp vecdotq.cuh: 0.25*(0.5+ls) == 0.125*(2*ls+1))
+            int ls0 = 2 * (int)(sc_b & 0xFu) + 1;
+            int ls1 = 2 * (int)(sc_b >> 4) + 1;
+            float d_eff = d_all * 0.125f;
 
             int w[8];
             #pragma unroll
@@ -1917,7 +1926,7 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
                 sumi1 = dp4a(w[5], __ldg(&bq->qs[5]), sumi1);
                 sumi1 = dp4a(w[6], __ldg(&bq->qs[6]), sumi1);
                 sumi1 = dp4a(w[7], __ldg(&bq->qs[7]), sumi1);
-                acc[0] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[0]);
+                acc[0] = fmaf(d8 * d_eff, (float)(sumi0 * ls0 + sumi1 * ls1), acc[0]);
             } else {
                 for (int t = 0; t < T; ++t) {
                     const BlockQ8_1* bq = x_q8 + (long long)t * x_tok_q8_stride + x_slot_off + (b << 3) + ib;
@@ -1931,7 +1940,7 @@ __device__ __forceinline__ void dp4a_iq2_s_impl(
                     sumi1 = dp4a(w[5], __ldg(&bq->qs[5]), sumi1);
                     sumi1 = dp4a(w[6], __ldg(&bq->qs[6]), sumi1);
                     sumi1 = dp4a(w[7], __ldg(&bq->qs[7]), sumi1);
-                    acc[t] = fmaf(d8, fmaf(s0, (float)sumi0, s1 * (float)sumi1), acc[t]);
+                    acc[t] = fmaf(d8 * d_eff, (float)(sumi0 * ls0 + sumi1 * ls1), acc[t]);
                 }
             }
         }
@@ -2330,10 +2339,12 @@ __device__ __forceinline__ void dp4a_q6_k_impl(
         int qh0 = (int)ld_u32_b2(blk + 128 + 32 * h + 8 * sub) >> (2 * q);
         int qh1 = (int)ld_u32_b2(blk + 128 + 32 * h + 8 * sub + 4) >> (2 * q);
 
-        int w0 = (ql0 & 0x0F0F0F0F) | ((qh0 << 4) & 0x30303030);
-        int w1 = (ql1 & 0x0F0F0F0F) | ((qh1 << 4) & 0x30303030);
-        int w2 = ((ql0 >> 4) & 0x0F0F0F0F) | (qh0 & 0x30303030);
-        int w3 = ((ql1 >> 4) & 0x0F0F0F0F) | (qh1 & 0x30303030);
+        // Zero-carry int8x4 subtract-32 for [0..63] lanes: ((w + 0x60606060) ^ 0x80808080) -> [-32..+31]
+        // Eliminates 4 extra dp4a(0xE0E0E0E0, ...) ops per sub-block (vecdotq.cuh-grade!)
+        int w0 = (int)((((unsigned int)((ql0 & 0x0F0F0F0F) | ((qh0 << 4) & 0x30303030))) + 0x60606060u) ^ 0x80808080u);
+        int w1 = (int)((((unsigned int)((ql1 & 0x0F0F0F0F) | ((qh1 << 4) & 0x30303030))) + 0x60606060u) ^ 0x80808080u);
+        int w2 = (int)((((unsigned int)(((ql0 >> 4) & 0x0F0F0F0F) | (qh0 & 0x30303030))) + 0x60606060u) ^ 0x80808080u);
+        int w3 = (int)((((unsigned int)(((ql1 >> 4) & 0x0F0F0F0F) | (qh1 & 0x30303030))) + 0x60606060u) ^ 0x80808080u);
 
         float d_sc0 = d * (float)(int)(signed char)__ldg(blk + 192 + sc_base);
         float d_sc1 = d * (float)(int)(signed char)__ldg(blk + 192 + sc_base + 4);
@@ -2345,8 +2356,8 @@ __device__ __forceinline__ void dp4a_q6_k_impl(
             int u1 = __ldg(&bq0->qs[2 * sub + 1]);
             int u2 = __ldg(&bq1->qs[2 * sub]);
             int u3 = __ldg(&bq1->qs[2 * sub + 1]);
-            int dot0 = dp4a(w0, u0, dp4a(w1, u1, dp4a((int)0xE0E0E0E0u, u0, dp4a((int)0xE0E0E0E0u, u1, 0))));
-            int dot1 = dp4a(w2, u2, dp4a(w3, u3, dp4a((int)0xE0E0E0E0u, u2, dp4a((int)0xE0E0E0E0u, u3, 0))));
+            int dot0 = dp4a(w0, u0, dp4a(w1, u1, 0));
+            int dot1 = dp4a(w2, u2, dp4a(w3, u3, 0));
             acc[0] += d_sc0 * f16_to_f32(__ldg(&bq0->d_f16)) * (float)dot0
                     + d_sc1 * f16_to_f32(__ldg(&bq1->d_f16)) * (float)dot1;
         } else {
@@ -2357,8 +2368,8 @@ __device__ __forceinline__ void dp4a_q6_k_impl(
                 int u1 = __ldg(&bq0->qs[2 * sub + 1]);
                 int u2 = __ldg(&bq1->qs[2 * sub]);
                 int u3 = __ldg(&bq1->qs[2 * sub + 1]);
-                int dot0 = dp4a(w0, u0, dp4a(w1, u1, dp4a((int)0xE0E0E0E0u, u0, dp4a((int)0xE0E0E0E0u, u1, 0))));
-                int dot1 = dp4a(w2, u2, dp4a(w3, u3, dp4a((int)0xE0E0E0E0u, u2, dp4a((int)0xE0E0E0E0u, u3, 0))));
+                int dot0 = dp4a(w0, u0, dp4a(w1, u1, 0));
+                int dot1 = dp4a(w2, u2, dp4a(w3, u3, 0));
                 acc[t] += d_sc0 * f16_to_f32(__ldg(&bq0->d_f16)) * (float)dot0
                         + d_sc1 * f16_to_f32(__ldg(&bq1->d_f16)) * (float)dot1;
             }
