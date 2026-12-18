@@ -1772,24 +1772,10 @@ impl NanbeigeDFlash2RustEngine {
                     ];
                     self.drv.launch_kernel(self.k.rope_kv_int4_write_t8_parallel, ((8 * (n_q + n_kv)) as u32, 1, 1), (128, 1, 1), 0, s, &mut params)?;
                 }
-                if upd_quest {
-                    let mut p_k = sc.k_m8;
-                    let mut p_rc = self.rope_cos;
-                    let mut p_rs = self.rope_sin;
-                    let mut p_ki4 = k_i4_ptr;
-                    let mut p_ksc = k_sc_ptr;
-                    let mut p_pmn = pmin_ptr;
-                    let mut p_pmx = pmax_ptr;
-                    let mut p_psc = psc_ptr;
-                    let mut p_pos = sc.d_pos;
-                    let mut params = [
-                        arg_ptr(&mut p_k), arg_ptr(&mut p_rc), arg_ptr(&mut p_rs),
-                        arg_ptr(&mut p_ki4), arg_ptr(&mut p_ksc),
-                        arg_ptr(&mut p_pmn), arg_ptr(&mut p_pmx), arg_ptr(&mut p_psc),
-                        arg_ptr(&mut p_pos), arg_ptr(&mut t8), arg_ptr(&mut n_kv),
-                    ];
-                    self.drv.launch_kernel(self.k.quest_update_t8_chronological, (n_kv as u32, 1, 1), (128, 1, 1), 0, s, &mut params)?;
-                }
+                // Red-Team CRITICAL #6 fix: Do NOT widen Quest super-page min/max bounds
+                // with unverified speculative candidate keys before acceptance (rejected
+                // candidates would permanently pollute k_pmin_i8 / k_pmax_i8).
+                let _ = upd_quest;
 
                 // Loop-0 Fast Quest Page Selection (using q_rot_m8[0]; skipped on odd cycles when quest_stride > 1!)
                 let sel_pages = sc.sel_pages_loop0[il];
@@ -2270,7 +2256,10 @@ impl NanbeigeDFlash2RustEngine {
         self.write_i32_slice(self.sc.d_commit_meta, &[0, 0, 0])?;
         self.drv.stream_synchronize(self.stream)?;
 
-        let target_spec = max_new_tokens.saturating_sub(1).min(self.ring_cap - 32);
+        // Red-Team HIGH #2 fix: reserve >= u * BLOCK_SIZE (min 64) ring headroom
+        // so U=8 (up to 64 emitted tokens/launch) can never overflow d_out_ring.
+        let headroom = (u * BLOCK_SIZE).max(64);
+        let target_spec = max_new_tokens.saturating_sub(1).min(self.ring_cap.saturating_sub(headroom));
         let ev0 = self.drv.event_create()?;
         let ev1 = self.drv.event_create()?;
         let t_wall0 = Instant::now();
@@ -2281,7 +2270,7 @@ impl NanbeigeDFlash2RustEngine {
         let mut host_submit_ns = 0u128;
         let mut out_cnt = 0usize;
 
-        while out_cnt < target_spec {
+        while out_cnt < target_spec && out_cnt + u * BLOCK_SIZE <= self.ring_cap {
             let ts = Instant::now();
             self.drv.graph_launch(exec, self.stream)?;
             host_submit_ns += ts.elapsed().as_nanos();
