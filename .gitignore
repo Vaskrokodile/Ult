@@ -18,3 +18,5 @@ app/dist/
 .pytest_cache/
 .venv-vllm/
 .ult_api_keys.json
+build/
+out/
