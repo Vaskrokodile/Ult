@@ -151,13 +151,14 @@ def main() -> None:
     p.add_argument("--max-ctx", type=int, default=131072)
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--k-list", type=str, default="3,2", help="Comma-separated K values to test (e.g. 3,2)")
-    p.add_argument("--modes", type=str, default="full,c2f", help="Comma-separated modes: full,c2f")
-    p.add_argument("--top-mass", type=float, default=0.78)
+    p.add_argument("--modes", type=str, default="full,full_c2fdraft", help="Comma-separated modes: full,full_c2fdraft,c2f")
+    p.add_argument("--top-mass", type=float, default=0.80)
     p.add_argument("--min-k", type=int, default=4)
     p.add_argument("--qsa-top-k", type=int, default=512)
     p.add_argument("--cold-prune-tau", type=float, default=0.14)
     p.add_argument("--vram-router-mode", type=str, default="vram_tail")
-    p.add_argument("--drafter-c2f", action="store_true", help="Use fast C2F-128 LM head in blk.40 drafter even when verifier uses Full Q5_K")
+    p.add_argument("--drafter-c2f", action="store_true", help="Force C2F-128 LM head in blk.40 drafter for all modes")
+    p.add_argument("--out-json", type=str, default=os.path.join(_THIS_DIR, "qwen4_wave24_mtp_r2_results.json"))
     args = p.parse_args()
 
     k_list = [int(x.strip()) for x in args.k_list.split(",") if x.strip()]
@@ -194,7 +195,8 @@ def main() -> None:
             verbose=True,
         )
 
-        cap_init = w24.capture_all_graphs(capture_c2f=("c2f" in modes_req))
+        need_c2f = any(m in ("c2f", "full_c2fdraft") for m in modes_req) or args.drafter_c2f
+        cap_init = w24.capture_all_graphs(capture_c2f=need_c2f)
         mem = w24.vram_report()
         print(
             f"\n[Memory] VRAM alloc={mem['vram_allocated_gb']:.3f} GiB (<=9.80: {mem['vram_within_9_80_gb']}) | "
@@ -205,18 +207,17 @@ def main() -> None:
         )
 
         # 1. Compute Wave 23 non-speculative reference on the SAME loaded weights for exact greedy parity!
-        ref_by_mode: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        for mode_key in modes_req:
-            use_c2f = (mode_key == "c2f")
-            if use_c2f and w24.engine._c2f_head is None:
+        ref_by_ver_c2f: Dict[bool, Dict[str, Dict[str, Any]]] = {}
+        ver_c2f_needed = sorted(set(m == "c2f" for m in modes_req))
+        for use_c2f_ref in ver_c2f_needed:
+            if use_c2f_ref and w24.engine._c2f_head is None:
                 continue
-            # Warmup
-            _ = w24.generate_non_spec_from_ids(prompt_specs[0][1][:16], max_new_tokens=8, use_c2f=use_c2f)
-            ref_by_mode[mode_key] = {}
-            print(f"\n[Wave23 Non-Spec Reference | mode={mode_key}]", flush=True)
+            _ = w24.generate_non_spec_from_ids(prompt_specs[0][1][:16], max_new_tokens=8, use_c2f=use_c2f_ref)
+            ref_by_ver_c2f[use_c2f_ref] = {}
+            print(f"\n[Wave23 Non-Spec Reference | verify={'c2f' if use_c2f_ref else 'full'}]", flush=True)
             for label, pids in prompt_specs:
-                r = w24.generate_non_spec_from_ids(pids, max_new_tokens=args.max_new, use_c2f=use_c2f)
-                ref_by_mode[mode_key][label] = r
+                r = w24.generate_non_spec_from_ids(pids, max_new_tokens=args.max_new, use_c2f=use_c2f_ref)
+                ref_by_ver_c2f[use_c2f_ref][label] = r
                 print(
                     f"  [{label:5s}] W23 non-spec: {r['tok_s']:6.2f} tok/s ({r['ms_tok']:5.2f} ms/tok) | "
                     f"gen={r['generated_tokens']} toks",
@@ -227,25 +228,31 @@ def main() -> None:
 
         for idx_k, K_val in enumerate(k_list):
             if idx_k > 0:
-                w24.switch_k(K_val, capture_c2f=("c2f" in modes_req))
+                w24.switch_k(K_val, capture_c2f=need_c2f)
             cur_mem = w24.vram_report()
             k_key = f"K{K_val}_M{K_val + 1}"
             mode_results: Dict[str, Any] = {}
 
             for mode_key in modes_req:
                 use_c2f = (mode_key == "c2f")
-                if use_c2f and w24.engine._c2f_head is None:
+                draft_c2f = bool(mode_key in ("c2f", "full_c2fdraft") or args.drafter_c2f)
+                if (use_c2f or draft_c2f) and w24.engine._c2f_head is None:
                     continue
-                mode_label = f"Wave24_{k_key}_{'C2F128' if use_c2f else 'FullQ5K'}"
+                if mode_key == "full_c2fdraft":
+                    tag = "FullQ5K_C2FDraft"
+                elif use_c2f:
+                    tag = "C2F128"
+                else:
+                    tag = "FullQ5K"
+                mode_label = f"Wave24R2_{k_key}_{tag}"
                 print(
                     f"\n==========================================================================\n"
                     f"  {mode_label} | VRAM={cur_mem['vram_allocated_gb']:.3f} GiB | "
-                    f"Pin={cur_mem['pinned_ram_gb']:.3f} GiB\n"
+                    f"Pin={cur_mem['pinned_ram_gb']:.3f} GiB | verify_c2f={use_c2f} | draft_c2f={draft_c2f}\n"
                     f"==========================================================================",
                     flush=True,
                 )
 
-                draft_c2f = bool(use_c2f or args.drafter_c2f)
                 # Warmup
                 _ = w24.generate_from_ids(prompt_specs[0][1][:16], max_new_tokens=8, use_c2f=use_c2f, drafter_use_c2f=draft_c2f, use_suffix_trie=True)
 
@@ -255,7 +262,7 @@ def main() -> None:
 
                 for label, pids in prompt_specs:
                     got = w24.generate_from_ids(pids, max_new_tokens=args.max_new, use_c2f=use_c2f, drafter_use_c2f=draft_c2f, use_suffix_trie=True)
-                    ref = ref_by_mode[mode_key][label]
+                    ref = ref_by_ver_c2f[use_c2f][label]
                     par = greedy_parity(got["generated_ids"], ref["generated_ids"])
                     speedup = round(got["tok_s"] / max(ref["tok_s"], 1e-6), 3)
                     real_pool.extend(got["generated_ids"])
@@ -331,9 +338,10 @@ def main() -> None:
             "memory_init": mem,
             "results_by_K": all_k_results,
         }
-        with open(RESULTS_JSON, "w", encoding="utf-8") as f:
+        out_json = args.out_json
+        with open(out_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
-        print(f"\n[SAVED] {RESULTS_JSON}", flush=True)
+        print(f"\n[SAVED] {out_json}", flush=True)
         w24.close()
 
 

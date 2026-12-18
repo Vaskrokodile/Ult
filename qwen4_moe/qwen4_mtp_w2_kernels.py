@@ -279,6 +279,13 @@ struct __align__(4) BlockQ8_1 {
     int qs[8];
 };
 
+// Pre-scaled SMEM block (40 bytes = 10 ints, ZERO FP16->FP32 converts in inner loop!)
+struct __align__(4) BlockQ8_1_Pre {
+    float d2;
+    float neg_s3;
+    int qs[8];
+};
+
 __device__ __forceinline__ int w24_dp4a(int a, int b, int c) {
     int out;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
@@ -372,11 +379,23 @@ __device__ __forceinline__ void w24_warp_quantize_q8_1_seq(float v, int lane, un
     dst_blk[4 + lane] = (unsigned char)((signed char)q);
 }
 
-__device__ __forceinline__ float w24_dot_g64_smem(
+__device__ __forceinline__ void w24_stage_q8_pre(
+    const BlockQ8_1& src,
+    BlockQ8_1_Pre& dst
+) {
+    dst.d2 = 2.0f * w24_f16_to_f32(__ldg(&src.d_f16));
+    dst.neg_s3 = -3.0f * w24_f16_to_f32(__ldg(&src.s_f16));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst.qs[i] = __ldg(&src.qs[i]);
+    }
+}
+
+__device__ __forceinline__ float w24_dot_g64_pre(
     uint4 v,
     float sw,
-    const BlockQ8_1& bq0,
-    const BlockQ8_1& bq1
+    const BlockQ8_1_Pre& bq0,
+    const BlockQ8_1_Pre& bq1
 ) {
     int dot0 = 0;
     dot0 = w24_dp4a((int)(v.x & 0x03030303u), bq0.qs[0], dot0);
@@ -398,11 +417,8 @@ __device__ __forceinline__ float w24_dot_g64_smem(
     dot1 = w24_dp4a((int)((v.z >> 6) & 0x03030303u), bq1.qs[6], dot1);
     dot1 = w24_dp4a((int)((v.w >> 6) & 0x03030303u), bq1.qs[7], dot1);
 
-    float d0 = w24_f16_to_f32(bq0.d_f16);
-    float s0 = w24_f16_to_f32(bq0.s_f16);
-    float d1 = w24_f16_to_f32(bq1.d_f16);
-    float s1 = w24_f16_to_f32(bq1.s_f16);
-    return sw * (2.0f * (d0 * (float)dot0 + d1 * (float)dot1) - 3.0f * (s0 + s1));
+    float s = bq0.neg_s3 + bq1.neg_s3;
+    return sw * fmaf(bq0.d2, (float)dot0, fmaf(bq1.d2, (float)dot1, s));
 }
 
 __device__ __forceinline__ float w24_ld_f16_sm(const unsigned char* p) {
@@ -559,11 +575,13 @@ extern "C" __global__ void moe_split_coalesce_m4_nat_w2_kernel(
 }
 
 // ============================================================================
-// 2. Coalesced M=1..4 W2_G128/G64 Fused Gate + Up + SiLU*Up + BlockQ8_1
+// 2. Coalesced M=1..4 W2_G128/G64 v3 Fused Gate + Up + SiLU*Up + BlockQ8_1
+//    Pre-scaled SMEM BlockQ8_1_Pre + __launch_bounds__(256, 3) + specialized K==2048!
 //    Reads each unique W2 expert ONCE from GDDR6 across all active tokens!
 //    Grid:  ((N_out + 31) / 32, max_u_w2), Block: (256,)
 // ============================================================================
-extern "C" __global__ void moe_coalesced_m4_fused_gate_up_swiglu_w2_dp4a_kernel(
+extern "C" __global__ __launch_bounds__(256, 3)
+void moe_coalesced_m4_fused_gate_up_swiglu_w2_dp4a_kernel(
     const long long* __restrict__ w2_tbl_g,       // [256] device ptrs to packed W2 gate
     const long long* __restrict__ w2_tbl_u,       // [256] device ptrs to packed W2 up
     const BlockQ8_1* __restrict__ x_q8_m4,        // [M, K/32] BlockQ8_1
@@ -595,15 +613,15 @@ extern "C" __global__ void moe_coalesced_m4_fused_gate_up_swiglu_w2_dp4a_kernel(
     const int n_sc = n_g64 >> group_shift;
     const int n_q8 = K >> 5;       // 64 for K=2048
 
-    // Stage x_q8 ONLY for active tokens in mask (9,216 B SMEM max for 4 tokens!)
-    __shared__ BlockQ8_1 s_x[4][64];
+    // Stage pre-scaled BlockQ8_1_Pre ONLY for active tokens in mask (10,240 B SMEM!)
+    __shared__ BlockQ8_1_Pre s_x[4][64];
     __shared__ float sm_act[4][32];
 
     {
         int t_ld = tid >> 6;       // 0..3
         int q_ld = tid & 63;       // 0..63
         if (((mask >> t_ld) & 1) && q_ld < n_q8) {
-            s_x[t_ld][q_ld] = x_q8_m4[(long long)t_ld * n_q8 + q_ld];
+            w24_stage_q8_pre(x_q8_m4[(long long)t_ld * n_q8 + q_ld], s_x[t_ld][q_ld]);
         }
     }
     __syncthreads();
@@ -616,54 +634,79 @@ extern "C" __global__ void moe_coalesced_m4_fused_gate_up_swiglu_w2_dp4a_kernel(
 
     const int row_base = blockIdx.x * 32;
 
-    #pragma unroll
-    for (int r_iter = 0; r_iter < 4; ++r_iter) {
-        int local_r = r_iter * 8 + warp;
-        int row = row_base + local_r;
-        if (row < N_out) {
-            const uint4* g_row_q2 = (const uint4*)(g_base + (long long)row * (K >> 2));
-            const uint4* u_row_q2 = (const uint4*)(u_base + (long long)row * (K >> 2));
-            const unsigned short* g_row_sc = g_sc_base + (long long)row * n_sc;
-            const unsigned short* u_row_sc = u_sc_base + (long long)row * n_sc;
-
-            float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-            for (int g = lane; g < n_g64; g += 32) {
-                // Read Gate & Up 128-bit W2 weights ONCE from GDDR6 for all active tokens!
-                uint4 gv = __ldg(g_row_q2 + g);
-                uint4 uv = __ldg(u_row_q2 + g);
-                int sc_idx = g >> group_shift;
-                float g_sw = w24_f16_to_f32(__ldg(g_row_sc + sc_idx));
-                float u_sw = w24_f16_to_f32(__ldg(u_row_sc + sc_idx));
+    if (n_g64 == 32) {
+        // Specialized K == 2048 fast path: 1 uint4 LDG.E.128 per lane, zero loop overhead!
+        const int sc_idx = lane >> group_shift;
+        #pragma unroll
+        for (int r_iter = 0; r_iter < 4; ++r_iter) {
+            int local_r = r_iter * 8 + warp;
+            int row = row_base + local_r;
+            if (row < N_out) {
+                const uint4* g_row_q2 = ((const uint4*)g_base) + (long long)row * 32;
+                const uint4* u_row_q2 = ((const uint4*)u_base) + (long long)row * 32;
+                uint4 gv = __ldg(g_row_q2 + lane);
+                uint4 uv = __ldg(u_row_q2 + lane);
+                float g_sw = w24_f16_to_f32(__ldg(g_sc_base + (long long)row * n_sc + sc_idx));
+                float u_sw = w24_f16_to_f32(__ldg(u_sc_base + (long long)row * n_sc + sc_idx));
 
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
                     if ((mask >> t) & 1) {
-                        const BlockQ8_1& bq0 = s_x[t][g << 1];
-                        const BlockQ8_1& bq1 = s_x[t][(g << 1) + 1];
-                        g_acc[t] += w24_dot_g64_smem(gv, g_sw, bq0, bq1);
-                        u_acc[t] += w24_dot_g64_smem(uv, u_sw, bq0, bq1);
+                        const BlockQ8_1_Pre& bq0 = s_x[t][lane << 1];
+                        const BlockQ8_1_Pre& bq1 = s_x[t][(lane << 1) + 1];
+                        float gs = w24_warp_sum_down(w24_dot_g64_pre(gv, g_sw, bq0, bq1));
+                        float us = w24_warp_sum_down(w24_dot_g64_pre(uv, u_sw, bq0, bq1));
+                        if (lane == 0) sm_act[t][local_r] = w24_silu(gs) * us;
                     }
                 }
+            } else if (lane == 0) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) sm_act[t][local_r] = 0.0f;
             }
+        }
+    } else {
+        #pragma unroll
+        for (int r_iter = 0; r_iter < 4; ++r_iter) {
+            int local_r = r_iter * 8 + warp;
+            int row = row_base + local_r;
+            if (row < N_out) {
+                const uint4* g_row_q2 = (const uint4*)(g_base + (long long)row * (K >> 2));
+                const uint4* u_row_q2 = (const uint4*)(u_base + (long long)row * (K >> 2));
+                const unsigned short* g_row_sc = g_sc_base + (long long)row * n_sc;
+                const unsigned short* u_row_sc = u_sc_base + (long long)row * n_sc;
 
-            #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if ((mask >> t) & 1) {
-                    float gs = w24_warp_sum_down(g_acc[t]);
-                    float us = w24_warp_sum_down(u_acc[t]);
-                    if (lane == 0) {
-                        sm_act[t][local_r] = w24_silu(gs) * us;
+                float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+                for (int g = lane; g < n_g64; g += 32) {
+                    uint4 gv = __ldg(g_row_q2 + g);
+                    uint4 uv = __ldg(u_row_q2 + g);
+                    int sc_idx = g >> group_shift;
+                    float g_sw = w24_f16_to_f32(__ldg(g_row_sc + sc_idx));
+                    float u_sw = w24_f16_to_f32(__ldg(u_row_sc + sc_idx));
+
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if ((mask >> t) & 1) {
+                            const BlockQ8_1_Pre& bq0 = s_x[t][g << 1];
+                            const BlockQ8_1_Pre& bq1 = s_x[t][(g << 1) + 1];
+                            g_acc[t] += w24_dot_g64_pre(gv, g_sw, bq0, bq1);
+                            u_acc[t] += w24_dot_g64_pre(uv, u_sw, bq0, bq1);
+                        }
                     }
                 }
-            }
-        } else {
-            if (lane == 0) {
+
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
-                    sm_act[t][local_r] = 0.0f;
+                    if ((mask >> t) & 1) {
+                        float gs = w24_warp_sum_down(g_acc[t]);
+                        float us = w24_warp_sum_down(u_acc[t]);
+                        if (lane == 0) sm_act[t][local_r] = w24_silu(gs) * us;
+                    }
                 }
+            } else if (lane == 0) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) sm_act[t][local_r] = 0.0f;
             }
         }
     }
@@ -679,11 +722,12 @@ extern "C" __global__ void moe_coalesced_m4_fused_gate_up_swiglu_w2_dp4a_kernel(
 }
 
 // ============================================================================
-// 3. Coalesced M=1..4 W2_G128/G64 K=512 8-Lane Sub-Warp Down Projection
-//    16 rows/CTA, 100% lane util, 1 GDDR6 weight read across all active tokens!
+// 3. Coalesced M=1..4 W2_G128/G64 v3 K=512 8-Lane Sub-Warp Down Projection
+//    Pre-scaled SMEM BlockQ8_1_Pre + __launch_bounds__(128, 8) + 16 rows/CTA!
 //    Grid: ((N_out + 15) / 16, max_u_w2), Block: (128,)
 // ============================================================================
-extern "C" __global__ void moe_coalesced_m4_down_w2_dp4a_kernel(
+extern "C" __global__ __launch_bounds__(128, 8)
+void moe_coalesced_m4_down_w2_dp4a_kernel(
     const long long* __restrict__ w2_tbl_d,       // [256] device ptrs to packed W2 down
     const BlockQ8_1* __restrict__ act_q8_m4,      // [M, 8, K/32] BlockQ8_1
     const int* __restrict__ u_w2_eids,            // [32] int32
@@ -716,13 +760,13 @@ extern "C" __global__ void moe_coalesced_m4_down_w2_dp4a_kernel(
     const unsigned char* base = (const unsigned char*)__ldg(w2_tbl_d + eid);
     const long long q2_bytes = (long long)N_out * (K >> 2);
 
-    // Fast 8-lane sub-warp path for K == 512 (16 rows/CTA!)
-    __shared__ BlockQ8_1 s_x[4][16];
+    // Fast 8-lane sub-warp path for K == 512 (16 rows/CTA!) with pre-scaled SMEM!
+    __shared__ BlockQ8_1_Pre s_x[4][16];
     if (tid < 64) {
         int t_ld = tid >> 4;       // 0..3
         int q_ld = tid & 15;       // 0..15
         if ((mask >> t_ld) & 1) {
-            s_x[t_ld][q_ld] = act_q8_m4[((long long)t_ld * 8 + slot_t[t_ld]) * 16 + q_ld];
+            w24_stage_q8_pre(act_q8_m4[((long long)t_ld * 8 + slot_t[t_ld]) * 16 + q_ld], s_x[t_ld][q_ld]);
         }
     }
     __syncthreads();
@@ -741,7 +785,7 @@ extern "C" __global__ void moe_coalesced_m4_down_w2_dp4a_kernel(
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
         if ((mask >> t) & 1) {
-            float acc = w24_dot_g64_smem(v, sw, s_x[t][g << 1], s_x[t][(g << 1) + 1]);
+            float acc = w24_dot_g64_pre(v, sw, s_x[t][g << 1], s_x[t][(g << 1) + 1]);
             acc += __shfl_down_sync(0xffffffffu, acc, 4);
             acc += __shfl_down_sync(0xffffffffu, acc, 2);
             acc += __shfl_down_sync(0xffffffffu, acc, 1);
@@ -1303,7 +1347,7 @@ def _get_w24_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_QWEN4, exist_ok=True)
         _W24_MOD = compile_and_load(
             _WAVE24_MTP_W2_CUDA_SRC,
-            name="qwen4_wave24_mtp_w2_sm86_v1",
+            name="qwen4_wave24_mtp_w2_sm86_v2",
             cache_dir=PTX_CACHE_DIR_QWEN4,
         )
     return _W24_MOD
