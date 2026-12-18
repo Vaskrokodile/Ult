@@ -1,0 +1,69 @@
+{
+  "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "LiquidAI/LFM3-1.7B",
+  "mode": "alien_v8_bitplane_lop3",
+  "use_poly_swiglu": false,
+  "gate_thresh": 0.0,
+  "coarse_lm_rank": 0,
+  "quest_top_k_sp": 0,
+  "use_int8_kv": true,
+  "unroll": 16,
+  "runs": 5,
+  "max_seq_len": 131328,
+  "num_full_blocks": 8272,
+  "load_s": 12.19,
+  "results": [
+    {
+      "ctx": 512,
+      "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+      "decode_tokens": 128,
+      "runs": 5,
+      "median_tok_s": 213.68,
+      "median_tpot_ms": 4.68,
+      "all_run_tok_s": [
+        213.73,
+        213.68,
+        212.76,
+        213.61,
+        213.77
+      ],
+      "vram_alloc_gib": 2.455,
+      "vram_peak_gib": 3.795
+    },
+    {
+      "ctx": 32768,
+      "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+      "decode_tokens": 128,
+      "runs": 5,
+      "median_tok_s": 185.74,
+      "median_tpot_ms": 5.384,
+      "all_run_tok_s": [
+        186.47,
+        185.35,
+        185.74,
+        185.92,
+        185.58
+      ],
+      "vram_alloc_gib": 2.455,
+      "vram_peak_gib": 3.795
+    },
+    {
+      "ctx": 131072,
+      "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+      "decode_tokens": 128,
+      "runs": 5,
+      "median_tok_s": 134.41,
+      "median_tpot_ms": 7.44,
+      "all_run_tok_s": [
+        134.05,
+        134.86,
+        134.41,
+        135.11,
+        134.37
+      ],
+      "vram_alloc_gib": 2.455,
+      "vram_peak_gib": 3.795
+    }
+  ]
+}

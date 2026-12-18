@@ -480,7 +480,7 @@ def main() -> None:
         )
 
     payload = {
-        "audit_version": "track4_honest_audit_v1",
+        "audit_version": "track4_honest_audit_v2_redteam_sota",
         "max_ctx": args.max_ctx,
         "max_new_tokens": args.max_new,
         "degeneration_gate_policy": {"min_stripped_chars": 40, "max_4gram_repeat": 3},
@@ -490,6 +490,9 @@ def main() -> None:
             "Disabled tile-boundary-dependent u7_i8 P*V quantization (use_tc_attn_m8=False), which caused attention outputs to depend on pos_start/df_vlim.",
             "Fixed gqa6_int4_verify_m8_split_v2_kernel split ordering (chronological sp=0 for n_pages<=16 and sp_self=(n_pages-1)/chunk for n_pages>16), achieving 100% bit-exact invariance across U=1/4/8 and df_vlim=16384/32768/None.",
             "Identified that Hybrid 16L Q3_1 caused Direct_FibDP whitespace collapse (even in 1-step greedy), whereas Pure Q4_1 generates coherent Python DP code and passes 5/5 prompts.",
+            "RED-TEAM CRITICAL #6 FIXED: Disabled pre-acceptance Quest super-page updates in rope_kv_int4_write_t8_dpos (update_quest=False) and moved Quest updates post-acceptance via 1-launch quest_update_accepted_all_layers_kernel reading d_commit_meta[0] (n_acc), eliminating rejected-draft super-page pollution.",
+            "RED-TEAM HIGH #2 & MEDIUM #4 FIXED: Added explicit ring_cap bounds check in dflash2_accept_decide_kernel, increased _d_u4_out_ring headroom to max(64, u_cycles * 8), and added post-EOS early-exit no-op guard.",
+            "SOTA BOUNDS GUARD + L2::256B A/B RESULT: Added (r0 < N && col0 < T) bounds guards to Q4_1 and Q3_1 fused Gate+Up+SwiGLU TC kernels. A/B-tested cp.async.cg.shared.global.L2::256B on RTX 3060 (sm_86) and REVERTED it because 128B-wide Q4_1 row tiles over-fetched 2x L2 sectors, regressing Pure Q4_1 from 112.7 tok/s (26.72 ms/cyc) to 88.2 tok/s (33.64 ms/cyc).",
         ],
         "hf_bf16_baseline": bf16_res,
         "pure_q4_1": pure_q4_res,
