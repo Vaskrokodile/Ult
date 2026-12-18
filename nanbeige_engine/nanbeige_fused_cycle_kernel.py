@@ -199,6 +199,7 @@ extern "C" __global__ void dflash2_accept_decide_kernel(
     int* __restrict__ d_out_ring,            // [ring_cap] INT32
     int* __restrict__ d_out_count,           // [1] INT32 (in/out)
     int* __restrict__ d_commit_meta,         // [3] INT32 ([n_acc, kv_write_start, eos_seen])
+    int ring_cap,
     int max_draft_ctx,
     int eos_id
 ) {
@@ -209,25 +210,42 @@ extern "C" __global__ void dflash2_accept_decide_kernel(
     int out_cnt = d_out_count[0];
     int eos_seen = d_commit_meta[2];
 
+    // Post-EOS guard (RED-TEAM MEDIUM-4): no-op subsequent cycles once EOS was emitted
+    if (eos_seen != 0) {
+        d_commit_meta[0] = 0;
+        return;
+    }
+
     int n_acc = 0;
     int bonus_tok = d_argmax_m8[0];
 
     #pragma unroll
     for (int m = 0; m < 7; ++m) {
         int t_m = d_argmax_m8[m];
-        d_out_ring[out_cnt + n_acc] = t_m;
+        int write_idx = out_cnt + n_acc;
+        if (write_idx < ring_cap) {
+            d_out_ring[write_idx] = t_m;
+        }
         n_acc += 1;
         bonus_tok = t_m;
-        if (eos_id >= 0 && t_m == eos_id) eos_seen = 1;
+        if (eos_id >= 0 && t_m == eos_id) {
+            eos_seen = 1;
+            break;
+        }
         if (t_m != d_block_ids_8[m + 1]) {
             break;
         }
         if (m == 6) {
             int t_7 = d_argmax_m8[7];
-            d_out_ring[out_cnt + n_acc] = t_7;
+            int write_idx7 = out_cnt + n_acc;
+            if (write_idx7 < ring_cap) {
+                d_out_ring[write_idx7] = t_7;
+            }
             n_acc += 1;
             bonus_tok = t_7;
-            if (eos_id >= 0 && t_7 == eos_id) eos_seen = 1;
+            if (eos_id >= 0 && t_7 == eos_id) {
+                eos_seen = 1;
+            }
         }
     }
 
@@ -240,13 +258,16 @@ extern "C" __global__ void dflash2_accept_decide_kernel(
         new_ctx = max_draft_ctx;
     }
 
+    int new_out_cnt = out_cnt + n_acc;
+    if (new_out_cnt > ring_cap) new_out_cnt = ring_cap;
+
     d_commit_meta[0] = n_acc;
     d_commit_meta[1] = w0;
     d_commit_meta[2] = eos_seen;
 
     d_pos[0] = pos + n_acc;
     d_df_ctx_len[0] = new_ctx;
-    d_out_count[0] = out_cnt + n_acc;
+    d_out_count[0] = new_out_cnt;
     d_df_ids_8[0] = bonus_tok;
 }
 
@@ -299,7 +320,7 @@ def _get_fc_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_NANBEIGE, exist_ok=True)
         _FC_MOD = compile_and_load(
             _FUSED_CYCLE_CUDA_SRC,
-            name="nanbeige_fused_cycle_v1",
+            name="nanbeige_fused_cycle_v2_guarded",
             cache_dir=PTX_CACHE_DIR_NANBEIGE,
         )
     return _FC_MOD
@@ -404,12 +425,13 @@ def dflash2_accept_commit_gpu(
     num_layers = int(df_ctx_k_5x8.shape[0])
     kv_stride_bf16 = int(df_ctx_k_5x8.shape[2]) * int(df_ctx_k_5x8.shape[3])
     mod = _get_fc_module()
+    ring_cap = int(d_out_ring.numel())
     mod.get_kernel("dflash2_accept_decide_kernel").launch(
         (1,),
         (1,),
         (
             d_block_ids_8, d_argmax_m8, d_pos, d_df_ctx_len, d_df_ids_8,
-            d_out_ring, d_out_count, d_commit_meta, int(max_draft_ctx), int(eos_id),
+            d_out_ring, d_out_count, d_commit_meta, int(ring_cap), int(max_draft_ctx), int(eos_id),
         ),
     )
     mod.get_kernel("dflash2_commit_ctx_kv_kernel").launch(

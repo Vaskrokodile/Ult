@@ -86,6 +86,7 @@ from nanbeige_m8_kernels import (  # noqa: E402
     q4_1_fused_gate_up_swiglu_q8_1_t8,
     q4_1_fused_qkv_t8,
     q4_1_gemv_add_res_t8,
+    quest_update_accepted_all_layers_dpos,
     rope_kv_int4_write_t8_dpos,
     topk16_bf16_rows7,
 )
@@ -277,7 +278,7 @@ class NanbeigeDFlash2Engine:
         self.u_cycles: int = 4
         self.quest_cycle_stride: int = 1
         self.quest_stride_min_ctx: int = 1024
-        self._d_u4_out_ring = torch.zeros((self.u_cycles * B,), device=dev, dtype=torch.int32)
+        self._d_u4_out_ring = torch.zeros((max(64, self.u_cycles * B),), device=dev, dtype=torch.int32)
         self._d_u4_out_count = torch.zeros((1,), device=dev, dtype=torch.int32)
         self._d_u4_commit_meta = torch.zeros((3,), device=dev, dtype=torch.int32)
 
@@ -366,14 +367,13 @@ class NanbeigeDFlash2Engine:
                         q_dim=eng.q_dim, kv_dim=eng.kv_dim, K=H,
                     )
 
-                # 1-Launch T=8 RoPE + INT4 KV Write + Race-Free Chronological Quest Update
+                # 1-Launch T=8 RoPE + INT4 KV Write (update_quest=False: RED-TEAM CRITICAL #6 fix!
+                # Quest super-page min/max bounds are updated ONLY post-acceptance for n_acc tokens!)
                 if eng.share_quest_across_loops and loop_idx > 0:
                     pmin, pmax, psc = eng._dummy_pmin, eng._dummy_pmax, eng._dummy_psc
-                    upd_quest = False
                 else:
                     q_idx = il if eng.share_quest_across_loops else kv_l
                     pmin, pmax, psc = eng.k_pmin[q_idx], eng.k_pmax[q_idx], eng.k_psc[q_idx]
-                    upd_quest = True
 
                 rope_kv_int4_write_t8_dpos(
                     self._q_m8, self._k_m8, self._v_m8,
@@ -381,7 +381,7 @@ class NanbeigeDFlash2Engine:
                     eng.k_int4[kv_l], eng.v_int4[kv_l], eng.k_sc[kv_l], eng.v_sc[kv_l],
                     pmin, pmax, psc,
                     eng._d_pos, self._q_rot_m8,
-                    update_quest=upd_quest,
+                    update_quest=False,
                     n_head_q=eng.n_head_q, n_head_kv=eng.n_head_kv,
                 )
 
@@ -639,6 +639,10 @@ class NanbeigeDFlash2Engine:
                 eos_id=eos_id,
                 d_commit_meta=self._d_u4_commit_meta,
             )
+            quest_update_accepted_all_layers_dpos(
+                eng.k_int4, eng.k_sc, eng.k_pmin, eng.k_pmax, eng.k_psc,
+                eng._d_pos, d_commit_meta=self._d_u4_commit_meta,
+            )
 
     @torch.inference_mode()
     def capture_u4_graph(self, u_cycles: int = 4, quest_cycle_stride: int = 1) -> None:
@@ -656,8 +660,9 @@ class NanbeigeDFlash2Engine:
         eng = self.engine
         self.u_cycles = int(u_cycles)
         self.quest_cycle_stride = max(1, int(quest_cycle_stride))
-        if self._d_u4_out_ring.numel() != self.u_cycles * self.block_size:
-            self._d_u4_out_ring = torch.zeros((self.u_cycles * self.block_size,), device=dev, dtype=torch.int32)
+        req_ring = max(64, self.u_cycles * self.block_size)
+        if self._d_u4_out_ring.numel() < req_ring:
+            self._d_u4_out_ring = torch.zeros((req_ring,), device=dev, dtype=torch.int32)
 
         self.reset_state()
         self._df_ids_8[0].fill_(1)
@@ -1163,6 +1168,10 @@ class NanbeigeDFlash2Engine:
             nxt = int(self._argmax_m8[0].item())
             eng.cur_pos += 1
             eng._d_pos.fill_(eng.cur_pos)
+            quest_update_accepted_all_layers_dpos(
+                eng.k_int4, eng.k_sc, eng.k_pmin, eng.k_pmax, eng.k_psc,
+                eng._d_pos, d_commit_meta=None, host_n_acc=1,
+            )
             gen_ids.append(nxt)
         torch.cuda.synchronize(self.device)
         decode_s = time.perf_counter() - t_dec0
@@ -1275,6 +1284,10 @@ class NanbeigeDFlash2Engine:
 
             eng.cur_pos = pos_start + n_acc
             eng._d_pos.fill_(eng.cur_pos)
+            quest_update_accepted_all_layers_dpos(
+                eng.k_int4, eng.k_sc, eng.k_pmin, eng.k_pmax, eng.k_psc,
+                eng._d_pos, d_commit_meta=None, host_n_acc=n_acc,
+            )
 
             # Commit accepted `n_acc` slices from pre-projected `_df_ctx_k_5x8` / `_df_ctx_v_5x8` (2 tiny copies!)
             if df.ctx_len + n_acc > df.max_draft_ctx:
@@ -1455,7 +1468,11 @@ class NanbeigeDFlash2Engine:
                 break
 
             remaining = max_new_tokens - len(gen_ids)
-            if remaining >= self.u_cycles * 3 and (eng.cur_pos + u_max_toks < eng.max_ctx):
+            if (
+                remaining >= self.u_cycles * 3
+                and (eng.cur_pos + u_max_toks < eng.max_ctx)
+                and (u_max_toks <= int(self._d_u4_out_ring.numel()))
+            ):
                 if df.ctx_len + u_max_toks > df.max_draft_ctx:
                     keep = df.max_draft_ctx - u_max_toks
                     df.draft_k[:, :keep].copy_(df.draft_k[:, df.ctx_len - keep : df.ctx_len].clone())

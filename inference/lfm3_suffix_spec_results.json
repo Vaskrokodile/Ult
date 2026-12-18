@@ -1,52 +1,340 @@
 {
-  "model_path": "LiquidAI/LFM3-1.7B",
-  "mode": "alien_v6_w4a8_spec",
+  "model_path": "E:\\models\\LFM3-1.7B",
+  "mode": "alien_w4a16",
+  "use_poly_swiglu": false,
+  "coarse_lm_rank": 0,
+  "use_int8_kv": false,
   "draft_k": 4,
   "m_verify": 5,
   "max_new_tokens": 128,
+  "runs": 3,
+  "category_medians": {
+    "code_edit": {
+      "b1_median_tok_s": 210.49,
+      "suffix_m5_median_tok_s": 382.39,
+      "speedup_vs_b1": 1.82
+    },
+    "code_gen": {
+      "b1_median_tok_s": 215.49,
+      "suffix_m5_median_tok_s": 226.21,
+      "speedup_vs_b1": 1.05
+    },
+    "open_prose": {
+      "b1_median_tok_s": 220.43,
+      "suffix_m5_median_tok_s": 200.27,
+      "speedup_vs_b1": 0.91
+    }
+  },
+  "all_degen_pass": true,
   "tasks": {
-    "Direct_Fib": {
+    "Prose_MemoryHierarchy": {
+      "category": "open_prose",
+      "prompt_len": 32,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "b1_median_tok_s": 218.28,
+      "b1_all_runs_tok_s": [
+        218.28,
+        219.13,
+        214.81
+      ],
+      "suffix_m5_median_tok_s": 205.65,
+      "suffix_m5_all_runs_tok_s": [
+        209.7,
+        205.65,
+        200.71
+      ],
+      "speedup_vs_b1": 0.94,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 709,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 1,
+        "max_4gram_repeat": 1,
+        "worst_word_4gram": "- **Paged KV Caching**:"
+      },
+      "b1_baseline": {
+        "ttft_ms": 47.5,
+        "tpot_ms": 4.581,
+        "decode_tok_s": 218.28,
+        "peak_vram_mb": 1518.3
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 32,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 10,
+        "b1_fallback_steps": 113,
+        "proposed": 40,
+        "accepted": 4,
+        "alpha": 0.1,
+        "tau_overall": 1.033,
+        "tau_verify": 1.4,
+        "avg_match_us": 13.76,
+        "ttft_ms": 31.64,
+        "tpot_ms": 4.769,
+        "decode_tok_s": 209.7,
+        "e2e_tok_s": 200.86,
+        "peak_vram_mb": 1518.3
+      },
+      "text": "- **Paged KV Caching**: Stores key-value pairs on GPU pages, allocating pages as needed. This avoids fragmented memory usage and ensures pages are contiguous, reducing the need for frequent page swaps. Page allocation is tracked, and only active pages are accessed during decoding, minimizing memory bandwidth usage.\n- **Grouped-Query Attention**: Processes multiple query vectors together, reducing the number of attention computations. This lowers the memory bandwidth required for loading query and key-value pairs, as grouped queries are handled in fewer passes.\n\nBoth techniques optimize GPU memory bandwidth by improving memory access patterns and reducing redundant computations during long-context dec"
+    },
+    "Prose_DistributedConsensus": {
+      "category": "open_prose",
+      "prompt_len": 22,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "b1_median_tok_s": 222.58,
+      "b1_all_runs_tok_s": [
+        225.62,
+        216.03,
+        222.58
+      ],
+      "suffix_m5_median_tok_s": 194.89,
+      "suffix_m5_all_runs_tok_s": [
+        202.4,
+        194.89,
+        194.58
+      ],
+      "speedup_vs_b1": 0.88,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 593,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 2,
+        "max_4gram_repeat": 2,
+        "worst_word_4gram": "- **Leader Election**: Raft"
+      },
+      "b1_baseline": {
+        "ttft_ms": 31.89,
+        "tpot_ms": 4.432,
+        "decode_tok_s": 225.62,
+        "peak_vram_mb": 1518.3
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 22,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 13,
+        "b1_fallback_steps": 111,
+        "proposed": 52,
+        "accepted": 3,
+        "alpha": 0.0577,
+        "tau_overall": 1.024,
+        "tau_verify": 1.231,
+        "avg_match_us": 13.56,
+        "ttft_ms": 30.65,
+        "tpot_ms": 4.941,
+        "decode_tok_s": 202.4,
+        "e2e_tok_s": 194.49,
+        "peak_vram_mb": 1518.3
+      },
+      "text": "   - **Leader Election**: Raft uses a term number and a heartbeat mechanism. When a client sends a request, the server waits for a heartbeat from the current term. If the server receives a heartbeat, it becomes the leader for that term. This process ensures that only one leader can be active per term, preventing conflicts.\n   - **Log Replication**: Once a leader is elected, it replicates log entries to followers. Raft uses a commit index and a safety check. If a follower is slow or partitioned, the leader can continue replicating as long as it doesn't lose the committed entries. The safety"
+    },
+    "CodeGen_LRUCache": {
+      "category": "code_gen",
+      "prompt_len": 36,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "b1_median_tok_s": 211.59,
+      "b1_all_runs_tok_s": [
+        215.81,
+        211.59,
+        211.11
+      ],
+      "suffix_m5_median_tok_s": 236.93,
+      "suffix_m5_all_runs_tok_s": [
+        232.04,
+        237.49,
+        236.93
+      ],
+      "speedup_vs_b1": 1.12,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 455,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 3,
+        "max_4gram_repeat": 3,
+        "worst_word_4gram": "class _Node: __slots__ ="
+      },
+      "b1_baseline": {
+        "ttft_ms": 33.75,
+        "tpot_ms": 4.634,
+        "decode_tok_s": 215.81,
+        "peak_vram_mb": 1520.2
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 36,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 17,
+        "b1_fallback_steps": 81,
+        "proposed": 68,
+        "accepted": 29,
+        "alpha": 0.4265,
+        "tau_overall": 1.296,
+        "tau_verify": 2.706,
+        "avg_match_us": 15.52,
+        "ttft_ms": 34.38,
+        "tpot_ms": 4.31,
+        "decode_tok_s": 232.04,
+        "e2e_tok_s": 220.04,
+        "peak_vram_mb": 1520.2
+      },
+      "text": "class _Node:\n    __slots__ = ('_prev', '_next', '_key', '_value')\n    def __init__(self, key, value):\n        self._prev = None\n        self._next = None\n        self._key = key\n        self._value = value\n\nclass LRUCache:\n    \"\"\"\n    LRU cache with O(1) get and put operations.\n    Implemented using a doubly linked list and a hash map.\n    \"\"\"\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.map = {}  # key -> _Node"
+    },
+    "CodeGen_MinHeap": {
+      "category": "code_gen",
+      "prompt_len": 31,
+      "exact_match": true,
+      "exact_prefix_tokens": 128,
+      "b1_median_tok_s": 219.39,
+      "b1_all_runs_tok_s": [
+        223.16,
+        219.39,
+        202.05
+      ],
+      "suffix_m5_median_tok_s": 215.49,
+      "suffix_m5_all_runs_tok_s": [
+        215.49,
+        208.89,
+        221.15
+      ],
+      "speedup_vs_b1": 0.98,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 471,
+        "word_4gram_max": 2,
+        "tok_4gram_max": 3,
+        "max_4gram_repeat": 3,
+        "worst_word_4gram": "heapq is a min-heap,"
+      },
+      "b1_baseline": {
+        "ttft_ms": 30.63,
+        "tpot_ms": 4.481,
+        "decode_tok_s": 223.16,
+        "peak_vram_mb": 1520.2
+      },
+      "suffix_spec_m5": {
+        "prompt_len": 31,
+        "new_tokens": 128,
+        "draft_k": 4,
+        "m_verify": 5,
+        "verify_calls": 11,
+        "b1_fallback_steps": 101,
+        "proposed": 44,
+        "accepted": 15,
+        "alpha": 0.3409,
+        "tau_overall": 1.134,
+        "tau_verify": 2.364,
+        "avg_match_us": 17.5,
+        "ttft_ms": 33.88,
+        "tpot_ms": 4.641,
+        "decode_tok_s": 215.49,
+        "e2e_tok_s": 205.38,
+        "peak_vram_mb": 1520.2
+      },
+      "text": "import heapq\nfrom typing import List, Any\n\nclass MinHeap:\n    def __init__(self):\n        self._data: List[Any] = []\n\n    def push(self, item: Any) -> None:\n        # heapq is a min-heap, but we need a max-heap? Actually, we can just use heapq with negative values.\n        # To make a min-heap, we can just use heapq. But we need to store the items in a way that the smallest is at the top.\n        # However, heapq is a min-heap, so if we want a max-heap, we can invert"
+    },
+    "CodeEdit_Fib": {
+      "category": "code_edit",
       "prompt_len": 142,
       "exact_match": true,
       "exact_prefix_tokens": 128,
-      "speedup_vs_b1": 1.2,
+      "b1_median_tok_s": 213.47,
+      "b1_all_runs_tok_s": [
+        213.47,
+        211.71,
+        219.28
+      ],
+      "suffix_m5_median_tok_s": 266.22,
+      "suffix_m5_all_runs_tok_s": [
+        262.25,
+        270.83,
+        266.22
+      ],
+      "speedup_vs_b1": 1.25,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 484,
+        "word_4gram_max": 1,
+        "tok_4gram_max": 2,
+        "max_4gram_repeat": 2,
+        "worst_word_4gram": "from typing import Dict"
+      },
       "b1_baseline": {
-        "ttft_ms": 75.68,
-        "tpot_ms": 4.331,
-        "decode_tok_s": 230.9,
-        "peak_vram_mb": 1675.3
+        "ttft_ms": 51.64,
+        "tpot_ms": 4.684,
+        "decode_tok_s": 213.47,
+        "peak_vram_mb": 1536.8
       },
       "suffix_spec_m5": {
         "prompt_len": 142,
         "new_tokens": 128,
         "draft_k": 4,
         "m_verify": 5,
-        "verify_calls": 23,
-        "b1_fallback_steps": 59,
-        "proposed": 92,
-        "accepted": 45,
-        "alpha": 0.4891,
-        "tau_overall": 1.549,
-        "tau_verify": 2.957,
-        "avg_match_us": 20.19,
-        "ttft_ms": 54.59,
-        "tpot_ms": 3.603,
-        "decode_tok_s": 277.5,
-        "e2e_tok_s": 249.9,
-        "peak_vram_mb": 1675.3
+        "verify_calls": 24,
+        "b1_fallback_steps": 51,
+        "proposed": 96,
+        "accepted": 52,
+        "alpha": 0.5417,
+        "tau_overall": 1.693,
+        "tau_verify": 3.167,
+        "avg_match_us": 12.76,
+        "ttft_ms": 50.35,
+        "tpot_ms": 3.813,
+        "decode_tok_s": 262.25,
+        "e2e_tok_s": 239.42,
+        "peak_vram_mb": 1536.8
       },
-      "text": "from functools import lru_cache\n\ndef fib_recursive(n: int) -> int:\n    if n <= 1:\n        return n\n    return fib_recursive(n - 1) + fib_recursive(n - 2)\n# Note: This is the original recursive function, not the iterative one. The iterative version is in fib_memo.\n\ndef fib_memo(n: int, cache: dict = None) -> int:\n    if cache is None:\n        cache = {0: 0, 1: 1}  # Initialize cache with base cases\n    if n not in cache:  # Check if n"
+      "text": "from typing import Dict\n\ndef fib_recursive(n: int) -> int:\n    \"\"\"\n    Recursively compute the nth Fibonacci number.\n    \"\"\"\n    if n <= 1:\n        return n\n    return fib_recursive(n - 1) + fib_recursive(n - 2)\n\ndef fib_memo(n: int, cache: Dict[int, int] = None) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using memoization.\n    The cache is a dictionary that stores previously computed Fibonacci numbers.\n    \"\"\"\n    if cache is None:\n        cache = {0: 0, 1: 1}\n    if n"
     },
-    "HashTable": {
+    "CodeEdit_HashTable": {
+      "category": "code_edit",
       "prompt_len": 223,
       "exact_match": true,
       "exact_prefix_tokens": 128,
-      "speedup_vs_b1": 1.55,
+      "b1_median_tok_s": 207.5,
+      "b1_all_runs_tok_s": [
+        205.53,
+        209.88,
+        207.5
+      ],
+      "suffix_m5_median_tok_s": 498.56,
+      "suffix_m5_all_runs_tok_s": [
+        498.92,
+        496.05,
+        498.56
+      ],
+      "speedup_vs_b1": 2.4,
+      "degen_gate": {
+        "passed": true,
+        "len_ok": true,
+        "loop_ok": true,
+        "stripped_len": 482,
+        "word_4gram_max": 2,
+        "tok_4gram_max": 3,
+        "max_4gram_repeat": 3,
+        "worst_word_4gram": "= [None] * capacity"
+      },
       "b1_baseline": {
-        "ttft_ms": 63.19,
-        "tpot_ms": 5.236,
-        "decode_tok_s": 191.0,
-        "peak_vram_mb": 1687.2
+        "ttft_ms": 60.14,
+        "tpot_ms": 4.866,
+        "decode_tok_s": 205.53,
+        "peak_vram_mb": 1548.5
       },
       "suffix_spec_m5": {
         "prompt_len": 223,
@@ -54,84 +342,20 @@
         "draft_k": 4,
         "m_verify": 5,
         "verify_calls": 25,
-        "b1_fallback_steps": 32,
+        "b1_fallback_steps": 2,
         "proposed": 100,
-        "accepted": 70,
-        "alpha": 0.7,
-        "tau_overall": 2.228,
-        "tau_verify": 3.8,
-        "avg_match_us": 28.49,
-        "ttft_ms": 98.47,
-        "tpot_ms": 3.372,
-        "decode_tok_s": 296.6,
-        "e2e_tok_s": 243.0,
-        "peak_vram_mb": 1687.2
+        "accepted": 100,
+        "alpha": 1.0,
+        "tau_overall": 4.704,
+        "tau_verify": 5.0,
+        "avg_match_us": 5.44,
+        "ttft_ms": 56.95,
+        "tpot_ms": 2.004,
+        "decode_tok_s": 498.92,
+        "e2e_tok_s": 410.92,
+        "peak_vram_mb": 1548.5
       },
-      "text": "class HashTable:\n    @param capacity: int, default 16\n    @param self: HashTable instance\n    @param keys: list of None, length capacity\n    @param values: list of None, length capacity\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n    @param __init(self, capacity=)\n"
-    },
-    "QuickSort": {
-      "prompt_len": 181,
-      "exact_match": true,
-      "exact_prefix_tokens": 128,
-      "speedup_vs_b1": 1.42,
-      "b1_baseline": {
-        "ttft_ms": 112.13,
-        "tpot_ms": 5.431,
-        "decode_tok_s": 184.1,
-        "peak_vram_mb": 1687.2
-      },
-      "suffix_spec_m5": {
-        "prompt_len": 181,
-        "new_tokens": 128,
-        "draft_k": 4,
-        "m_verify": 5,
-        "verify_calls": 29,
-        "b1_fallback_steps": 43,
-        "proposed": 116,
-        "accepted": 55,
-        "alpha": 0.4741,
-        "tau_overall": 1.764,
-        "tau_verify": 2.897,
-        "avg_match_us": 29.03,
-        "ttft_ms": 106.96,
-        "tpot_ms": 3.829,
-        "decode_tok_s": 261.2,
-        "e2e_tok_s": 215.8,
-        "peak_vram_mb": 1687.2
-      },
-      "text": "def quicksort(arr, low=0, high=None, pivot=arr[high] if high is not None else None, i=0, f=0, s=0, l=0, h=0, p=0, a=0, b=0, c=0, d=0, e=0, f=0, arr=arr, l=0, h=0, p=0, a=0, b=0, c=0, d=0, e=0, f=0, i=0, j=0, k=0, arr=arr"
-    },
-    "Structured_JSON_Prose": {
-      "prompt_len": 162,
-      "exact_match": true,
-      "exact_prefix_tokens": 128,
-      "speedup_vs_b1": 1.39,
-      "b1_baseline": {
-        "ttft_ms": 103.34,
-        "tpot_ms": 5.646,
-        "decode_tok_s": 177.1,
-        "peak_vram_mb": 1687.2
-      },
-      "suffix_spec_m5": {
-        "prompt_len": 162,
-        "new_tokens": 128,
-        "draft_k": 4,
-        "m_verify": 5,
-        "verify_calls": 24,
-        "b1_fallback_steps": 64,
-        "proposed": 96,
-        "accepted": 39,
-        "alpha": 0.4062,
-        "tau_overall": 1.443,
-        "tau_verify": 2.625,
-        "avg_match_us": 29.37,
-        "ttft_ms": 117.4,
-        "tpot_ms": 4.064,
-        "decode_tok_s": 246.1,
-        "e2e_tok_s": 202.0,
-        "peak_vram_mb": 1687.2
-      },
-      "text": "{\n  \"servicesServiceNameAuthGatewayRegionUsEast1PortOppurator: 8443, maxRetries: 3, timeoutMs: 1500, \"serviceNameBillingWorkerRegionEuWest1PortOppurator: 9090, maxRetries: 5, timeoutMs: 3000, \"telemetryIngestRegionApSouth1PortOppurator: 8080, maxRetries: 4, timeoutMs: 2000\"\n}\n```\n\nExplanation: The JSON is malformed; it should be an array of objects, each with keys: service"
+      "text": "class HashTable:\n    def __init__(self, capacity=16):\n        self.capacity = capacity\n        self.size = 0\n        self.keys = [None] * capacity\n        self.values = [None] * capacity\n\n    def _index(self, key):\n        idx = hash(key) % self.capacity\n        while self.keys[idx] is not None and self.keys[idx] != key:\n            idx = (idx + 1) % self.capacity\n        return idx\n\n    def put(self, key, value):\n        idx = self._index(key)\n        if self.keys[idx] is None"
     }
   }
 }

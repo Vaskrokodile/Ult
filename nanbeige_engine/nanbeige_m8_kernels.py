@@ -21,6 +21,7 @@ Upgraded v2 architecture:
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import sys
@@ -1375,10 +1376,12 @@ extern "C" __global__ void q4_1_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
         __syncthreads();
     }
 
-    sm_act[col0][local_base + g]     = m8_silu(fg0) * fu0;
-    sm_act[col1][local_base + g]     = m8_silu(fg1) * fu1;
-    sm_act[col0][local_base + g + 8] = m8_silu(fg2) * fu2;
-    sm_act[col1][local_base + g + 8] = m8_silu(fg3) * fu3;
+    int r0 = base_row + g;
+    int r1 = base_row + g + 8;
+    sm_act[col0][local_base + g]     = (r0 < N && col0 < T) ? (m8_silu(fg0) * fu0) : 0.0f;
+    sm_act[col1][local_base + g]     = (r0 < N && col1 < T) ? (m8_silu(fg1) * fu1) : 0.0f;
+    sm_act[col0][local_base + g + 8] = (r1 < N && col0 < T) ? (m8_silu(fg2) * fu2) : 0.0f;
+    sm_act[col1][local_base + g + 8] = (r1 < N && col1 < T) ? (m8_silu(fg3) * fu3) : 0.0f;
     __syncthreads();
 
     int base_grp = blockIdx.x * 2;
@@ -1826,10 +1829,12 @@ extern "C" __global__ void q3_1_g64_fused_gate_up_swiglu_q8_1_tc_t8_kernel(
         __syncthreads();
     }
 
-    sm_act[col0][local_base + g]     = m8_silu(fg0) * fu0;
-    sm_act[col1][local_base + g]     = m8_silu(fg1) * fu1;
-    sm_act[col0][local_base + g + 8] = m8_silu(fg2) * fu2;
-    sm_act[col1][local_base + g + 8] = m8_silu(fg3) * fu3;
+    int r0 = base_row + g;
+    int r1 = base_row + g + 8;
+    sm_act[col0][local_base + g]     = (r0 < N && col0 < T) ? (m8_silu(fg0) * fu0) : 0.0f;
+    sm_act[col1][local_base + g]     = (r0 < N && col1 < T) ? (m8_silu(fg1) * fu1) : 0.0f;
+    sm_act[col0][local_base + g + 8] = (r1 < N && col0 < T) ? (m8_silu(fg2) * fu2) : 0.0f;
+    sm_act[col1][local_base + g + 8] = (r1 < N && col1 < T) ? (m8_silu(fg3) * fu3) : 0.0f;
     __syncthreads();
 
     int base_grp = blockIdx.x * 2;
@@ -1993,6 +1998,105 @@ extern "C" __global__ void quest_update_t8_chronological_kernel(
             float fmax = -1e30f;
             int byte_i = d >> 1;
             int nib_sh = (d & 1) << 2;
+            int t_base = page << 5;
+            for (int t = 0; t < 32; ++t) {
+                long long s_t = (long long)(t_base + t) * n_head_kv + kh;
+                unsigned char kb = __ldg(k_int4 + s_t * 64 + byte_i);
+                float ks_t = m8_f16_to_f32(__ldg(k_sc_f16 + s_t * 4 + warp));
+                float kv = (float)((int)((kb >> nib_sh) & 0xFu) - 8) * ks_t;
+                fmin = fminf(fmin, kv);
+                fmax = fmaxf(fmax, kv);
+            }
+            float local_am = m8_warp_max_xor(fmaxf(fabsf(fmin), fabsf(fmax)));
+            if (lane == 0) sm_red[warp] = local_am;
+            __syncthreads();
+            float p_amax = fmaxf(fmaxf(sm_red[0], sm_red[1]), fmaxf(sm_red[2], sm_red[3]));
+            float psc = fmaxf(p_amax * (1.0f / 127.0f), 1e-6f);
+            k_pmin_i8[p_slot * 128 + d] = (signed char)max(-127, min(127, __float2int_rn(fmin / psc)));
+            k_pmax_i8[p_slot * 128 + d] = (signed char)max(-127, min(127, __float2int_rn(fmax / psc)));
+            if (d == 0) k_psc_f16[p_slot] = m8_f32_to_f16(psc);
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
+// 3B. Post-Acceptance Quest Super-Page Update Across ALL Quest Layers
+//     Fixes RED-TEAM CRITICAL #6: updates k_pmin/k_pmax/k_psc ONLY for the
+//     n_acc ACCEPTED tokens [base_pos .. base_pos + n_acc - 1], NEVER for
+//     rejected drafts! Reads quantized INT4 K directly from k_int4/k_sc.
+//     Grid: (n_head_kv, n_quest_layers), Block: (128,) -> 1 launch/cycle!
+// ============================================================================
+extern "C" __global__ void quest_update_accepted_all_layers_kernel(
+    const unsigned char* __restrict__ k_int4_all,     // [num_kv_layers, max_ctx, n_head_kv, 64]
+    const unsigned short* __restrict__ k_sc_f16_all,  // [num_kv_layers, max_ctx, n_head_kv, 4]
+    signed char* __restrict__ k_pmin_i8_all,          // [n_quest_layers, max_pages, n_head_kv, 128]
+    signed char* __restrict__ k_pmax_i8_all,          // [n_quest_layers, max_pages, n_head_kv, 128]
+    unsigned short* __restrict__ k_psc_f16_all,       // [n_quest_layers, max_pages, n_head_kv]
+    const int* __restrict__ d_pos_after,              // [1] INT32 (pos AFTER advancing by n_acc)
+    const int* __restrict__ d_commit_meta,            // [3] INT32 ([n_acc, ...]) or nullptr
+    int host_n_acc,                                   // used if d_commit_meta == nullptr
+    int max_ctx,
+    int max_pages,
+    int n_head_kv
+) {
+    int kh = blockIdx.x;
+    int ql = blockIdx.y;
+    int d = threadIdx.x;
+    int lane = d & 31;
+    int warp = d >> 5;
+    int byte_i = d >> 1;
+    int nib_sh = (d & 1) << 2;
+
+    int n_acc = (d_commit_meta != nullptr) ? __ldg(d_commit_meta + 0) : host_n_acc;
+    if (n_acc <= 0) return;
+    int base_pos = __ldg(d_pos_after) - n_acc;
+    if (base_pos < 0) return;
+
+    const unsigned char* k_int4 = k_int4_all + ((long long)ql * max_ctx * n_head_kv) * 64;
+    const unsigned short* k_sc_f16 = k_sc_f16_all + ((long long)ql * max_ctx * n_head_kv) * 4;
+    signed char* k_pmin_i8 = k_pmin_i8_all + ((long long)ql * max_pages * n_head_kv) * 128;
+    signed char* k_pmax_i8 = k_pmax_i8_all + ((long long)ql * max_pages * n_head_kv) * 128;
+    unsigned short* k_psc_f16 = k_psc_f16_all + ((long long)ql * max_pages * n_head_kv);
+
+    __shared__ float sm_red[4];
+
+    for (int m = 0; m < n_acc; ++m) {
+        int pos = base_pos + m;
+        if (pos >= max_ctx) break;
+        int page = pos >> 5;
+        int off = pos & 31;
+        long long p_slot = (long long)page * n_head_kv + kh;
+
+        if (off < 31) {
+            long long s_t = (long long)pos * n_head_kv + kh;
+            unsigned char kb = __ldg(k_int4 + s_t * 64 + byte_i);
+            float ks_t = m8_f16_to_f32(__ldg(k_sc_f16 + s_t * 4 + warp));
+            float kr = (float)((int)((kb >> nib_sh) & 0xFu) - 8) * ks_t;
+
+            if (off == 0) {
+                float k_amax = m8_warp_max_xor(fabsf(kr));
+                if (lane == 0) sm_red[warp] = k_amax;
+                __syncthreads();
+                float p_amax = fmaxf(fmaxf(sm_red[0], sm_red[1]), fmaxf(sm_red[2], sm_red[3]));
+                float psc = fmaxf(p_amax * (1.0f / 64.0f), 1e-6f);
+                int qi = max(-127, min(127, __float2int_rn(kr / psc)));
+                k_pmin_i8[p_slot * 128 + d] = (signed char)qi;
+                k_pmax_i8[p_slot * 128 + d] = (signed char)qi;
+                if (d == 0) k_psc_f16[p_slot] = m8_f32_to_f16(psc);
+                __syncthreads();
+            } else {
+                float psc = m8_f16_to_f32(k_psc_f16[p_slot]);
+                int qi = max(-127, min(127, __float2int_rn(kr / psc)));
+                int mn = (int)k_pmin_i8[p_slot * 128 + d];
+                int mx = (int)k_pmax_i8[p_slot * 128 + d];
+                if (qi < mn) k_pmin_i8[p_slot * 128 + d] = (signed char)qi;
+                if (qi > mx) k_pmax_i8[p_slot * 128 + d] = (signed char)qi;
+                __syncthreads();
+            }
+        } else {
+            float fmin = 1e30f;
+            float fmax = -1e30f;
             int t_base = page << 5;
             for (int t = 0; t < 32; ++t) {
                 long long s_t = (long long)(t_base + t) * n_head_kv + kh;
@@ -2680,7 +2784,7 @@ def _get_m8_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_NANBEIGE, exist_ok=True)
         _M8_MOD = compile_and_load(
             _M8_CUDA_SRC,
-            name="nanbeige_m8_kernels_v7_exact",
+            name="nanbeige_m8_kernels_v9_redteam_clean",
             cache_dir=PTX_CACHE_DIR_NANBEIGE,
         )
     return _M8_MOD
@@ -2958,6 +3062,32 @@ def rope_kv_int4_write_t8_dpos(
     return q_rot_t8
 
 
+def quest_update_accepted_all_layers_dpos(
+    k_int4_all: torch.Tensor,
+    k_sc_f16_all: torch.Tensor,
+    k_pmin_i8_all: torch.Tensor,
+    k_pmax_i8_all: torch.Tensor,
+    k_psc_f16_all: torch.Tensor,
+    d_pos_after: torch.Tensor,
+    d_commit_meta: Optional[torch.Tensor] = None,
+    host_n_acc: int = 0,
+) -> None:
+    """Post-acceptance Quest super-page update across all Quest layers (1 launch, ZERO rejected-draft pollution!)."""
+    n_quest_layers = int(k_pmin_i8_all.shape[0])
+    max_pages = int(k_pmin_i8_all.shape[1])
+    n_head_kv = int(k_pmin_i8_all.shape[2])
+    max_ctx = int(k_int4_all.shape[1])
+    meta_arg = d_commit_meta if d_commit_meta is not None else ctypes.c_void_p(0)
+    _get_m8_module().get_kernel("quest_update_accepted_all_layers_kernel").launch(
+        (n_head_kv, n_quest_layers),
+        (128,),
+        (
+            k_int4_all, k_sc_f16_all, k_pmin_i8_all, k_pmax_i8_all, k_psc_f16_all,
+            d_pos_after, meta_arg, int(host_n_acc), int(max_ctx), int(max_pages), int(n_head_kv),
+        ),
+    )
+
+
 class GQA6Int4VerifyM8Scratch:
     """Pre-allocated CUDAGraph-safe scratch buffers for `gqa6_int4_verify_m8_sparse_attn_dpos`."""
 
@@ -3169,6 +3299,7 @@ __all__ = [
     "q3_1_g64_fused_qkv_t8",
     "q3_1_g64_fused_gate_up_swiglu_q8_1_t8",
     "rope_kv_int4_write_t8_dpos",
+    "quest_update_accepted_all_layers_dpos",
     "GQA6Int4VerifyM8Scratch",
     "gqa6_int4_verify_m8_sparse_attn_dpos",
     "dflash2_noncausal_gqa6_attn_dctx",
