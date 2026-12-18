@@ -2082,12 +2082,17 @@ extern "C" __global__ void gqa6_int4_verify_m8_split_v2_kernel(
 
     int n_pages = __ldg(d_n_pages);
     int pos = __ldg(d_pos);
-    int chunk = (n_pages + n_splits - 1) / n_splits;
+    // Chronological invariance fix: for n_pages <= 16 (ctx <= 512), run all pages + self-block
+    // chronologically on sp=0 so online softmax is 100% bit-for-bit invariant to pos_start, m,
+    // df_vlim, and U! For long contexts (n_pages > 16, e.g. 40pg @ 128K), keep full n_splits
+    // parallelism and attach the causal self-block to sp_self = (n_pages - 1) / chunk.
+    int chunk = (n_pages <= 16) ? max(1, n_pages) : ((n_pages + n_splits - 1) / n_splits);
     int p_start = sp * chunk;
     int p_end = min(p_start + chunk, n_pages);
+    int sp_self = (n_pages > 0) ? ((n_pages - 1) / chunk) : 0;
 
     // Early exit for idle splits on short contexts (zero work!)
-    if (p_start >= n_pages && sp > 0) {
+    if (p_start >= n_pages && sp != sp_self) {
         if (lane == 0) {
             #pragma unroll
             for (int ml = 0; ml < 4; ++ml) {
@@ -2176,7 +2181,7 @@ extern "C" __global__ void gqa6_int4_verify_m8_split_v2_kernel(
         __syncthreads();
     }
 
-    if (sp == 0) {
+    if (sp == sp_self) {
         int max_ti = (mg == 0) ? 4 : 8;
         if (tid < max_ti * 4) {
             int ti = tid >> 2;
@@ -2675,7 +2680,7 @@ def _get_m8_module() -> CudaModule:
         os.makedirs(PTX_CACHE_DIR_NANBEIGE, exist_ok=True)
         _M8_MOD = compile_and_load(
             _M8_CUDA_SRC,
-            name="nanbeige_m8_kernels_v6_tc",
+            name="nanbeige_m8_kernels_v7_exact",
             cache_dir=PTX_CACHE_DIR_NANBEIGE,
         )
     return _M8_MOD
