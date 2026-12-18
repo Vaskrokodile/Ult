@@ -106,9 +106,12 @@ enable_testing()
 
 add_executable(ult_tests
     csrc/tests/test_main.cpp
+    csrc/tests/test_quant.cu
+    csrc/tests/test_attn_moe.cu
+    csrc/tests/test_megakernel.cu
 )
 target_link_libraries(ult_tests
     PRIVATE ult_kernels ult_compile_options CUDA::cudart
 )
 
-add_test(NAME ult_core_tests COMMAND ult_tests)
+add_test(NAME ult_aot_full_tests COMMAND ult_tests)

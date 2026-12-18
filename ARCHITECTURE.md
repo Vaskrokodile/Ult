@@ -1,6 +1,6 @@
 # `ult` — System & Kernel Architecture (`ARCHITECTURE.md`)
 
-> Deep technical reference for `ult` (GitHub: `Vaskrokodile/Ult`). Covers the zero-dependency NVRTC/Driver runtime, all 5 tracks, exact quantization bit layouts, memory hierarchies, and module catalog.
+> Deep technical reference for `ult` (GitHub: `Vaskrokodile/Ult`). Covers the new **Production AOT C++20/CUDA 13.3 kernel library (`ult_kernels.dll`, see [`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md))**, the zero-dependency NVRTC/Driver runtime, all tracks, exact quantization bit layouts, memory hierarchies, and module catalog.
 
 ---
 
