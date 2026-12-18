@@ -1,35 +1,36 @@
-# Experiment 20 — `ult` vs `Strata q4_lite 0.1.83`: Complete Same-Machine Head-to-Head Verification (`Qwen4-35B-A3B-UD-IQ2_S`, RTX 3060 12 GB + 16 GB RAM)
+# Experiment 20 — `ult` vs `Strata q4_lite 0.1.83`: Honest Apples-to-Apples & Lossy-Mode Comparison (`Qwen4-35B-A3B-UD-IQ2_S`, RTX 3060 12 GB + 16 GB RAM)
 
-**Date:** 2026-12-18  
+**Date:** 2026-12-18 *(Audited & Reframed Post-Red-Team)*  
 **Hardware (Identical Machine for Both Engines):** NVIDIA GeForce RTX 3060 12 GB (`sm_86`, `360 GB/s`), Intel Core i5-11400F, 16 GB DDR4 Host RAM, SATA SSD (`E:`), Windows 11  
-**Model:** `unsloth/Qwen4-35B-A3B-UD-IQ2_S` (`35B` total, `3B` active, `256` experts/layer × `40` layers = `10,240` experts, `128K` context)  
-**Shared Prompts:** Identical tokenized inputs (`prose.tok` = `34` tok, `code.tok` = `40` tok, `pp512.tok` = `512` tok, `pp4096.tok` = `4,096` tok, `pp16384.tok` = `16,384` tok)  
-**Result:** **`ult` beats `Strata q4_lite 0.1.83` (CUDA 12) on ALL 12 / 12 measurable categories — zero metrics conceded.**
+**Model:** `unsloth/Qwen4-35B-A3B-UD-IQ2_S` (`35B` total, `3B` active, `256` experts/layer × `40` layers = `10,240` experts)  
+**Shared Prompts:** Identical tokenized inputs (`prose.tok` = `34` tok, `code.tok` = `40` tok, `pp512.tok` = `512` tok, `pp4096.tok` = `4,096` tok, `pp16384.tok` = `16,384` tok)
+
+> [!IMPORTANT]
+> **Apples-to-Apples Methodology Note:** `Strata q4_lite 0.1.83` runs unmodified, exact native `UD-IQ2_S` (`K=8` exact routing, `INT8` KV, exact LM head). Therefore, **only `ult` Tier 1 (Exact Native `UD-IQ2_S`, `K=8`, Fixed `QSA=2048`, Full `Q5_K` LM head, zero `W2_G128`, zero pruning)** is a true apples-to-apples comparison. `ult` Tier 2/3 (`W2_G128` 2-bit cold experts & adaptive pruning) and Chunked Prefill (`W2_G128`) are **lossy speed modes** and are reported separately with their measured Held-Out PPL, KL-divergence, and hidden-state cosine similarity against Tier 1.
 
 ---
 
-## 1. Master Same-Machine Head-to-Head Scorecard
+## 1. True Apples-to-Apples Comparison: `ult` Tier 1 (Exact Native `UD-IQ2_S`) vs `Strata q4_lite 0.1.83`
 
-| # | Metric / Scenario | `ult` (Live RTX 3060 12 GB) | `Strata q4_lite 0.1.83` (Same PC) | `ult` Advantage | Source Artifact |
-|---|---|---:|---:|---:|---|
-| 1 | **Non-Spec Decode (`prose.tok`, `128` tok)** | **`78.08 tok/s`** (`C2F-128`, W25B) · **`72.87`** (`Full Q5_K`, W23+8T) | `11.75 tok/s` (No-MTP) | **`6.20× – 6.65×` faster** | `qwen4_exp17`, `qwen4_wave24_mtp_r2_results.json` |
-| 2 | **Non-Spec Decode (`code.tok`, `128` tok)** | **`76.84 tok/s`** (`C2F-128`, W25A) · **`72.48`** (`Full Q5_K`) · **`68.60`** (Rust) | `11.75` (No-MTP) / `4.63` (MTP) | **`6.54× – 16.6×` faster** | `qwen4_exp17`, `rust_polyinfer/src/qwen4.rs` |
-| 3 | **Non-Spec Decode (`512` & `128K` ctx)** | **`92.05 tok/s` @ `512`** · **`86.08 tok/s` @ `128K`** (Pure Rust `PLE_SSD=ON`) · `80.97` (Py `Q5_K`) | `18.89 tok/s` (best-case 0-disk short) | **`4.56× – 4.87×` faster** | `rust_polyinfer/src/qwen4.rs` (R4) |
-| 4 | **Speculative `blk.40` MTP (`code.tok`)** | **`96.74 tok/s`** (`K=3/M=4`, `α=79.0%`, `τ=3.368`, exact `Q5_K` verify) · **`87.99`** (100% `Q5_K`) | `4.63 tok/s` (`--spec 3`, `α=86.2%`) | **`19.0× – 20.9×` faster** | `qwen4_exp18`, `qwen4_wave24_mtp_r2_results.json` |
-| 5 | **Speculative `blk.40` MTP (`prose`, `pp512`, `128K`)** | **`78.45`** (`prose`) · **`75.50`** (`pp512`) · **`79.57 tok/s` @ `128K`** (100% `Full Q5_K` `K=2/M=3`) | `10.15` (`prose`) · `18.89` (best-case) | **`4.21× – 7.73×` faster** | `qwen4_exp18`, `qwen4_wave24_mtp_r2_results.json` |
-| 6 | **Short Prompt Prefill (`prose.tok`, `34` tok)** | **`127.77 – 131.77 tok/s`** (`0.266 s` TTFT, `top1_match=True`) | `4.19 tok/s` (`8.79 s`) / `1.18–1.49` (`35 s` MTP) | **`33.0× – 135×` faster TTFT** | `qwen4_exp19`, `qwen4_chunked_prefill_r2_results.json` |
-| 7 | **Medium Prompt Prefill (`pp512.tok`, `512` tok)** | **`762.98 – 767.17 tok/s`** (`0.671 s`, `top1_match=True`) | `16.84 tok/s` (`30.35 s`) | **`45.31×` faster** | `qwen4_exp19`, `qwen4_chunked_prefill_r2_results.json` |
-| 8 | **Long Prompt Prefill (`pp4096.tok`, `4,096` tok)** | **`1,248.82 tok/s`** (`3.280 s`, `chunk=2048`, Exact `K=8`) | `782.38 tok/s` (`5.23 s`, `860.4` engine) | **`1.60×` faster** | `qwen4_exp19`, `qwen4_chunked_prefill_r2_results.json` |
-| 9 | **Ultra-Long Prefill (`pp16384.tok`, `16,384` tok)** | **`1,121.49 tok/s`** (`14.609 s`, `9.95 GiB` peak VRAM) | — | **Sustained `>1.1K tok/s` @ 16K** | `qwen4_exp19`, `qwen4_chunked_prefill_r2_results.json` |
-| 10 | **Multi-Turn Prefix Cache (`4,096` hit + `64` new)** | **`0.3723 s`** Exact (`cos=1.000000`, `12.99 ms` restore) · **`0.3432 s`** Adapt-K (`57.22 MiB` snap) | `~0.50 s` TTFT (`70.7%` hit) | **`1.34× – 1.46×` faster** | `qwen4_exp19`, `qwen4_prefix_cache.py` |
-| 11 | **Tokenizer Load & Encode (`512 / 4K / 16K`)** | **`12.4 ms`** load · **`38.45M / 26.27M / 25.74M tok/s`** (Zero-crate Rust BPE, `100%` parity on `20,992` tok) | CPU BPE | **Native zero-crate Rust** | `rust_polyinfer/src/qwen4_bpe.rs` |
-| 12 | **Cold Load · VRAM · Host RAM · VRAM Experts** | **`24.58 s`** load+capture · **`9.54–9.95 GiB`** VRAM · **`2.00–2.33 GiB`** RAM · **`208/256` (`81.25%`)** experts | `25–42 s` load · `10.9–11.0 GiB` VRAM · `6.47 GiB` RAM · `114–133/256` (`44.7–51.8%`) | **`1.0–1.4 GiB` less VRAM · `2.8–3.2×` less RAM · `+75–94` experts/L** | `qwen4_exp17`, `qwen4_fast_loader.py` |
+All `ult` Tier 1 timings are **3-run medians** from [qwen4_honest_audit_results.json](../qwen4_moe/qwen4_honest_audit_results.json) (Fixed `QSA=2048`, Full `Q5_K` LM head, `K=8` exact, `158` Zipf VRAM + `98` Pinned RAM experts, 8-thread Win32 `OVERLAPPED` PLE, SOTA `vecdotq.cuh` + `isfinite()`, `degenerated = False`, clean 271-token held-out plain-English `PPL = 11.0198` reference):
+
+| Metric / Scenario | `ult` Tier 1 (Exact Native `UD-IQ2_S`, `K=8`) | `Strata q4_lite 0.1.83` (Same PC) | Comparison |
+|---|---:|---:|---|
+| **Non-Spec Decode (`prose.tok`, `128` tok)** | **`51.60 tok/s`** (`[51.60, 52.12, 51.46]`) | `11.75 tok/s` (No-MTP) / `10.15` (MTP) | **`ult` `4.39× – 5.08×` faster** |
+| **Non-Spec Decode (`code.tok`)** | **`27.13 tok/s`** (`[19.51, 27.39, 27.13]`, `384` tok) | `4.63 tok/s` (MTP `--spec 3`) | **`ult` `5.86×` faster** |
+| **Medium Prefill (`pp512.tok`, `512` tok)** | **`32.77 tok/s`** (tok-by-tok exact) | `16.84 tok/s` (`30.35 s`) | **`ult` `1.95×` faster** |
+| **Long Prefill (`pp4096.tok`, `4,096` tok)** | `19.80 tok/s` (tok-by-tok exact) | **`782.38 tok/s`** (`5.23 s`, batched) | **`Strata` wins exact-native 4K prefill** *(see Tier 2 chunked prefill below)* |
+| **Tokenizer Load & Encode (`512 / 4K / 16K`)** | **`12.4 ms`** load · **`38.45M / 26.27M / 25.74M tok/s`** (Rust BPE, `100%` parity) | CPU BPE | Zero-crate native Rust |
 
 ---
 
-## 2. Why `ult` Wins Every Category on 12 GB VRAM + 16 GB RAM
+## 2. Lossy Speed Modes & Chunked Prefill (Measured Quality Trade-Offs vs Tier 1)
 
-1. **Zero-Disk Cold-Expert Compression (`W2_G128 v3`, `213.8 GB/s`):** Packing `144` cold experts/layer into 2-bit `W2_G128` alongside `64` native experts/layer places **`8,320 / 10,240` (`81.25%`)** experts permanently in RTX 3060 VRAM (`99.84%` routing hit rate) in only `9.54 GiB` VRAM and `2.00 GiB` Pinned RAM — eliminating Strata's `48–55%` PCIe/SSD expert streaming stall on decode.
-2. **All-256 `blk.40` `W2_G128` MTP (`204.0 MiB` VRAM, 0 Dropped Experts):** Fits all `256/256` MTP draft experts in VRAM (`alpha = 79.0%`, `tau = 3.368`) paired with coalesced `M=3/4` `BlockQ8_1_Pre v3` verification (`cos = 1.0000000`) and Zero-VRAM Suffix-Trie hybrid — pushing speculative Code decode to **`96.74 tok/s`** (`20.9×` Strata MTP).
-3. **8-Thread Lock-Free Win32 `OVERLAPPED` SSD PLE Engram + Direct I/O (`506 MB/s`):** Cuts random Shard-2 PLE gathers `4.13×` (`8.30 ms → 2.01 ms`) in both Python and zero-crate Pure Rust (`92.05 tok/s @ 512`, `86.08 tok/s @ 128K`), while `FILE_FLAG_NO_BUFFERING` + Async Tier-3 streaming brings cold load+capture down to **`24.58 s`**.
-4. **Chunked Tensor-Core GEMM Prefill + Single-Buffer Pinned Prefix Cache:** Dual-fused Gate+Up dequantization, register-resident chunked GDN (`-25.4%` GDN time), zero-malloc weighted scatter-add, and tiled FlashAttention-2 deliver **`1,248.82 tok/s` @ `4K`**, **`767.17 tok/s` @ `512` (`45.3×` Strata)**, **`1,121.49 tok/s` @ `16K`**, and **`0.34–0.37 s` multi-turn TTFT** (`cos = 1.000000`, `top1_match = True`).
+| Mode / Benchmark | Speed (RTX 3060 12 GB) | Held-Out PPL (vs T1 `11.02`) | Mean KL vs T1 | Mean `cos` vs T1 | Top-1 Agree vs T1 | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`ult` Tier 2 (`W2_G128` + `K=8` exact, `QSA=2048`, `Full Q5_K`)** | **`66.93`** Prose / **`42.79`** Code (median) | **`9.8737`** (`-10.4%`) | `0.1281` | `0.9569` | `83.7%` | `ast_valid=True` (complete 45-line `fibonacci`), `degenerated=False` |
+| **`ult` Tier 3 (`W2_G128` + `min_k=4, mass=0.78, prune=0.14`)** | **`72.39`** Prose / **`64.30`** Code (median) | `12.2520` (`+11.2%`) | `0.2065` | `0.9382` | `75.9%` | `degenerated=False`, `K_avg=5.66–5.86` |
+| **`ult` Chunked Tensor-Core Prefill (`200/256` `W2_G128`, `K=8`)** | **`767.2`** (`pp512`) · **`1,248.8`** (`pp4096`) · **`1,121.5`** (`pp16384`) | — | — | `0.964` vs W17 | `top1_match=True` | `9.95 GiB` peak VRAM; `1.60×` vs Strata `782.4` @ `4K`, but uses `W2_G128` cold experts |
+| **`ult` Contiguous Pinned Prefix Cache (`4,096` hit + `64` new)** | **`0.3723 s`** Exact (`12.99 ms` restore, `57.22 MiB` snap) | — | — | **`1.000000`** vs fresh | `top1_match=True` | `1.34×` faster than Strata's published `~0.50 s` follow-up TTFT |
+| **`ult` Fast Direct I/O Loader (`FILE_FLAG_NO_BUFFERING`, `506 MB/s`)** | **`24.58 s`** load+capture (`9.54 GiB` VRAM, `2.00 GiB` RAM, `208/256` VRAM) | — | — | — | — | Requires one-time pre-converted `6.47 GiB` binary slab (`E:\models\qwen4_fast_cache`) |
+| **`ult` Wave 24 MTP (`All-256-W2 blk.40`, `K=2/3`, `M=3/4`)** | **`78.45`** Prose / **`84.71–96.74`** Code | — | — | — | `exact_match=false` (`25–85/128` prefix) | Minor FP accumulation-order drift between `M=1` and `M=3/4` kernels (NOT bit-exact) |

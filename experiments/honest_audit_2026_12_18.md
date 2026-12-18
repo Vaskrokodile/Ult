@@ -1,0 +1,34 @@
+# Engineering & Benchmark Honesty Audit (`2026-12-18`)
+
+> **Transparency Note:** Following an external code & benchmark audit by `@SynorosHQ` (thank you for the exact line-number receipts) and our own independent hostile Red-Team audit ([REDTEAM_BUG_AUDIT.md](../docs/REDTEAM_BUG_AUDIT.md)) and SOTA kernel comparison against `llama.cpp`, `vLLM`, `SGLang`/`FlashInfer`, and `Strata` ([SOTA_KERNEL_COMPARISON.md](../docs/SOTA_KERNEL_COMPARISON.md)), we audited every track, fixed **all 6 CRITICAL and 7 HIGH bugs**, retired every collapsed/misleading headline claim, and re-ran strict **Held-Out Perplexity (PPL), KL-divergence, real dynamic exactness, and automated Degeneration Gate** benchmarks on our RTX 3060 12 GB.
+
+---
+
+## 1. Invalid / Misleading Claims Retired & Replaced
+
+| Track | Retired Claim | Root Cause Found in Audit | New Verified Honest Result (RTX 3060 12 GB, Median) |
+|---|---|---|---|
+| **Track 4 (`Nanbeige4.3-3B`)** | ~~`278.65 tok/s` Direct Code / `250.47 @ 128K` / hardcoded `"exact": True`~~ | `Hybrid 16L Q3_1` collapsed on `Direct_FibDP` into 255 spaces + 64 newlines (`stripped_len=0`), inflating `tau=6.7`; `250.47` extrapolated from that whitespace; `"exact": True` was hardcoded; 3 verifier bugs (`atomicAdd`, U7 TC tile shift, out-of-order split-KV) caused `U=4 != U=8`. | **Pure `Q4_1` (`mlp_q3=0`):** **`113.39 tok/s` median** (`143.68` valid `Direct_FibDP`, `125.37` `HashTable`, `113.39` `Chat_Code`, `101.29` `Chat_Math`, `83.92` `Chat_Prose`), **`PPL = 5.0338` (`+0.85%` vs BF16 `4.9914`)**, **100% dynamically verified `exact_match = True` (`128/128`)** across `U=4/8` & `df_vlim`, **5/5 `DEGEN_PASS`**. Synthetic-KV `128K` bandwidth: `31.24 ms/cyc` (`40pg` Quest). |
+| **Track 2 (`LFM3-1.7B`)** | ~~`710.0 tok/s` `--suffix-m5` / `410.2 tok/s` @ `"94.1% accuracy"` / `355.69 @ 128K`~~ | `cos=0.9411` is NOT accuracy (`1/32` greedy parity, `top1=False`); old `alien_v8` (`poly_silu` + `C2F-128` + `gate_thresh=0.15`) had **`PPL = 80.00` vs BF16 `26.95`** (`ΔPPL = +53.05`!) and degenerated into repetition loops (`@param __init` ×8); Rust `lfm3.rs` left Quest tables zeroed. | **`alien_w4a16_exact_full` + Exact `expf` SiLU + INT8 `uint4+dp4a` Split-KV:** **`PPL = 31.4339` (`+4.49` vs BF16 `26.95`)**, **`DEGEN_PASS = True`**, **`224.34 tok/s` median** (`3.92×` BF16 `57.3`); Python `--suffix-m5` **6/6 `EXACT=True (128/128)`** (`382.4` code-edit, `226.2` code-gen, `200.3` open prose); **Real Needle Retrieval `PASS`** at `512` (`202.0`), `4K` (`200.6`, `5,032` prefill), `16K` (`202.3 tok/s`); Synthetic-KV `128K` bandwidth: `150.2` Exact / `240.4` Quest-32. |
+| **Track 3 (`Qwen4-35B-A3B`)** | ~~`90.50` / `96.74` / `"100% Flawless (cos=1.0000)"` / Wave 14 cherry-pick~~ | `QSA=512` truncated recent tail tokens at `sel_tokens_out[2048+]`; `cos=1.0000` only applied to Wave 9A, not lossy `W2_G128` + expert pruning; Wave 14 row cherry-picked `max(W11D, W14)`; Wave 24 MTP had `exact_match=false` (`25–85/128`); `128K` sweeps used synthetic random KV. | **Fixed `QSA=2048` (`cos=0.99997+`, 16/16 tail preserved) + `vecdotq.cuh` + `isfinite()` (`cos=1.0`) + 8T `OVERLAPPED` PLE:** **Tier 1 Exact Native `UD-IQ2_S` (`K=8`, apples-to-apples vs Strata):** **`51.60 tok/s`** Prose (**`4.39×`** Strata `11.75`) / **`27.13`** Code (`PPL = 11.02` ref). **Tier 2 (`W2_G128 + K=8`):** **`66.93`** Prose / **`42.79`** Code (`ast_valid=True`, `PPL=9.87`, `KL=0.128`, `cos=0.957`). **Tier 3 (Lossy Speed):** **`72.39`** Prose / **`64.30`** Code (`PPL=12.25`, `KL=0.206`, `cos=0.938`). |
+| **Track 1 (`FlashFactor v3`)** | ~~`"122.6M LM"` for Monarch (`1.2669` single-minibatch loss @ higher LR)~~ | `bench_transformer.py` counted `total_params` BEFORE `replace_linear_with_monarch()`, logging `122.57M` for a **`22.53M`** (`5.44×` smaller) model; `set_lr()` didn't decay `other_lr`; Monarch used LR `1.5e-3` vs Dense `1.2e-3` with no val split. | Fixed post-replacement param counting (`22.53M` actual), fixed `set_lr()` `other_lr` decay (**21/21 tests PASS**), strictly matched LR `1.2e-3`, added 16-batch held-out `val_loss` + param-matched `Dense (22.49M)`: **Same-param `122.57M` `FlashFactor-v2-Adam`** hits `1.3888 val_loss` (vs Dense `1.5978`, GaLore `1.5248`), `-37.5%` VRAM, `1.10×` faster; **`FF-v3-Monarch-Polar (22.53M)`** hits `1.2860 val_loss` vs `22.49M` Dense `1.4672` (while `22.49M` Dense is `2.2×` faster; synthetic 256-vocab corpus). |
+
+---
+
+## 2. All 6 CRITICAL + 7 HIGH Red-Team Bugs Fixed
+
+Full details in [docs/REDTEAM_BUG_AUDIT.md](../docs/REDTEAM_BUG_AUDIT.md):
+- **CRITICAL-1 & CRITICAL-2 (`app/server/`):** Replaced `CORS allow_origins=["*"]` with strict loopback allowlist + WebSocket `Origin`/loopback guard + opt-in `ULT_ALLOW_TERMINAL=1` (`shell=False` allowlist); eliminated OS command injection in `vllm_manager.py`; fixed `capture_graphs()` & `trust_remote_code=False` default (**9/9 `pytest` PASS**).
+- **CRITICAL-3 & HIGH-6 (`rust_polyinfer/src/qwen4.rs`, `qwen4_wave24_mtp_w2_turbo.py`):** Replaced shared counters in `PleParallelPool` with per-batch `Arc<PleBatchState>`, added Win32 `ReadFile` return/byte-count checks & clean handle shutdown.
+- **CRITICAL-4, HIGH-1, HIGH-4 (`rust_polyinfer/src/qwen4_mtp.rs`):** Added Layer-1 PLE + `ckpt_ple_conv` rollback, 96 KiB pinned staging buffer (zero dangling `Vec`s in `cuMemcpyHtoDAsync_v2`), `mtp_pos` bonus-slot sync, `ckpt_b40_ring` rollback, and `max_ctx` guard.
+- **CRITICAL-5 & HIGH-5 (`inference/kernels.py`, `rust_polyinfer/src/lfm3*.rs`):** Fixed thread-divergent `__syncthreads()` in BF16 & INT8 RoPE/KV kernels; expanded Rust sliding-window KV ring buffer to `18` blocks (`+32` headroom slots; unit test passed across `cur_len=256..=1024`).
+- **CRITICAL-6 & HIGH-2 (`nanbeige_engine/`, `rust_polyinfer/src/nanbeige_dflash2.rs`):** Replaced pre-acceptance Quest pollution with post-commit 1-launch `quest_update_accepted_all_layers_kernel`, added `ring_cap` bounds guard + `max(64, U*8)` headroom, and fixed post-EOS break.
+
+---
+
+## 3. Honest Engineering Verdict vs `llama.cpp` / `vLLM` / `SGLang` / `Strata`
+
+From [docs/SOTA_KERNEL_COMPARISON.md](../docs/SOTA_KERNEL_COMPARISON.md):
+- **Grade:** **B+** as a solo/research RTX 3060 (`sm_86`) kernel lab; **B-** as a production inference engine.
+- **What is genuinely strong:** Decode GEMV/MoE bandwidth (`~238–290+ GB/s` on RTX 3060), real `sm_86` PTX fluency (`lop3.b32`, `__dp4a`, `mma.sync.aligned.m16n8k32`, `cp.async`), zero-crate Rust `nvcuda.dll` runtime, and exact-native Qwen4-35B-A3B (`51.60 tok/s` Prose vs Strata `11.75 tok/s` on 12 GB VRAM + 16 GB RAM).
+- **Where production engines are still ahead:** `llama.cpp` / `vLLM` / `SGLang` / `Strata` lead on AOT C++/CUDA maintainability, blanket exact-math hygiene (zero `--use_fast_math`), multi-GPU/cross-OS portability, and direct-quantized Tensor-Core prefill (zero BF16 HBM expansion).

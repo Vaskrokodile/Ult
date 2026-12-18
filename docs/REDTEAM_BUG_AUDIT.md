@@ -272,3 +272,36 @@
   2. `README.md:32` claims `100% EXACT=True` for Nanbeige `DFlash2` despite `[CRITICAL-6]` (Quest page pollution on rejected drafts) and `[CRITICAL-5]` for LFM3 `--suffix-m5` past 256 tokens.
   3. `app/server/model_manager.py:362-404` embeds stale hardcoded `base_b1_tps_3060` numbers (`370.1`, `85.7`, `75.4`) and sets `n_kv_heads=4` for `nanbeige4.3-3b` (contradicting the 2-KV-head / 8-KV-head layouts used in `nanbeige_engine`).
 - **Concrete Fix Spec:** Scoped fidelity footnotes in `README.md` separating prefix-cache parity from W2_G128 decode quality; sync `model_manager.py` catalog specs with verified engine configs; merge or document `ult-desktop` vs `main` clearly.
+
+---
+
+## Verification Pass (Post-Fix — 2026-12-18)
+
+**Independent Hostile Re-Audit Result:** **13 / 13 FIXED & VERIFIED — FINAL SIGN-OFF: PASS** (initial pass caught 2 Rust Nanbeige gaps; both fixed and re-verified on disk)
+
+### 1. Verification Table (All 6 CRITICAL + 7 HIGH Findings)
+
+| ID | Severity | Track / File | Status | Verification Evidence |
+|---|---|---|---|---|
+| **CRITICAL-1** | CRITICAL | `app/server/ult_server.py`, `orchestrator.py` | **FIXED & VERIFIED** | `ALLOWED_ORIGINS` strictly allowlisted (`ult_server.py:157-176`); `_is_allowed_origin` enforced on all `/api/*` (`L189-192`) and all 3 WebSockets via `_enforce_ws_security` (`L904-950`); `/api/harness/terminal` & `run_command` disabled by default (`ULT_ALLOW_TERMINAL=0`) and use `shell=False` (`orchestrator.py:537-555`). |
+| **CRITICAL-2** | CRITICAL | `app/server/vllm_manager.py` | **FIXED & VERIFIED** | `_build_serve_command` (`L324-408`) validates all args via regex/allowlists, uses direct argv on Linux, and passes `"$@"` positional args on WSL2 (zero `bash -lc` interpolation; hardcoded `/mnt/e/hf_cache` removed). |
+| **CRITICAL-3** | CRITICAL | `rust_polyinfer/src/qwen4.rs` | **FIXED & VERIFIED** | `PleParallelPool::read_batch` (`L294-456`) allocates a fresh per-batch `Arc<PleBatchState>` with its own `next_idx`/`done_cnt`/`read_errors`, eliminating the straggler worker data race / UAF. |
+| **CRITICAL-4** | CRITICAL | `rust_polyinfer/src/qwen4_mtp.rs` | **FIXED & VERIFIED** | Layer-1 PLE Engram added in `enqueue_verify_m3` (`L910-965`), batched `upload_ple_batch` (`L1260-1285`), `ckpt_ple_conv` snapshotted (`L960`) and restored on `n_acc < MTP_M` (`L1382-1384`), and `eng.prev_tokens` updated (`L1398-1400`). |
+| **CRITICAL-5** | CRITICAL | `rust_polyinfer/src/lfm3.rs`, `lfm3_suffix_m5.rs`, `lfm3_suffix_m8.rs` | **FIXED & VERIFIED** | `lfm3.rs:902, 1036` allocates `num_sliding_blocks = 19` (`max_slid = 18` = `288` slots = `+32` headroom > `M=5`/`M=8`); `lfm3_suffix_m5.rs:1455, 1496, 1555` and `lfm3_suffix_m8.rs:637` (`slid_cap = 304`) all use the expanded ring. |
+| **CRITICAL-6** | CRITICAL | `nanbeige_engine/` + `rust_polyinfer/src/nanbeige_dflash2.rs` | **FIXED & VERIFIED** | **Python** (`nanbeige_dflash2_engine.py:642, 1171, 1287`) and **Rust** (`nanbeige_dflash2.rs:2063-2091`) both execute post-commit 1-launch `quest_update_accepted_all_layers_kernel` across all 22 Quest layers over ONLY accepted tokens `[d_pos - n_acc .. d_pos - 1]` (zero pre-acceptance Quest pollution). |
+| **HIGH-1** | HIGH | `rust_polyinfer/src/qwen4_mtp.rs` | **FIXED & VERIFIED** | `upload_tok_to` & `upload_ple_batch` (`L1224-1285`) now use a 96 KiB pinned mapped staging buffer (`stage_host`/`stage_dptr`); `d_pos` and `d_pos_mtp` use synchronous `memcpy_htod` (`L1351, L1407`). |
+| **HIGH-2** | HIGH | `nanbeige_engine/nanbeige_fused_cycle_kernel.py` + `rust_polyinfer/src/nanbeige_dflash2.rs` | **FIXED & VERIFIED** | **Python** (`nanbeige_fused_cycle_kernel.py:193-265`) and **Rust** (`nanbeige_dflash2.rs:2039-2047`) match 11-arg ABI `(..., d_commit_meta, ring_cap, max_draft_ctx, eos_id)` with in-kernel `write_idx < ring_cap` bounds check, post-EOS guard, and `headroom = (u * BLOCK_SIZE).max(64)` (`L2295-2307`). |
+| **HIGH-3** | HIGH | `app/server/model_manager.py` | **FIXED & VERIFIED** | `L344` now calls `eng.capture_graphs()` and threads `w2_bin_path` & `c2f_lm_head_path` from `state.local_path` / env vars (`L309-343`). |
+| **HIGH-4** | HIGH | `rust_polyinfer/src/qwen4_mtp.rs` | **FIXED & VERIFIED** | Added `cur_pos + MTP_M >= eng.config.max_ctx` guard (`L1322`), `ckpt_b40_ring` snapshot/restore on `n_acc == 1` (`L1331-1333, L1388-1389`), and `blk.40` bonus-slot sync on `n_acc == 3` (`L1390-1395`). |
+| **HIGH-5** | HIGH | `inference/kernels.py` | **FIXED & VERIFIED** | Both BF16 (`L458-508`) and INT8 (`L4080-4115`) `fused_qk_norm_partial_rope_kv_write_*` kernels replaced `if (tid >= half_d) return;` with `bool active = (tid < half_d);`, keeping all threads active across `warp_reduce_sum` and `__syncthreads()`. |
+| **HIGH-6** | HIGH | `rust_polyinfer/src/qwen4.rs`, `qwen4_moe/qwen4_wave24_mtp_w2_turbo.py` | **FIXED & VERIFIED** | Both Rust (`qwen4.rs:381-409`) and Python (`qwen4_wave24_mtp_w2_turbo.py:185-208`) now loop `ReadFile` until `PLE_ROW_BYTES`, check `ok` & `nread`, zero affected rows on failure, and `close()` (`L245-266`) calls `shutdown(wait=True)` before closing `_win_handles`. |
+| **HIGH-7** | HIGH | `app/server/model_manager.py` | **FIXED & VERIFIED** | `_allow_trust_remote_code` (`L251-256`) defaults `trust_remote_code=False` for all tokenizers/models unless explicitly opted in via request flag or `ULT_TRUST_REMOTE_CODE=1`. |
+
+### 2. Audit of the 4 New Honest Audit JSON Files
+
+| File | Verdict | Findings |
+|---|---|---|
+| `training/bench_results.json` & `bench_micro_results.json` | **PASS (Honest)** | Reports `base_params_M`, `actual_params_M`, and `trainable_params_M` separately and includes a fair iso-param `Dense AMP+AdamW (22.5M)` baseline (`53,837 tok/s`) alongside `Dense AMP+AdamW` (`15,095 tok/s`) and `FF-v3-Monarch-Adam` (`24,555 tok/s`). |
+| `inference/lfm3_honest_audit_results.json`, `r2`, `lfm3_suffix_spec_results.json` | **PASS (Honest)** | Separates real 512/4K/16K needle-in-a-haystack (`exact_needle_pass: True`) from synthetic 128K KV bandwidth microbenchmark; explicitly verifies `HIGH-5` and `CRITICAL-5` (288-slot sliding ring). Minor: 1 code sample (`results[8].code.full_text`) had 6× `= None # This` comment repetition, honestly preserved in full text. |
+| `qwen4_moe/qwen4_honest_audit_results.json` | **PASS (Honest)** | Reports real PPL, KL divergence, cosine similarity, and top-1 agreement across all 3 tiers (`tier1_exact_native` PPL `11.02`, `tier2_w2_exact_k8` cos `0.9569` / top1 `83.7%` / KL `0.128`, `tier3_lossy_speed` cos `0.9382` / top1 `75.9%` / KL `0.206` / `+11.18%` PPL). Zero hardcoded `"exact": True`. |
+| `nanbeige_engine/nanbeige_honest_audit_results.json` | **PASS (Honest — flags real Q3_1 failure)** | `pure_q4_1` passes all 5 prompts (`stripped_len = 251..699`). On `hybrid_16l_q3_1`, `Direct_FibDP` collapses to whitespace (`stripped_len = 16`, `'   \n    # Your code here\n\n...'`), and the JSON **honestly marks it** `degeneration_passed: false, degeneration_reason: "whitespace_or_short_collapse(stripped_len=16<40)"` instead of hiding it. |
