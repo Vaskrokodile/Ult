@@ -285,13 +285,14 @@ impl Lfm3SuffixM5Runner {
         let c2f_cand_sc = Self::alloc_zero(eng, M_VERIFY * 768 * 4, &mut all)?;
 
         // Pre-populate static block tables [5, max_blocks] matching reset_for_fresh_sequence()
+        // (logical b -> physical b + 1 for full; (b % max_slid) + 1 for sliding; block 0 is scratch sink).
         let mut fbt_5 = vec![0i32; M_VERIFY * max_blks];
         let mut sbt_5 = vec![0i32; M_VERIFY * max_blks];
-        let n_slid_blks = eng.cache.num_sliding_blocks as i32;
+        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
         for m in 0..M_VERIFY {
             for b in 0..max_blks {
-                fbt_5[m * max_blks + b] = b as i32;
-                sbt_5[m * max_blks + b] = (b as i32) % n_slid_blks;
+                fbt_5[m * max_blks + b] = (b + 1) as i32;
+                sbt_5[m * max_blks + b] = ((b % max_slid) + 1) as i32;
             }
         }
         eng.write_i32_slice(v_full_bt, &fbt_5)?;
@@ -1415,11 +1416,39 @@ impl Lfm3SuffixM5Runner {
         Ok(())
     }
 
+    #[inline]
+    fn slot_mappings_for_pos(pos: usize, bs: usize, max_slid: usize) -> (i32, i32) {
+        let lb = pos / bs;
+        let off = pos % bs;
+        let full_slot = ((lb + 1) * bs + off) as i32;
+        let slid_slot = (((lb % max_slid) + 1) * bs + off) as i32;
+        (full_slot, slid_slot)
+    }
+
+    /// Automated Degeneration Gate on token IDs: fails if any 4-gram repeats > 3 times.
+    pub fn check_token_degeneration(gen_ids: &[i64]) -> (bool, usize) {
+        if gen_ids.len() < 4 {
+            return (false, 0);
+        }
+        let mut counts: HashMap<[i64; 4], usize> = HashMap::new();
+        let mut max_rep = 0usize;
+        for w in gen_ids.windows(4) {
+            let key = [w[0], w[1], w[2], w[3]];
+            let c = counts.entry(key).or_insert(0);
+            *c += 1;
+            if *c > max_rep {
+                max_rep = *c;
+            }
+        }
+        (max_rep <= 3, max_rep)
+    }
+
     /// 0-ULP deterministic prefill using `graph_b1_det` (1-shot pinned async DMA).
     fn prefill_det(&mut self, eng: &mut Lfm3Engine, prompt_ids: &[i64]) -> Result<i64, String> {
         let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
         eng.reset_for_fresh_sequence()?;
-        let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
+        let bs = eng.config.block_size as usize;
+        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
         let hp = self.pinned_meta_host as *mut u8;
         let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
         let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
@@ -1431,11 +1460,12 @@ impl Lfm3SuffixM5Runner {
 
         for (i, &tok) in prompt_ids.iter().enumerate() {
             let pos = i as i32;
+            let (f_slot, s_slot) = Self::slot_mappings_for_pos(i, bs, max_slid);
             h_tok_ids[0] = tok;
             h_positions[0] = pos;
             h_seq_lens[0] = pos + 1;
-            h_full_slots[0] = pos;
-            h_slid_slots[0] = pos % slid_cap;
+            h_full_slots[0] = f_slot;
+            h_slid_slots[0] = s_slot;
             eng.drv.memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
             eng.drv.graph_launch(exec_b1, eng.stream)?;
             eng.drv.stream_synchronize(eng.stream)?;
@@ -1456,7 +1486,8 @@ impl Lfm3SuffixM5Runner {
         self.capture_graph(eng)?;
         let exec_b1 = self.graph_b1_det.ok_or("graph_b1_det not captured")?.1;
         let first_tok = self.prefill_det(eng, prompt_ids)?;
-        let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
+        let bs = eng.config.block_size as usize;
+        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
         let hp = self.pinned_meta_host as *mut u8;
         let h_meta_in_bytes = unsafe { std::slice::from_raw_parts(hp as *const u8, 280) };
         let h_tok_ids = unsafe { std::slice::from_raw_parts_mut(hp as *mut i64, M_VERIFY) };
@@ -1475,11 +1506,12 @@ impl Lfm3SuffixM5Runner {
         let t0 = Instant::now();
         while gen.len() < max_new_tokens {
             let pos = cur_len as i32;
+            let (f_slot, s_slot) = Self::slot_mappings_for_pos(cur_len, bs, max_slid);
             h_tok_ids[0] = cur_tok;
             h_positions[0] = pos;
             h_seq_lens[0] = pos + 1;
-            h_full_slots[0] = pos;
-            h_slid_slots[0] = pos % slid_cap;
+            h_full_slots[0] = f_slot;
+            h_slid_slots[0] = s_slot;
             eng.drv.memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
             eng.drv.graph_launch(exec_b1, eng.stream)?;
             eng.drv.memcpy_dtoh_async(h_next_toks_bytes, self.v_next_toks, eng.stream)?;
@@ -1511,7 +1543,8 @@ impl Lfm3SuffixM5Runner {
         };
         let prompt_len = prompt_ids.len();
         let mut cur_len = prompt_len; // KV cache currently holds positions 0..prompt_len-1
-        let slid_cap = (eng.cache.num_sliding_blocks * (eng.config.block_size as usize)) as i32;
+        let bs = eng.config.block_size as usize;
+        let max_slid = ((eng.config.sliding_window / eng.config.block_size) as usize).max(1);
         let conv_bytes = (eng.config.hidden_size as usize) * (eng.config.conv_l_cache as usize) * 2;
 
         let mut seq: Vec<i64> = Vec::with_capacity(prompt_len + max_new_tokens);
@@ -1560,11 +1593,13 @@ impl Lfm3SuffixM5Runner {
                     h_tok_ids[j + 1] = draft[j];
                 }
                 for m in 0..M_VERIFY {
-                    let pos = (base_len + m) as i32;
+                    let pos_u = base_len + m;
+                    let pos = pos_u as i32;
+                    let (f_slot, s_slot) = Self::slot_mappings_for_pos(pos_u, bs, max_slid);
                     h_positions[m] = pos;
                     h_seq_lens[m] = pos + 1;
-                    h_full_slots[m] = pos;
-                    h_slid_slots[m] = pos % slid_cap;
+                    h_full_slots[m] = f_slot;
+                    h_slid_slots[m] = s_slot;
                 }
 
                 // 1-shot pinned async DMA (280 bytes) -> fast VRAM -> M=5 CUDAGraph -> 1-shot pinned async DMA back!
@@ -1618,23 +1653,38 @@ impl Lfm3SuffixM5Runner {
                     seq.push(bonus_tok);
                 }
             } else {
-                // Fast v8 B=1 CUDAGraph fallback (355-400 tok/s!) on Trie miss
+                // 0-ULP deterministic B=1 fallback on Trie miss (exact block-table & slot parity with M=5!)
                 let pos = cur_len as i32;
                 let last_tok = *seq.last().unwrap();
-                let _ = exec_b1_det;
-                eng.write_i64_slice(eng.scratch.g_token_ids, &[last_tok])?;
-                eng.write_i32_slice(eng.cache.positions, &[pos])?;
-                eng.write_i32_slice(eng.cache.seq_lens, &[pos + 1])?;
-                eng.write_i32_slice(eng.cache.full_slot_mapping, &[pos])?;
-                eng.write_i32_slice(eng.cache.sliding_slot_mapping, &[pos % slid_cap])?;
-                eng.drv.graph_launch(exec_b1_fallback, eng.stream)?;
-                eng.drv
-                    .memcpy_dtoh_async(h_b1_out, eng.scratch.g_out_tokens, eng.stream)?;
-                eng.drv.stream_synchronize(eng.stream)?;
-                let next_tok = i64::from_le_bytes([
-                    h_b1_out[0], h_b1_out[1], h_b1_out[2], h_b1_out[3],
-                    h_b1_out[4], h_b1_out[5], h_b1_out[6], h_b1_out[7],
-                ]);
+                let (f_slot, s_slot) = Self::slot_mappings_for_pos(cur_len, bs, max_slid);
+                let next_tok = if let Some(exec_b1) = exec_b1_det {
+                    h_tok_ids[0] = last_tok;
+                    h_positions[0] = pos;
+                    h_seq_lens[0] = pos + 1;
+                    h_full_slots[0] = f_slot;
+                    h_slid_slots[0] = s_slot;
+                    eng.drv
+                        .memcpy_htod_async(self.v_meta_dev, h_meta_in_bytes, eng.stream)?;
+                    eng.drv.graph_launch(exec_b1, eng.stream)?;
+                    eng.drv
+                        .memcpy_dtoh_async(&mut h_next_toks_bytes[..8], self.v_next_toks, eng.stream)?;
+                    eng.drv.stream_synchronize(eng.stream)?;
+                    unsafe { *(hp.add(320) as *const i64) }
+                } else {
+                    eng.write_i64_slice(eng.scratch.g_token_ids, &[last_tok])?;
+                    eng.write_i32_slice(eng.cache.positions, &[pos])?;
+                    eng.write_i32_slice(eng.cache.seq_lens, &[pos + 1])?;
+                    eng.write_i32_slice(eng.cache.full_slot_mapping, &[f_slot])?;
+                    eng.write_i32_slice(eng.cache.sliding_slot_mapping, &[s_slot])?;
+                    eng.drv.graph_launch(exec_b1_fallback, eng.stream)?;
+                    eng.drv
+                        .memcpy_dtoh_async(h_b1_out, eng.scratch.g_out_tokens, eng.stream)?;
+                    eng.drv.stream_synchronize(eng.stream)?;
+                    i64::from_le_bytes([
+                        h_b1_out[0], h_b1_out[1], h_b1_out[2], h_b1_out[3],
+                        h_b1_out[4], h_b1_out[5], h_b1_out[6], h_b1_out[7],
+                    ])
+                };
 
                 matcher.index_at(&seq, seq.len());
                 seq.push(next_tok);
@@ -1646,6 +1696,13 @@ impl Lfm3SuffixM5Runner {
         eng.drv.stream_synchronize(eng.stream)?;
         let decode_s = t_dec0.elapsed().as_secs_f64().max(1e-9);
         let gen_ids = seq[prompt_len..prompt_len + max_new_tokens].to_vec();
+        let (degen_pass, max_4gram_rep) = Self::check_token_degeneration(&gen_ids);
+        if !degen_pass && max_new_tokens >= 64 {
+            eprintln!(
+                "[DEGEN_GATE FAIL] suffix_m5 output repeated a token 4-gram {}x (>3) over {} tokens!",
+                max_4gram_rep, max_new_tokens
+            );
+        }
         let decode_steps = gen_ids.len().saturating_sub(1).max(1);
         let total_calls = (verify_calls + b1_fallbacks).max(1);
 

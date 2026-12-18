@@ -1,0 +1,821 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "model": "LiquidAI/LFM3-1.7B",
+  "ppl_tokens": 1024,
+  "gen_tokens": 128,
+  "speed_runs": 3,
+  "bf16_ref_ppl": 26.9454,
+  "best_overall_quant": "alien_w4a16_exact_full",
+  "best_v8_operating_point": "alien_v8_exact_c2f128_gt0.05",
+  "results": [
+    {
+      "config": {
+        "name": "bf16_ref",
+        "mode": "bf16_megakernel",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 0,
+        "cascaded_gate_thresh": 0.0,
+        "outer_gate_thresh": 0.0,
+        "use_int8_kv": false
+      },
+      "load_s": 12.65,
+      "vram_peak_mb": 3388.0,
+      "ppl": 26.9454,
+      "delta_ppl_vs_bf16": 0.0,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 26.9454,
+        "avg_nll": 3.29381,
+        "eval_s": 22.41,
+        "ppl_mean_logit_cos": 1.0,
+        "ppl_max_abs_diff": 0.0,
+        "ppl_top1_match_rate": 1.0,
+        "ppl_full_lm_top1_match_rate": 1.0
+      },
+      "prose": {
+        "prompt_logit_cos": 1.0,
+        "prompt_max_abs_diff": 0.0,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 32,
+        "greedy_32_prefix_match": 32,
+        "greedy_32_pct": 100.0,
+        "median_tok_s": 56.34,
+        "median_tpot_ms": 17.749,
+        "all_run_tok_s": [
+          54.54,
+          57.58,
+          56.34
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 582,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 1,
+          "max_4gram_repeat": 1,
+          "worst_word_4gram": "- **GPU Memory Bandwidth"
+        },
+        "text_preview": "- **GPU Memory Bandwidth Bottleneck**: In autoregressive decoding, each new token requires loading the entire KV cache (key-value pairs for all previous tokens) into GPU memory. This can cause a memory bandwidth bottleneck because the GPU m",
+        "full_text": "- **GPU Memory Bandwidth Bottleneck**: In autoregressive decoding, each new token requires loading the entire KV cache (key-value pairs for all previous tokens) into GPU memory. This can cause a memory bandwidth bottleneck because the GPU must move large amounts of data from memory to the compute units for each token generation. For long contexts, the KV cache grows linearly with the number of tokens, leading to high memory traffic and slow decoding.\n- **Paged KV Caching**: Paged KV caching is a memory management technique that stores KV cache entries in non-contiguous pages."
+      },
+      "code": {
+        "prompt_logit_cos": 1.0,
+        "prompt_max_abs_diff": 0.0,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 32,
+        "greedy_32_prefix_match": 32,
+        "greedy_32_pct": 100.0,
+        "median_tok_s": 58.21,
+        "median_tpot_ms": 17.179,
+        "all_run_tok_s": [
+          57.9,
+          58.75,
+          58.21
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 492,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 2,
+          "max_4gram_repeat": 2,
+          "worst_word_4gram": "= Node() # dummy"
+        },
+        "text_preview": "# LRU Cache Implementation\nclass Node:\n    def __init__(self, key=None, value=None):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity: int):",
+        "full_text": "# LRU Cache Implementation\nclass Node:\n    def __init__(self, key=None, value=None):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}  # key -> Node\n        self.head = Node()  # dummy head\n        self.tail = Node()  # dummy tail\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    def _remove(self, node"
+      },
+      "median_tok_s_avg": 57.28,
+      "degen_all_pass": true
+    },
+    {
+      "config": {
+        "name": "alien_w4a16_exact_full",
+        "mode": "alien_w4a16",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 0,
+        "cascaded_gate_thresh": 0.0,
+        "outer_gate_thresh": 0.0,
+        "use_int8_kv": false
+      },
+      "load_s": 12.02,
+      "vram_peak_mb": 3657.8,
+      "ppl": 31.7242,
+      "delta_ppl_vs_bf16": 4.7788,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 31.7242,
+        "avg_nll": 3.45708,
+        "eval_s": 15.37,
+        "ppl_mean_logit_cos": 0.947181,
+        "ppl_max_abs_diff": 11.3937,
+        "ppl_top1_match_rate": 0.7012,
+        "ppl_full_lm_top1_match_rate": 0.7012
+      },
+      "prose": {
+        "prompt_logit_cos": 0.833737,
+        "prompt_max_abs_diff": 7.4844,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 3,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 9.38,
+        "median_tok_s": 199.79,
+        "median_tpot_ms": 5.005,
+        "all_run_tok_s": [
+          199.42,
+          199.79,
+          200.97
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 709,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 1,
+          "max_4gram_repeat": 1,
+          "worst_word_4gram": "- **Paged KV Caching**:"
+        },
+        "text_preview": "- **Paged KV Caching**: Stores key-value pairs on GPU pages, allocating pages as needed. This avoids fragmented memory usage and ensures pages are contiguous, reducing the need for frequent page swaps. Page allocation is tracked, and only a",
+        "full_text": "- **Paged KV Caching**: Stores key-value pairs on GPU pages, allocating pages as needed. This avoids fragmented memory usage and ensures pages are contiguous, reducing the need for frequent page swaps. Page allocation is tracked, and only active pages are accessed during decoding, minimizing memory bandwidth usage.\n- **Grouped-Query Attention**: Processes multiple query vectors together, reducing the number of attention computations. This lowers the memory bandwidth required for loading query and key-value pairs, as grouped queries are handled in fewer passes.\n\nBoth techniques optimize GPU memory bandwidth by improving memory access patterns and reducing redundant computations during long-context dec"
+      },
+      "code": {
+        "prompt_logit_cos": 0.870843,
+        "prompt_max_abs_diff": 6.8203,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 0,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 0.0,
+        "median_tok_s": 201.85,
+        "median_tpot_ms": 4.954,
+        "all_run_tok_s": [
+          200.35,
+          201.85,
+          208.16
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 455,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 3,
+          "max_4gram_repeat": 3,
+          "worst_word_4gram": "class _Node: __slots__ ="
+        },
+        "text_preview": "class _Node:\n    __slots__ = ('_prev', '_next', '_key', '_value')\n    def __init__(self, key, value):\n        self._prev = None\n        self._next = None\n        self._key = key\n        self._value = value\n\nclass LRUCache:\n    \"\"\"\n    LRU c",
+        "full_text": "class _Node:\n    __slots__ = ('_prev', '_next', '_key', '_value')\n    def __init__(self, key, value):\n        self._prev = None\n        self._next = None\n        self._key = key\n        self._value = value\n\nclass LRUCache:\n    \"\"\"\n    LRU cache with O(1) get and put operations.\n    Implemented using a doubly linked list and a hash map.\n    \"\"\"\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.map = {}  # key -> _Node"
+      },
+      "median_tok_s_avg": 200.82,
+      "degen_all_pass": true
+    },
+    {
+      "config": {
+        "name": "alien_v8_OLD_default_poly_c2f128_gt0.15",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": true,
+        "coarse_lm_rank": 128,
+        "cascaded_gate_thresh": 0.15,
+        "outer_gate_thresh": 0.06,
+        "use_int8_kv": true
+      },
+      "load_s": 3.72,
+      "vram_peak_mb": 3933.8,
+      "ppl": 79.9967,
+      "delta_ppl_vs_bf16": 53.0513,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 79.9967,
+        "avg_nll": 4.38198,
+        "eval_s": 14.48,
+        "ppl_mean_logit_cos": 0.806252,
+        "ppl_max_abs_diff": 15.4492,
+        "ppl_top1_match_rate": 0.4268,
+        "ppl_full_lm_top1_match_rate": 0.4658
+      },
+      "prose": {
+        "prompt_logit_cos": 0.729333,
+        "prompt_max_abs_diff": 9.5234,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 265.16,
+        "median_tpot_ms": 3.771,
+        "all_run_tok_s": [
+          254.1,
+          269.25,
+          265.16
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 593,
+          "word_4gram_max": 3,
+          "tok_4gram_max": 3,
+          "max_4gram_repeat": 3,
+          "worst_word_4gram": "the model's key-value pairs"
+        },
+        "text_preview": "- **Paged KV caching (Paged KV caching in the context of the model's KV memory) is a technique that stores the model's key-value pairs in a space separate from the model's input, allowing the model to be loaded once and then used for multip",
+        "full_text": "- **Paged KV caching (Paged KV caching in the context of the model's KV memory) is a technique that stores the model's key-value pairs in a space separate from the model's input, allowing the model to be loaded once and then used for multiple sequences. This reduces the number of memory operations required for the model to be loaded and used for multiple sequences. The key is that the model's key-value pairs are stored in a space that can be accessed in parallel, which allows for efficient memory access. By storing the model's key-value pairs in a space that can be accessed in parallel,"
+      },
+      "code": {
+        "prompt_logit_cos": 0.710228,
+        "prompt_max_abs_diff": 10.2344,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 0,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 0.0,
+        "median_tok_s": 265.46,
+        "median_tpot_ms": 3.767,
+        "all_run_tok_s": [
+          268.76,
+          231.33,
+          265.46
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 479,
+          "word_4gram_max": 3,
+          "tok_4gram_max": 4,
+          "max_4gram_repeat": 4,
+          "worst_word_4gram": "and put should be"
+        },
+        "text_preview": "class Node:\n    __hash = None\nclass LRU = Node()\nclass NodeWithOneHash:\n    __hash = None\nclass LRU = NodeWithOneHash()\n```\n\nThe LRU cache should have a get and put methods. The get method should return the value if it exists, and put shoul",
+        "full_text": "class Node:\n    __hash = None\nclass LRU = Node()\nclass NodeWithOneHash:\n    __hash = None\nclass LRU = NodeWithOneHash()\n```\n\nThe LRU cache should have a get and put methods. The get method should return the value if it exists, and put should add the value if it doesn. The get and put should be O(1) operations. The get should be O(1) and put should be O(1). The LRU should be implemented using a hash map and a doubly linked list. The get method should be O(1) and put should be"
+      },
+      "median_tok_s_avg": 265.31,
+      "degen_all_pass": false
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_full_gt0.00",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 0,
+        "cascaded_gate_thresh": 0.0,
+        "outer_gate_thresh": 0.0,
+        "use_int8_kv": true
+      },
+      "load_s": 6.5,
+      "vram_peak_mb": 3658.4,
+      "ppl": 36.5903,
+      "delta_ppl_vs_bf16": 9.6449,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 36.5903,
+        "avg_nll": 3.59978,
+        "eval_s": 15.53,
+        "ppl_mean_logit_cos": 0.932104,
+        "ppl_max_abs_diff": 13.1406,
+        "ppl_top1_match_rate": 0.6592,
+        "ppl_full_lm_top1_match_rate": 0.6592
+      },
+      "prose": {
+        "prompt_logit_cos": 0.838699,
+        "prompt_max_abs_diff": 7.8438,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 166.31,
+        "median_tpot_ms": 6.013,
+        "all_run_tok_s": [
+          171.02,
+          165.36,
+          166.31
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 518,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 4,
+          "max_4gram_repeat": 4,
+          "worst_word_4gram": "- **Paged KV Caching**:"
+        },
+        "text_preview": "- **Paged KV Caching**: \n  - Paged KV caches store key-value pairs for each generated token. \n  - When the context length is large, the number of KV entries can exceed the GPU's memory capacity. \n  - Paged KV caching uses a page-based alloc",
+        "full_text": "- **Paged KV Caching**: \n  - Paged KV caches store key-value pairs for each generated token. \n  - When the context length is large, the number of KV entries can exceed the GPU's memory capacity. \n  - Paged KV caching uses a page-based allocation strategy, where KV entries are stored in pages. \n  - This allows the system to dynamically allocate memory for KV entries as needed, reducing the likelihood of out-of-memory errors. \n  - During autoregressive decoding, Paged KV caching ensures that only the KV entries for"
+      },
+      "code": {
+        "prompt_logit_cos": 0.870338,
+        "prompt_max_abs_diff": 5.7969,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 0,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 0.0,
+        "median_tok_s": 169.83,
+        "median_tpot_ms": 5.888,
+        "all_run_tok_s": [
+          166.44,
+          169.9,
+          169.83
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 492,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 2,
+          "max_4gram_repeat": 2,
+          "worst_word_4gram": "= Node(0, 0) #"
+        },
+        "text_preview": "class Node:\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity):\n        self.capacity = capacity\n        ",
+        "full_text": "class Node:\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity):\n        self.capacity = capacity\n        self.cache = {}\n        self.head = Node(0, 0)  # dummy head\n        self.tail = Node(0, 0)  # dummy tail\n\n    def get(self, key):\n        if key in self.cache:\n            node = self.cache[key]\n            self._remove(node)\n            if self.cache"
+      },
+      "median_tok_s_avg": 168.07,
+      "degen_all_pass": false
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_full_gt0.05",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 0,
+        "cascaded_gate_thresh": 0.05,
+        "outer_gate_thresh": 0.05,
+        "use_int8_kv": true
+      },
+      "load_s": 4.55,
+      "vram_peak_mb": 3658.4,
+      "ppl": 50.5365,
+      "delta_ppl_vs_bf16": 23.5911,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 50.5365,
+        "avg_nll": 3.92269,
+        "eval_s": 16.72,
+        "ppl_mean_logit_cos": 0.902178,
+        "ppl_max_abs_diff": 14.1992,
+        "ppl_top1_match_rate": 0.5977,
+        "ppl_full_lm_top1_match_rate": 0.5977
+      },
+      "prose": {
+        "prompt_logit_cos": 0.833634,
+        "prompt_max_abs_diff": 8.4375,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 193.92,
+        "median_tpot_ms": 5.157,
+        "all_run_tok_s": [
+          193.92,
+          193.13,
+          195.57
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 522,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 4,
+          "max_4gram_repeat": 4,
+          "worst_word_4gram": "- **Paged KV Caching**:"
+        },
+        "text_preview": "- **Paged KV Caching**: \n  - Paged KV caching stores only the KV values for pages that are actively used. \n  - When a new page is allocated, its KV values are computed on-the-fly. \n  - This reduces memory usage by avoiding storing unused KV",
+        "full_text": "- **Paged KV Caching**: \n  - Paged KV caching stores only the KV values for pages that are actively used. \n  - When a new page is allocated, its KV values are computed on-the-fly. \n  - This reduces memory usage by avoiding storing unused KV values. \n  - During decoding, the GPU can reuse cached KV values for active pages, reducing the need to load them from slower memory. \n  - Grouped-query attention (GQA) further reduces memory by grouping queries, allowing more efficient computation and storage. \n\n- **Grouped-Query"
+      },
+      "code": {
+        "prompt_logit_cos": 0.778075,
+        "prompt_max_abs_diff": 8.0625,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 0,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 0.0,
+        "median_tok_s": 209.24,
+        "median_tpot_ms": 4.779,
+        "all_run_tok_s": [
+          209.24,
+          208.15,
+          209.46
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 481,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 2,
+          "max_4gram_repeat": 2,
+          "worst_word_4gram": "= Node(0, 0) #"
+        },
+        "text_preview": "class Node:\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity):\n        self.capacity = capacity\n        ",
+        "full_text": "class Node:\n    def __init__(self, key, value):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\nclass LRUCache:\n    def __init__(self, capacity):\n        self.capacity = capacity\n        self.cache = {}\n        # We'll maintain a doubly linked list for O(1) operations\n        # The list will have head and tail pointers\n        self.head = Node(0, 0)  # dummy head\n        self.tail = Node(0, 0)  # dummy tail\n        self.head"
+      },
+      "median_tok_s_avg": 201.58,
+      "degen_all_pass": false
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_full_gt0.15",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 0,
+        "cascaded_gate_thresh": 0.15,
+        "outer_gate_thresh": 0.06,
+        "use_int8_kv": true
+      },
+      "load_s": 3.15,
+      "vram_peak_mb": 3658.4,
+      "ppl": 80.9842,
+      "delta_ppl_vs_bf16": 54.0388,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 80.9842,
+        "avg_nll": 4.39425,
+        "eval_s": 13.12,
+        "ppl_mean_logit_cos": 0.799948,
+        "ppl_max_abs_diff": 15.5625,
+        "ppl_top1_match_rate": 0.4658,
+        "ppl_full_lm_top1_match_rate": 0.4658
+      },
+      "prose": {
+        "prompt_logit_cos": 0.724736,
+        "prompt_max_abs_diff": 10.3125,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 247.17,
+        "median_tpot_ms": 4.046,
+        "all_run_tok_s": [
+          247.48,
+          201.93,
+          247.17
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 531,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 4,
+          "max_4gram_repeat": 4,
+          "worst_word_4gram": "- **Paged KV caching**:"
+        },
+        "text_preview": "- **Paged KV caching**:  \n  - **Mechanism**: Store the model\u2019s key-value pairs in separate pages, loading them on demand.  \n  - **Benefit**: Reduces the number of pages the GPU must traverse during decoding, as only a subset of the model is",
+        "full_text": "- **Paged KV caching**:  \n  - **Mechanism**: Store the model\u2019s key-value pairs in separate pages, loading them on demand.  \n  - **Benefit**: Reduces the number of pages the GPU must traverse during decoding, as only a subset of the model is loaded at any given time.  \n  - **Technical detail**: When processing a new page, the GPU can skip the previously cached pages, accessing only the new data.  \n  - **Memory bandwidth**: The GPU must read and write these pages, but the overhead is less than processing the entire model.  \n  -"
+      },
+      "code": {
+        "prompt_logit_cos": 0.675088,
+        "prompt_max_abs_diff": 10.25,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 253.13,
+        "median_tpot_ms": 3.95,
+        "all_run_tok_s": [
+          254.54,
+          253.13,
+          249.02
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 457,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 28,
+          "max_4gram_repeat": 28,
+          "worst_word_4gram": "self.__cache = {} self.__cache"
+        },
+        "text_preview": "class LRUCacheItem:\n    def __init(self):\n    self.__dict__ = {}\n    self.__dict__ = None\n    self.__cache = {}\n    self.__cache = {}\n    def __init(self):\n    self.__cache = {}\n    self.__cache = {}\n    def get(self):\n        if self.__cac",
+        "full_text": "class LRUCacheItem:\n    def __init(self):\n    self.__dict__ = {}\n    self.__dict__ = None\n    self.__cache = {}\n    self.__cache = {}\n    def __init(self):\n    self.__cache = {}\n    self.__cache = {}\n    def get(self):\n        if self.__cache.get(self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__self.__"
+      },
+      "median_tok_s_avg": 250.15,
+      "degen_all_pass": false
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_c2f128_gt0.00",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 128,
+        "cascaded_gate_thresh": 0.0,
+        "outer_gate_thresh": 0.0,
+        "use_int8_kv": true
+      },
+      "load_s": 3.39,
+      "vram_peak_mb": 3934.1,
+      "ppl": 36.5943,
+      "delta_ppl_vs_bf16": 9.6489,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 36.5943,
+        "avg_nll": 3.59989,
+        "eval_s": 15.47,
+        "ppl_mean_logit_cos": 0.93218,
+        "ppl_max_abs_diff": 12.9688,
+        "ppl_top1_match_rate": 0.6152,
+        "ppl_full_lm_top1_match_rate": 0.6631
+      },
+      "prose": {
+        "prompt_logit_cos": 0.837799,
+        "prompt_max_abs_diff": 7.8125,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 4,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 12.5,
+        "median_tok_s": 170.64,
+        "median_tpot_ms": 5.86,
+        "all_run_tok_s": [
+          170.44,
+          170.64,
+          198.08
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 544,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 2,
+          "max_4gram_repeat": 2,
+          "worst_word_4gram": "K and V for"
+        },
+        "text_preview": "- **Paged KV Caching (GPU Memory Management Layer) [PAGED]**  \n  Paged KV caching is a technique that stores key-value pairs (K and V) for the model in a page-based memory management system. The model is divided into multiple pages, each co",
+        "full_text": "- **Paged KV Caching (GPU Memory Management Layer) [PAGED]**  \n  Paged KV caching is a technique that stores key-value pairs (K and V) for the model in a page-based memory management system. The model is divided into multiple pages, each containing K and V for a subset of tokens. This allows the system to dynamically allocate memory for K and V as tokens are processed. By using paged KV caching, the system can avoid storing unnecessary K and V for tokens that are not needed for the current step. For long-context autoregressive decoding, p"
+      },
+      "code": {
+        "prompt_logit_cos": 0.870604,
+        "prompt_max_abs_diff": 5.6484,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 1,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 3.12,
+        "median_tok_s": 196.94,
+        "median_tpot_ms": 5.078,
+        "all_run_tok_s": [
+          203.16,
+          192.05,
+          196.94
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 401,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 23,
+          "max_4gram_repeat": 23,
+          "worst_word_4gram": "class Node: def __init_node(self,"
+        },
+        "text_preview": "class Node:\n    def __init_node(self, key, value, prev_node=None, next_node=None, hash_map=None, lru_cache=True, hashmap=True, cache=True, cache_impl=True, cache_impl_impl=True, cache_impl_impl_impl=True, cache_impl_impl_impl_impl=True, cac",
+        "full_text": "class Node:\n    def __init_node(self, key, value, prev_node=None, next_node=None, hash_map=None, lru_cache=True, hashmap=True, cache=True, cache_impl=True, cache_impl_impl=True, cache_impl_impl_impl=True, cache_impl_impl_impl_impl=True, cache_impl_impl_impl_impl=True, cache_impl_impl_impl_impl_impl=True, cache_impl_impl_impl_impl_impl=True, cache_impl_impl_impl_impl_impl_impl=True, cache_impl_impl_"
+      },
+      "median_tok_s_avg": 183.79,
+      "degen_all_pass": false
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_c2f128_gt0.05",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 128,
+        "cascaded_gate_thresh": 0.05,
+        "outer_gate_thresh": 0.05,
+        "use_int8_kv": true
+      },
+      "load_s": 3.46,
+      "vram_peak_mb": 3934.1,
+      "ppl": 49.4479,
+      "delta_ppl_vs_bf16": 22.5025,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 49.4479,
+        "avg_nll": 3.90092,
+        "eval_s": 16.15,
+        "ppl_mean_logit_cos": 0.902925,
+        "ppl_max_abs_diff": 13.6016,
+        "ppl_top1_match_rate": 0.5498,
+        "ppl_full_lm_top1_match_rate": 0.5986
+      },
+      "prose": {
+        "prompt_logit_cos": 0.832885,
+        "prompt_max_abs_diff": 7.9844,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 205.39,
+        "median_tpot_ms": 4.869,
+        "all_run_tok_s": [
+          205.39,
+          203.5,
+          206.31
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 251,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 3,
+          "max_4gram_repeat": 3,
+          "worst_word_4gram": "- **Paged KV Caching"
+        },
+        "text_preview": "- **Paged KV Caching (GPU Memory Bandwidth Reduction Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-GPU Memory Bandwidth Bottleneck Reduction Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-Paged KV Caching (Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-Paged K",
+        "full_text": "- **Paged KV Caching (GPU Memory Bandwidth Reduction Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-GPU Memory Bandwidth Bottleneck Reduction Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-Paged KV Caching (Step A-B-1-2-3-4-5-6-7-8-9-10-11-12-...-Paged KV Caching ("
+      },
+      "code": {
+        "prompt_logit_cos": 0.77471,
+        "prompt_max_abs_diff": 7.5625,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 0,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 0.0,
+        "median_tok_s": 203.61,
+        "median_tpot_ms": 4.911,
+        "all_run_tok_s": [
+          178.48,
+          205.84,
+          203.61
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 504,
+          "word_4gram_max": 1,
+          "tok_4gram_max": 3,
+          "max_4gram_repeat": 3,
+          "worst_word_4gram": "class Node: def __init_node(self,"
+        },
+        "text_preview": "class Node:\n    def __init_node(self, key, value, prev_node, next_node, hash_map, lru_cache=True, hash_key=True, prev_key=True, next_key=True, prev_value=True, next_value=True, prev_linked_list=True, next_linked_list=True):\n        self.key",
+        "full_text": "class Node:\n    def __init_node(self, key, value, prev_node, next_node, hash_map, lru_cache=True, hash_key=True, prev_key=True, next_key=True, prev_value=True, next_value=True, prev_linked_list=True, next_linked_list=True):\n        self.key = key\n        self.value = None\n        self.prev_node = prev_node\n        self.next_node = next_node\n        self.hash_map = hash_map\n        self.lru_cache=True\n        self.hash_key=True\n        self.prev_key=True\n        self.next_key=True\n    # ... (methods)"
+      },
+      "median_tok_s_avg": 204.5,
+      "degen_all_pass": true
+    },
+    {
+      "config": {
+        "name": "alien_v8_exact_c2f128_gt0.15",
+        "mode": "alien_v8_bitplane_lop3",
+        "use_poly_swiglu": false,
+        "coarse_lm_rank": 128,
+        "cascaded_gate_thresh": 0.15,
+        "outer_gate_thresh": 0.06,
+        "use_int8_kv": true
+      },
+      "load_s": 3.63,
+      "vram_peak_mb": 3934.1,
+      "ppl": 83.1908,
+      "delta_ppl_vs_bf16": 56.2454,
+      "ppl_metrics": {
+        "n_tokens": 1024,
+        "ppl": 83.1908,
+        "avg_nll": 4.42114,
+        "eval_s": 14.69,
+        "ppl_mean_logit_cos": 0.797657,
+        "ppl_max_abs_diff": 17.4492,
+        "ppl_top1_match_rate": 0.4209,
+        "ppl_full_lm_top1_match_rate": 0.4531
+      },
+      "prose": {
+        "prompt_logit_cos": 0.756485,
+        "prompt_max_abs_diff": 8.2617,
+        "prompt_top1_match": true,
+        "greedy_32_pos_match": 2,
+        "greedy_32_prefix_match": 2,
+        "greedy_32_pct": 6.25,
+        "median_tok_s": 252.48,
+        "median_tpot_ms": 3.961,
+        "all_run_tok_s": [
+          252.48,
+          268.3,
+          248.56
+        ],
+        "degen_gate": {
+          "passed": true,
+          "len_ok": true,
+          "loop_ok": true,
+          "stripped_len": 515,
+          "word_4gram_max": 2,
+          "tok_4gram_max": 3,
+          "max_4gram_repeat": 3,
+          "worst_word_4gram": "a set of key-value"
+        },
+        "text_preview": "- **Paged KV caching (Paged KV caching in the context of the KV cache) **: \n  - A KV cache is a set of key-value pairs that stores the input for a model. In paged KV caching, the input is divided into pages, where each page contains a set o",
+        "full_text": "- **Paged KV caching (Paged KV caching in the context of the KV cache) **: \n  - A KV cache is a set of key-value pairs that stores the input for a model. In paged KV caching, the input is divided into pages, where each page contains a set of key-value pairs. When the model processes a page, it uses the key-value pairs in that page to generate output. The model can be trained on a subset of the input, and the rest is discarded after processing. This reduces the amount of data that the model has to store and use"
+      },
+      "code": {
+        "prompt_logit_cos": 0.730438,
+        "prompt_max_abs_diff": 9.1094,
+        "prompt_top1_match": false,
+        "greedy_32_pos_match": 1,
+        "greedy_32_prefix_match": 0,
+        "greedy_32_pct": 3.12,
+        "median_tok_s": 251.91,
+        "median_tpot_ms": 3.97,
+        "all_run_tok_s": [
+          214.11,
+          251.91,
+          275.12
+        ],
+        "degen_gate": {
+          "passed": false,
+          "len_ok": true,
+          "loop_ok": false,
+          "stripped_len": 456,
+          "word_4gram_max": 6,
+          "tok_4gram_max": 6,
+          "max_4gram_repeat": 6,
+          "worst_word_4gram": "= None # This"
+        },
+        "text_preview": "class LRUCacheItem: \n    __hash = None  # This is just a placeholder for the hash\nclass LRUC(Item) = None  # This is just a placeholder for the LRU class\nclass LRU(Item) = None  # This is just a placeholder for the LRU class\nclass LRU(Item)",
+        "full_text": "class LRUCacheItem: \n    __hash = None  # This is just a placeholder for the hash\nclass LRUC(Item) = None  # This is just a placeholder for the LRU class\nclass LRU(Item) = None  # This is just a placeholder for the LRU class\nclass LRU(Item) = None  # This is just a placeholder for the LRU class\nclass LRU:\n    __init__ = None  # This is just a placeholder for the __init__ method\nclass get = None  # This is just a placeholder for the get method\nclass put"
+      },
+      "median_tok_s_avg": 252.19,
+      "degen_all_pass": false
+    }
+  ],
+  "needle_in_a_haystack": [
+    {
+      "target_ctx": 4096,
+      "actual_prefill_tokens": 4096,
+      "needle_depth_pct": 49.0,
+      "needle_code": "OBSIDIAN-7492-DELTA",
+      "prefill_s": 1.14,
+      "prefill_tok_s": 3592.2,
+      "decode_tok_s": 137.1,
+      "exact_needle_pass": true,
+      "partial_7492_hit": true,
+      "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.\nSection 28: The"
+    },
+    {
+      "target_ctx": 16384,
+      "actual_prefill_tokens": 16384,
+      "needle_depth_pct": 49.7,
+      "needle_code": "OBSIDIAN-7492-DELTA",
+      "prefill_s": 4.078,
+      "prefill_tok_s": 4017.7,
+      "decode_tok_s": 67.08,
+      "exact_needle_pass": true,
+      "partial_7492_hit": true,
+      "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.Section 107"
+    }
+  ],
+  "needle_in_a_haystack_by_config": {
+    "alien_w4a16_exact_full": [
+      {
+        "target_ctx": 4096,
+        "actual_prefill_tokens": 4096,
+        "needle_depth_pct": 49.0,
+        "needle_code": "OBSIDIAN-7492-DELTA",
+        "prefill_s": 1.14,
+        "prefill_tok_s": 3592.2,
+        "decode_tok_s": 137.1,
+        "exact_needle_pass": true,
+        "partial_7492_hit": true,
+        "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.\nSection 28: The"
+      },
+      {
+        "target_ctx": 16384,
+        "actual_prefill_tokens": 16384,
+        "needle_depth_pct": 49.7,
+        "needle_code": "OBSIDIAN-7492-DELTA",
+        "prefill_s": 4.078,
+        "prefill_tok_s": 4017.7,
+        "decode_tok_s": 67.08,
+        "exact_needle_pass": true,
+        "partial_7492_hit": true,
+        "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.Section 107"
+      }
+    ],
+    "alien_v8_exact_full_gt0.00": [
+      {
+        "target_ctx": 4096,
+        "actual_prefill_tokens": 4096,
+        "needle_depth_pct": 49.0,
+        "needle_code": "OBSIDIAN-7492-DELTA",
+        "prefill_s": 1.24,
+        "prefill_tok_s": 3304.1,
+        "decode_tok_s": 181.55,
+        "exact_needle_pass": true,
+        "partial_7492_hit": true,
+        "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.Section 28"
+      },
+      {
+        "target_ctx": 16384,
+        "actual_prefill_tokens": 16384,
+        "needle_depth_pct": 49.7,
+        "needle_code": "OBSIDIAN-7492-DELTA",
+        "prefill_s": 5.882,
+        "prefill_tok_s": 2785.3,
+        "decode_tok_s": 173.81,
+        "exact_needle_pass": true,
+        "partial_7492_hit": true,
+        "output_text": " OBSIDIAN-7492-DELTA. Remember this exact code: OBSIDIAN-7492-DELTA.Section 107"
+      }
+    ]
+  }
+}
