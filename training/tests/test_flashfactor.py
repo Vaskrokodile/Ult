@@ -668,6 +668,59 @@ def test_20_monarch_cautious_and_polar_convergence():
         print(f"[PASS] Test 20 (Monarch {mode}): loss converged {losses[0]:.4f} -> {losses[-1]:.4f} ({ratio:.1f}x)")
 
 
+def test_21_set_lr_decays_other_lr():
+    dev = _device()
+    torch.manual_seed(21)
+
+    def make_lm():
+        return nn.Sequential(
+            nn.Embedding(32, 128),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.Linear(128, 32),
+        ).to(dev)
+
+    # 1. FlashFactorOptimizer: default other_lr (matched to lr)
+    m_ff = make_lm()
+    replace_linear_with_flashfactor(m_ff, rank=16, min_dim=64)
+    opt_ff = FlashFactorOptimizer(m_ff, lr=1.2e-3, mode="adam")
+    assert opt_ff.other_optimizer is not None
+    for sched_lr in [1.2e-4, 6.0e-4, 1.2e-3, 3.0e-4, 1.2e-4]:
+        opt_ff.set_lr(sched_lr)
+        assert abs(opt_ff.lr - sched_lr) < 1e-12
+        assert abs(opt_ff.other_lr - sched_lr) < 1e-12, f"FF other_lr did not follow lr: {opt_ff.other_lr} vs {sched_lr}"
+        for pg in opt_ff.other_optimizer.param_groups:
+            assert abs(pg["lr"] - sched_lr) < 1e-12, f"FF other_optimizer pg lr mismatch: {pg['lr']} vs {sched_lr}"
+
+    # 2. FlashFactorOptimizer: custom other_lr ratio preserved on decay
+    opt_ff_ratio = FlashFactorOptimizer(m_ff, lr=1.0e-2, other_lr=2.0e-3, mode="muon")
+    opt_ff_ratio.set_lr(2.5e-3)
+    assert abs(opt_ff_ratio.other_lr - 5.0e-4) < 1e-12, f"FF custom ratio failed: {opt_ff_ratio.other_lr}"
+    for pg in opt_ff_ratio.other_optimizer.param_groups:
+        assert abs(pg["lr"] - 5.0e-4) < 1e-12
+
+    # 3. MonarchOptimizer: default other_lr (matched to lr)
+    m_mon = make_lm()
+    replace_linear_with_monarch(m_mon, min_dim=64, compute_dtype=torch.bfloat16)
+    opt_mon = MonarchOptimizer(m_mon, lr=1.2e-3, mode="polar_adam")
+    assert opt_mon.other_optimizer is not None
+    for sched_lr in [1.2e-4, 6.0e-4, 1.2e-3, 3.0e-4, 1.2e-4]:
+        opt_mon.set_lr(sched_lr)
+        assert abs(opt_mon.lr - sched_lr) < 1e-12
+        assert abs(opt_mon.other_lr - sched_lr) < 1e-12, f"Monarch other_lr did not follow lr: {opt_mon.other_lr} vs {sched_lr}"
+        for pg in opt_mon.other_optimizer.param_groups:
+            assert abs(pg["lr"] - sched_lr) < 1e-12, f"Monarch other_optimizer pg lr mismatch: {pg['lr']} vs {sched_lr}"
+
+    # 4. MonarchOptimizer: custom other_lr ratio preserved on decay
+    opt_mon_ratio = MonarchOptimizer(m_mon, lr=1.0e-2, other_lr=2.0e-3, mode="cautious_adam")
+    opt_mon_ratio.set_lr(2.5e-3)
+    assert abs(opt_mon_ratio.other_lr - 5.0e-4) < 1e-12, f"Monarch custom ratio failed: {opt_mon_ratio.other_lr}"
+    for pg in opt_mon_ratio.other_optimizer.param_groups:
+        assert abs(pg["lr"] - 5.0e-4) < 1e-12
+
+    print("[PASS] Test 21: set_lr() decays other_lr on exact schedule for FlashFactorOptimizer & MonarchOptimizer")
+
+
 if __name__ == "__main__":
     test_1_forward_matches_linear()
     test_2_backward_dx_dbias_match()
@@ -689,4 +742,5 @@ if __name__ == "__main__":
     test_18_fisher_nullspace_continual_guard()
     test_19_spectral_mdl_regularizer()
     test_20_monarch_cautious_and_polar_convergence()
-    print("\nALL 20 MATHEMATICAL & NUMERICAL TESTS PASSED!")
+    test_21_set_lr_decays_other_lr()
+    print("\nALL 21 MATHEMATICAL & NUMERICAL TESTS PASSED!")
