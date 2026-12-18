@@ -3,8 +3,8 @@
 
   <br /><br />
 
-  <a href="docs/AOT_ARCHITECTURE.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-19%2F19%20CTest%20PASS-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
-  <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20AOT%20FFI%20(9%2F9)-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
+  <a href="docs/AOT_ARCHITECTURE.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-20%2F20%20CTest%20PASS-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
+  <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20AOT%20FFI%20(10%2F10)-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
   <a href="experiments/honest_audit_2026_12_18.md"><img src="https://img.shields.io/badge/Audit-2026--12--18%20PPL%20%26%20Red--Team%20Verified-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-18" /></a>
   <a href="docs/SOTA_KERNEL_COMPARISON.md"><img src="https://img.shields.io/badge/SOTA%20Review-vs%20llama.cpp%20%2F%20vLLM%20%2F%20Strata-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="SOTA Comparison" /></a>
   <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-51%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="51 Experiments" /></a>
@@ -87,7 +87,8 @@ python -u app/server/ult_server.py
 
 | Path | Role |
 |---|---|
-| **[`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md)** | **Production AOT C++20/CUDA Architecture** — `CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`, Persistent Megakernel (`2.15×`), Direct-Quantized INT8 TC Prefill (`20.32 TFLOP/s`), `python/ult/`, and Rust `ult_aot.rs`. |
+| **[`docs/FULL_KERNEL_AUDIT_2026_12_18.md`](docs/FULL_KERNEL_AUDIT_2026_12_18.md)** | **Full Line-by-Line Kernel Audit & SOTA Benchmark** — empirical RTX 3060 STREAM roofline (`336.08 GB/s`), `llama-bench` & cuBLAS/SDPA head-to-head, BEFORE vs AFTER AOT kernel gains (`306.6 GB/s` W4A16 SwiGLU, `31.66 TFLOP/s` INT8 TC Prefill, `4.12 ms` 24L Persistent Megakernel), and `cuobjdump` SASS audit (`30/30` `LOCAL:0`). |
+| **[`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md)** | **Production AOT C++20/CUDA Architecture** — `CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`, Persistent Megakernel, Direct-Quantized INT8 TC Prefill, `python/ult/`, and Rust `ult_aot.rs`. |
 | **[`experiments/honest_audit_2026_12_18.md`](experiments/honest_audit_2026_12_18.md)** | **2026-12-18 Honesty & Audit Changelog** — every retired claim, every code fix, and before/after verified PPL/KL/speed results. |
 | **[`docs/REDTEAM_BUG_AUDIT.md`](docs/REDTEAM_BUG_AUDIT.md)** | **Hostile Red-Team Audit** — all 6 CRITICAL, 7 HIGH, 6 MEDIUM, 4 LOW bugs found across all 6 tracks + post-fix verification status. |
 | **[`docs/SOTA_KERNEL_COMPARISON.md`](docs/SOTA_KERNEL_COMPARISON.md)** | **Principal GPU Architect Comparison** — line-by-line audit of `ult` vs `llama.cpp`, `vLLM` (Marlin), `SGLang`/`FlashInfer`, and `Strata`. |

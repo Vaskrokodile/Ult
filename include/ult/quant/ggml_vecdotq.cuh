@@ -43,6 +43,17 @@ ULT_API ult_status_t ult_quant_gemv_iq2_s(
     void*             stream
 );
 
+/* Fused W2_G128 v3 Gate + Up + exact IEEE SwiGLU GEMV (reads BlockQ8_1_Pre once). */
+ULT_API ult_status_t ult_quant_gemv_w2_g128_swiglu(
+    const BlockW2_G128* w_gate,
+    const BlockW2_G128* w_up,
+    const BlockQ8_1*    activations,
+    uint16_t*           out_bf16,
+    int                 out_features,
+    int                 in_features,
+    void*               stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

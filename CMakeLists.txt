@@ -115,3 +115,13 @@ target_link_libraries(ult_tests
 )
 
 add_test(NAME ult_aot_full_tests COMMAND ult_tests)
+
+# =============================================================================
+# AOT Kernel Microbenchmark & Roofline Suite (ult_bench)
+# =============================================================================
+add_executable(ult_bench
+    csrc/bench/bench_all_kernels.cu
+)
+target_link_libraries(ult_bench
+    PRIVATE ult_kernels ult_compile_options CUDA::cudart
+)

@@ -145,6 +145,37 @@ type FnUltRmsnormBf16 = unsafe extern "C" fn(
     f32,
     *mut c_void,
 ) -> i32;
+type FnUltGemvW2Swiglu = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *mut u16,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+type FnUltW4a16Swiglu = unsafe extern "C" fn(
+    *const u32,
+    *const u16,
+    *const u16,
+    *const u32,
+    *const u16,
+    *const u16,
+    *const u16,
+    *mut u16,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+type FnUltPrefillTc = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *mut u16,
+    i32,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
 
 /// Dynamic handle to the AOT-compiled `ult_kernels.dll` shared library.
 pub struct UltAotLib {
@@ -154,6 +185,10 @@ pub struct UltAotLib {
     fn_status_str: Option<FnUltStatusStr>,
     fn_device_info: FnUltDeviceInfo,
     fn_rmsnorm_bf16: FnUltRmsnormBf16,
+    fn_gemv_w2_swiglu: Option<FnUltGemvW2Swiglu>,
+    fn_w4a16_swiglu: Option<FnUltW4a16Swiglu>,
+    fn_prefill_tc_q4_1: Option<FnUltPrefillTc>,
+    fn_prefill_tc_w2_g128: Option<FnUltPrefillTc>,
 }
 
 // SAFETY: The DLL handle and resolved function pointers are immutable after
@@ -244,6 +279,14 @@ impl UltAotLib {
             let fn_status_str: Option<FnUltStatusStr> = try_load_symbol(dll, "ult_status_str");
             let fn_device_info: FnUltDeviceInfo = load_symbol(dll, "ult_device_info")?;
             let fn_rmsnorm_bf16: FnUltRmsnormBf16 = load_symbol(dll, "ult_rmsnorm_bf16")?;
+            let fn_gemv_w2_swiglu: Option<FnUltGemvW2Swiglu> =
+                try_load_symbol(dll, "ult_quant_gemv_w2_g128_swiglu");
+            let fn_w4a16_swiglu: Option<FnUltW4a16Swiglu> =
+                try_load_symbol(dll, "ult_w4a16_lop3_gate_up_swiglu_bf16");
+            let fn_prefill_tc_q4_1: Option<FnUltPrefillTc> =
+                try_load_symbol(dll, "ult_moe_prefill_tc_q4_1");
+            let fn_prefill_tc_w2_g128: Option<FnUltPrefillTc> =
+                try_load_symbol(dll, "ult_moe_prefill_tc_w2_g128");
             Ok(Self {
                 dll,
                 loaded_path: path.to_path_buf(),
@@ -251,6 +294,10 @@ impl UltAotLib {
                 fn_status_str,
                 fn_device_info,
                 fn_rmsnorm_bf16,
+                fn_gemv_w2_swiglu,
+                fn_w4a16_swiglu,
+                fn_prefill_tc_q4_1,
+                fn_prefill_tc_w2_g128,
             })
         };
 
@@ -355,6 +402,14 @@ impl UltAotLib {
         );
         self.check_status(code, "ult_rmsnorm_bf16")
     }
+
+    /// Returns true if all Phase 2 fused & TC prefill symbols resolved in `ult_kernels.dll`.
+    pub fn has_phase2_fused_symbols(&self) -> bool {
+        self.fn_gemv_w2_swiglu.is_some()
+            && self.fn_w4a16_swiglu.is_some()
+            && self.fn_prefill_tc_q4_1.is_some()
+            && self.fn_prefill_tc_w2_g128.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -400,5 +455,14 @@ mod tests {
         }
         .expect_err("null pointers must return InvalidArg");
         assert_eq!(err.status, UltStatus::InvalidArg);
+    }
+
+    #[test]
+    fn test_ult_aot_phase2_symbols_resolved() {
+        let lib = UltAotLib::load().expect("UltAotLib::load() should find ult_kernels.dll");
+        assert!(
+            lib.has_phase2_fused_symbols(),
+            "Expected Phase 2 fused & INT8 TC prefill symbols to resolve in ult_kernels.dll"
+        );
     }
 }

@@ -127,7 +127,7 @@ static constexpr uint32_t kNumPages        = 2u;     /* 2-stage ping-pong */
 static constexpr uint32_t kPagedSmemBytes  = kPageBytes * kNumPages; /* 32 KiB */
 static constexpr uint32_t kBlockThreads    = 256u;   /* 8 warps per SM block */
 static constexpr uint32_t kWarpsPerBlock   = kBlockThreads / 32u;
-static constexpr uint32_t kActCacheElems   = 2048u;  /* 8 KiB static FP32 activation cache */
+static constexpr uint32_t kActCacheElems   = 4096u;  /* 8 KiB static FP16x2 activation cache (512 x uint4) */
 static constexpr uint32_t kW4GroupSize     = 32u;    /* 32 int4 weights = 16 bytes = 1 cp.async */
 static constexpr uint32_t kShortConvLen    = 7u;
 static constexpr uint32_t kShortConvStateL = 6u;     /* L - 1 history slots in ring buffer */

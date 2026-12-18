@@ -74,32 +74,38 @@ All measurements below are from `ctest --output-on-failure` (`build/bin/ult_test
 | Kernel / Module | Measured Performance | Parity vs FP32/FP64 Oracle | Key Property |
 |---|---|---|---|
 | **Quantize `BlockQ8_1`** (`q8_1_quant.cu`) | Bandwidth-bound | **`cos = 1.000000`** | Clamps `NaN` / `+Inf` / `-Inf` safely |
-| **`Q5_K` Decode GEMV** (`ggml_gemv.cu`) | **`290.90–299.55 GB/s`** | **`cos >= 0.999999`** | Branchless `uint16_t` scale unpack (~98% roofline) |
-| **`Q4_K` Decode GEMV** (`ggml_gemv.cu`) | **`240.79–294.19 GB/s`** | **`cos >= 0.999999`** | Branchless `uint16_t` scale unpack |
-| **`Q6_K` Decode GEMV** (`ggml_gemv.cu`) | **`268.26–271.44 GB/s`** | **`cos >= 0.999999`** | 1-cycle `__vsubss4(w, 0x20202020)` |
-| **`W2_v3` Cold-Expert GEMV** (`ggml_gemv.cu`) | **`243.12 GB/s`** | **`cos >= 0.999998`** | Pre-scaled SMEM `BlockQ8_1_Pre` |
-| **`IQ2_S` Decode GEMV** (`ggml_gemv.cu`) | **`159.97 GB/s`** | **`cos >= 0.999998`** | `__vcmpne4`+`__vsub4` + pure int32 scale fold |
-| **`W4A16 LOP3` Fused SwiGLU** (`w4a16_lop3.cu`) | **`206.33 GB/s`** | **`cos >= 0.999999`** | Marlin `lop3.b32`, exact `silu`, zero `atomicAdd` |
-| **`Q4_1 M=8` INT8 TC** (`ggml_gemv.cu`) | **`160.06 GB/s`** | **`cos >= 0.999998`** | `mma.sync.m16n8k32` + non-multiple-of-64 `N` OOB canary PASS |
-| **GQA-Shared Split-KV INT8 `dp4a`** (`gqa_paged_splitk.cu`) | **`1.25 ms` @ `131,072`** | **`cos = 0.9999969`** | All GQA heads share 1 KV read; saturates all 28 SMs |
-| **Quest-64 `128K` Sparse Attn** (`gqa_paged_splitk.cu`) | **`0.227 ms` @ `131,072`** | **`6/6 (100%)` 3-needle recall** | Exact top-K super-page selection |
+| **`Q5_K` Decode GEMV** (`ggml_gemv.cu`) | **`296.75–303.14 GB/s`** | **`cos >= 0.999999`** | Branchless `uint16_t` scale unpack (`90.2%` STREAM) |
+| **`Q4_K` Decode GEMV** (`ggml_gemv.cu`) | **`288.39–289.78 GB/s`** | **`cos >= 0.999999`** | Branchless `uint16_t` scale unpack (`86.2%` STREAM) |
+| **`Q6_K` Decode GEMV** (`ggml_gemv.cu`) | **`280.26–292.45 GB/s`** | **`cos >= 0.999999`** | 1-cycle `__vsubss4`, `REG:64` (`2×` occ, `87.0%` STREAM) |
+| **`W2_v3` Cold-Expert GEMV + SwiGLU** (`ggml_gemv.cu`) | **`243.18 GB/s`** (`4K×4K`) · **`5.15 µs`** (`2K×512`) · **`7.07 µs`** SwiGLU | **`cos >= 0.999998`** | Pre-scaled `BlockQ8_1_Pre`, `REG:61`, `K<=1024` 8-lane sub-warp |
+| **`IQ2_S` Decode GEMV** (`ggml_gemv.cu`) | **`187.13–202.33 GB/s`** | **`cos >= 0.999998`** | `__vcmpne4`+`__vsub4` + SMEM `s_grid[1024]` LUT |
+| **`W4A16 LOP3` + Fused SwiGLU** (`w4a16_lop3.cu`) | **`264.36 GB/s`** (single) · **`306.59 GB/s`** (fused SwiGLU) | **`cos >= 0.999998`** | Marlin `lop3.b32`, `ldg_u4`, exact `silu` (**`91.2%` STREAM!**) |
+| **`Q4_1 M=8` INT8 TC** (`w4a16_lop3.cu`) | **`282.32–288.97 GB/s`** (`86.0%` STREAM) | **`cos >= 0.999998`** | 16B-aligned `cp.async.cg.L2::256B` + `mma.sync.m16n8k32` |
+| **GQA-Shared Split-KV INT8 `dp4a`** (`gqa_paged_splitk.cu`) | **`1.22 ms` @ `131,072`** | **`cos = 0.9999969`** | All GQA heads share 1 KV read; saturates all 28 SMs |
+| **Quest-64 `128K` Sparse Attn** (`gqa_paged_splitk.cu`) | **`0.219 ms` @ `131,072`** | **`6/6 (100%)` 3-needle recall** | Exact top-K super-page selection |
 | **Fixed `QSA=2048/512` Sparse Attn** (`qsa_sparse_attn.cu`) | Sub-ms | **`cos = 0.9999984`** | `16/16` recent tail preserved, `0` duplicates |
-| **MoE 1-Warp Split/Reduce** (`moe_dispatch_reduce.cu`) | Sub-10 µs | **`100%` exact** | Zero-atomic warp-level routing & accumulation |
-| **Direct-Quantized INT8 TC Prefill** (`moe_prefill_tc.cu`) | **`20.32 TFLOP/s` (`W2_G128`)** · **`13.44 TFLOP/s` (`Q4_1`)** | **`cos = 0.9999986`** | Zero global BF16 weight expansion |
-| **Persistent Cooperative Megakernel** (`persistent_decode.cu`) | **`214.70 µs`** vs `462.56 µs` unfused (**`2.15×`**) | **`cos = 1.00000000`, `max_abs = 0.0`** | 4-layer / 36 ops in **1 cooperative launch** (`56` blocks, `2×16 KiB` `cp.async` SMEM) |
+| **MoE Top-K Router + Split/Reduce** (`moe_dispatch_reduce.cu`) | **`9.22 µs`** (`E=256, K=8`) | **`100%` exact** | Register-resident `E<=256` router + 1-warp split/reduce |
+| **Direct-Quantized INT8 TC Prefill** (`moe_prefill_tc.cu`) | **`31.66 TFLOP/s` (`Q4_1`)** · **`29.26 TFLOP/s` (`W2_G128`)** | **`cos = 0.9999986`** | `BM64×BN128×BK128`, 2-stage `cp.async.cg.L2::256B`, **`1.60×` cuBLAS FP16** |
+| **Persistent Cooperative Megakernel** (`persistent_decode.cu`) | **`182.3 µs`** (4L, `1.91×`) · **`4.12 ms`** (24L LFM3, `192.6 GB/s`) | **`cos = 0.9999885`** (4L Marlin FP16x2) | **1 cooperative launch** (`56` blocks, `2×16 KiB` `cp.async.L2::256B`, Marlin LOP3) |
 
 ---
 
 ## 4. Building & Running All Verification Suites
 
 ```powershell
-# 1. Build AOT C++20/CUDA library (ult_kernels.dll) + run 19/19 CTest GPU/CPU oracle tests
+# 1. Build AOT C++20/CUDA library (ult_kernels.dll) + run 20/20 CTest GPU/CPU oracle tests
 .\scripts\build_aot.ps1
 
-# 2. Python AOT ctypes bindings + CUDAGraph parity + Dashboard server tests (17/17)
+# 2. Run empirical RTX 3060 roofline & full AOT kernel microbenchmark suite
+.\build\bin\ult_bench.exe --json experiments\audit_after_2026_12_18.json
+
+# 3. Python AOT ctypes bindings + CUDAGraph parity + Dashboard server tests (19/19)
 python -m pytest -q python/ult/tests/ app/server/test_ult_server.py
 
-# 3. Pure Rust AOT FFI + audited Qwen4 BPE unit tests (9/9)
+# 4. End-to-End Python CUDAGraph AOT vs PyTorch BF16 verification
+python -u scripts/verify_e2e_aot_integration.py
+
+# 5. Pure Rust AOT FFI + audited Qwen4 BPE unit tests (10/10)
 cd rust_polyinfer; cargo test -q; cd ..
 
 # 4. FlashFactor v3 training & unbiased Horvitz-Thompson backward tests (22/22)

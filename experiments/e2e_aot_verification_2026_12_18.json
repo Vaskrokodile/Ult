@@ -1,0 +1,24 @@
+{
+  "lfm3_mlp_e2e_cudagraph": {
+    "cos": 0.9999856352806091,
+    "aot_us": 100.54207801818848,
+    "pytorch_bf16_us": 333.7318420410156,
+    "speedup": 3.3193250887518175
+  },
+  "qwen4_w2_prefill_cudagraph_512x2048x2048": {
+    "cos": 0.9999783039093018,
+    "aot_us_incl_q8": 199.32960271835327,
+    "aot_tflops_incl_q8": 21.547061938756077,
+    "pytorch_bf16_us": 208.9087963104248,
+    "pytorch_bf16_tflops": 20.559054342632656,
+    "speedup": 1.0480570545540426
+  },
+  "qwen4_w2_prefill_cudagraph_256x4096x4096": {
+    "cos": 0.9999794363975525,
+    "aot_us_incl_q8": 376.56359672546387,
+    "aot_tflops_incl_q8": 22.81137812230572,
+    "pytorch_bf16_us": 393.15199851989746,
+    "pytorch_bf16_tflops": 21.848889549941493,
+    "speedup": 1.0440520590377924
+  }
+}

@@ -33,6 +33,21 @@ ULT_API ult_status_t ult_w4a16_lop3_gemv_bf16(
     void*           stream
 );
 
+/* Fused Marlin W4A16 LOP3 Gate + Up + exact IEEE SwiGLU GEMV (1 launch, 1 x_bf16 staging pass). */
+ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_bf16(
+    const uint32_t* w_gate_q4,
+    const uint16_t* w_gate_scales_bf16,
+    const uint16_t* w_gate_zeros_bf16,
+    const uint32_t* w_up_q4,
+    const uint16_t* w_up_scales_bf16,
+    const uint16_t* w_up_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    void*           stream
+);
+
 /* Q4_1 M<=8 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) GEMM.
  * Explicitly bounds-guarded for arbitrary out_features (including N % 64 != 0)
  * and num_tokens in [1..8].

@@ -138,3 +138,78 @@ def test_rmsnorm_bf16_cudagraph_capture() -> None:
     y_ref = _rmsnorm_ref_fp32(new_x, w_static, eps=eps)
     cos = F.cosine_similarity(out_static.float().reshape(-1), y_ref.float().reshape(-1), dim=0).item()
     assert cos >= 0.999999, f"CUDAGraph replay RMSNorm parity too low: {cos:.8f}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_w4a16_lop3_and_fused_swiglu_parity() -> None:
+    from ult import ult_w4a16_lop3_gate_up_swiglu_bf16, ult_w4a16_lop3_gemv_bf16
+
+    torch.manual_seed(777)
+    N, K = 256, 512
+    n_g128 = K // 128
+
+    def make_w4(seed: int):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        q = torch.randint(0, 16, (N, K), generator=g, device="cuda", dtype=torch.int32)
+        q_reshaped = q.view(N, K // 8, 8)
+        shifts = torch.arange(8, device="cuda", dtype=torch.int32) * 4
+        packed = (q_reshaped << shifts).sum(dim=-1).to(torch.int32).contiguous()
+        sc = (torch.rand((N, n_g128), generator=g, device="cuda", dtype=torch.float32) * 0.1 + 0.01).to(torch.bfloat16)
+        zr = (torch.rand((N, n_g128), generator=g, device="cuda", dtype=torch.float32) * 4.0 + 6.0).to(torch.bfloat16)
+        w_fp32 = (q.float().view(N, n_g128, 128) - zr.float().unsqueeze(-1)) * sc.float().unsqueeze(-1)
+        return packed, sc.contiguous(), zr.contiguous(), w_fp32.view(N, K)
+
+    wg_q4, wg_s, wg_z, wg_f = make_w4(11)
+    wu_q4, wu_s, wu_z, wu_f = make_w4(22)
+    x = torch.randn((K,), device="cuda", dtype=torch.bfloat16)
+
+    y_lin = ult_w4a16_lop3_gemv_bf16(wg_q4, wg_s, wg_z, x, N, K, apply_silu=False)
+    y_ref = (wg_f @ x.float()).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    cos_lin = F.cosine_similarity(y_lin.float(), y_ref.float(), dim=0).item()
+    assert cos_lin >= 0.99998, f"W4A16 LOP3 linear parity too low: {cos_lin:.8f}"
+
+    y_sw = ult_w4a16_lop3_gate_up_swiglu_bf16(wg_q4, wg_s, wg_z, wu_q4, wu_s, wu_z, x, N, K)
+    g_ref = wg_f @ x.float()
+    u_ref = wu_f @ x.float()
+    sw_ref = (F.silu(g_ref) * u_ref).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    cos_sw = F.cosine_similarity(y_sw.float(), sw_ref.float(), dim=0).item()
+    assert cos_sw >= 0.99998, f"W4A16 LOP3 fused SwiGLU parity too low: {cos_sw:.8f}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_moe_prefill_tc_and_q8_1_bindings() -> None:
+    from ult import (
+        ult_moe_prefill_tc_q4_1,
+        ult_moe_prefill_tc_w2_g128,
+        ult_moe_quantize_bf16_to_q8_1,
+        ult_quant_gemv_w2_g128_swiglu,
+        ult_quantize_bf16_to_q8_1,
+    )
+
+    torch.manual_seed(1234)
+    M, N, K = 64, 128, 256
+    x = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
+    x_q8 = ult_moe_quantize_bf16_to_q8_1(x)
+    x1_q8 = ult_quantize_bf16_to_q8_1(x[:1])
+
+    # Construct valid BlockQ4_1 [N, K/32, 20B] and BlockW2_G128 [N, K/128, 36B] with finite FP16 scales
+    d_q4 = torch.full((N, K // 32), 0.05, device="cuda", dtype=torch.float16).view(torch.uint8).reshape(N, K // 32, 2)
+    m_q4 = torch.full((N, K // 32), -0.02, device="cuda", dtype=torch.float16).view(torch.uint8).reshape(N, K // 32, 2)
+    qs_q4 = torch.randint(0, 256, (N, K // 32, 16), device="cuda", dtype=torch.uint8)
+    w_q4_1 = torch.cat([d_q4, m_q4, qs_q4], dim=-1).contiguous().view(-1)
+
+    d_w2 = torch.full((N, K // 128), 0.05, device="cuda", dtype=torch.float16).view(torch.uint8).reshape(N, K // 128, 2)
+    m_w2 = torch.full((N, K // 128), -0.02, device="cuda", dtype=torch.float16).view(torch.uint8).reshape(N, K // 128, 2)
+    qs_w2 = torch.randint(0, 256, (N, K // 128, 32), device="cuda", dtype=torch.uint8)
+    w_w2 = torch.cat([d_w2, m_w2, qs_w2], dim=-1).contiguous().view(-1)
+
+    o_q4 = ult_moe_prefill_tc_q4_1(x_q8, w_q4_1, M, N, K)
+    o_w2 = ult_moe_prefill_tc_w2_g128(x_q8, w_w2, M, N, K)
+    o_sw = ult_quant_gemv_w2_g128_swiglu(w_w2, w_w2, x1_q8, N, K)
+    torch.cuda.synchronize()
+
+    assert o_q4.shape == (M, N) and torch.isfinite(o_q4).all()
+    assert o_w2.shape == (M, N) and torch.isfinite(o_w2).all()
+    assert o_sw.shape == (N,) and torch.isfinite(o_sw).all()
