@@ -2396,16 +2396,219 @@ impl Lfm3Engine {
         Ok(first_next)
     }
 
-    /// Seed slot 0 at exact `target_ctx` tokens for Pure Rust long-context (up to 128K) benchmarking.
+    /// Seed slot 0 at exact `target_ctx` tokens for Synthetic-KV Attention Bandwidth Microbenchmark (up to 128K).
+    /// Populates realistic non-zero INT8 K/V + BF16 scales across all active full & sliding blocks AND
+    /// mathematically exact Quest 64-token super-page min/max/scale tables when Quest is enabled.
     pub fn seed_long_context(&self, target_ctx: usize) -> Result<(), String> {
         self.reset_for_fresh_sequence()?;
         let bs = self.config.block_size as usize;
+        let n_kv = self.config.num_kv_heads as usize;
+        let hd = self.config.head_dim as usize;
+        let max_slid = (self.config.sliding_window / self.config.block_size) as usize;
+        let target_blocks = ((target_ctx + bs - 1) / bs)
+            .max(1)
+            .min(self.cache.max_blocks_per_seq);
+
+        // Build a deterministic 64-block (1,024-token = 16 super-pages) realistic non-zero INT8 K/V template
+        // with distinct per-super-page and per-head distributions so Quest top-k does genuine scoring.
+        const CHUNK_BLKS: usize = 64;
+        const SP_PER_CHUNK: usize = CHUNK_BLKS / 4; // 4 blocks = 64 tokens per super-page
+        let blk_kv_bytes = bs * n_kv * hd;
+        let blk_sc_bytes = bs * n_kv * 2;
+        let mut k_chunk = vec![0u8; CHUNK_BLKS * blk_kv_bytes];
+        let mut v_chunk = vec![0u8; CHUNK_BLKS * blk_kv_bytes];
+        let mut k_sc_chunk = vec![0u8; CHUNK_BLKS * blk_sc_bytes];
+        let mut v_sc_chunk = vec![0u8; CHUNK_BLKS * blk_sc_bytes];
+
+        let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+        let mut rng: u32 = 0x9E37_79B9;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        for b in 0..CHUNK_BLKS {
+            let sp_local = b / 4;
+            for t in 0..bs {
+                for h in 0..n_kv {
+                    // Distinct realistic BF16 scales per super-page & KV head (~0.016 .. 0.038)
+                    let k_sc_f = 0.016 + 0.0012 * (sp_local as f32) + 0.0015 * (h as f32);
+                    let v_sc_f = 0.015 + 0.0010 * (sp_local as f32) + 0.0012 * (h as f32);
+                    let k_sc_b = f32_to_bf16(k_sc_f);
+                    let v_sc_b = f32_to_bf16(v_sc_f);
+                    let sc_off = (b * bs * n_kv + t * n_kv + h) * 2;
+                    k_sc_chunk[sc_off..sc_off + 2].copy_from_slice(&k_sc_b.to_le_bytes());
+                    v_sc_chunk[sc_off..sc_off + 2].copy_from_slice(&v_sc_b.to_le_bytes());
+
+                    let kv_base = (b * bs * n_kv + t * n_kv + h) * hd;
+                    let sp_bias = ((sp_local as i32) - 8) * 3;
+                    for d in 0..hd {
+                        let r1 = (next_u32() & 0xFF) as i32;
+                        let r2 = (next_u32() & 0xFF) as i32;
+                        let k_val = (((r1 % 141) - 70) + sp_bias).clamp(-120, 120) as i8;
+                        let v_val = ((r2 % 141) - 70).clamp(-120, 120) as i8;
+                        k_chunk[kv_base + d] = k_val as u8;
+                        v_chunk[kv_base + d] = v_val as u8;
+                    }
+                }
+            }
+        }
+
+        // Upload non-zero INT8 K/V + BF16 scales to active physical full blocks 1..=target_blocks
+        let full_layers = self.cache.full_k_i8.len();
+        for li in 0..full_layers {
+            let mut done = 0usize;
+            while done < target_blocks {
+                let n_copy = (target_blocks - done).min(CHUNK_BLKS);
+                let phys_start = done + 1; // block 0 is scratch sink
+                let kv_off = (phys_start * blk_kv_bytes) as u64;
+                let sc_off = (phys_start * blk_sc_bytes) as u64;
+                let kv_len = n_copy * blk_kv_bytes;
+                let sc_len = n_copy * blk_sc_bytes;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_k_i8[li] + kv_off,
+                    &k_chunk[..kv_len],
+                    self.stream,
+                )?;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_v_i8[li] + kv_off,
+                    &v_chunk[..kv_len],
+                    self.stream,
+                )?;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_k_sc[li] + sc_off,
+                    &k_sc_chunk[..sc_len],
+                    self.stream,
+                )?;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_v_sc[li] + sc_off,
+                    &v_sc_chunk[..sc_len],
+                    self.stream,
+                )?;
+                done += n_copy;
+            }
+        }
+
+        // Upload non-zero INT8 K/V + BF16 scales to active sliding blocks 1..=max_slid
+        let slid_copy = max_slid.min(CHUNK_BLKS);
+        let slid_kv_len = slid_copy * blk_kv_bytes;
+        let slid_sc_len = slid_copy * blk_sc_bytes;
+        for li in 0..self.cache.sliding_k_i8.len() {
+            let kv_off = blk_kv_bytes as u64;
+            let sc_off = blk_sc_bytes as u64;
+            self.drv.memcpy_htod_async(
+                self.cache.sliding_k_i8[li] + kv_off,
+                &k_chunk[..slid_kv_len],
+                self.stream,
+            )?;
+            self.drv.memcpy_htod_async(
+                self.cache.sliding_v_i8[li] + kv_off,
+                &v_chunk[..slid_kv_len],
+                self.stream,
+            )?;
+            self.drv.memcpy_htod_async(
+                self.cache.sliding_k_sc[li] + sc_off,
+                &k_sc_chunk[..slid_sc_len],
+                self.stream,
+            )?;
+            self.drv.memcpy_htod_async(
+                self.cache.sliding_v_sc[li] + sc_off,
+                &v_sc_chunk[..slid_sc_len],
+                self.stream,
+            )?;
+        }
+
+        // Populate exact Quest 64-token super-page min/max/scale tables when Quest is enabled!
+        if self.cache.quest_top_k_sp > 0 && !self.cache.full_k_sp_min_i8.is_empty() {
+            let num_sp = ((target_ctx + 63) / 64).max(1).min(self.cache.max_sp_per_seq);
+            let sp_kv_stride = n_kv * hd;
+            let sp_sc_stride = n_kv * 2;
+            let mut tmpl_min = vec![0u8; SP_PER_CHUNK * sp_kv_stride];
+            let mut tmpl_max = vec![0u8; SP_PER_CHUNK * sp_kv_stride];
+            let mut tmpl_sc = vec![0u8; SP_PER_CHUNK * sp_sc_stride];
+
+            for sp_l in 0..SP_PER_CHUNK {
+                for h in 0..n_kv {
+                    let mut dmin = vec![f32::INFINITY; hd];
+                    let mut dmax = vec![f32::NEG_INFINITY; hd];
+                    for b_off in 0..4 {
+                        let b = sp_l * 4 + b_off;
+                        for t in 0..bs {
+                            let sc_off = (b * bs * n_kv + t * n_kv + h) * 2;
+                            let sc_bits = u16::from_le_bytes([k_sc_chunk[sc_off], k_sc_chunk[sc_off + 1]]);
+                            let sc = bf16_to_f32(sc_bits);
+                            let kv_base = (b * bs * n_kv + t * n_kv + h) * hd;
+                            for d in 0..hd {
+                                let v = (k_chunk[kv_base + d] as i8) as f32 * sc;
+                                if v < dmin[d] {
+                                    dmin[d] = v;
+                                }
+                                if v > dmax[d] {
+                                    dmax[d] = v;
+                                }
+                            }
+                        }
+                    }
+                    let mut abs_max = 1e-6f32;
+                    for d in 0..hd {
+                        abs_max = abs_max.max(dmin[d].abs()).max(dmax[d].abs());
+                    }
+                    let sp_sc_f = abs_max / 127.0;
+                    let sp_sc_b = f32_to_bf16(sp_sc_f);
+                    let sp_sc_q = bf16_to_f32(sp_sc_b).max(1e-6);
+                    let sc_dst = sp_l * sp_sc_stride + h * 2;
+                    tmpl_sc[sc_dst..sc_dst + 2].copy_from_slice(&sp_sc_b.to_le_bytes());
+
+                    let kv_dst = sp_l * sp_kv_stride + h * hd;
+                    for d in 0..hd {
+                        let qmin = (dmin[d] / sp_sc_q).floor().clamp(-127.0, 127.0) as i8;
+                        let qmax = (dmax[d] / sp_sc_q).ceil().clamp(-127.0, 127.0) as i8;
+                        tmpl_min[kv_dst + d] = qmin as u8;
+                        tmpl_max[kv_dst + d] = qmax as u8;
+                    }
+                }
+            }
+
+            let mut full_sp_min = vec![0u8; num_sp * sp_kv_stride];
+            let mut full_sp_max = vec![0u8; num_sp * sp_kv_stride];
+            let mut full_sp_sc = vec![0u8; num_sp * sp_sc_stride];
+            for sp in 0..num_sp {
+                let src_sp = sp % SP_PER_CHUNK;
+                full_sp_min[sp * sp_kv_stride..(sp + 1) * sp_kv_stride]
+                    .copy_from_slice(&tmpl_min[src_sp * sp_kv_stride..(src_sp + 1) * sp_kv_stride]);
+                full_sp_max[sp * sp_kv_stride..(sp + 1) * sp_kv_stride]
+                    .copy_from_slice(&tmpl_max[src_sp * sp_kv_stride..(src_sp + 1) * sp_kv_stride]);
+                full_sp_sc[sp * sp_sc_stride..(sp + 1) * sp_sc_stride]
+                    .copy_from_slice(&tmpl_sc[src_sp * sp_sc_stride..(src_sp + 1) * sp_sc_stride]);
+            }
+
+            for li in 0..full_layers {
+                self.drv.memcpy_htod_async(
+                    self.cache.full_k_sp_min_i8[li],
+                    &full_sp_min,
+                    self.stream,
+                )?;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_k_sp_max_i8[li],
+                    &full_sp_max,
+                    self.stream,
+                )?;
+                self.drv.memcpy_htod_async(
+                    self.cache.full_k_sp_sc[li],
+                    &full_sp_sc,
+                    self.stream,
+                )?;
+            }
+        }
+
         let lb = target_ctx / bs;
         let off = target_ctx % bs;
         let full_phys = (lb + 1) as i32;
         let full_slot = full_phys * (bs as i32) + (off as i32);
-        let num_slid_active = ((self.config.sliding_window as usize) / bs) + 1;
-        let slid_phys = ((lb % num_slid_active) + 1) as i32;
+        let slid_phys = ((lb % max_slid) + 1) as i32;
         let slid_slot = slid_phys * (bs as i32) + (off as i32);
 
         self.write_i32_slice(self.cache.positions, &[target_ctx as i32])?;

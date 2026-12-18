@@ -1,17 +1,16 @@
-"""Round 12: LFM3-1.7B 100% EXACT=True, 0 MB Extra VRAM Suffix-Trie Speculative Decoder (`M=5`).
+"""Honest LFM3-1.7B Zero-VRAM Suffix-Trie Speculative Decoder (`M=5`) Benchmark.
 
-Uses `PolyInferEngine(mode="alien_v6_w4a8_spec")` (`~1.74 GB` VRAM, 0 MB extra draft weights!):
-  - 1-Read `M=5` Bit-Exact `CUDAGraph` Verification (`capture_verify_graph(5)`):
-    LOP3 `W4A16` on `K=2048` + `W4A8 __dp4a` on `W2 (K=7680)` + Native `INT8` Paged KV +
-    O(1) `conv_history` rollback + `C2F-128` LM head (0-ULP `EXACT=True` vs `B=1`!).
-  - `< 5 us` Prompt+Output Suffix-Trie Matcher (`n = 8..2`, longest-match-first, O(1) dict
-    lookup) emitting `K = 4` draft tokens with `0 ms` neural drafter cost!
-  - Benchmarks Code (`Direct_Fib`, `HashTable`, `QuickSort`) and `Structured_JSON_Prose`
-    (`128` tokens each), printing FULL VERBATIM outputs, `EXACT=True` parity vs non-speculative
-    `B=1`, `tau`, `alpha`, `tok/s`, and peak VRAM.
+Uses `PolyInferEngine` with the non-degenerating high-fidelity config (`use_poly_swiglu=False`,
+exact SiLU, zero FFN pruning) under `gpu_lock("fix-lfm3")`.
 
-CLI:
-  C:\\Python313\\python.exe -B -u E:\\polynomial-for-AI\\inference\\lfm3_suffix_spec_bench.py
+Benchmarks across 3 distinct prompt categories:
+  1. `open_prose` : non-copying open-ended technical prose
+  2. `code_gen`   : non-copying from-scratch Python code generation
+  3. `code_edit`  : realistic Python code refactoring / editing
+
+Reports MEDIAN tok/s across 3 measured runs (NEVER max!), per-category median tok/s,
+EXACT=True parity vs B=1, tau, alpha, and automated Degeneration Gate
+(`len(text.strip()) >= 40` and `max_4gram_repeat <= 3` on both words and token IDs).
 """
 
 from __future__ import annotations
@@ -19,29 +18,70 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("HF_HOME", r"E:\hf_cache")
+os.environ.setdefault("HF_HUB_CACHE", r"E:\hf_cache\hub")
 os.environ.setdefault("TMP", r"E:\tmp")
 os.environ.setdefault("TEMP", r"E:\tmp")
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
+sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+
+from gpu_lock import gpu_lock
 
 import torch
 from transformers import AutoTokenizer
 
 from engine import PolyInferEngine
 
+MODEL_PATH = r"E:\models\LFM3-1.7B"
 DEFAULT_OUT_JSON = _THIS_DIR / "lfm3_suffix_spec_results.json"
 
-PROMPTS: List[Tuple[str, str]] = [
+# (category, name, prompt_text)
+PROMPTS: List[Tuple[str, str, str]] = [
     (
-        "Direct_Fib",
+        "open_prose",
+        "Prose_MemoryHierarchy",
+        (
+            "Explain in clear technical detail how paged KV caching and grouped-query attention "
+            "reduce GPU memory bandwidth bottlenecks during long-context autoregressive decoding:\n"
+        ),
+    ),
+    (
+        "open_prose",
+        "Prose_DistributedConsensus",
+        (
+            "Describe how the Raft consensus algorithm separates leader election from log replication "
+            "and how it guarantees safety across network partitions:\n"
+        ),
+    ),
+    (
+        "code_gen",
+        "CodeGen_LRUCache",
+        (
+            "Write a clean, self-contained Python implementation of an LRU cache with O(1) get and put "
+            "operations using a doubly linked list and a hash map:\n```python\n"
+        ),
+    ),
+    (
+        "code_gen",
+        "CodeGen_MinHeap",
+        (
+            "Write a clean, self-contained Python binary min-heap class from scratch supporting "
+            "push, pop, peek, and heapify with type annotations:\n```python\n"
+        ),
+    ),
+    (
+        "code_edit",
+        "CodeEdit_Fib",
         (
             "Refactor the following Python Fibonacci module to add type annotations, docstrings, "
             "and an iterative helper while preserving all existing function names and logic:\n\n"
@@ -61,7 +101,8 @@ PROMPTS: List[Tuple[str, str]] = [
         ),
     ),
     (
-        "HashTable",
+        "code_edit",
+        "CodeEdit_HashTable",
         (
             "Add full Python type annotations and docstrings to the following open-addressing "
             "HashTable class without changing its behavior:\n\n"
@@ -92,45 +133,40 @@ PROMPTS: List[Tuple[str, str]] = [
             "Annotated version:\n```python\n"
         ),
     ),
-    (
-        "QuickSort",
-        (
-            "Rewrite the following Python QuickSort implementation with type hints, docstrings, "
-            "and a partition helper while keeping the exact same algorithm:\n\n"
-            "```python\n"
-            "def quicksort(arr, low=0, high=None):\n"
-            "    if high is None:\n"
-            "        high = len(arr) - 1\n"
-            "    if low < high:\n"
-            "        pivot = arr[high]\n"
-            "        i = low - 1\n"
-            "        for j in range(low, high):\n"
-            "            if arr[j] <= pivot:\n"
-            "                i += 1\n"
-            "                arr[i], arr[j] = arr[j], arr[i]\n"
-            "        arr[i + 1], arr[high] = arr[high], arr[i + 1]\n"
-            "        p = i + 1\n"
-            "        quicksort(arr, low, p - 1)\n"
-            "        quicksort(arr, p + 1, high)\n"
-            "    return arr\n"
-            "```\n\n"
-            "Rewritten version:\n```python\n"
-        ),
-    ),
-    (
-        "Structured_JSON_Prose",
-        (
-            "Convert the following service configuration into a clean JSON document and briefly "
-            "explain each top-level section in bullet points, preserving every service name, "
-            "region, port, and retry parameter verbatim:\n\n"
-            "Services:\n"
-            "- service_name: auth-gateway, region: us-east-1, port: 8443, max_retries: 3, timeout_ms: 1500\n"
-            "- service_name: billing-worker, region: eu-west-1, port: 9090, max_retries: 5, timeout_ms: 3000\n"
-            "- service_name: telemetry-ingest, region: ap-south-1, port: 8080, max_retries: 4, timeout_ms: 2000\n\n"
-            "JSON document:\n```json\n"
-        ),
-    ),
 ]
+
+
+def check_degeneration(text: str, gen_ids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    """Automated Degeneration Gate: len(text.strip()) >= 40 and max_4gram_repeat <= 3."""
+    stripped = text.strip()
+    stripped_len = len(stripped)
+    words = stripped.split()
+    if len(words) >= 4:
+        w4 = Counter(tuple(words[i : i + 4]) for i in range(len(words) - 3))
+        word_4gram_max = max(w4.values())
+        worst_word_4gram = " ".join(w4.most_common(1)[0][0])
+    else:
+        word_4gram_max = 0
+        worst_word_4gram = ""
+
+    tok_4gram_max = 0
+    if gen_ids is not None and len(gen_ids) >= 4:
+        t4 = Counter(tuple(gen_ids[i : i + 4]) for i in range(len(gen_ids) - 3))
+        tok_4gram_max = max(t4.values())
+
+    max_4gram_repeat = max(word_4gram_max, tok_4gram_max)
+    len_ok = stripped_len >= 40
+    loop_ok = max_4gram_repeat <= 3
+    return {
+        "passed": bool(len_ok and loop_ok),
+        "len_ok": bool(len_ok),
+        "loop_ok": bool(loop_ok),
+        "stripped_len": stripped_len,
+        "word_4gram_max": int(word_4gram_max),
+        "tok_4gram_max": int(tok_4gram_max),
+        "max_4gram_repeat": int(max_4gram_repeat),
+        "worst_word_4gram": worst_word_4gram,
+    }
 
 
 class SuffixTrieMatcher:
@@ -148,19 +184,16 @@ class SuffixTrieMatcher:
             tbl.clear()
 
     def index_prefix(self, seq: Sequence[int]) -> None:
-        """Index all n-grams (n = min_n..max_n) up to the current end of `seq`."""
         cur_len = len(seq)
         for end_idx in range(self.min_n, cur_len + 1):
             self.index_at(seq, end_idx)
 
     def index_at(self, seq: Sequence[int], end_idx: int) -> None:
-        """Record latest end index for all suffix lengths `min_n..max_n` ending at `end_idx`."""
         for n in range(self.min_n, self.max_n + 1):
             if end_idx >= n:
                 self._tables[n][tuple(seq[end_idx - n : end_idx])] = end_idx
 
     def match_draft(self, seq: Sequence[int], draft_k: int = 4) -> Optional[List[int]]:
-        """Return `draft_k` draft tokens from the longest matching suffix (`max_n` down to `min_n`)."""
         cur_len = len(seq)
         for n in range(self.max_n, self.min_n - 1, -1):
             if cur_len < n:
@@ -173,7 +206,6 @@ class SuffixTrieMatcher:
             if avail >= draft_k:
                 return list(seq[hit_end : hit_end + draft_k])
             if avail >= 2:
-                # Periodic continuation if suffix matches very recently (e.g. indentation / JSON pattern)
                 period = seq[hit_end:cur_len]
                 return [period[i % avail] for i in range(draft_k)]
         return None
@@ -193,7 +225,6 @@ def generate_b1_exact_baseline(
     prompt_ids: Sequence[int],
     max_new_tokens: int = 128,
 ) -> Tuple[List[int], Dict[str, Any]]:
-    """Non-speculative B=1 CUDAGraph baseline on the SAME `PolyInferEngine` instance (`EXACT=True` reference)."""
     eng.capture_graph(1)
     eng.cache.reset_all(clear_prefix_cache=True)
 
@@ -218,7 +249,7 @@ def generate_b1_exact_baseline(
     return gen_ids, {
         "ttft_ms": round(ttft_ms, 2),
         "tpot_ms": round((decode_s / steps) * 1000.0, 3),
-        "decode_tok_s": round(steps / decode_s, 1),
+        "decode_tok_s": round(steps / decode_s, 2),
         "peak_vram_mb": round(torch.cuda.max_memory_allocated(eng.device) / (1024 * 1024), 1),
     }
 
@@ -232,7 +263,6 @@ def generate_suffix_spec_m5(
     min_n: int = 2,
     max_n: int = 8,
 ) -> Tuple[List[int], Dict[str, Any]]:
-    """100% EXACT=True Suffix-Trie (`n=8..2`) + `M=5` 1-Read Bit-Exact `CUDAGraph` Speculative Decode."""
     m_verify = 1 + draft_k
     eng.capture_graph(1)
     v_bkt = eng.capture_verify_graph(m_verify)
@@ -251,7 +281,7 @@ def generate_suffix_spec_m5(
 
     seq: List[int] = list(p_list) + [first_tok]
     matcher = SuffixTrieMatcher(min_n=min_n, max_n=max_n)
-    matcher.index_prefix(seq[:-1])  # index up to len(seq)-1 so current suffix doesn't self-match
+    matcher.index_prefix(seq[:-1])
 
     pos_arange = torch.arange(m_verify, device=eng.device, dtype=torch.int32)
     len_arange = torch.arange(1, m_verify + 1, device=eng.device, dtype=torch.int32)
@@ -273,14 +303,12 @@ def generate_suffix_spec_m5(
             match_us_sum += (time.perf_counter() - tm0) * 1e6
 
         if draft is None:
-            # Zero-penalty B=1 CUDAGraph fallback when no suffix match exists
             nt = eng.decode_step_slots([seq[-1]], [0], use_cuda_graph=True)
             matcher.index_at(seq, len(seq))
             seq.append(int(nt[0].item()))
             b1_fallback_steps += 1
             continue
 
-        # 1-Read M=5 Bit-Exact CUDAGraph Verify
         base_len = eng.cache.slot_seq_lens[0]
         fs, ss, start_pos = eng.cache.allocate_prefill_tokens(0, m_verify)
         verify_in = [seq[-1]] + draft
@@ -311,7 +339,6 @@ def generate_suffix_spec_m5(
         total_accepted += n_accept
         total_emitted_verify += len(accepted_tokens)
 
-        # O(1) Zero-Replay Rollback on partial acceptance
         if n_accept < draft_k:
             eng.cache.rollback_slot(0, base_len + n_accept + 1)
             for c_idx, cs in enumerate(eng.cache.conv_states):
@@ -347,93 +374,153 @@ def generate_suffix_spec_m5(
         "avg_match_us": round(match_us_sum / max(1, verify_calls + b1_fallback_steps), 2),
         "ttft_ms": round(ttft_ms, 2),
         "tpot_ms": round((decode_s / decode_steps) * 1000.0, 3),
-        "decode_tok_s": round(decode_steps / decode_s, 1),
-        "e2e_tok_s": round(len(gen_ids) / (ttft_ms / 1000.0 + decode_s), 1),
+        "decode_tok_s": round(decode_steps / decode_s, 2),
+        "e2e_tok_s": round(len(gen_ids) / (ttft_ms / 1000.0 + decode_s), 2),
         "peak_vram_mb": round(torch.cuda.max_memory_allocated(eng.device) / (1024 * 1024), 1),
     }
     return gen_ids, stats
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="LFM3-1.7B 100% EXACT=True Suffix-Trie M=5 Speculative Benchmark")
-    ap.add_argument("--model-path", type=str, default="LiquidAI/LFM3-1.7B")
-    ap.add_argument("--mode", type=str, default="alien_v6_w4a8_spec")
+    ap = argparse.ArgumentParser(description="Honest LFM3-1.7B Suffix-Trie M=5 Speculative Benchmark")
+    ap.add_argument("--model-path", type=str, default=MODEL_PATH)
+    ap.add_argument("--mode", type=str, default="alien_w4a16")
+    ap.add_argument("--coarse-lm-rank", type=int, default=0)
+    ap.add_argument("--use-int8-kv", action="store_true")
     ap.add_argument("--max-new-tokens", type=int, default=128)
     ap.add_argument("--draft-k", type=int, default=4)
+    ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--max-seq-len", type=int, default=2048)
     ap.add_argument("--out-json", type=str, default=str(DEFAULT_OUT_JSON))
     args = ap.parse_args()
 
-    print("=" * 88, flush=True)
-    print(f"LFM3-1.7B ROUND 12: SUFFIX-TRIE (n=8..2) + 1-READ M={args.draft_k + 1} BIT-EXACT SPEC BENCH", flush=True)
-    print("=" * 88, flush=True)
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-    eng = PolyInferEngine(
-        model_path=args.model_path,
-        mode=args.mode,
-        max_batch=1,
-        max_seq_len=args.max_seq_len,
-        graph_batch_sizes=(1,),
-    )
-    eng.capture_graph(1)
-    eng.capture_verify_graph(args.draft_k + 1)
-
-    # Warmup
-    warm_ids = tokenizer.encode("def add(a, b):\n    return a + b\n", add_special_tokens=True)
-    _ = generate_b1_exact_baseline(eng, warm_ids, max_new_tokens=16)
-    _ = generate_suffix_spec_m5(eng, warm_ids, max_new_tokens=16, draft_k=args.draft_k)
-    torch.cuda.reset_peak_memory_stats(eng.device)
-
-    results: Dict[str, Any] = {
-        "model_path": args.model_path,
-        "mode": args.mode,
-        "draft_k": args.draft_k,
-        "m_verify": args.draft_k + 1,
-        "max_new_tokens": args.max_new_tokens,
-        "tasks": {},
-    }
-
-    for name, prompt_text in PROMPTS:
-        p_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
-        print(f"\n--- [{name}] prompt_len={len(p_ids)}, max_new_tokens={args.max_new_tokens} ---", flush=True)
-
-        ref_ids, ref_stats = generate_b1_exact_baseline(eng, p_ids, max_new_tokens=args.max_new_tokens)
-        spec_ids, spec_stats = generate_suffix_spec_m5(
-            eng, p_ids, max_new_tokens=args.max_new_tokens, draft_k=args.draft_k
-        )
-
-        exact_match = (spec_ids == ref_ids)
-        match_prefix = _exact_prefix_len(spec_ids, ref_ids)
-        speedup = round(spec_stats["decode_tok_s"] / max(1e-6, ref_stats["decode_tok_s"]), 2)
-        decoded_text = tokenizer.decode(spec_ids, skip_special_tokens=False)
-
+    with gpu_lock("fix-lfm3"):
+        print("=" * 96, flush=True)
         print(
-            f"[{name}] B1_BASE: {ref_stats['decode_tok_s']:6.1f} tok/s ({ref_stats['tpot_ms']:.3f} ms/tok) | "
-            f"SUFFIX_M{args.draft_k + 1}: {spec_stats['decode_tok_s']:6.1f} tok/s ({spec_stats['tpot_ms']:.3f} ms/tok) | "
-            f"speedup={speedup:.2f}x | EXACT={exact_match} ({match_prefix}/{len(ref_ids)}) | "
-            f"tau={spec_stats['tau_overall']:.3f} (verify_tau={spec_stats['tau_verify']:.3f}) | "
-            f"alpha={spec_stats['alpha']*100:.1f}% | verify={spec_stats['verify_calls']} | "
-            f"b1_fb={spec_stats['b1_fallback_steps']} | match={spec_stats['avg_match_us']:.2f}us | "
-            f"VRAM={spec_stats['peak_vram_mb']:.1f} MB",
+            f"HONEST LFM3-1.7B SUFFIX-TRIE M={args.draft_k + 1} BENCH | "
+            f"mode={args.mode} | exact_SiLU=True | coarse_lm_rank={args.coarse_lm_rank} | runs={args.runs} (MEDIAN)",
             flush=True,
         )
-        print(f"\n[{name} FULL VERBATIM OUTPUT ({len(spec_ids)} tokens)]:\n{decoded_text}\n", flush=True)
+        print("=" * 96, flush=True)
 
-        results["tasks"][name] = {
-            "prompt_len": len(p_ids),
-            "exact_match": exact_match,
-            "exact_prefix_tokens": match_prefix,
-            "speedup_vs_b1": speedup,
-            "b1_baseline": ref_stats,
-            "suffix_spec_m5": spec_stats,
-            "text": decoded_text,
+        tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
+        eng = PolyInferEngine(
+            model_path=args.model_path,
+            mode=args.mode,
+            max_batch=1,
+            max_seq_len=args.max_seq_len,
+            graph_batch_sizes=(1,),
+            use_poly_swiglu=False,
+            coarse_lm_rank=args.coarse_lm_rank,
+            use_int8_kv=args.use_int8_kv,
+        )
+        eng.capture_graph(1)
+        eng.capture_verify_graph(args.draft_k + 1)
+
+        warm_ids = tokenizer.encode("def add(a, b):\n    return a + b\n", add_special_tokens=True)
+        _ = generate_b1_exact_baseline(eng, warm_ids, max_new_tokens=16)
+        _ = generate_suffix_spec_m5(eng, warm_ids, max_new_tokens=16, draft_k=args.draft_k)
+        torch.cuda.reset_peak_memory_stats(eng.device)
+
+        results: Dict[str, Any] = {
+            "model_path": args.model_path,
+            "mode": args.mode,
+            "use_poly_swiglu": False,
+            "coarse_lm_rank": args.coarse_lm_rank,
+            "use_int8_kv": bool(args.use_int8_kv),
+            "draft_k": args.draft_k,
+            "m_verify": args.draft_k + 1,
+            "max_new_tokens": args.max_new_tokens,
+            "runs": args.runs,
+            "category_medians": {},
+            "all_degen_pass": True,
+            "tasks": {},
         }
 
-    out_path = Path(args.out_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"Saved results to {out_path}", flush=True)
+        cat_b1_tps: Dict[str, List[float]] = {}
+        cat_spec_tps: Dict[str, List[float]] = {}
+
+        for category, name, prompt_text in PROMPTS:
+            p_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
+            print(f"\n--- [{category} / {name}] prompt_len={len(p_ids)}, max_new_tokens={args.max_new_tokens} ---", flush=True)
+
+            # 3 measured runs for B=1 baseline (MEDIAN)
+            b1_runs_tps: List[float] = []
+            ref_ids: List[int] = []
+            ref_stats: Dict[str, Any] = {}
+            for r in range(args.runs):
+                g_b1, st_b1 = generate_b1_exact_baseline(eng, p_ids, max_new_tokens=args.max_new_tokens)
+                b1_runs_tps.append(st_b1["decode_tok_s"])
+                if r == 0:
+                    ref_ids, ref_stats = g_b1, st_b1
+            b1_med_tps = round(float(statistics.median(b1_runs_tps)), 2)
+
+            # 3 measured runs for Suffix-M5 (MEDIAN)
+            spec_runs_tps: List[float] = []
+            spec_ids: List[int] = []
+            spec_stats: Dict[str, Any] = {}
+            for r in range(args.runs):
+                g_sp, st_sp = generate_suffix_spec_m5(
+                    eng, p_ids, max_new_tokens=args.max_new_tokens, draft_k=args.draft_k
+                )
+                spec_runs_tps.append(st_sp["decode_tok_s"])
+                if r == 0:
+                    spec_ids, spec_stats = g_sp, st_sp
+            spec_med_tps = round(float(statistics.median(spec_runs_tps)), 2)
+
+            exact_match = spec_ids == ref_ids
+            match_prefix = _exact_prefix_len(spec_ids, ref_ids)
+            speedup = round(spec_med_tps / max(1e-6, b1_med_tps), 2)
+            decoded_text = tokenizer.decode(spec_ids, skip_special_tokens=True)
+            degen = check_degeneration(decoded_text, spec_ids)
+            if not degen["passed"]:
+                results["all_degen_pass"] = False
+
+            cat_b1_tps.setdefault(category, []).append(b1_med_tps)
+            cat_spec_tps.setdefault(category, []).append(spec_med_tps)
+
+            print(
+                f"  [{category}/{name}] B1_MED={b1_med_tps:6.1f} tok/s | "
+                f"SUFFIX_M{args.draft_k + 1}_MED={spec_med_tps:6.1f} tok/s | "
+                f"speedup={speedup:.2f}x | EXACT={exact_match} ({match_prefix}/{len(ref_ids)}) | "
+                f"tau={spec_stats['tau_overall']:.3f} | alpha={spec_stats['alpha']*100:.1f}% | "
+                f"DEGEN_PASS={degen['passed']} (len={degen['stripped_len']}, max_4g={degen['max_4gram_repeat']})",
+                flush=True,
+            )
+            print(f"  preview: {decoded_text[:180]!r}", flush=True)
+
+            results["tasks"][name] = {
+                "category": category,
+                "prompt_len": len(p_ids),
+                "exact_match": exact_match,
+                "exact_prefix_tokens": match_prefix,
+                "b1_median_tok_s": b1_med_tps,
+                "b1_all_runs_tok_s": b1_runs_tps,
+                "suffix_m5_median_tok_s": spec_med_tps,
+                "suffix_m5_all_runs_tok_s": spec_runs_tps,
+                "speedup_vs_b1": speedup,
+                "degen_gate": degen,
+                "b1_baseline": ref_stats,
+                "suffix_spec_m5": spec_stats,
+                "text": decoded_text,
+            }
+
+        print("\n=== PER-CATEGORY MEDIAN SUMMARY ===", flush=True)
+        for cat in sorted(cat_spec_tps.keys()):
+            b1_c = round(float(statistics.median(cat_b1_tps[cat])), 2)
+            sp_c = round(float(statistics.median(cat_spec_tps[cat])), 2)
+            su_c = round(sp_c / max(1e-6, b1_c), 2)
+            results["category_medians"][cat] = {
+                "b1_median_tok_s": b1_c,
+                "suffix_m5_median_tok_s": sp_c,
+                "speedup_vs_b1": su_c,
+            }
+            print(f"  {cat:<12s}: B1_MED={b1_c:6.1f} tok/s | SUFFIX_M5_MED={sp_c:6.1f} tok/s | speedup={su_c:.2f}x", flush=True)
+
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"\nSaved results to {out_path}", flush=True)
 
 
 if __name__ == "__main__":

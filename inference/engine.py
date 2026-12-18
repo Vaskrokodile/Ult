@@ -2741,7 +2741,7 @@ class PolyInferEngine:
             # Tied LM head: keep embed_tokens BF16 for O(1) embedding lookup
             if self.is_w4a16:
                 # In alien modes with coarse-to-fine lm_head, keep lm_head un-Hadamarded so V_proj & full_qweight match h directly!
-                use_lm_c2f = self.is_alien and self.kb._has_c2f_lm_head and self.kb._has_build_c2f
+                use_lm_c2f = self.is_alien and (self.coarse_lm_rank > 0) and self.kb._has_c2f_lm_head and self.kb._has_build_c2f
                 lm_had = self.use_hadamard_w4a16 and (not use_lm_c2f)
                 self.lm_head = FusedLinearWeight.from_bf16(
                     self.embed_tokens, quantize_int4=True, kb=self.kb, use_hadamard=lm_had

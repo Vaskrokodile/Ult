@@ -1,10 +1,11 @@
-"""Exact 128K (131,072) Context Benchmark for LiquidAI/LFM3-1.7B on RTX 3060 12 GB.
+"""Synthetic-KV Attention Bandwidth Microbenchmark (512 / 32K / 128K) for LiquidAI/LFM3-1.7B.
 
-Benchmarks PolyInferEngine (`alien_v8_bitplane_lop3`, INT8 KV, U=16 CUDAGraph) across
-context lengths ctx = [512, 4096, 32768, 65536, 131072] with 100% exact full-scan
-attention across all 6 full-attention layers (plus 13 ShortConv + 5 Sliding GQA w=256).
+IMPORTANT: This script seeds the KV cache with replicated non-zero INT8 blocks to measure
+attention memory-bandwidth scaling at 512 / 32K / 128K context lengths. It is a
+Synthetic-KV Attention Bandwidth Microbenchmark (NOT a coherent 128K prose generation eval —
+use eval_lfm3_honest.py for real end-to-end prefill + needle-in-a-haystack retrieval!).
 
-Saves JSON report to E:\\polynomial-for-AI\\inference\\lfm3_128k_results.json.
+Reports MEDIAN tok/s across 5 runs (NEVER max!) under gpu_lock("fix-lfm3").
 """
 
 from __future__ import annotations
@@ -24,6 +25,9 @@ os.environ.setdefault("HF_HUB_CACHE", r"E:\hf_cache\hub")
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
+sys.path.insert(0, r"E:\polynomial-for-AI\qwen4_moe")
+
+from gpu_lock import gpu_lock
 
 import torch
 from transformers import AutoTokenizer
@@ -182,19 +186,18 @@ def bench_ctx(
 
     res = {
         "ctx": ctx,
+        "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
         "decode_tokens": actual_tokens,
-        "best_tok_s": round(run_tps[best_idx], 2),
-        "best_tpot_ms": round(run_ms[best_idx], 3),
+        "runs": runs,
         "median_tok_s": round(med_tps, 2),
         "median_tpot_ms": round(med_ms, 3),
+        "all_run_tok_s": [round(x, 2) for x in run_tps],
         "vram_alloc_gib": round(vram_alloc_gib, 3),
         "vram_peak_gib": round(vram_peak_gib, 3),
-        "sample_preview": sample_text[:120].replace("\n", " "),
     }
     print(
-        f"  ctx={ctx:>6d} | best={res['best_tok_s']:6.2f} tok/s ({res['best_tpot_ms']:6.3f} ms/tok) | "
-        f"med={res['median_tok_s']:6.2f} tok/s | VRAM={res['vram_peak_gib']:.3f} GiB | "
-        f"sample={res['sample_preview']!r}"
+        f"  [Synthetic-KV BW] ctx={ctx:>6d} | med={res['median_tok_s']:6.2f} tok/s "
+        f"({res['median_tpot_ms']:6.3f} ms/tok, {runs} runs) | VRAM={res['vram_peak_gib']:.3f} GiB"
     )
     return res
 
@@ -206,86 +209,99 @@ def main() -> None:
     ap.add_argument("--decode-tokens", type=int, default=128)
     ap.add_argument("--unroll", type=int, default=16)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--ctxs", default="512,4096,32768,65536,131072")
+    ap.add_argument("--ctxs", default="512,32768,131072")
     ap.add_argument("--quest-top-k-sp", type=int, default=0, help="0=Exact Full-Scan; 32/64=Quest Super-Page Top-K")
+    ap.add_argument("--gate-thresh", type=float, default=0.05)
+    ap.add_argument("--coarse-lm-rank", type=int, default=128)
     ap.add_argument("--out", default=str(OUT_JSON))
     args = ap.parse_args()
 
     ctxs = [int(x.strip()) for x in args.ctxs.split(",") if x.strip()]
-    gpu_name = torch.cuda.get_device_name(0)
-    print(f"=== LFM3-1.7B Exact 128K Context Benchmark ({args.mode}, INT8 KV, U={args.unroll}) ===")
-    print(f"GPU: {gpu_name} | max_seq_len={args.max_seq_len} | ctxs={ctxs}")
+    with gpu_lock("fix-lfm3"):
+        gpu_name = torch.cuda.get_device_name(0)
+        print(
+            f"=== LFM3-1.7B Synthetic-KV Attention Bandwidth Microbenchmark "
+            f"({args.mode}, INT8 KV, exact SiLU, gt={args.gate_thresh}, lm_rank={args.coarse_lm_rank}, "
+            f"quest_sp={args.quest_top_k_sp}, U={args.unroll}) ==="
+        )
+        print(f"GPU: {gpu_name} | max_seq_len={args.max_seq_len} | ctxs={ctxs} | runs={args.runs} (MEDIAN)")
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
-    prompt_ids = tokenizer.encode(PROMPT_TEXT, return_tensors="pt").to("cuda", dtype=torch.long)
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        prompt_ids = tokenizer.encode(PROMPT_TEXT, return_tensors="pt").to("cuda", dtype=torch.long)
 
-    torch.cuda.reset_peak_memory_stats()
-    t_load = time.perf_counter()
-    engine = PolyInferEngine(
-        model_path=MODEL_PATH,
-        mode=args.mode,
-        max_batch=1,
-        max_seq_len=args.max_seq_len,
-        use_int8_kv=True,
-        cascaded_gate_thresh=0.15,
-        coarse_lm_rank=128,
-    )
-    if args.quest_top_k_sp > 0:
-        engine.cache.quest_top_k_sp = int(args.quest_top_k_sp)
-        n_kv = engine.config.num_key_value_heads
-        hd = engine.config.head_dim
-        max_sp = engine.cache.max_sp_per_seq
-        engine.cache.full_k_sp_min_i8 = [
-            torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
-            for _ in engine.cache.full_layer_indices
-        ]
-        engine.cache.full_k_sp_max_i8 = [
-            torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
-            for _ in engine.cache.full_layer_indices
-        ]
-        engine.cache.full_k_sp_sc = [
-            torch.ones((max_sp, n_kv), device=engine.device, dtype=torch.bfloat16)
-            for _ in engine.cache.full_layer_indices
-        ]
-    load_s = time.perf_counter() - t_load
-    print(
-        f"Loaded in {load_s:.2f}s | num_full_blocks={engine.cache.num_full_blocks} "
-        f"(cap={engine.cache.num_full_blocks * engine.cache.block_size} tok) | "
-        f"use_int8_kv={engine.cache.use_int8_kv} | "
-        f"VRAM_alloc={torch.cuda.memory_allocated() / (1024**3):.3f} GiB"
-    )
-
-    # Calibrate bitplane thresholds on the prompt once
-    engine.calibrate_bitplane_thresholds(prompt_ids, target_keep_frac=engine.target_keep_frac)
-    engine.capture_graph(1)
-
-    results = []
-    for ctx in ctxs:
-        results.append(
-            bench_ctx(
-                engine,
-                prompt_ids,
-                tokenizer,
-                ctx=ctx,
-                decode_tokens=args.decode_tokens,
-                unroll=args.unroll,
-                runs=args.runs,
-            )
+        torch.cuda.reset_peak_memory_stats()
+        t_load = time.perf_counter()
+        engine = PolyInferEngine(
+            model_path=MODEL_PATH,
+            mode=args.mode,
+            max_batch=1,
+            max_seq_len=args.max_seq_len,
+            use_int8_kv=True,
+            use_poly_swiglu=False,
+            cascaded_gate_thresh=args.gate_thresh,
+            outer_gate_thresh=min(0.06, args.gate_thresh),
+            coarse_lm_rank=args.coarse_lm_rank,
+        )
+        if args.quest_top_k_sp > 0:
+            engine.cache.quest_top_k_sp = int(args.quest_top_k_sp)
+            n_kv = engine.config.num_key_value_heads
+            hd = engine.config.head_dim
+            max_sp = engine.cache.max_sp_per_seq
+            engine.cache.full_k_sp_min_i8 = [
+                torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
+                for _ in engine.cache.full_layer_indices
+            ]
+            engine.cache.full_k_sp_max_i8 = [
+                torch.zeros((max_sp, n_kv, hd), device=engine.device, dtype=torch.int8)
+                for _ in engine.cache.full_layer_indices
+            ]
+            engine.cache.full_k_sp_sc = [
+                torch.ones((max_sp, n_kv), device=engine.device, dtype=torch.bfloat16)
+                for _ in engine.cache.full_layer_indices
+            ]
+        load_s = time.perf_counter() - t_load
+        print(
+            f"Loaded in {load_s:.2f}s | num_full_blocks={engine.cache.num_full_blocks} "
+            f"(cap={engine.cache.num_full_blocks * engine.cache.block_size} tok) | "
+            f"use_int8_kv={engine.cache.use_int8_kv} | "
+            f"VRAM_alloc={torch.cuda.memory_allocated() / (1024**3):.3f} GiB"
         )
 
-    payload = {
-        "gpu": gpu_name,
-        "model": "LiquidAI/LFM3-1.7B",
-        "mode": args.mode,
-        "use_int8_kv": bool(engine.cache.use_int8_kv),
-        "unroll": args.unroll,
-        "max_seq_len": args.max_seq_len,
-        "num_full_blocks": engine.cache.num_full_blocks,
-        "load_s": round(load_s, 2),
-        "results": results,
-    }
-    Path(args.out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"\nSaved results to {args.out}")
+        engine.capture_graph(1)
+
+        results = []
+        for ctx in ctxs:
+            results.append(
+                bench_ctx(
+                    engine,
+                    prompt_ids,
+                    tokenizer,
+                    ctx=ctx,
+                    decode_tokens=args.decode_tokens,
+                    unroll=args.unroll,
+                    runs=args.runs,
+                )
+            )
+
+        payload = {
+            "benchmark_type": "synthetic_kv_attention_bandwidth_microbenchmark",
+            "gpu": gpu_name,
+            "model": "LiquidAI/LFM3-1.7B",
+            "mode": args.mode,
+            "use_poly_swiglu": False,
+            "gate_thresh": args.gate_thresh,
+            "coarse_lm_rank": args.coarse_lm_rank,
+            "quest_top_k_sp": args.quest_top_k_sp,
+            "use_int8_kv": bool(engine.cache.use_int8_kv),
+            "unroll": args.unroll,
+            "runs": args.runs,
+            "max_seq_len": args.max_seq_len,
+            "num_full_blocks": engine.cache.num_full_blocks,
+            "load_s": round(load_s, 2),
+            "results": results,
+        }
+        Path(args.out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"\nSaved results to {args.out}")
 
 
 if __name__ == "__main__":
