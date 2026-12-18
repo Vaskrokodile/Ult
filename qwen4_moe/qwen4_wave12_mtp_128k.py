@@ -364,9 +364,8 @@ class Wave12MTPDrafter:
             q_int8_buf=eng._idx_q_i8,
             q_scale_buf=eng._idx_q_sc,
             top_super_buf=eng._idx_top_super,
+            qsa_top_k=eng.qsa_top_k,
         )
-        if eng.qsa_top_k < 2048:
-            eng._d_n_sel.clamp_(max=eng.qsa_top_k)
 
         if eng.kv_mode == "int4":
             assert st.k_int4 is not None and st.v_int4 is not None and self._qsa_fast_scratch is not None
@@ -1017,9 +1016,8 @@ class Qwen4Wave12MTPEngine:
                 q_int8_buf=eng._idx_q_i8,
                 q_scale_buf=eng._idx_q_sc,
                 top_super_buf=eng._idx_top_super,
+                qsa_top_k=eng.qsa_top_k,
             )
-            if eng.qsa_top_k < 2048:
-                eng._d_n_sel.clamp_(max=eng.qsa_top_k)
 
             if eng.kv_mode == "int4":
                 assert st.k_int4 is not None and st.v_int4 is not None and self._qsa_fast_scratch is not None

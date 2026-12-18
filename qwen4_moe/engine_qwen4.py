@@ -782,7 +782,7 @@ class Qwen4MoEEngine:
         self._x_q8_8192 = torch.empty(((8192 // 32) * 36,), device=dev, dtype=torch.uint8)
         self._moe_act_q8 = torch.empty((self.top_k, (self.n_ff_exp // 32) * 36), device=dev, dtype=torch.uint8)
         self._d_pos = torch.zeros((1,), device=dev, dtype=torch.int32)
-        self._sel_tokens_gpu = torch.empty((2064,), device=dev, dtype=torch.int32)
+        self._sel_tokens_gpu = torch.empty((2080,), device=dev, dtype=torch.int32)
         self._d_n_sel = torch.empty((1,), device=dev, dtype=torch.int32)
         self._idx_q_i8 = torch.empty((self.n_idx_head, self.idx_dim), device=dev, dtype=torch.int8)
         self._idx_q_sc = torch.empty((self.n_idx_head,), device=dev, dtype=torch.float32)
@@ -2240,6 +2240,7 @@ class Qwen4MoEEngine:
             q_int8_buf=self._idx_q_i8,
             q_scale_buf=self._idx_q_sc,
             top_super_buf=self._idx_top_super,
+            qsa_top_k=self.qsa_top_k,
         )
 
         # 3. GPU-side d_pos Sparse Flash-Decode (Native Group-32 INT4 or INT8 KV!)
@@ -2604,9 +2605,8 @@ class Qwen4MoEEngine:
             q_int8_buf=self._idx_q_i8,
             q_scale_buf=self._idx_q_sc,
             top_super_buf=self._idx_top_super,
+            qsa_top_k=self.qsa_top_k,
         )
-        if self.qsa_top_k < 2048:
-            self._d_n_sel.clamp_(max=self.qsa_top_k)
 
         assert st.k_int4 is not None and st.v_int4 is not None
         qsa_decode_step_int4_fast_dpos(
