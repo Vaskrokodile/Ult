@@ -8,6 +8,7 @@ mod lfm3;
 mod nanbeige;
 mod nanbeige_dflash2;
 mod qwen4;
+mod qwen4_bpe;
 
 use std::collections::HashMap;
 use std::env;
@@ -51,6 +52,8 @@ struct CliArgs {
     verify_ref: bool,
     sweep: bool,
     prompt_ids: Option<Vec<i64>>,
+    tokens_files: Vec<PathBuf>,
+    bench_bpe: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
@@ -85,6 +88,8 @@ fn parse_args() -> CliArgs {
     let mut verify_ref = true;
     let mut sweep = false;
     let mut prompt_ids: Option<Vec<i64>> = None;
+    let mut tokens_files: Vec<PathBuf> = Vec::new();
+    let mut bench_bpe: Option<PathBuf> = None;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0usize;
@@ -230,6 +235,14 @@ fn parse_args() -> CliArgs {
                 verify_ref = false;
                 i += 2;
             }
+            "--tokens-file" if i + 1 < args.len() => {
+                tokens_files.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bench-bpe" if i + 1 < args.len() => {
+                bench_bpe = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--help" | "-h" => {
                 println!(
                     "rust_polyinfer — Pure Native Rust + nvcuda.dll Multi-Model Runtime\n\
@@ -290,6 +303,8 @@ fn parse_args() -> CliArgs {
         verify_ref,
         sweep,
         prompt_ids,
+        tokens_files,
+        bench_bpe,
     }
 }
 
@@ -971,26 +986,81 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
     if let Some((free_b, total_b)) = eng.drv.mem_get_info() {
         let used_gib = (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
         println!(
-            "[VRAM Post-Capture] Used = {:.3} GiB (max_ctx={}, budget={:.2} GiB)",
-            used_gib, eng.config.max_ctx, cli.vram_budget_gb
+            "[VRAM Post-Capture] Used = {:.3} GiB | PinnedRAM = {:.3} GiB | ColdLoad = {:.1} ms ({:.2} s) | max_ctx={} | budget={:.2} GiB",
+            used_gib, eng.pinned_ram_gb, eng.load_ms, eng.load_ms / 1000.0, eng.config.max_ctx, cli.vram_budget_gb
         );
     }
 
-    // Standard decode benchmark
-    eng.reset_state()?;
-    let _ = eng.bench_decode_steps(100, 8)?;
-    let (_, st) = eng.bench_decode_steps(100, cli.tokens)?;
-    println!(
-        "[Qwen4 Wave 11D Rust] tokens={} | GPU={:.2} ms ({:.2} tok/s) | Wall={:.2} ms ({:.2} tok/s) | K_avg={:.2} | VRAM_exp={}/256/L | HostSubmit={:.2} us/tok",
-        st.tokens, st.gpu_ms, st.tok_s_gpu, st.wall_ms, st.tok_s_wall, st.k_avg, st.vram_experts_per_layer, st.host_us_per_token,
-    );
+    if !cli.tokens_files.is_empty() {
+        let bpe_opt = {
+            let vp = model_dir.join("vocab.bin");
+            if vp.is_file() {
+                crate::qwen4_bpe::Qwen4BpeTokenizer::load(&vp).ok()
+            } else {
+                None
+            }
+        };
+        // Warmup 4 steps once
+        eng.reset_state()?;
+        let _ = eng.bench_decode_steps(100, 4)?;
+        let vram_gib = eng
+            .drv
+            .mem_get_info()
+            .map(|(f, t)| (t - f) as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(0.0);
+
+        for tf in &cli.tokens_files {
+            let raw = std::fs::read_to_string(tf)
+                .map_err(|e| format!("Failed to read tokens file {}: {}", tf.display(), e))?;
+            let prompt_ids: Vec<i32> = raw
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<i32>().ok())
+                .collect();
+            let (gen_ids, pd) = eng.prefill_and_decode(&prompt_ids, cli.tokens)?;
+            let st = &pd.decode;
+            println!(
+                "[Qwen4 TokensFile] file={} | prompt={} tok | prefill={:.2} ms ({:.2} tok/s) | decode={} tok | GPU={:.2} ms ({:.2} tok/s) | Wall={:.2} ms ({:.2} tok/s) | K_avg={:.2} | W2/L={:.2} | VRAM={:.3} GiB | RAM={:.3} GiB | ColdLoad={:.2} s",
+                tf.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                pd.prompt_tokens,
+                pd.prefill_ms,
+                pd.prefill_tok_s,
+                st.tokens,
+                st.gpu_ms,
+                st.tok_s_gpu,
+                st.wall_ms,
+                st.tok_s_wall,
+                st.k_avg,
+                st.w2_hits_per_layer,
+                vram_gib,
+                eng.pinned_ram_gb,
+                eng.load_ms / 1000.0,
+            );
+            if let Some(ref bpe) = bpe_opt {
+                let gen_u32: Vec<u32> = gen_ids.iter().map(|&x| x.max(0) as u32).collect();
+                let decoded = bpe.decode(&gen_u32);
+                println!("  [Decoded 128-tok Output]:\n{}\n  [/Decoded]", decoded);
+            }
+        }
+    } else {
+        // Standard decode benchmark
+        eng.reset_state()?;
+        let _ = eng.bench_decode_steps(100, 8)?;
+        let (_, st) = eng.bench_decode_steps(100, cli.tokens)?;
+        println!(
+            "[Qwen4 Wave 23 Rust] tokens={} | GPU={:.2} ms ({:.2} tok/s) | Wall={:.2} ms ({:.2} tok/s) | K_avg={:.2} | W2/L={:.2} | VRAM_exp={}/256/L | HostSubmit={:.2} us/tok",
+            st.tokens, st.gpu_ms, st.tok_s_gpu, st.wall_ms, st.tok_s_wall, st.k_avg, st.w2_hits_per_layer, st.vram_experts_per_layer, st.host_us_per_token,
+        );
+    }
 
     if cli.sweep {
         let sweep_ctxs = [512usize, 4096, 16384, 32768, 65536, 131072];
-        println!("\n=== Pure Rust Qwen4-35B-A3B Wave 11D Gold 128K Sweep (VRAM_exp={}/256/L, tau={}) ===",
-            st.vram_experts_per_layer, eng.config.cold_prune_tau);
-        println!("{:>10} | {:>10} | {:>10} | {:>7} | {:>12}", "Context", "GPU tok/s", "Wall tok/s", "K_avg", "Host us/tok");
-        println!("{}", "-".repeat(60));
+        println!(
+            "\n=== Pure Rust Qwen4-35B-A3B Wave 23 128K Sweep (VRAM_exp={}/256/L, tau={}, top6_mass={}, min_k={}) ===",
+            eng.vram_experts_per_layer, eng.config.cold_prune_tau, eng.config.top6_mass, eng.config.top6_min_k
+        );
+        println!("{:>10} | {:>10} | {:>10} | {:>7} | {:>6} | {:>12}", "Context", "GPU tok/s", "Wall tok/s", "K_avg", "W2/L", "Host us/tok");
+        println!("{}", "-".repeat(69));
         for &ctx in &sweep_ctxs {
             if ctx > eng.config.max_ctx {
                 continue;
@@ -999,8 +1069,8 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
             let _ = eng.bench_decode_steps(100, 4)?;
             let (_, s_ctx) = eng.bench_decode_steps(100, 32)?;
             println!(
-                "{:>10} | {:>10.2} | {:>10.2} | {:>7.2} | {:>12.2}",
-                ctx, s_ctx.tok_s_gpu, s_ctx.tok_s_wall, s_ctx.k_avg, s_ctx.host_us_per_token
+                "{:>10} | {:>10.2} | {:>10.2} | {:>7.2} | {:>6.2} | {:>12.2}",
+                ctx, s_ctx.tok_s_gpu, s_ctx.tok_s_wall, s_ctx.k_avg, s_ctx.w2_hits_per_layer, s_ctx.host_us_per_token
             );
         }
     }
@@ -1010,6 +1080,17 @@ fn run_qwen4(cli: &CliArgs) -> Result<(), String> {
 
 fn main() {
     let cli = parse_args();
+    if let Some(ref bpe_file) = cli.bench_bpe {
+        let model_dir = cli
+            .model_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(r"E:\models\qwen4_rust_bin"));
+        if let Err(e) = crate::qwen4_bpe::run_bench_bpe(&model_dir, bpe_file, cli.runs) {
+            eprintln!("[rust_polyinfer ERROR] {}", e);
+            process::exit(1);
+        }
+        return;
+    }
     let res = match cli.model.as_str() {
         "lfm3" => run_lfm3(&cli),
         "nanbeige" => run_nanbeige(&cli),
