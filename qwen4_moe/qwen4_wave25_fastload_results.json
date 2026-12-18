@@ -1,0 +1,318 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "cold_startup": {
+    "python_pytorch_import_s": 4.005,
+    "loader_breakdown_s": {
+      "tokenizer_s": 0.167,
+      "backbone_h2d_s": 3.441,
+      "native_exp_h2d_s": 6.596,
+      "w2_exp_h2d_s": 11.289,
+      "pinned_ram_s": 0.595,
+      "slice_ptrs_s": 0.897,
+      "total_loader_s": 23.236,
+      "engine_init_s": 0.54,
+      "total_init_before_graph_s": 23.777
+    },
+    "capture_s": 0.767,
+    "load_plus_capture_s": 24.578,
+    "total_cold_startup_from_proc_start_s": 28.582,
+    "async_pinned_bg_s": 5.108
+  },
+  "memory": {
+    "vram_allocated_gb": 9.544,
+    "vram_reserved_gb": 9.574,
+    "pinned_ram_gb": 2.001
+  },
+  "w2_tier_stats": {
+    "w2_group_size": 128,
+    "native_vram_per_layer": 64,
+    "w2_vram_per_layer": 144,
+    "total_vram_per_layer": 208,
+    "pinned_per_layer": 48,
+    "w2_vram_gb": 4.482,
+    "combined_vram_hit_rate": 0.998382
+  },
+  "w2_v3_unit_test": {
+    "cos_gate_up_v3_vs_v2": 1.0,
+    "cos_down_v3_vs_v2": 1.0,
+    "max_abs_down": 0.0,
+    "perf": {
+      "k2": {
+        "gu_v2_us": 10.31,
+        "gu_v3_us": 8.25,
+        "dn_v2_us": 9.77,
+        "dn_v3_us": 9.64,
+        "total_v3_us": 17.88,
+        "eff_bw_gb_s": 93.4
+      },
+      "k4": {
+        "gu_v2_us": 13.15,
+        "gu_v3_us": 15.3,
+        "dn_v2_us": 8.74,
+        "dn_v3_us": 8.33,
+        "total_v3_us": 23.64,
+        "eff_bw_gb_s": 141.4
+      },
+      "k8": {
+        "gu_v2_us": 20.86,
+        "gu_v3_us": 21.0,
+        "dn_v2_us": 12.03,
+        "dn_v3_us": 10.27,
+        "total_v3_us": 31.26,
+        "eff_bw_gb_s": 213.8
+      }
+    },
+    "passed": true
+  },
+  "e_drive_free_gb": 36.94,
+  "configs": [
+    {
+      "name": "Wave25A_208Exp_W2v3_MinK4_Mass0.80_QSA1024",
+      "min_k": 4,
+      "top_mass": 0.8,
+      "qsa_top_k": 1024,
+      "memory": {
+        "vram_allocated_gb": 9.544,
+        "vram_reserved_gb": 9.574,
+        "pinned_ram_gb": 2.001
+      },
+      "capture": {
+        "capture_time_s": 0.767,
+        "n_graphs": 3,
+        "vram_delta_mb": 16.3
+      },
+      "modes": {
+        "Wave25A_208Exp_W2v3_MinK4_Mass0.80_QSA1024_C2F128": {
+          "use_c2f": true,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_path": "E:\\strata_bench\\prompts\\prose.tok",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "tok_s": 36.35,
+              "ms_tok": 27.51,
+              "k_avg": 6.12,
+              "w2_hits_per_layer": 2.37,
+              "generated_text": "# Hash Table Collision: Detailed Technical Breakdown\n\n## The Core of the Hash Table\n\nA hash map stores **key-value pairs** in an **array of buckets** (the \"table\") of fixed or dynamic size `m` (the number of buckets).\n\nThe hash function `h(key) \u2192 integer` maps a key to a bucket index:\n\n> index = h(key) **mod** m\n\n**Example (m = 8, h(key) = key % 8, m = 8, h(key) = key % 8, m = 8, m = 8, m = "
+            },
+            {
+              "label": "Code",
+              "tok_path": "E:\\strata_bench\\prompts\\code.tok",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "tok_s": 76.84,
+              "ms_tok": 13.01,
+              "k_avg": 6.05,
+              "w2_hits_per_layer": 2.36,
+              "generated_text": "# Nth Python Function to the Nth\n\n## Iterative (O(n) time, O(1) memory)\n\nThis is the best trade-off of simplicity and efficiency for general use:\n\ndef fib(n: int) -> int:\n    # Returns the n-th number in the non-negative-integer\n    # indexed sequence: 0, 1, 1, 2, 3, 5, 8, ...\n    #\n    # Args:\n    #     n: A non-negative integer.\n    #\n    # Returns:\n    #     The n-th number in"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 79.01,
+              "ms_tok": 12.66,
+              "k_avg": 6.06,
+              "w2_hits_per_layer": 1.5,
+              "vram_gb": 9.544
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 76.43,
+              "ms_tok": 13.08,
+              "k_avg": 6.03,
+              "w2_hits_per_layer": 1.64,
+              "vram_gb": 9.544
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 74.44,
+              "ms_tok": 13.43,
+              "k_avg": 6.06,
+              "w2_hits_per_layer": 1.72,
+              "vram_gb": 9.544
+            }
+          ]
+        },
+        "Wave25A_208Exp_W2v3_MinK4_Mass0.80_QSA1024_FullQ5K": {
+          "use_c2f": false,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_path": "E:\\strata_bench\\prompts\\prose.tok",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "tok_s": 65.83,
+              "ms_tok": 15.19,
+              "k_avg": 6.08,
+              "w2_hits_per_layer": 2.18,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Problem\n\nA hash table maps keys to indices in an array using a **hash function**. When two distinct keys produce the same index, a **collision** occurs.\n\n```\nHash Function: h(key) = key mod 11\n\nKey 22 \u2192 22 mod 11 = 0\nKey 33 \u2192 33 mod 11 = 0   \u2190 COLLISION (same slot)\n```\n\n---\n\n## Strategy 1: Separate Chaining\n\nEach slot holds a **linked list** (or another structure) of all entries that hash"
+            },
+            {
+              "label": "Code",
+              "tok_path": "E:\\strata_bench\\prompts\\code.tok",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "tok_s": 70.74,
+              "ms_tok": 14.14,
+              "k_avg": 5.98,
+              "w2_hits_per_layer": 2.55,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 21, ...\n\n    Args:\n        n (int): The"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 73.06,
+              "ms_tok": 13.69,
+              "k_avg": 6.13,
+              "w2_hits_per_layer": 1.66,
+              "vram_gb": 9.544
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 71.66,
+              "ms_tok": 13.95,
+              "k_avg": 6.13,
+              "w2_hits_per_layer": 1.71,
+              "vram_gb": 9.544
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 71.12,
+              "ms_tok": 14.06,
+              "k_avg": 6.13,
+              "w2_hits_per_layer": 1.73,
+              "vram_gb": 9.544
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Wave25B_208Exp_W2v3_MinK4_Mass0.78_QSA512",
+      "min_k": 4,
+      "top_mass": 0.78,
+      "qsa_top_k": 512,
+      "memory": {
+        "vram_allocated_gb": 9.552,
+        "vram_reserved_gb": 9.594,
+        "pinned_ram_gb": 2.001
+      },
+      "capture": {
+        "capture_time_s": 0.489,
+        "n_graphs": 3,
+        "vram_delta_mb": 8.1
+      },
+      "modes": {
+        "Wave25B_208Exp_W2v3_MinK4_Mass0.78_QSA512_C2F128": {
+          "use_c2f": true,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_path": "E:\\strata_bench\\prompts\\prose.tok",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "tok_s": 78.08,
+              "ms_tok": 12.81,
+              "k_avg": 5.89,
+              "w2_hits_per_layer": 2.13,
+              "generated_text": "# Hash Table Collisions: A Comprehensive Deep-Dive\n\n## 1. The Core of Hash Tables\n\nA hash map stores **key-value pairs** in an **array** (the *bucket array*). A *hash function* maps a key to an index:\n\nindex = hash(key) mod N\n\nA collision happens when `hash(k1) == hash(k2) for k1 \u2260 k2`, so they land in the **same** bucket.\n\n**Pigeonhole intuition:** if you have 10 keys and 100 buckets, collisions are *possible* but not guaranteed. As load"
+            },
+            {
+              "label": "Code",
+              "tok_path": "E:\\strata_bench\\prompts\\code.tok",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "tok_s": 75.98,
+              "ms_tok": 13.16,
+              "k_avg": 5.81,
+              "w2_hits_per_layer": 2.4,
+              "generated_text": "# Fibonacci Function\n\n## Iterative (Production-Ready)\n\nThis is the **preferred** implementation \u2014 it runs in **O(n) time** and **O(1) space** with no recursion overhead.\n\n```python\ndef fibonacci(number: int) -> int:\n    return the non-negative integer at position `number` in the\n    the sequence: 0, 1, 1, 2, 3, 5, 8, ...\n    (0th index is 0, 1st index is 1, etc.\n\n    Args:\n        number: A non-int"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 76.57,
+              "ms_tok": 13.06,
+              "k_avg": 5.88,
+              "w2_hits_per_layer": 1.36,
+              "vram_gb": 9.552
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 76.39,
+              "ms_tok": 13.09,
+              "k_avg": 5.86,
+              "w2_hits_per_layer": 1.29,
+              "vram_gb": 9.552
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 75.78,
+              "ms_tok": 13.2,
+              "k_avg": 5.87,
+              "w2_hits_per_layer": 1.39,
+              "vram_gb": 9.552
+            }
+          ]
+        },
+        "Wave25B_208Exp_W2v3_MinK4_Mass0.78_QSA512_FullQ5K": {
+          "use_c2f": false,
+          "prompts": [
+            {
+              "label": "Prose",
+              "tok_path": "E:\\strata_bench\\prompts\\prose.tok",
+              "prompt_tokens": 34,
+              "generated_tokens": 128,
+              "tok_s": 69.76,
+              "ms_tok": 14.33,
+              "k_avg": 5.87,
+              "w2_hits_per_layer": 2.16,
+              "generated_text": "# Hash Table Collision Handling\n\n## The Core Problem\n\nA hash table maps keys to indices in an array using a **hash function**. Since the array has a fixed size `m` but the key space may be vastly larger, collisions are inevitable (by the **Pigeonhole Principle**: if you have `n` items and `m` slots where `n > m`, at least two items must share a slot).\n\n```\nhash(\"apple\") % 10 = 3\nhash(\"banana\") % 10 = 3   \u2190 collision!\n```\n\n---\n\n## Strategy 1: Separate Ch"
+            },
+            {
+              "label": "Code",
+              "tok_path": "E:\\strata_bench\\prompts\\code.tok",
+              "prompt_tokens": 40,
+              "generated_tokens": 128,
+              "tok_s": 71.82,
+              "ms_tok": 13.92,
+              "k_avg": 5.75,
+              "w2_hits_per_layer": 2.43,
+              "generated_text": "# Computing the Nth Fibonacci Number\n\n## Solution\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Sequence: 0, 1, 1, 2, 3, 5, 8, 13, 25, ...\n\n    Args:\n        n (int): The"
+            }
+          ],
+          "ctx_sweep": [
+            {
+              "ctx": 512,
+              "tok_s": 72.51,
+              "ms_tok": 13.79,
+              "k_avg": 5.88,
+              "w2_hits_per_layer": 1.68,
+              "vram_gb": 9.552
+            },
+            {
+              "ctx": 32768,
+              "tok_s": 72.24,
+              "ms_tok": 13.84,
+              "k_avg": 5.88,
+              "w2_hits_per_layer": 1.65,
+              "vram_gb": 9.552
+            },
+            {
+              "ctx": 131072,
+              "tok_s": 69.15,
+              "ms_tok": 14.46,
+              "k_avg": 5.88,
+              "w2_hits_per_layer": 1.68,
+              "vram_gb": 9.552
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
