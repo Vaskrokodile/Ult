@@ -1,6 +1,6 @@
 # `ult` — Complete Experiments Index (`docs/EXPERIMENTS_INDEX.md`)
 
-> Machine-readable index of all **46 experiment artifacts** in [`experiments/`](../experiments/) across every track, including both verified breakthroughs and honest rejected ablations.
+> Machine-readable index of all **50 experiment artifacts** in [`experiments/`](../experiments/) across every track, including both verified breakthroughs and honest rejected ablations.
 
 ---
 
@@ -41,7 +41,11 @@
 | 13 | [qwen4_exp13_wave17_w2cold_72tps_128k.md](../experiments/qwen4_exp13_wave17_w2cold_72tps_128k.md) | Wave 17: 3-Tier `W2_G128` Cold Experts (`194/256` VRAM = `99.55%` hit) | `72.06 tok/s` @ `128K`, `2.585 GiB` Pinned RAM | Verified |
 | 14 | [qwen4_exp14_wave18_top6_75tps_128k.md](../experiments/qwen4_exp14_wave18_top6_75tps_128k.md) | Wave 18: Confidence-Gated `K_active = 8 → 6` on Wave 17 `194/256` VRAM | `75.08` `C2F` / `68.94` `Q5_K` @ `128K` | Verified |
 | 15 | [qwen4_exp15_wave18_v2_83tps_and_rust_81tps_128k.md](../experiments/qwen4_exp15_wave18_v2_83tps_and_rust_81tps_128k.md) | Wave 18 v2 (`W2_G128 v2` `3.28×` Fused `-120` launches/tok) + Pure Rust | `83.07` `C2F` / `75.32` `Q5_K` @ `128K`; `81.74 / 76.39` Rust | Verified |
-| 16 | [qwen4_exp16_wave20_206vram_85tps_70tps_code.md](../experiments/qwen4_exp16_wave20_206vram_85tps_70tps_code.md) | Wave 20: `206–207/256` VRAM Experts (`99.84%` hit, `2.08 GiB` RAM) | `85.83` @ `512`, `70.47` Real Code (`Q5_K`), `80.92` @ `128K` | Superseded by R23 (`90.50`) |
+| 16 | [qwen4_exp16_wave20_206vram_85tps_70tps_code.md](../experiments/qwen4_exp16_wave20_206vram_85tps_70tps_code.md) | Wave 20: `206–207/256` VRAM Experts (`99.84%` hit, `2.08 GiB` RAM) | `85.83` @ `512`, `70.47` Real Code (`Q5_K`), `80.92` @ `128K` | Superseded by R23–25 |
+| 17 | [qwen4_exp17_wave25_fastload_w2v3_rust_bpe.md](../experiments/qwen4_exp17_wave25_fastload_w2v3_rust_bpe.md) | Wave 25: Win32 Direct I/O (`24.58 s` load), `W2_G128 v3` (`213.8 GB/s`), `208/256` VRAM (`2.00 GiB` RAM), Zero-Crate Rust BPE | **`78.08`** Prose, **`76.84`** Code, **`24.58 s`** cold load, **`38.45M tok/s`** Rust BPE | Champion (Loader/BPE) |
+| 18 | [qwen4_exp18_wave24_all256_w2_mtp.md](../experiments/qwen4_exp18_wave24_all256_w2_mtp.md) | Wave 24 R1+R2: All-256-W2 `blk.40` MTP (`204 MiB`) + Coalesced `M=3/4` `BlockQ8_1_Pre v3` + 8T `OVERLAPPED` PLE + Suffix Trie | **`96.74 tok/s`** Code (`20.9×` Strata MTP), **`87.99`** 100% `Q5_K`, **`78.45`** Prose, **`79.57`** @ `128K` | Champion (Spec Decode) |
+| 19 | [qwen4_exp19_chunked_prefill_prefix_cache.md](../experiments/qwen4_exp19_chunked_prefill_prefix_cache.md) | Chunked Tensor-Core GEMM Prefill (Dual-Fused Dequant + Register GDN + Tiled FA2) & Contiguous Pinned Prefix Cache | **`1,248.8 tok/s`** @ `4K` (`1.60×` Strata), **`767.2`** @ `512` (`45.3×`), **`1,121.5`** @ `16K`, **`0.34–0.37 s`** Multi-Turn (`cos=1.0`) | Champion (Prefill/Cache) |
+| 20 | [qwen4_exp20_ult_vs_strata_total_victory.md](../experiments/qwen4_exp20_ult_vs_strata_total_victory.md) | Complete 12-Category Same-Machine Head-to-Head (`ult` vs `Strata q4_lite 0.1.83`) + Pure Rust R4 (`92.05 / 86.08 @ 128K`) | **`12 / 12` Clean Sweep** over Strata on RTX 3060 12 GB + 16 GB RAM | Champion (Head-to-Head) |
 
 ---
 

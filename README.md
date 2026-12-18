@@ -7,7 +7,7 @@
   <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20nvcuda.dll-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
   <a href="app/README.md"><img src="https://img.shields.io/badge/OpenAI%20Gateway-%2Fv1%20Bearer%20Auth-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="OpenAI /v1 Gateway" /></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/Context-128K%20on%2012%20GB%20VRAM-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="128K Context" /></a>
-  <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-46%20Verified%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="46 Experiments" /></a>
+  <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-50%20Verified%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="50 Experiments" /></a>
 
   <p>
     <a href="#quick-launch"><strong>Quick Launch</strong></a> ·
@@ -15,7 +15,7 @@
     <a href="#system-overview"><strong>Architecture</strong></a> ·
     <a href="GPU_PORTABILITY.md"><strong>GPU Portability</strong></a> ·
     <a href="AGENTS.md"><strong>Agent Manual</strong></a> ·
-    <a href="docs/EXPERIMENTS_INDEX.md"><strong>46 Experiments</strong></a>
+    <a href="docs/EXPERIMENTS_INDEX.md"><strong>50 Experiments</strong></a>
   </p>
 </div>
 
@@ -28,7 +28,7 @@ Every number below is **end-to-end verified on a single consumer NVIDIA GeForce 
 | Track / Model | Non-Spec (`B = 1`) | Speculative Peak (`B = 1`) | At `128K` Context (`B = 1`) | VRAM / RAM | Fidelity |
 |---|---:|---:|---:|---:|---|
 | **[`LFM3-1.7B`](inference/) + [Pure Rust](rust_polyinfer/)** | **`410.2 tok/s`** (Rust `U=16`; `370–377` Py) | **`710.0 tok/s`** (`--suffix-m5` code-edit; `374–573` JSON/Hash/Fib) | **`355.69 tok/s`** (`Quest-32` Rust, `330.12` Q64) / **`192.37`** (`Exact Full`) | `1.39 GB` wt / `2.62 GiB` @ 128K | `cos=0.9411` vs BF16 · `1.0000` Full-Scan · `100%` needle (`0.997–0.999`) |
-| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`90.50 tok/s`** (`C2F @ 512`; `75.77` `Q5_K` Code; `69.98` Prose) | `44.38 tok/s` (`blk.40` MTP `K=3`, `tau=3.37`, W12) | **`80.97 tok/s`** (`Full Q5_K`) / **`85.70`** (`C2F` W22B) / **`76.91`** (Rust) | `9.58 / 2.59 GB` (+ `10.73 GB` SSD) | **100% Flawless** (`cos=1.0000` vs native GGUF) |
+| **[`Qwen4-35B-A3B`](qwen4_moe/) (35B MoE)** | **`92.05 tok/s`** (Rust `@ 512`; `90.50` Py `C2F`; `78.08` Prose; `76.84` Code) | **`96.74 tok/s`** (`blk.40` All-256-W2 MTP `K=3`, `tau=3.37`, `Code`; `87.99` `Q5_K`; `78.45` Prose) | **`86.08 tok/s`** (Rust `PLE_SSD=ON`) / **`80.97`** (`Full Q5_K`) / **`79.57`** (MTP `Q5_K`) | `9.54–9.72 / 2.00–2.33 GB` (`208/256` VRAM) | **100% Flawless** (`cos=1.0000` · **`1,248.8 tok/s` pp4K**) |
 | **[`Nanbeige4.3-3B`](nanbeige_engine/) (44L Looped)** | **`79.10 tok/s`** (Rust `U=16`; `63.1` Py) | **`278.65 tok/s`** (`DFlash2` Direct Code W16; `178.77` Hash; `126.25` Chat) | **`250.47 tok/s`** (`DFlash2` Code W16; `151.54` Hash; `72.17` Rust base) | **`9.11 GiB`** | **`100% EXACT=True`** (`DFlash2` lossless exact verify) |
 | **[`FlashFactor v3`](training/) (Training)** | **`5.43×` MLP** / `19,651 tok/s` (`1.48×` 122.6M LM) | — | — | **`-73.8%` VRAM** | `1.2669` loss (`>4.4×` TTQ vs Dense `1.5442`) |
 
@@ -102,11 +102,11 @@ python -u inference/bench_b1.py --gate-thresh 0.15 --conv-keep-frac 0.50 --coars
 | **[`GPU_PORTABILITY.md`](GPU_PORTABILITY.md)** | **RTX 30xx / 40xx / 50xx & A100/H100 compatibility matrix**, projected `tok/s` scaling, and the 4 RTX-3060 defaults to tune on 16–32 GB GPUs. |
 | **[`app/`](app/)** | Localhost Web Dashboard & Tauri 2 Desktop App (`Parameters`, `Auto-vLLM`, rebuilt `/orchestrator` + `/goal` + Shared Message Board, `Board`, and `API Keys` `/v1` Gateway). See [`app/README.md`](app/README.md). |
 | **[`inference/`](inference/)** | `LiquidAI/LFM3-1.7B` NVRTC `sm_86` megakernels (`U=16` CUDAGraph, BitPlane-LOP3 `W1`, ShortConv sparse, `EAGLE-1`). |
-| **[`qwen4_moe/`](qwen4_moe/)** | `Qwen4-35B-A3B` 3-tier VRAM/RAM/SSD hybrid MoE engine (`W2_G128 v2`, 2-Graph `d_pos`, `128K` INT4 KV, native `blk.40` MTP). |
+| **[`qwen4_moe/`](qwen4_moe/)** | `Qwen4-35B-A3B` 3-tier VRAM/RAM/SSD hybrid MoE engine (`W2_G128 v3`, `208/256` VRAM, `24.58 s` Direct I/O loader, All-256-W2 `blk.40` MTP `96.74 tok/s`, Chunked Prefill `1,248.8 tok/s @ 4K` + Prefix Cache `0.34–0.37 s`). |
 | **[`nanbeige_engine/`](nanbeige_engine/)** | `Nanbeige4.3-3B` Looped Transformer engine (`Q3_1`/`Q4_1` `__dp4a`, `DFlash2` Block-8 + `sm_86` INT8 TC `M=8`, `128K` in `9.11 GiB`). |
-| **[`rust_polyinfer/`](rust_polyinfer/)** | Zero-crate Pure Rust (`rustc 1.95`) + direct `nvcuda.dll` native runtime (`700 KB–1.1 MB` exe, zero Python/PyTorch). |
+| **[`rust_polyinfer/`](rust_polyinfer/)** | Zero-crate Pure Rust (`rustc 1.95`) + direct `nvcuda.dll` native runtime (`700 KB–1.1 MB` exe, zero Python/PyTorch, `38.45M tok/s` BPE, `92.05 / 86.08 @ 128K` Qwen4). |
 | **[`training/`](training/)** | `FlashFactor v3` (Monarch tensor-core manifolds, 3D batched Polar Express, Cross-Layer Spectral Bridges). See [`training/README.md`](training/README.md). |
-| **[`docs/EXPERIMENTS_INDEX.md`](docs/EXPERIMENTS_INDEX.md)** | Complete indexed catalog of all **46 reproducible experiment reports** in [`experiments/`](experiments/). |
+| **[`docs/EXPERIMENTS_INDEX.md`](docs/EXPERIMENTS_INDEX.md)** | Complete indexed catalog of all **50 reproducible experiment reports** in [`experiments/`](experiments/). |
 
 ---
 
@@ -135,7 +135,7 @@ Measured on **NVIDIA GeForce RTX 3060 (12 GB, `217 GB/s` measured WDDM GDDR6 cei
 </details>
 
 <details>
-<summary><strong>Track 3 — Qwen4-35B-A3B MoE Full Progression (0.17 → 90.50 tok/s, 80.97 Full Q5_K @ 128K)</strong></summary>
+<summary><strong>Track 3 — Qwen4-35B-A3B MoE Full Progression (0.17 → 96.74 tok/s Decode · 1,248.8 tok/s @ 4K Prefill · 12/12 vs Strata 0.1.83)</strong></summary>
 
 Measured on **RTX 3060 12 GB + i5-11400F + `15.88 GB` RAM** (`UD-IQ2_S` + `10.73 GB` SSD Engram):
 
@@ -147,8 +147,15 @@ Measured on **RTX 3060 12 GB + i5-11400F + `15.88 GB` RAM** (`UD-IQ2_S` + `10.73
 | Wave 11D Gold (`-680` Fusions + 8-Dom Zipf, `Q5_K`) | `47.07` | `46.36` | `55.00` | `50.03` | `49.56` | **`50.74`** | `9.52 / 3.63 GB` | **100% Flawless** |
 | Wave 14 (`172/256` VRAM, 2-Graph, `Q5_K` / `C2F`) | `64.77` / `70.87` | `48.48` / `55.24` | `67.87` / `74.71` | `68.51` / `69.55` | `65.91` / `69.97` | **`67.29` / `70.12`** | `9.69 / 3.50 GB` | **`cos=1.0000`** |
 | Wave 18 v2 (`W2_G128 v2` `3.28×`, `194/256` VRAM) | `70.65` / `57.11` | `53.88` / `52.76` | `75.27` / `84.21` | `76.17` / `82.32` | `75.04` / `82.73` | **`75.32` / `83.07`** | `9.57 / 2.59 GB` | **100% Flawless** |
-| **Wave 23 (`0-ULP` Split-Reduce, `Q5_K` / `C2F`)** | **`69.98` / `68.24`** | **`75.77` / `53.98`** | `75.92` / **`90.50`** | `75.94` / **`87.69`** | `77.83` / `82.61` | **`80.97` / `81.91`** | **`9.58 / 2.59 GB`** | **100% Flawless** |
-| **Pure Rust `rust_polyinfer.exe` (`--model qwen4`)** | — | — | **`81.74`** | **`82.41`** | **`82.34`** | **`76.91`** (`13.0 ms`) | `10.41 GiB` sys | **Zero Python/PyTorch** |
+| Wave 23 (`0-ULP` Split-Reduce, `Q5_K` / `C2F`) | `69.98` / `68.24` | `75.77` / `53.98` | `75.92` / `90.50` | `75.94` / `87.69` | `77.83` / `82.61` | **`80.97` / `81.91`** | `9.58 / 2.59 GB` | **100% Flawless** |
+| **Wave 25 (`24.58 s` Direct I/O + `W2 v3` + `208/256` VRAM)** | **`78.08`** (`C2F`) / `69.76` | **`76.84`** (`C2F`) / `71.82` | `79.01` | `76.43` | — | **`75.78`** | **`9.54 / 2.00 GB`** | **`cos=1.0` (`213.8 GB/s`)** |
+| **Pure Rust R4 (`qwen4.rs`, 8T `OVERLAPPED` PLE, `PLE_SSD=ON`)** | `30.12` *(w/ BG)* | **`68.60`** | **`92.05`** | **`84.60`** | **`85.08`** | **`86.08`** | `9.90 / 2.58 GB` | **0-Crate Rust + `38.45M tok/s` BPE** |
+| **Wave 24 R2 (`All-256-W2 blk.40` MTP, Exact `Q5_K` verify)** | **`78.45`** (`K=2`) | **`96.74`** (`K=3`) / **`87.99`** (`Q5_K`) | **`80.45`** | `78.67` | **`80.82`** | **`79.57`** | **`9.68–9.72 / 2.33 GB`** | **`α=79.0%`, `τ=3.37`, `cos=1.0`** |
+
+**Prefill, Prefix Cache & Same-Machine Head-to-Head vs `Strata q4_lite 0.1.83` ([Full Exp 20 Report](experiments/qwen4_exp20_ult_vs_strata_total_victory.md)):**
+- **Chunked Tensor-Core Prefill (`qwen4_chunked_prefill.py`):** **`131.8 tok/s`** (`prose.tok`, `0.266 s` TTFT = **`33–135×` Strata**), **`767.2 tok/s`** (`pp512`, **`45.3×` Strata**), **`1,248.8 tok/s`** (`pp4096`, **`1.60×` Strata** `782.4 tok/s`), **`1,121.5 tok/s`** (`pp16384`) in `9.95 GiB` peak VRAM (`top1_match = True`).
+- **Multi-Turn Prefix Cache (`qwen4_prefix_cache.py`):** **`0.372 s` Exact (`cos=1.000000`) / `0.343 s` Adaptive-K** TTFT on `4,096` hit + `64` new (`12–13 ms` restore, `57.22 MiB` snap — **`1.34–1.46×` Strata's `~0.50 s`**).
+- **Resources & Startup:** **`24.58 s`** cold load+capture (vs `25–42 s` Strata), **`208/256` (`81.25%`)** experts in **`9.54 GiB` VRAM + `2.00 GiB` RAM** (vs Strata `114–133/256` in `11.0 GiB` VRAM + `6.47 GiB` RAM).
 
 </details>
 
@@ -179,5 +186,5 @@ Measured on **RTX 3060 12 GB** (`22L × 2 = 44` Logical Layers, `131,072` contex
 ---
 
 <div align="center">
-  <sub>Full archive of all 46 experiment reports in <a href="docs/EXPERIMENTS_INDEX.md"><code>docs/EXPERIMENTS_INDEX.md</code></a> · Overnight 23-round R&amp;D log in <a href="experiments/OVERNIGHT_LOG.md"><code>experiments/OVERNIGHT_LOG.md</code></a></sub>
+  <sub>Full archive of all 50 experiment reports in <a href="docs/EXPERIMENTS_INDEX.md"><code>docs/EXPERIMENTS_INDEX.md</code></a> · Overnight 23-round R&amp;D log in <a href="experiments/OVERNIGHT_LOG.md"><code>experiments/OVERNIGHT_LOG.md</code></a></sub>
 </div>

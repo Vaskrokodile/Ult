@@ -59,7 +59,7 @@ flowchart TD
 | **`W4A8` / `Q4_1` + `Q8_1`** | LFM3, Qwen4, Nanbeige | 4-bit asym G32 + 8-bit act | `__dp4a` (1-cycle 4×INT8 dot) | Primary bandwidth-bound GEMV primitive; hits `303.9 GB/s` effective on RTX 3060. |
 | **`Q3_1` Group-64 (`3.50 bpw`)** | Nanbeige | 3-bit asym G64 | `__dp4a` | Sensitivity-guided middle-MLP & LM head compression (`166K` vocab LM head in `734.7 µs`). |
 | **`W3A16` Split-Plane** | LFM3 | 3-bit G64 | `FP16x2` FMA | Used for LFM3 `conv.in_proj` & cascaded MLP experiments. |
-| **`W2_G128 v2` (Cold Experts)** | Qwen4 | 2-bit G128 | Fused `__dp4a` / bit-unpack | Compresses cold MoE experts so **`194–206 / 256` experts fit directly in 12 GB VRAM** (`99.55–99.84%` VRAM hit rate, `3.28×` faster fused v2, `-120` launches/tok). |
+| **`W2_G128 v3` (Cold Experts & All-256 MTP)** | Qwen4 | 2-bit G128 | Coalesced `uint4` + `__dp4a` | Packs **`208 / 256` (`81.25%`)** trunk experts (`213.8 GB/s`, `99.84%` hit rate, `2.00 GiB` RAM) AND all **`256 / 256`** `blk.40` MTP experts in `204 MiB` VRAM. |
 | **Native GGUF Quants (15 types)** | Qwen4 | `IQ2_S`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, etc. | `__dp4a` + custom LUT dequant | Zero-conversion loading of `unsloth/Qwen4-35B-A3B-GGUF` (`qwen4exp`). |
 | **INT8 Tensor Core `M=8`** | Nanbeige | `Q4_1`/`Q3_1` × `INT8` | `mma.sync.aligned.m16n8k32` + `cp.async` | Amortizes 1 weight read across `M=8` DFlash2 draft tokens (verifier FFN/Attn `4.69×` faster @ `128K`). |
 | **Native `INT4` / `INT8` Paged KV** | LFM3, Qwen4, Nanbeige | 4-bit G32 / 8-bit | On-the-fly quant/dequant | Fits full `131,072` (`128K`) context in `~0.3–1.8 GB` VRAM across all models. |
@@ -102,12 +102,13 @@ flowchart TD
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Key Breakthroughs (Waves 1–23):**
+- **Key Breakthroughs (Waves 1–25):**
   - 2-Graph Zero-Split `d_pos` `CUDAGraph` + `-680` zero-loss native fusions + 0-ULP fused split-reduce (`-40` launches/tok).
-  - 8-Domain Zipfian Global-Knapsack expert pinning + 3-Tier `W2_G128 v2` cold experts (`3.28×` faster fused kernel).
-  - Confidence-gated dynamic `K_active` (`min_k=4..5, mass=0.78..0.90`) + `C2F-128` (`127 µs`) or Full Exact `Q5_K` LM Head → **`90.50 tok/s`** (`C2F @ 512`), **`80.97 tok/s`** (`Full Q5_K @ 128K`), **`75.77 tok/s`** Real Code (`Full Q5_K`), **`82.41 / 76.91 @ 128K`** Pure Rust.
-  - Native `blk.40` MTP (`K=3/M=4`) GPU-coalesced speculative decoding (`EXACT=True`, `tau=3.37`).
-- **Key Modules:** `gguf_loader.py`, `engine_qwen4.py`, `ggml_gemv_kernels.py`, `qwen4_ops_kernels.py`, `fused_arch_kernels.py`, `fused_native_wave10_kernels.py`, `qsa_fast_int4_kernels.py`, `c2f_lm_head.py`, `expert_cache.py`, `quant_cold_experts_w2.py`, `qwen4_cold_w2_kernels.py`, `qwen4_wave17_w2cold_2graph.py`, `qwen4_wave19_w2cold_mtp.py`, `export_rust_qwen4*.py`.
+  - Win32 `FILE_FLAG_NO_BUFFERING` (`506 MB/s`) + Async Tier-3 loader (**`24.58 s`** cold load+capture) + 8-thread lock-free `OVERLAPPED` SSD PLE reader (`4.13×` faster) + `W2_G128 v3` (`213.8 GB/s`, `208/256` VRAM experts in `9.54 GiB` VRAM + `2.00 GiB` RAM).
+  - Pure Rust R4 (`qwen4.rs` + zero-crate `qwen4_bpe.rs` `38.45M tok/s`): **`92.05 tok/s` @ `512`**, **`86.08 tok/s` @ `128K`** (`PLE_SSD=ON`), **`68.60 tok/s`** real Code.
+  - All-256-W2 `blk.40` MTP (`204 MiB` VRAM, 0 dropped experts) + Coalesced `M=3/4` `BlockQ8_1_Pre v3` + Zero-VRAM Suffix Trie → **`96.74 tok/s`** Code (`alpha=79.0%`, `tau=3.37`, `20.9×` Strata MTP), **`87.99`** 100% `Q5_K`, **`78.45`** Prose, **`79.57`** @ `128K`.
+  - Chunked Tensor-Core GEMM Prefill (`qwen4_chunked_prefill.py`) + Contiguous Pinned Prefix Cache (`qwen4_prefix_cache.py`) → **`1,248.8 tok/s` @ `4K`** (`1.60×` Strata), **`767.2 tok/s` @ `512`** (`45.3×` Strata), **`1,121.5 tok/s` @ `16K`**, **`0.34–0.37 s`** multi-turn TTFT (`cos=1.0`, `57.22 MiB` snap).
+- **Key Modules:** `gguf_loader.py`, `qwen4_fast_loader.py`, `qwen4_cold_w2_v3_kernels.py`, `qwen4_mtp_w2_kernels.py`, `qwen4_wave24_mtp_w2_turbo.py`, `qwen4_chunked_prefill.py`, `qwen4_prefix_cache.py`, `qwen4_wave17_w2cold_2graph.py`, `fused_native_wave10_kernels.py`, `qsa_fast_int4_kernels.py`, `c2f_lm_head.py`, `export_rust_qwen4_v2.py`, `rust_polyinfer/src/{qwen4,qwen4_bpe}.rs`.
 
 ### Track 4: `nanbeige_engine/` — Nanbeige4.3-3B Looped Transformer
 - **Model Anatomy:** `22` physical layers looped `×2` = `44` logical layers, `V = 166,144` vocab, paired with official `Nanbeige4.3-3B-Dflash2` block-8 parallel diffusion drafter.
