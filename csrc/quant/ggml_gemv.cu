@@ -162,8 +162,10 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q5k_kernel(
 
 /* =========================================================================
  * Q6_K GEMV Kernel (1 warp = 1 output row, 4 lanes/block -> 8 blocks/step)
+ * Refactored into two tight nibble pairs with __launch_bounds__(128, 8) to
+ * keep register usage <= 64 regs/thread (2x occupancy vs 108-reg version).
  * ========================================================================= */
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_kernel(
+__global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_kernel(
     const BlockQ6_K* __restrict__ weights,
     const BlockQ8_1* __restrict__ activations,
     uint16_t* __restrict__        out_bf16,
@@ -179,57 +181,70 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_kernel(
     if (row < out_features) {
         const int64_t row_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_blocks);
         const BlockQ6_K* row_w = weights + row_off;
-        const int b_lane = lane >> 2; /* 0..7 blocks per warp step */
-        const int n      = (lane >> 1) & 1; /* 0 or 1 half (128 weights) */
-        const int sub    = lane & 1;        /* 0 or 1 (low-16 / high-16) */
+        const int b_lane   = lane >> 2;      /* 0..7 blocks per warp step */
+        const int n        = (lane >> 1) & 1; /* 0 or 1 half (128 weights) */
+        const int sub      = lane & 1;        /* 0 or 1 (low-16 / high-16) */
         const int byte_off = sub * 16;
         const int x_off    = sub * 4;
 
         for (int b = b_lane; b < n_blocks; b += 8) {
-            const BlockQ6_K* blk = row_w + b;
-            const float d = ult::f16_to_f32(__ldg(&blk->d));
-            const uint8_t* ql_base = blk->ql + n * 64;
-            const uint8_t* qh_base = blk->qh + n * 32;
-            const int8_t*  sc_base = blk->scales + n * 8;
-            const BlockQ8_1* bq = activations + (b << 3) + n * 4;
+            const BlockQ6_K* blk     = row_w + b;
+            const uint8_t*   ql_base = blk->ql + n * 64 + byte_off;
+            const uint8_t*   qh_base = blk->qh + n * 32 + byte_off;
+            const int8_t*    sc_base = blk->scales + n * 8 + sub;
+            const BlockQ8_1* bq      = activations + (b << 3) + n * 4;
 
-            const int32_t* x0_u32 = reinterpret_cast<const int32_t*>(bq[0].qs);
-            const int32_t* x1_u32 = reinterpret_cast<const int32_t*>(bq[1].qs);
-            const int32_t* x2_u32 = reinterpret_cast<const int32_t*>(bq[2].qs);
-            const int32_t* x3_u32 = reinterpret_cast<const int32_t*>(bq[3].qs);
-
-            int32_t dot0 = 0, dot1 = 0, dot2 = 0, dot3 = 0;
+            /* Pair A: bq[0] (ql0 low + qh bits 0..1) and bq[2] (ql0 high + qh bits 4..5) */
+            int32_t dot0 = 0;
+            int32_t dot2 = 0;
+            {
+                const int32_t* x0 = reinterpret_cast<const int32_t*>(bq[0].qs) + x_off;
+                const int32_t* x2 = reinterpret_cast<const int32_t*>(bq[2].qs) + x_off;
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t ql0 = ult::quant::load_u32_a2(ql_base + byte_off + k * 4);
-                const uint32_t ql1 = ult::quant::load_u32_a2(ql_base + 32 + byte_off + k * 4);
-                const uint32_t qh0 = ult::quant::load_u32_a2(qh_base + byte_off + k * 4);
-
-                const uint32_t w0 = (ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
-                const uint32_t w1 = (ql1 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
-                const uint32_t w2 = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 4) & 0x03030303u) << 4);
-                const uint32_t w3 = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 6) & 0x03030303u) << 4);
-
-                dot0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w0), __ldg(x0_u32 + x_off + k), dot0);
-                dot1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w1), __ldg(x1_u32 + x_off + k), dot1);
-                dot2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w2), __ldg(x2_u32 + x_off + k), dot2);
-                dot3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w3), __ldg(x3_u32 + x_off + k), dot3);
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t ql0 = ult::quant::load_u32_a2(ql_base + k * 4);
+                    const uint32_t qh0 = ult::quant::load_u32_a2(qh_base + k * 4);
+                    const uint32_t w0  = (ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
+                    const uint32_t w2  = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 4) & 0x03030303u) << 4);
+                    dot0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w0), __ldg(x0 + k), dot0);
+                    dot2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w2), __ldg(x2 + k), dot2);
+                }
             }
 
-            const float dx0 = ult::f16_to_f32(__ldg(&bq[0].d_f16));
-            const float dx1 = ult::f16_to_f32(__ldg(&bq[1].d_f16));
-            const float dx2 = ult::f16_to_f32(__ldg(&bq[2].d_f16));
-            const float dx3 = ult::f16_to_f32(__ldg(&bq[3].d_f16));
+            float sub_sum =
+                ult::f16_to_f32(__ldg(&bq[0].d_f16)) * static_cast<float>(static_cast<int32_t>(__ldg(sc_base + 0)) * dot0);
+            sub_sum = fmaf(
+                ult::f16_to_f32(__ldg(&bq[2].d_f16)),
+                static_cast<float>(static_cast<int32_t>(__ldg(sc_base + 4)) * dot2),
+                sub_sum);
 
-            const int32_t sc0 = static_cast<int32_t>(__ldg(sc_base + 0 + sub));
-            const int32_t sc1 = static_cast<int32_t>(__ldg(sc_base + 2 + sub));
-            const int32_t sc2 = static_cast<int32_t>(__ldg(sc_base + 4 + sub));
-            const int32_t sc3 = static_cast<int32_t>(__ldg(sc_base + 6 + sub));
+            /* Pair B: bq[1] (ql1 low + qh bits 2..3) and bq[3] (ql1 high + qh bits 6..7) */
+            int32_t dot1 = 0;
+            int32_t dot3 = 0;
+            {
+                const int32_t* x1 = reinterpret_cast<const int32_t*>(bq[1].qs) + x_off;
+                const int32_t* x3 = reinterpret_cast<const int32_t*>(bq[3].qs) + x_off;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t ql1 = ult::quant::load_u32_a2(ql_base + 32 + k * 4);
+                    const uint32_t qh0 = ult::quant::load_u32_a2(qh_base + k * 4);
+                    const uint32_t w1  = (ql1 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
+                    const uint32_t w3  = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 6) & 0x03030303u) << 4);
+                    dot1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w1), __ldg(x1 + k), dot1);
+                    dot3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w3), __ldg(x3 + k), dot3);
+                }
+            }
 
-            float sub_sum = dx0 * static_cast<float>(sc0 * dot0);
-            sub_sum = fmaf(dx1, static_cast<float>(sc1 * dot1), sub_sum);
-            sub_sum = fmaf(dx2, static_cast<float>(sc2 * dot2), sub_sum);
-            sub_sum = fmaf(dx3, static_cast<float>(sc3 * dot3), sub_sum);
+            sub_sum = fmaf(
+                ult::f16_to_f32(__ldg(&bq[1].d_f16)),
+                static_cast<float>(static_cast<int32_t>(__ldg(sc_base + 2)) * dot1),
+                sub_sum);
+            sub_sum = fmaf(
+                ult::f16_to_f32(__ldg(&bq[3].d_f16)),
+                static_cast<float>(static_cast<int32_t>(__ldg(sc_base + 6)) * dot3),
+                sub_sum);
+
+            const float d = ult::f16_to_f32(__ldg(&blk->d));
             acc = fmaf(d, sub_sum, acc);
         }
     }
@@ -242,8 +257,10 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_kernel(
 
 /* =========================================================================
  * IQ2_S GEMV Kernel (1 warp = 1 output row, 8 lanes/block -> 4 blocks/step)
+ * Caches the 8 KiB iq2s_grid[1024] LUT in __shared__ once per CTA so every
+ * random grid lookup is a single-cycle SMEM hit instead of L1/global thrash.
  * ========================================================================= */
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_iq2_s_kernel(
+__global__ __launch_bounds__(kGemvThreads, 6) void gemv_iq2_s_kernel(
     const BlockIQ2_S* __restrict__ weights,
     const BlockQ8_1* __restrict__  activations,
     const uint64_t* __restrict__   iq2s_grid,
@@ -251,10 +268,19 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_iq2_s_kernel(
     int                            out_features,
     int                            n_blocks
 ) {
+    __shared__ uint64_t s_grid[1024];
+
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
     const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
+
+    /* Cooperative 128-thread load of 8 KiB iq2s_grid into SMEM */
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_grid[i * kGemvThreads + tid] = __ldg(iq2s_grid + i * kGemvThreads + tid);
+    }
+    __syncthreads();
 
     float acc = 0.0f;
     if (row < out_features) {
@@ -282,8 +308,8 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_iq2_s_kernel(
             int32_t sumi1 = 0;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const uint32_t idx = ((qs32 >> (8 * l)) & 0xFFu) | (((qh_b >> (2 * l)) & 3u) << 8);
-                const uint64_t g64 = __ldg(iq2s_grid + idx);
+                const uint32_t idx  = ((qs32 >> (8 * l)) & 0xFFu) | (((qh_b >> (2 * l)) & 3u) << 8);
+                const uint64_t g64  = s_grid[idx];
                 const uint32_t g_lo = static_cast<uint32_t>(g64 & 0xFFFFFFFFull);
                 const uint32_t g_hi = static_cast<uint32_t>(g64 >> 32);
                 const uint32_t sb_l = (sgn32 >> (8 * l)) & 0xFFu;
@@ -312,9 +338,11 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_iq2_s_kernel(
 
 /* =========================================================================
  * W2_G128 v3 GEMV Kernel with pre-scaled SMEM BlockQ8_1_Pre
- * Supports arbitrary K (multiple of 128) via tiled SMEM staging of 256 BlockQ8_1_Pre.
+ *   - __launch_bounds__(128, 8) forces <= 64 regs/thread (8 blocks/SM).
+ *   - Dedicated 8-lane sub-warp fast path for small K <= 1024 (e.g. MoE K=512).
+ *   - Fused Gate+Up+exact IEEE SwiGLU variant reads s_x once.
  * ========================================================================= */
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_w2_g128_v3_kernel(
+__global__ __launch_bounds__(kGemvThreads, 8) void gemv_w2_g128_v3_kernel(
     const BlockW2_G128* __restrict__ weights,
     const BlockQ8_1* __restrict__    activations,
     uint16_t* __restrict__           out_bf16,
@@ -358,6 +386,94 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_w2_g128_v3_kernel(
     const float sum = ult::warp_reduce_sum(acc);
     if (lane == 0 && row < out_features) {
         out_bf16[row] = ult::f32_to_bf16(sum);
+    }
+}
+
+/* 8-lane sub-warp W2_G128 v3 kernel for small K <= 1024 (4 rows/warp = 16 rows/CTA) */
+__global__ __launch_bounds__(kGemvThreads, 8) void gemv_w2_g128_v3_smallk_kernel(
+    const BlockW2_G128* __restrict__ weights,
+    const BlockQ8_1* __restrict__    activations,
+    uint16_t* __restrict__           out_bf16,
+    int                              out_features,
+    int                              n_g128
+) {
+    __shared__ BlockQ8_1_Pre s_x[32]; /* up to K = 1024 -> 32 BlockQ8_1_Pre */
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int n_q8   = n_g128 << 2;
+    if (tid < n_q8) {
+        ult::quant::stage_q8_1_pre(activations[tid], s_x[tid]);
+    }
+    __syncthreads();
+
+    const int sub_warp = tid >> 3; /* 0..15 rows per CTA */
+    const int slane    = tid & 7;  /* 0..7 lanes per row */
+    const int row      = static_cast<int>(blockIdx.x) * 16 + sub_warp;
+
+    float acc = 0.0f;
+    if (row < out_features && slane < n_g128) {
+        const BlockW2_G128* row_w = weights + static_cast<int64_t>(row) * static_cast<int64_t>(n_g128);
+        acc = ult::quant::vecdot_w2_g128_pre(row_w + slane, s_x + (slane << 2));
+    }
+
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1, 8);
+
+    if (slane == 0 && row < out_features) {
+        out_bf16[row] = ult::f32_to_bf16(acc);
+    }
+}
+
+/* Fused W2_G128 v3 Gate + Up + exact IEEE SwiGLU GEMV (reads s_x once!) */
+__global__ __launch_bounds__(kGemvThreads, 8) void gemv_w2_g128_v3_swiglu_kernel(
+    const BlockW2_G128* __restrict__ w_gate,
+    const BlockW2_G128* __restrict__ w_up,
+    const BlockQ8_1* __restrict__    activations,
+    uint16_t* __restrict__           out_bf16,
+    int                              out_features,
+    int                              n_g128
+) {
+    __shared__ BlockQ8_1_Pre s_x[kW2SmemQ8Tile];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
+    const int n_q8    = n_g128 << 2;
+
+    const int64_t row_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_g128);
+    const BlockW2_G128* gate_w = (row < out_features) ? (w_gate + row_off) : nullptr;
+    const BlockW2_G128* up_w   = (row < out_features) ? (w_up + row_off)   : nullptr;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+
+    constexpr int kTileG128 = kW2SmemQ8Tile >> 2;
+    for (int g_base = 0; g_base < n_g128; g_base += kTileG128) {
+        const int q8_base   = g_base << 2;
+        const int tile_q8   = ((n_q8 - q8_base) < kW2SmemQ8Tile) ? (n_q8 - q8_base) : kW2SmemQ8Tile;
+        const int tile_g128 = tile_q8 >> 2;
+
+        for (int i = tid; i < tile_q8; i += kGemvThreads) {
+            ult::quant::stage_q8_1_pre(activations[q8_base + i], s_x[i]);
+        }
+        __syncthreads();
+
+        if (row < out_features) {
+            for (int g = lane; g < tile_g128; g += 32) {
+                const BlockQ8_1_Pre* sx4 = s_x + (g << 2);
+                g_acc += ult::quant::vecdot_w2_g128_pre(gate_w + g_base + g, sx4);
+                u_acc += ult::quant::vecdot_w2_g128_pre(up_w + g_base + g, sx4);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_sum = ult::warp_reduce_sum(g_acc);
+    const float u_sum = ult::warp_reduce_sum(u_acc);
+    if (lane == 0 && row < out_features) {
+        out_bf16[row] = ult::f32_to_bf16(ult::silu_exact(g_sum) * u_sum);
     }
 }
 
@@ -502,13 +618,49 @@ ULT_API ult_status_t ult_quant_gemv_w2_g128(
     }
 
     const int n_g128 = in_features >> 7;
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    if (n_g128 <= 8) {
+        const int grid_x = (out_features + 15) / 16;
+        gemv_w2_g128_v3_smallk_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                        dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                        0, cuda_stream>>>(
+            weights, activations, out_bf16, out_features, n_g128);
+    } else {
+        const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+        gemv_w2_g128_v3_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                 dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                 0, cuda_stream>>>(
+            weights, activations, out_bf16, out_features, n_g128);
+    }
+
+    return cuda_err_to_ult_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_quant_gemv_w2_g128_swiglu(
+    const BlockW2_G128* w_gate,
+    const BlockW2_G128* w_up,
+    const BlockQ8_1*    activations,
+    uint16_t*           out_bf16,
+    int                 out_features,
+    int                 in_features,
+    void*               stream
+) {
+    if (w_gate == nullptr || w_up == nullptr || activations == nullptr || out_bf16 == nullptr) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return ULT_ERR_INVALID_ARG;
+    }
+
+    const int n_g128 = in_features >> 7;
     const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
-    gemv_w2_g128_v3_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
-                             dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
-                             0, cuda_stream>>>(
-        weights, activations, out_bf16, out_features, n_g128);
+    gemv_w2_g128_v3_swiglu_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                    dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                    0, cuda_stream>>>(
+        w_gate, w_up, activations, out_bf16, out_features, n_g128);
 
     return cuda_err_to_ult_status(cudaGetLastError());
 }

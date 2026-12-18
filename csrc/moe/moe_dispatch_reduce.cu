@@ -54,6 +54,7 @@ __device__ __forceinline__ float moe_block_reduce_max_256(float val, float* smem
 }
 
 __device__ __forceinline__ void warp_quantize_q8_1(float v, int lane, BlockQ8_1* dst) {
+    v = ult::finite_or_zero(v);
     const float amax  = ult::warp_reduce_max(fabsf(v));
     const float d_sc  = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -74,11 +75,7 @@ __device__ __forceinline__ void warp_quantize_q8_1(float v, int lane, BlockQ8_1*
 
     if ((lane & 3) == 0) {
         const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        int8_t* qptr = dst->qs + lane;
-        qptr[0] = static_cast<int8_t>(packed & 0xFFu);
-        qptr[1] = static_cast<int8_t>((packed >> 8) & 0xFFu);
-        qptr[2] = static_cast<int8_t>((packed >> 16) & 0xFFu);
-        qptr[3] = static_cast<int8_t>((packed >> 24) & 0xFFu);
+        *reinterpret_cast<uint32_t*>(dst->qs + lane) = packed;
     }
     if (lane == 0) {
         dst->d_f16 = ult::f32_to_f16(d_sc);
@@ -112,37 +109,58 @@ __global__ void moe_topk_route_f32_kernel(
     __shared__ float   s_picked_p[32];
 
     /* Step 1: Exact softmax denominator over all num_experts */
+    const bool reg_fast = (num_experts <= 256);
+    float my_v    = (reg_fast && tid < num_experts) ? __ldg(logits_row + tid) : -1.0e38f;
+    bool  my_used = !(reg_fast && tid < num_experts);
+
     float local_max = -1.0e38f;
-    for (int e = tid; e < num_experts; e += 256) {
-        local_max = fmaxf(local_max, __ldg(logits_row + e));
+    if (reg_fast) {
+        local_max = my_v;
+    } else {
+        for (int e = tid; e < num_experts; e += 256) {
+            local_max = fmaxf(local_max, __ldg(logits_row + e));
+        }
     }
     const float m_max = moe_block_reduce_max_256(local_max, s_red_val);
 
     float local_sum = 0.0f;
-    for (int e = tid; e < num_experts; e += 256) {
-        local_sum += expf(__ldg(logits_row + e) - m_max);
+    if (reg_fast) {
+        if (tid < num_experts) {
+            local_sum = expf(my_v - m_max);
+        }
+    } else {
+        for (int e = tid; e < num_experts; e += 256) {
+            local_sum += expf(__ldg(logits_row + e) - m_max);
+        }
     }
     const float sum_exp = moe_block_reduce_sum_256(local_sum, s_red_val);
     const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
 
-    /* Step 2: Exact iterative parallel block-argmax (zero substitution) */
+    /* Step 2: Exact iterative parallel block-argmax (zero substitution, 0 global re-reads for E<=256) */
     for (int k = 0; k < top_k; ++k) {
         float   best_v = -1.0e38f;
         int32_t best_i = -1;
 
-        for (int e = tid; e < num_experts; e += 256) {
-            bool used = false;
-            for (int p = 0; p < k; ++p) {
-                if (s_picked[p] == e) {
-                    used = true;
-                    break;
-                }
+        if (reg_fast) {
+            if (!my_used) {
+                best_v = my_v;
+                best_i = tid;
             }
-            if (!used) {
-                const float v = __ldg(logits_row + e);
-                if (v > best_v || (v == best_v && (best_i < 0 || e < best_i))) {
-                    best_v = v;
-                    best_i = e;
+        } else {
+            for (int e = tid; e < num_experts; e += 256) {
+                bool used = false;
+                for (int p = 0; p < k; ++p) {
+                    if (s_picked[p] == e) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (!used) {
+                    const float v = __ldg(logits_row + e);
+                    if (v > best_v || (v == best_v && (best_i < 0 || e < best_i))) {
+                        best_v = v;
+                        best_i = e;
+                    }
                 }
             }
         }
@@ -180,6 +198,9 @@ __global__ void moe_topk_route_f32_kernel(
             }
         }
         __syncthreads();
+        if (reg_fast && tid == s_picked[k]) {
+            my_used = true;
+        }
     }
 
     /* Step 3: Renormalize Top-K weights to sum to 1.0 */

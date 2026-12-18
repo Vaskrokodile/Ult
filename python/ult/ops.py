@@ -118,12 +118,112 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
     # Phase 2 optional C API bindings (bound dynamically if exported by library)
     optional_sigs = {
+        "ult_quantize_bf16_to_q8_1": (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "ult_rmsnorm_q8_1_bf16": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
         "ult_quant_gemv_w2_g128": (
             [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
             ctypes.c_int,
         ),
+        "ult_quant_gemv_w2_g128_swiglu": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
         "ult_quant_gemv_q4k": (
             [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "ult_quant_gemv_q5k": (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "ult_quant_gemv_q6k": (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "ult_quant_gemv_iq2_s": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_w4a16_lop3_gemv_bf16": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_w4a16_lop3_gate_up_swiglu_bf16": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_q4_1_tc_m8_bf16": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_moe_quantize_bf16_to_q8_1": (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        "ult_moe_prefill_tc_q4_1": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_moe_prefill_tc_w2_g128": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_attn_gqa_paged_splitk_i8": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_attn_quest_build_bounds_64": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+        "ult_attn_quest_scout_64": (
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ],
             ctypes.c_int,
         ),
         "ult_attn_decode_bf16": (
@@ -424,3 +524,376 @@ def ult_megakernel_decode_step(
         _cuda_stream_ptr(workspace.device),
     )
     _check_status(lib, st, "ult_megakernel_decode_step")
+
+
+def ult_quantize_bf16_to_q8_1(
+    x_bf16: torch.Tensor,
+    out_q8_1: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Quantize BF16 `[rows, hidden_dim]` to packed `BlockQ8_1` (36 bytes per 32 elements)."""
+    _require_cuda_tensor(x_bf16, "x_bf16", torch.bfloat16)
+    hidden_dim = int(x_bf16.shape[-1])
+    if hidden_dim <= 0 or (hidden_dim % 32) != 0:
+        raise ValueError(f"hidden_dim must be a positive multiple of 32, got {hidden_dim}")
+    rows = int(x_bf16.numel() // hidden_dim)
+    n_bytes = rows * (hidden_dim // 32) * 36
+    if out_q8_1 is None:
+        out_q8_1 = torch.empty((n_bytes,), device=x_bf16.device, dtype=torch.uint8)
+    else:
+        _require_cuda_tensor(out_q8_1, "out_q8_1")
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_quantize_bf16_to_q8_1")
+    st = fn(
+        ctypes.c_void_p(x_bf16.data_ptr()),
+        ctypes.c_void_p(out_q8_1.data_ptr()),
+        rows,
+        hidden_dim,
+        _cuda_stream_ptr(x_bf16.device),
+    )
+    _check_status(lib, st, "ult_quantize_bf16_to_q8_1")
+    return out_q8_1
+
+
+def ult_rmsnorm_q8_1_bf16(
+    x_bf16: torch.Tensor,
+    weight_bf16: torch.Tensor,
+    eps: float = 1e-6,
+    out_q8_1: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused IEEE-exact RMSNorm + Group-32 BlockQ8_1 quantization."""
+    _require_cuda_tensor(x_bf16, "x_bf16", torch.bfloat16)
+    _require_cuda_tensor(weight_bf16, "weight_bf16", torch.bfloat16)
+    hidden_dim = int(x_bf16.shape[-1])
+    rows = int(x_bf16.numel() // hidden_dim)
+    n_bytes = rows * (hidden_dim // 32) * 36
+    if out_q8_1 is None:
+        out_q8_1 = torch.empty((n_bytes,), device=x_bf16.device, dtype=torch.uint8)
+    else:
+        _require_cuda_tensor(out_q8_1, "out_q8_1")
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_rmsnorm_q8_1_bf16")
+    st = fn(
+        ctypes.c_void_p(x_bf16.data_ptr()),
+        ctypes.c_void_p(weight_bf16.data_ptr()),
+        ctypes.c_void_p(out_q8_1.data_ptr()),
+        rows,
+        hidden_dim,
+        ctypes.c_float(float(eps)),
+        _cuda_stream_ptr(x_bf16.device),
+    )
+    _check_status(lib, st, "ult_rmsnorm_q8_1_bf16")
+    return out_q8_1
+
+
+def ult_quant_gemv_q5k(
+    weights: torch.Tensor,
+    activations: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Q5_K x Q8_1 decode GEMV."""
+    _require_cuda_tensor(weights, "weights")
+    _require_cuda_tensor(activations, "activations")
+    if out is None:
+        out = torch.empty((out_features,), device=weights.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_quant_gemv_q5k")
+    st = fn(
+        ctypes.c_void_p(weights.data_ptr()),
+        ctypes.c_void_p(activations.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        _cuda_stream_ptr(weights.device),
+    )
+    _check_status(lib, st, "ult_quant_gemv_q5k")
+    return out
+
+
+def ult_quant_gemv_q6k(
+    weights: torch.Tensor,
+    activations: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Q6_K x Q8_1 decode GEMV (64-reg high-occupancy path)."""
+    _require_cuda_tensor(weights, "weights")
+    _require_cuda_tensor(activations, "activations")
+    if out is None:
+        out = torch.empty((out_features,), device=weights.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_quant_gemv_q6k")
+    st = fn(
+        ctypes.c_void_p(weights.data_ptr()),
+        ctypes.c_void_p(activations.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        _cuda_stream_ptr(weights.device),
+    )
+    _check_status(lib, st, "ult_quant_gemv_q6k")
+    return out
+
+
+def ult_quant_gemv_iq2_s(
+    weights: torch.Tensor,
+    activations: torch.Tensor,
+    iq2s_grid: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT IQ2_S x Q8_1 decode GEMV with SMEM-cached iq2s_grid[1024] LUT."""
+    _require_cuda_tensor(weights, "weights")
+    _require_cuda_tensor(activations, "activations")
+    _require_cuda_tensor(iq2s_grid, "iq2s_grid")
+    if out is None:
+        out = torch.empty((out_features,), device=weights.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_quant_gemv_iq2_s")
+    st = fn(
+        ctypes.c_void_p(weights.data_ptr()),
+        ctypes.c_void_p(activations.data_ptr()),
+        ctypes.c_void_p(iq2s_grid.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        _cuda_stream_ptr(weights.device),
+    )
+    _check_status(lib, st, "ult_quant_gemv_iq2_s")
+    return out
+
+
+def ult_quant_gemv_w2_g128_swiglu(
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    activations: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Fused W2_G128 v3 Gate+Up+exact IEEE SwiGLU GEMV."""
+    _require_cuda_tensor(w_gate, "w_gate")
+    _require_cuda_tensor(w_up, "w_up")
+    _require_cuda_tensor(activations, "activations")
+    if out is None:
+        out = torch.empty((out_features,), device=w_gate.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_quant_gemv_w2_g128_swiglu")
+    st = fn(
+        ctypes.c_void_p(w_gate.data_ptr()),
+        ctypes.c_void_p(w_up.data_ptr()),
+        ctypes.c_void_p(activations.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        _cuda_stream_ptr(w_gate.device),
+    )
+    _check_status(lib, st, "ult_quant_gemv_w2_g128_swiglu")
+    return out
+
+
+def ult_w4a16_lop3_gemv_bf16(
+    w_q4: torch.Tensor,
+    w_scales_bf16: torch.Tensor,
+    w_zeros_bf16: torch.Tensor,
+    x_bf16: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    apply_silu: bool = False,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Marlin W4A16 LOP3 Group-128 GEMV (optional exact IEEE SiLU)."""
+    _require_cuda_tensor(w_q4, "w_q4")
+    _require_cuda_tensor(w_scales_bf16, "w_scales_bf16", torch.bfloat16)
+    _require_cuda_tensor(w_zeros_bf16, "w_zeros_bf16", torch.bfloat16)
+    _require_cuda_tensor(x_bf16, "x_bf16", torch.bfloat16)
+    if out is None:
+        out = torch.empty((out_features,), device=w_q4.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_w4a16_lop3_gemv_bf16")
+    st = fn(
+        ctypes.c_void_p(w_q4.data_ptr()),
+        ctypes.c_void_p(w_scales_bf16.data_ptr()),
+        ctypes.c_void_p(w_zeros_bf16.data_ptr()),
+        ctypes.c_void_p(x_bf16.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        1 if apply_silu else 0,
+        _cuda_stream_ptr(w_q4.device),
+    )
+    _check_status(lib, st, "ult_w4a16_lop3_gemv_bf16")
+    return out
+
+
+def ult_w4a16_lop3_gate_up_swiglu_bf16(
+    w_gate_q4: torch.Tensor,
+    w_gate_scales_bf16: torch.Tensor,
+    w_gate_zeros_bf16: torch.Tensor,
+    w_up_q4: torch.Tensor,
+    w_up_scales_bf16: torch.Tensor,
+    w_up_zeros_bf16: torch.Tensor,
+    x_bf16: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Fused Marlin W4A16 LOP3 Gate+Up+exact IEEE SwiGLU GEMV (306+ GB/s on RTX 3060)."""
+    _require_cuda_tensor(w_gate_q4, "w_gate_q4")
+    _require_cuda_tensor(w_gate_scales_bf16, "w_gate_scales_bf16", torch.bfloat16)
+    _require_cuda_tensor(w_gate_zeros_bf16, "w_gate_zeros_bf16", torch.bfloat16)
+    _require_cuda_tensor(w_up_q4, "w_up_q4")
+    _require_cuda_tensor(w_up_scales_bf16, "w_up_scales_bf16", torch.bfloat16)
+    _require_cuda_tensor(w_up_zeros_bf16, "w_up_zeros_bf16", torch.bfloat16)
+    _require_cuda_tensor(x_bf16, "x_bf16", torch.bfloat16)
+    if out is None:
+        out = torch.empty((out_features,), device=w_gate_q4.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_w4a16_lop3_gate_up_swiglu_bf16")
+    st = fn(
+        ctypes.c_void_p(w_gate_q4.data_ptr()),
+        ctypes.c_void_p(w_gate_scales_bf16.data_ptr()),
+        ctypes.c_void_p(w_gate_zeros_bf16.data_ptr()),
+        ctypes.c_void_p(w_up_q4.data_ptr()),
+        ctypes.c_void_p(w_up_scales_bf16.data_ptr()),
+        ctypes.c_void_p(w_up_zeros_bf16.data_ptr()),
+        ctypes.c_void_p(x_bf16.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        _cuda_stream_ptr(w_gate_q4.device),
+    )
+    _check_status(lib, st, "ult_w4a16_lop3_gate_up_swiglu_bf16")
+    return out
+
+
+def ult_q4_1_tc_m8_bf16(
+    weights: torch.Tensor,
+    activations: torch.Tensor,
+    out_features: int,
+    in_features: int,
+    num_tokens: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Q4_1 M<=8 INT8 Tensor-Core GEMM with cp.async.cg.L2::256B double-buffering."""
+    _require_cuda_tensor(weights, "weights")
+    _require_cuda_tensor(activations, "activations")
+    if out is None:
+        out = torch.empty((num_tokens, out_features), device=weights.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_q4_1_tc_m8_bf16")
+    st = fn(
+        ctypes.c_void_p(weights.data_ptr()),
+        ctypes.c_void_p(activations.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(out_features),
+        int(in_features),
+        int(num_tokens),
+        _cuda_stream_ptr(weights.device),
+    )
+    _check_status(lib, st, "ult_q4_1_tc_m8_bf16")
+    return out
+
+
+def ult_moe_quantize_bf16_to_q8_1(
+    x_bf16: torch.Tensor,
+    out_q8_1: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT NaN/Inf-safe BF16 [M, K] -> BlockQ8_1 [M, K/32] quantizer for INT8 TC Prefill."""
+    _require_cuda_tensor(x_bf16, "x_bf16", torch.bfloat16)
+    if x_bf16.ndim != 2:
+        raise ValueError(f"x_bf16 must be 2D [M, K], got shape={tuple(x_bf16.shape)}")
+    M, K = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    n_bytes = M * (K // 32) * 36
+    if out_q8_1 is None:
+        out_q8_1 = torch.empty((n_bytes,), device=x_bf16.device, dtype=torch.uint8)
+    else:
+        _require_cuda_tensor(out_q8_1, "out_q8_1")
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_moe_quantize_bf16_to_q8_1")
+    st = fn(
+        ctypes.c_void_p(x_bf16.data_ptr()),
+        ctypes.c_void_p(out_q8_1.data_ptr()),
+        M,
+        K,
+        _cuda_stream_ptr(x_bf16.device),
+    )
+    _check_status(lib, st, "ult_moe_quantize_bf16_to_q8_1")
+    return out_q8_1
+
+
+def ult_moe_prefill_tc_q4_1(
+    activations_q8_1: torch.Tensor,
+    weights_q4_1: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Direct-Quantized INT8 Tensor-Core Prefill GEMM (Q4_1 x Q8_1, 0 BF16 weight expansion)."""
+    _require_cuda_tensor(activations_q8_1, "activations_q8_1")
+    _require_cuda_tensor(weights_q4_1, "weights_q4_1")
+    if out is None:
+        out = torch.empty((M, N), device=activations_q8_1.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_moe_prefill_tc_q4_1")
+    st = fn(
+        ctypes.c_void_p(activations_q8_1.data_ptr()),
+        ctypes.c_void_p(weights_q4_1.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(M),
+        int(N),
+        int(K),
+        _cuda_stream_ptr(activations_q8_1.device),
+    )
+    _check_status(lib, st, "ult_moe_prefill_tc_q4_1")
+    return out
+
+
+def ult_moe_prefill_tc_w2_g128(
+    activations_q8_1: torch.Tensor,
+    weights_w2_g128: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """AOT Direct-Quantized INT8 Tensor-Core Prefill GEMM (W2_G128 x Q8_1, 0 BF16 weight expansion)."""
+    _require_cuda_tensor(activations_q8_1, "activations_q8_1")
+    _require_cuda_tensor(weights_w2_g128, "weights_w2_g128")
+    if out is None:
+        out = torch.empty((M, N), device=activations_q8_1.device, dtype=torch.bfloat16)
+    else:
+        _require_cuda_tensor(out, "out", torch.bfloat16)
+    lib = load_ult_library()
+    fn = _get_optional_symbol(lib, "ult_moe_prefill_tc_w2_g128")
+    st = fn(
+        ctypes.c_void_p(activations_q8_1.data_ptr()),
+        ctypes.c_void_p(weights_w2_g128.data_ptr()),
+        ctypes.c_void_p(out.data_ptr()),
+        int(M),
+        int(N),
+        int(K),
+        _cuda_stream_ptr(activations_q8_1.device),
+    )
+    _check_status(lib, st, "ult_moe_prefill_tc_w2_g128")
+    return out

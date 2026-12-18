@@ -12,6 +12,7 @@
 
 #include "ult/core/ult_math.cuh"
 #include "ult/core/ult_ptx.cuh"
+#include "ult/quant/w4a16_lop3.cuh"
 #include "ult/ult_c_api.h"
 
 namespace cg = cooperative_groups;
@@ -30,7 +31,7 @@ __device__ __forceinline__ void prefetch_bytes_async(
     for (uint32_t v = tid; v < num_vec16; v += kBlockThreads) {
         const size_t byte_off = static_cast<size_t>(v) << 4;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        ult::ptx::cp_async_cg_16(smem_dst + byte_off, gmem_src + byte_off);
+        ult::ptx::cp_async_cg_16_l2_256(smem_dst + byte_off, gmem_src + byte_off);
 #else
         *reinterpret_cast<uint4*>(smem_dst + byte_off) =
             *reinterpret_cast<const uint4*>(gmem_src + byte_off);
@@ -41,60 +42,51 @@ __device__ __forceinline__ void prefetch_bytes_async(
 #endif
 }
 
-__device__ __forceinline__ float dot_w4_u32_cached(
-    uint32_t                    word,
-    const float* __restrict__   act_ptr
-) {
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t b  = (word >> (i * 8)) & 0xFFu;
-        const float    w0 = static_cast<float>(static_cast<int32_t>(b & 0x0Fu) - 8);
-        const float    w1 = static_cast<float>(static_cast<int32_t>(b >> 4) - 8);
-        sum = fmaf(w0, act_ptr[i * 2],     sum);
-        sum = fmaf(w1, act_ptr[i * 2 + 1], sum);
-    }
-    return sum;
+__device__ __forceinline__ uint4 load_bf16x8_as_xh2(const uint16_t* __restrict__ x_bf16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint4 xv = ult::ptx::ldg_u4(x_bf16);
+#else
+    const uint4 xv = *reinterpret_cast<const uint4*>(x_bf16);
+#endif
+    const float x0 = ult::bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu));
+    const float x1 = ult::bf16_to_f32(static_cast<uint16_t>(xv.x >> 16));
+    const float x2 = ult::bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu));
+    const float x3 = ult::bf16_to_f32(static_cast<uint16_t>(xv.y >> 16));
+    const float x4 = ult::bf16_to_f32(static_cast<uint16_t>(xv.z & 0xFFFFu));
+    const float x5 = ult::bf16_to_f32(static_cast<uint16_t>(xv.z >> 16));
+    const float x6 = ult::bf16_to_f32(static_cast<uint16_t>(xv.w & 0xFFFFu));
+    const float x7 = ult::bf16_to_f32(static_cast<uint16_t>(xv.w >> 16));
+
+    uint4 xh2;
+    xh2.x = ult::quant::pack_f32_to_h2(x0, x4);
+    xh2.y = ult::quant::pack_f32_to_h2(x1, x5);
+    xh2.z = ult::quant::pack_f32_to_h2(x2, x6);
+    xh2.w = ult::quant::pack_f32_to_h2(x3, x7);
+    return xh2;
 }
 
-__device__ __forceinline__ float dot_w4_u32_bf16(
-    uint32_t                      word,
-    const uint16_t* __restrict__  x_bf16_ptr
-) {
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t b  = (word >> (i * 8)) & 0xFFu;
-        const float    w0 = static_cast<float>(static_cast<int32_t>(b & 0x0Fu) - 8);
-        const float    w1 = static_cast<float>(static_cast<int32_t>(b >> 4) - 8);
-        sum = fmaf(w0, ult::bf16_to_f32(x_bf16_ptr[i * 2]),     sum);
-        sum = fmaf(w1, ult::bf16_to_f32(x_bf16_ptr[i * 2 + 1]), sum);
-    }
-    return sum;
-}
-
-__device__ __forceinline__ float dot_w4_group32(
+__device__ __forceinline__ float dot_w4_group32_lop3(
     const uint4&                  packed,
-    const float* __restrict__     s_act,
+    const uint4* __restrict__     s_act_h2,
     const uint16_t* __restrict__  x_bf16,
     uint32_t                      group_idx,
     bool                          use_act_cache
 ) {
+    uint32_t acc_h2 = 0u;
     if (use_act_cache) {
-        const float* a = s_act + group_idx * 33u;
-        float s = dot_w4_u32_cached(packed.x, a + 0);
-        s += dot_w4_u32_cached(packed.y, a + 8);
-        s += dot_w4_u32_cached(packed.z, a + 16);
-        s += dot_w4_u32_cached(packed.w, a + 24);
-        return s;
+        const uint4* a = s_act_h2 + (group_idx << 2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.x, a[0], acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.y, a[1], acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.z, a[2], acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.w, a[3], acc_h2);
     } else {
         const uint16_t* a = x_bf16 + group_idx * kW4GroupSize;
-        float s = dot_w4_u32_bf16(packed.x, a + 0);
-        s += dot_w4_u32_bf16(packed.y, a + 8);
-        s += dot_w4_u32_bf16(packed.z, a + 16);
-        s += dot_w4_u32_bf16(packed.w, a + 24);
-        return s;
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.x, load_bf16x8_as_xh2(a + 0),  acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.y, load_bf16x8_as_xh2(a + 8),  acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.z, load_bf16x8_as_xh2(a + 16), acc_h2);
+        acc_h2 = ult::quant::dot_word8_lop3_h2(packed.w, load_bf16x8_as_xh2(a + 24), acc_h2);
     }
+    return ult::quant::h2_sum_to_f32(acc_h2);
 }
 
 __device__ __forceinline__ void exec_rmsnorm(
@@ -151,7 +143,7 @@ __device__ __forceinline__ void exec_w4a16_gemv(
     uint32_t                    num_blocks,
     uint32_t                    tid,
     UltMegaSmemPages*           pages,
-    float* __restrict__         s_act
+    uint4* __restrict__         s_act_h2
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
@@ -175,24 +167,49 @@ __device__ __forceinline__ void exec_w4a16_gemv(
 
     const bool use_act_cache = (dim_k <= kActCacheElems);
     if (use_act_cache) {
-        for (uint32_t k = tid; k < dim_k; k += kBlockThreads) {
-            const uint32_t g = k >> 5;
-            const uint32_t i = k & 31u;
-            s_act[g * 33u + i] = ult::bf16_to_f32(x_bf16[k]);
+        const uint32_t num_xwords = dim_k >> 3;
+        for (uint32_t w = tid; w < num_xwords; w += kBlockThreads) {
+            s_act_h2[w] = load_bf16x8_as_xh2(x_bf16 + (w << 3));
         }
+    }
+
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane_id = tid & 31u;
+
+    /* Defensive guard: if a single row exceeds kPageBytes (dim_k > 32768), stream directly from global */
+    if (row_bytes > kPageBytes) {
+        __syncthreads();
+        for (uint32_t r = warp_id; r < block_rows; r += kWarpsPerBlock) {
+            const uint32_t        global_row = row_begin + r;
+            const uint4* const    row_q4_v4  = reinterpret_cast<const uint4*>(
+                w_q4 + static_cast<size_t>(global_row) * row_bytes);
+            const uint16_t* const row_scales = scales + static_cast<size_t>(global_row) * num_groups;
+
+            float acc = 0.0f;
+            for (uint32_t g = lane_id; g < num_groups; g += 32u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint4 packed = ult::ptx::ldg_u4(row_q4_v4 + g);
+#else
+                const uint4 packed = row_q4_v4[g];
+#endif
+                const float scale = ult::bf16_to_f32(__ldg(row_scales + g));
+                const float g_dot = dot_w4_group32_lop3(packed, s_act_h2, x_bf16, g, use_act_cache);
+                acc = fmaf(g_dot, scale, acc);
+            }
+            acc = ult::warp_reduce_sum(acc);
+            if (lane_id == 0u) {
+                dst[global_row] = ult::f32_to_bf16(acc);
+            }
+        }
+        return;
     }
 
     uint32_t tile_rows = kPageBytes / row_bytes;
     if (tile_rows > kWarpsPerBlock) {
         tile_rows = kWarpsPerBlock;
     }
-    if (tile_rows == 0u) {
-        tile_rows = 1u;
-    }
 
     const uint32_t num_tiles = (block_rows + tile_rows - 1u) / tile_rows;
-    const uint32_t warp_id   = tid >> 5;
-    const uint32_t lane_id   = tid & 31u;
 
     /* Prologue: async prefetch tile 0 into page 0 */
     {
@@ -239,9 +256,9 @@ __device__ __forceinline__ void exec_w4a16_gemv(
             float acc = 0.0f;
             for (uint32_t g = lane_id; g < num_groups; g += 32u) {
                 const uint4 packed = row_q4_v4[g];
-                const float scale  = ult::bf16_to_f32(row_scales[g]);
-                const float g_dot  = dot_w4_group32(
-                    packed, s_act, x_bf16, g, use_act_cache);
+                const float scale  = ult::bf16_to_f32(__ldg(row_scales + g));
+                const float g_dot  = dot_w4_group32_lop3(
+                    packed, s_act_h2, x_bf16, g, use_act_cache);
                 acc = fmaf(g_dot, scale, acc);
             }
 
@@ -260,7 +277,7 @@ __device__ __forceinline__ void exec_swiglu_mlp(
     uint32_t                    num_blocks,
     uint32_t                    tid,
     UltMegaSmemPages*           pages,
-    float* __restrict__         s_act
+    uint4* __restrict__         s_act_h2
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
@@ -285,24 +302,58 @@ __device__ __forceinline__ void exec_swiglu_mlp(
 
     const bool use_act_cache = (dim_k <= kActCacheElems);
     if (use_act_cache) {
-        for (uint32_t k = tid; k < dim_k; k += kBlockThreads) {
-            const uint32_t g = k >> 5;
-            const uint32_t i = k & 31u;
-            s_act[g * 33u + i] = ult::bf16_to_f32(x_bf16[k]);
+        const uint32_t num_xwords = dim_k >> 3;
+        for (uint32_t w = tid; w < num_xwords; w += kBlockThreads) {
+            s_act_h2[w] = load_bf16x8_as_xh2(x_bf16 + (w << 3));
         }
+    }
+
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane_id = tid & 31u;
+
+    /* Defensive guard: if a single gate+up pair exceeds kPageBytes (dim_k > 16384), stream from global */
+    if (pair_bytes > kPageBytes) {
+        __syncthreads();
+        for (uint32_t r = warp_id; r < block_rows; r += kWarpsPerBlock) {
+            const uint32_t global_row = row_begin + r;
+            const uint8_t* pair_base  = w_gu + static_cast<size_t>(global_row) * pair_bytes;
+            const uint4*   gate_v4    = reinterpret_cast<const uint4*>(pair_base);
+            const uint4*   up_v4      = reinterpret_cast<const uint4*>(pair_base + row_bytes);
+
+            const size_t          scale_pair_base = static_cast<size_t>(global_row) * 2u * num_groups;
+            const uint16_t* const gate_scales     = s_gu + scale_pair_base;
+            const uint16_t* const up_scales       = s_gu + scale_pair_base + num_groups;
+
+            float gate_acc = 0.0f;
+            float up_acc   = 0.0f;
+            for (uint32_t g = lane_id; g < num_groups; g += 32u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint4 gv = ult::ptx::ldg_u4(gate_v4 + g);
+                const uint4 uv = ult::ptx::ldg_u4(up_v4 + g);
+#else
+                const uint4 gv = gate_v4[g];
+                const uint4 uv = up_v4[g];
+#endif
+                const float g_dot = dot_w4_group32_lop3(gv, s_act_h2, x_bf16, g, use_act_cache);
+                const float u_dot = dot_w4_group32_lop3(uv, s_act_h2, x_bf16, g, use_act_cache);
+                gate_acc = fmaf(g_dot, ult::bf16_to_f32(__ldg(gate_scales + g)), gate_acc);
+                up_acc   = fmaf(u_dot, ult::bf16_to_f32(__ldg(up_scales + g)),   up_acc);
+            }
+            gate_acc = ult::warp_reduce_sum(gate_acc);
+            up_acc   = ult::warp_reduce_sum(up_acc);
+            if (lane_id == 0u) {
+                dst[global_row] = ult::f32_to_bf16(ult::silu_exact(gate_acc) * up_acc);
+            }
+        }
+        return;
     }
 
     uint32_t tile_pairs = kPageBytes / pair_bytes;
     if (tile_pairs > kWarpsPerBlock) {
         tile_pairs = kWarpsPerBlock;
     }
-    if (tile_pairs == 0u) {
-        tile_pairs = 1u;
-    }
 
     const uint32_t num_tiles = (block_rows + tile_pairs - 1u) / tile_pairs;
-    const uint32_t warp_id   = tid >> 5;
-    const uint32_t lane_id   = tid & 31u;
 
     /* Prologue: prefetch tile 0 into page 0 */
     {
@@ -351,12 +402,12 @@ __device__ __forceinline__ void exec_swiglu_mlp(
             float gate_acc = 0.0f;
             float up_acc   = 0.0f;
             for (uint32_t g = lane_id; g < num_groups; g += 32u) {
-                const float g_dot = dot_w4_group32(
-                    gate_v4[g], s_act, x_bf16, g, use_act_cache);
-                const float u_dot = dot_w4_group32(
-                    up_v4[g], s_act, x_bf16, g, use_act_cache);
-                gate_acc = fmaf(g_dot, ult::bf16_to_f32(gate_scales[g]), gate_acc);
-                up_acc   = fmaf(u_dot, ult::bf16_to_f32(up_scales[g]),   up_acc);
+                const float g_dot = dot_w4_group32_lop3(
+                    gate_v4[g], s_act_h2, x_bf16, g, use_act_cache);
+                const float u_dot = dot_w4_group32_lop3(
+                    up_v4[g], s_act_h2, x_bf16, g, use_act_cache);
+                gate_acc = fmaf(g_dot, ult::bf16_to_f32(__ldg(gate_scales + g)), gate_acc);
+                up_acc   = fmaf(u_dot, ult::bf16_to_f32(__ldg(up_scales + g)),   up_acc);
             }
 
             gate_acc = ult::warp_reduce_sum(gate_acc);
@@ -437,7 +488,7 @@ ult_persistent_decode_megakernel(
     extern __shared__ uint8_t raw_smem[];
     UltMegaSmemPages* const pages = reinterpret_cast<UltMegaSmemPages*>(raw_smem);
 
-    __shared__ float s_act[(kActCacheElems / kW4GroupSize) * 33u];
+    __shared__ uint4 s_act_h2[kActCacheElems / 8u];
     __shared__ float s_reduce[32];
 
     const cg::grid_group grid          = cg::this_grid();
@@ -459,7 +510,7 @@ ult_persistent_decode_megakernel(
                 break;
 
             case ULT_MEGA_OP_W4A16_GEMV:
-                exec_w4a16_gemv(op, bid, num_blocks, tid, pages, s_act);
+                exec_w4a16_gemv(op, bid, num_blocks, tid, pages, s_act_h2);
                 break;
 
             case ULT_MEGA_OP_SHORTCONV_L7:
@@ -471,7 +522,7 @@ ult_persistent_decode_megakernel(
                 break;
 
             case ULT_MEGA_OP_SWIGLU_MLP:
-                exec_swiglu_mlp(op, bid, num_blocks, tid, pages, s_act);
+                exec_swiglu_mlp(op, bid, num_blocks, tid, pages, s_act_h2);
                 break;
 
             default:

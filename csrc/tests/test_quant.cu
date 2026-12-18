@@ -969,6 +969,144 @@ ULT_TEST(quant_q4_1_tc_m8_bounds_and_bw) {
     cudaFree(d_o);
 }
 
+ULT_TEST(quant_fused_swiglu_w2_and_w4a16_parity) {
+    constexpr int N = 256;
+    constexpr int K = 512;
+    constexpr int n_g128 = K / 128;
+    constexpr int row_words = K / 8;
+
+    std::mt19937 rng(9001u);
+    std::uniform_real_distribution<float> dist_x(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> dist_sc(0.01f, 0.15f);
+    std::uniform_real_distribution<float> dist_zr(6.0f, 10.0f);
+    std::uniform_int_distribution<uint32_t> dist_u32(0u, 0xFFFFFFFFu);
+    std::uniform_int_distribution<int> dist_u8(0, 255);
+
+    std::vector<float> h_x_f32(K);
+    std::vector<uint16_t> h_x_bf16(K);
+    for (int k = 0; k < K; ++k) {
+        h_x_f32[k] = dist_x(rng);
+        h_x_bf16[k] = ult::f32_to_bf16(h_x_f32[k]);
+        h_x_f32[k] = ult::bf16_to_f32(h_x_bf16[k]);
+    }
+
+    /* 1. Verify ult_w4a16_lop3_gate_up_swiglu_bf16 */
+    {
+        std::vector<uint32_t> h_wg(N * row_words), h_wu(N * row_words);
+        std::vector<uint16_t> h_sg(N * n_g128), h_zg(N * n_g128), h_su(N * n_g128), h_zu(N * n_g128);
+        for (auto& v : h_wg) v = dist_u32(rng);
+        for (auto& v : h_wu) v = dist_u32(rng);
+        for (int i = 0; i < N * n_g128; ++i) {
+            h_sg[i] = ult::f32_to_bf16(dist_sc(rng));
+            h_zg[i] = ult::f32_to_bf16(dist_zr(rng));
+            h_su[i] = ult::f32_to_bf16(dist_sc(rng));
+            h_zu[i] = ult::f32_to_bf16(dist_zr(rng));
+        }
+        std::vector<float> h_ref(N);
+        for (int r = 0; r < N; ++r) {
+            double gd = 0.0, ud = 0.0;
+            for (int g = 0; g < n_g128; ++g) {
+                const double sg = ult::bf16_to_f32(h_sg[r * n_g128 + g]);
+                const double zg = ult::bf16_to_f32(h_zg[r * n_g128 + g]);
+                const double su = ult::bf16_to_f32(h_su[r * n_g128 + g]);
+                const double zu = ult::bf16_to_f32(h_zu[r * n_g128 + g]);
+                for (int w = 0; w < 16; ++w) {
+                    const uint32_t wg = h_wg[r * row_words + g * 16 + w];
+                    const uint32_t wu = h_wu[r * row_words + g * 16 + w];
+                    for (int j = 0; j < 8; ++j) {
+                        const double x = h_x_f32[g * 128 + w * 8 + j];
+                        const double qg = static_cast<double>((wg >> (j * 4)) & 0xFu);
+                        const double qu = static_cast<double>((wu >> (j * 4)) & 0xFu);
+                        gd += (qg - zg) * sg * x;
+                        ud += (qu - zu) * su * x;
+                    }
+                }
+            }
+            const double silu_g = gd / (1.0 + std::exp(-gd));
+            h_ref[r] = static_cast<float>(silu_g * ud);
+        }
+
+        uint32_t *d_wg = nullptr, *d_wu = nullptr;
+        uint16_t *d_sg = nullptr, *d_zg = nullptr, *d_su = nullptr, *d_zu = nullptr, *d_x = nullptr, *d_o = nullptr;
+        ULT_CHECK(cudaMalloc(&d_wg, h_wg.size() * sizeof(uint32_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_wu, h_wu.size() * sizeof(uint32_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_sg, h_sg.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_zg, h_zg.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_su, h_su.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_zu, h_zu.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_x,  h_x_bf16.size() * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_o,  N * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_sg, h_sg.data(), h_sg.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_zg, h_zg.data(), h_zg.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_su, h_su.data(), h_su.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_zu, h_zu.data(), h_zu.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_x,  h_x_bf16.data(), h_x_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_w4a16_lop3_gate_up_swiglu_bf16(d_wg, d_sg, d_zg, d_wu, d_su, d_zu, d_x, d_o, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<uint16_t> h_out(N);
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_o, N * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        std::vector<float> h_gpu(N);
+        for (int r = 0; r < N; ++r) h_gpu[r] = ult::bf16_to_f32(h_out[r]);
+        const double cos_w4 = ult::test::compute_cosine_f32(h_gpu.data(), h_ref.data(), N);
+        ULT_CHECK(cos_w4 >= 0.99999);
+
+        cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_sg); cudaFree(d_zg);
+        cudaFree(d_su); cudaFree(d_zu); cudaFree(d_x);  cudaFree(d_o);
+    }
+
+    /* 2. Verify ult_quant_gemv_w2_g128_swiglu */
+    {
+        std::vector<BlockQ8_1> h_xq8;
+        cpu_quantize_q8_1(h_x_f32, h_xq8, 1, K);
+        std::vector<BlockW2_G128> h_wg(N * n_g128), h_wu(N * n_g128);
+        for (int i = 0; i < N * n_g128; ++i) {
+            h_wg[i].d_f16 = ult::f32_to_f16(dist_sc(rng));
+            h_wg[i].m_f16 = ult::f32_to_f16(dist_sc(rng) - 0.05f);
+            h_wu[i].d_f16 = ult::f32_to_f16(dist_sc(rng));
+            h_wu[i].m_f16 = ult::f32_to_f16(dist_sc(rng) - 0.05f);
+            for (int j = 0; j < 32; ++j) {
+                h_wg[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+                h_wu[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+        }
+        std::vector<float> h_ref(N);
+        for (int r = 0; r < N; ++r) {
+            double gd = 0.0, ud = 0.0;
+            for (int g = 0; g < n_g128; ++g) {
+                gd += cpu_dot_w2_g128(h_wg[r * n_g128 + g], &h_xq8[g * 4]);
+                ud += cpu_dot_w2_g128(h_wu[r * n_g128 + g], &h_xq8[g * 4]);
+            }
+            const double silu_g = gd / (1.0 + std::exp(-gd));
+            h_ref[r] = static_cast<float>(silu_g * ud);
+        }
+
+        BlockW2_G128 *d_wg = nullptr, *d_wu = nullptr;
+        BlockQ8_1* d_xq8 = nullptr;
+        uint16_t* d_o = nullptr;
+        ULT_CHECK(cudaMalloc(&d_wg, h_wg.size() * sizeof(BlockW2_G128)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_wu, h_wu.size() * sizeof(BlockW2_G128)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_xq8, h_xq8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_o, N * sizeof(uint16_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * sizeof(BlockW2_G128), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * sizeof(BlockW2_G128), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_xq8, h_xq8.data(), h_xq8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_w2_g128_swiglu(d_wg, d_wu, d_xq8, d_o, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<uint16_t> h_out(N);
+        ULT_CHECK(cudaMemcpy(h_out.data(), d_o, N * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        std::vector<float> h_gpu(N);
+        for (int r = 0; r < N; ++r) h_gpu[r] = ult::bf16_to_f32(h_out[r]);
+        const double cos_w2 = ult::test::compute_cosine_f32(h_gpu.data(), h_ref.data(), N);
+        ULT_CHECK(cos_w2 >= 0.99999);
+
+        cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_xq8); cudaFree(d_o);
+    }
+}
+
 #ifdef ULT_TEST_QUANT_MAIN
 int main() {
     return ult::test::run_all_tests();

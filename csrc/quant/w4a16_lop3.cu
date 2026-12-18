@@ -11,12 +11,61 @@ constexpr int kW4Threads     = kW4WarpsPerCta * 32;
 constexpr int kW4TileG128    = 16; /* 16 Group-128 = 2048 elements = 256 uint4s = 4096 B SMEM */
 constexpr int kW4TileWords   = kW4TileG128 * 16; /* 256 uint32_t words per tile */
 
+/* Vectorized 128-bit LDG.E.128 staging of x_bf16 into paired FP16x2 + Group-128 sum */
+__device__ __forceinline__ void stage_w4_x_tile_u4(
+    uint4*          __restrict__ s_xh2,
+    float*          __restrict__ s_xsum,
+    const uint16_t* __restrict__ x_bf16,
+    int                          g_base,
+    int                          tile_words,
+    int                          tid
+) {
+    for (int w_base = 0; w_base < tile_words; w_base += kW4Threads) {
+        const int  w_idx = w_base + tid;
+        const bool valid = (w_idx < tile_words);
+        float local_sum  = 0.0f;
+        if (valid) {
+            const int64_t x_off = (static_cast<int64_t>(g_base) << 7) + static_cast<int64_t>(w_idx << 3);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const uint4 xv = ult::ptx::ldg_u4(x_bf16 + x_off);
+#else
+            const uint4 xv = *reinterpret_cast<const uint4*>(x_bf16 + x_off);
+#endif
+            const float x0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu)));
+            const float x1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.x >> 16)));
+            const float x2 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu)));
+            const float x3 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.y >> 16)));
+            const float x4 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.z & 0xFFFFu)));
+            const float x5 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.z >> 16)));
+            const float x6 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.w & 0xFFFFu)));
+            const float x7 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(xv.w >> 16)));
+
+            uint4 xh2;
+            xh2.x = ult::quant::pack_f32_to_h2(x0, x4);
+            xh2.y = ult::quant::pack_f32_to_h2(x1, x5);
+            xh2.z = ult::quant::pack_f32_to_h2(x2, x6);
+            xh2.w = ult::quant::pack_f32_to_h2(x3, x7);
+            s_xh2[w_idx] = xh2;
+
+            local_sum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        }
+        /* 16 consecutive lanes = 16 words = 128 elements = 1 exact Group-128 */
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 8, 16);
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 4, 16);
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 2, 16);
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 1, 16);
+        if (valid && ((w_idx & 15) == 0)) {
+            s_xsum[w_idx >> 4] = local_sum;
+        }
+    }
+}
+
 /* =========================================================================
  * 1. Marlin-style lop3.b32 + 0x64006400u FP16x2 W4A16 Group-128 GEMV
  *    Grid = ((N + 3) / 4,), Block = (128,) -> 4 warps = 4 output rows/CTA.
- *    ZERO poly_silu, ZERO atomicAdd.
+ *    Upgraded: 128-bit LDG.E.128 x_bf16 staging + __launch_bounds__(128, 8).
  * ========================================================================= */
-__global__ __launch_bounds__(kW4Threads, 4) void w4a16_lop3_gemv_bf16_kernel(
+__global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gemv_bf16_kernel(
     const uint32_t* __restrict__ w_q4,
     const uint16_t* __restrict__ w_scales_bf16,
     const uint16_t* __restrict__ w_zeros_bf16,
@@ -42,49 +91,15 @@ __global__ __launch_bounds__(kW4Threads, 4) void w4a16_lop3_gemv_bf16_kernel(
     float acc = 0.0f;
 
     for (int g_base = 0; g_base < n_g128; g_base += kW4TileG128) {
-        const int tile_g = ((n_g128 - g_base) < kW4TileG128) ? (n_g128 - g_base) : kW4TileG128;
+        const int tile_g     = ((n_g128 - g_base) < kW4TileG128) ? (n_g128 - g_base) : kW4TileG128;
         const int tile_words = tile_g * 16;
 
-        /* Stage x_bf16 into paired FP16x2 AND compute per-Group-128 sum_x in 1 pass (0 extra loads!) */
-        for (int w_base = 0; w_base < tile_words; w_base += kW4Threads) {
-            const int w_idx = w_base + tid;
-            const bool valid = (w_idx < tile_words);
-            float local_sum = 0.0f;
-            if (valid) {
-                const int64_t x_off = (static_cast<int64_t>(g_base) << 7) + static_cast<int64_t>(w_idx << 3);
-                const float x0 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 0)));
-                const float x1 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 1)));
-                const float x2 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 2)));
-                const float x3 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 3)));
-                const float x4 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 4)));
-                const float x5 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 5)));
-                const float x6 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 6)));
-                const float x7 = ult::finite_or_zero(ult::bf16_to_f32(__ldg(x_bf16 + x_off + 7)));
-
-                uint4 xh2;
-                xh2.x = ult::quant::pack_f32_to_h2(x0, x4);
-                xh2.y = ult::quant::pack_f32_to_h2(x1, x5);
-                xh2.z = ult::quant::pack_f32_to_h2(x2, x6);
-                xh2.w = ult::quant::pack_f32_to_h2(x3, x7);
-                s_xh2[w_idx] = xh2;
-
-                local_sum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
-            }
-            /* 16 consecutive lanes = 16 words = 128 elements = 1 exact Group-128 */
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 8, 16);
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 4, 16);
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 2, 16);
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, 1, 16);
-            if (valid && ((w_idx & 15) == 0)) {
-                s_xsum[w_idx >> 4] = local_sum;
-            }
-        }
+        stage_w4_x_tile_u4(s_xh2, s_xsum, x_bf16, g_base, tile_words, tid);
         __syncthreads();
 
         if (row < out_features) {
-            /* 4 lanes per Group-128 -> 8 Group-128s per warp step, 100% coalesced LDG.E.128! */
-            const int g_in_step = lane >> 2; /* 0..7 */
-            const int q4_lane   = lane & 3;  /* 0..3 -> 4 uint32_t words (16 B) */
+            const int g_in_step = lane >> 2;
+            const int q4_lane   = lane & 3;
             for (int gl = g_in_step; gl < tile_g; gl += 8) {
                 const int g_idx = g_base + gl;
                 const uint32_t* w_ptr =
@@ -123,25 +138,146 @@ __global__ __launch_bounds__(kW4Threads, 4) void w4a16_lop3_gemv_bf16_kernel(
 }
 
 /* =========================================================================
+ * 1B. Fused Marlin W4A16 LOP3 Gate + Up + exact IEEE SwiGLU GEMV
+ *     Stages x_bf16 once per tile, computes both gate and up in 1 launch!
+ * ========================================================================= */
+__global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gate_up_swiglu_bf16_kernel(
+    const uint32_t* __restrict__ w_gate_q4,
+    const uint16_t* __restrict__ w_gate_scales_bf16,
+    const uint16_t* __restrict__ w_gate_zeros_bf16,
+    const uint32_t* __restrict__ w_up_q4,
+    const uint16_t* __restrict__ w_up_scales_bf16,
+    const uint16_t* __restrict__ w_up_zeros_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    uint16_t* __restrict__       out_bf16,
+    int                          out_features,
+    int                          in_features
+) {
+    __shared__ uint4 s_xh2[kW4TileWords];
+    __shared__ float s_xsum[kW4TileG128];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * kW4WarpsPerCta + warp_id;
+
+    const int n_g128         = in_features >> 7;
+    const int row_words      = in_features >> 3;
+    const int64_t row_w_off  = static_cast<int64_t>(row) * static_cast<int64_t>(row_words);
+    const int64_t row_sc_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_g128);
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+
+    for (int g_base = 0; g_base < n_g128; g_base += kW4TileG128) {
+        const int tile_g     = ((n_g128 - g_base) < kW4TileG128) ? (n_g128 - g_base) : kW4TileG128;
+        const int tile_words = tile_g * 16;
+
+        stage_w4_x_tile_u4(s_xh2, s_xsum, x_bf16, g_base, tile_words, tid);
+        __syncthreads();
+
+        if (row < out_features) {
+            const int g_in_step = lane >> 2;
+            const int q4_lane   = lane & 3;
+            for (int gl = g_in_step; gl < tile_g; gl += 8) {
+                const int g_idx = g_base + gl;
+                const int64_t w_off = row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
+                const uint4* x_ptr = s_xh2 + (gl << 4) + (q4_lane << 2);
+
+                const uint4 x0 = x_ptr[0];
+                const uint4 x1 = x_ptr[1];
+                const uint4 x2 = x_ptr[2];
+                const uint4 x3 = x_ptr[3];
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint4 wg = ult::ptx::ldg_u4(w_gate_q4 + w_off);
+                const uint4 wu = ult::ptx::ldg_u4(w_up_q4 + w_off);
+#else
+                const uint4 wg = *reinterpret_cast<const uint4*>(w_gate_q4 + w_off);
+                const uint4 wu = *reinterpret_cast<const uint4*>(w_up_q4 + w_off);
+#endif
+                uint32_t g_h2 = 0u;
+                g_h2 = ult::quant::dot_word8_lop3_h2(wg.x, x0, g_h2);
+                g_h2 = ult::quant::dot_word8_lop3_h2(wg.y, x1, g_h2);
+                g_h2 = ult::quant::dot_word8_lop3_h2(wg.z, x2, g_h2);
+                g_h2 = ult::quant::dot_word8_lop3_h2(wg.w, x3, g_h2);
+
+                uint32_t u_h2 = 0u;
+                u_h2 = ult::quant::dot_word8_lop3_h2(wu.x, x0, u_h2);
+                u_h2 = ult::quant::dot_word8_lop3_h2(wu.y, x1, u_h2);
+                u_h2 = ult::quant::dot_word8_lop3_h2(wu.z, x2, u_h2);
+                u_h2 = ult::quant::dot_word8_lop3_h2(wu.w, x3, u_h2);
+
+                const float g_dot = ult::quant::h2_sum_to_f32(g_h2);
+                const float u_dot = ult::quant::h2_sum_to_f32(u_h2);
+                const float g_sc  = ult::bf16_to_f32(__ldg(w_gate_scales_bf16 + row_sc_off + g_idx));
+                const float u_sc  = ult::bf16_to_f32(__ldg(w_up_scales_bf16 + row_sc_off + g_idx));
+                if (q4_lane == 0) {
+                    const float g_zr = ult::bf16_to_f32(__ldg(w_gate_zeros_bf16 + row_sc_off + g_idx));
+                    const float u_zr = ult::bf16_to_f32(__ldg(w_up_zeros_bf16 + row_sc_off + g_idx));
+                    const float xs   = s_xsum[gl];
+                    g_acc += g_sc * fmaf(8.0f - g_zr, xs, g_dot);
+                    u_acc += u_sc * fmaf(8.0f - u_zr, xs, u_dot);
+                } else {
+                    g_acc = fmaf(g_sc, g_dot, g_acc);
+                    u_acc = fmaf(u_sc, u_dot, u_acc);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_sum = ult::warp_reduce_sum(g_acc);
+    const float u_sum = ult::warp_reduce_sum(u_acc);
+    if (lane == 0 && row < out_features) {
+        out_bf16[row] = ult::f32_to_bf16(ult::silu_exact(g_sum) * u_sum);
+    }
+}
+
+/* =========================================================================
  * 2. Q4_1 M<=8 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) GEMM
- *    Grid = ((N + 63) / 64,), Block = (128,) -> 4 warps = 64 output rows/CTA.
+ *    Upgraded: REAL 2-stage cp.async.cg.shared.global.L2::256B pipeline!
+ *      - 8 x BlockQ4_1 = 160 bytes = 10 x 16B (exact 16B aligned when K%128==0)
+ *      - 8 x BlockQ8_1 = 288 bytes = 18 x 16B (exact 16B aligned when K%128==0)
+ *      - Overlaps next tile's GDDR6 fetch directly behind mma.sync compute!
  *    Explicitly guarded for arbitrary N (N % 64 != 0) and T in [1..8].
  * ========================================================================= */
 constexpr int kTcWarpsPerCta = 4;
 constexpr int kTcThreads     = kTcWarpsPerCta * 32;
 constexpr int kTcTileG32     = 8; /* 8 Group-32 blocks = K_tile 256 */
 
-__device__ __forceinline__ void tc_stage_x_tile(
-    BlockQ8_1              s_x[8][kTcTileG32],
+__device__ __forceinline__ void tc_stage_x_async_or_sync(
+    BlockQ8_1                     s_x[8][kTcTileG32],
     const BlockQ8_1* __restrict__ x_q8,
-    int                    tid,
-    int                    num_tokens,
-    int                    n_g32,
-    int                    g_tile,
-    int                    tile_g
+    int                           tid,
+    int                           num_tokens,
+    int                           n_g32,
+    int                           g_tile,
+    int                           tile_g,
+    bool                          can_cp_async
 ) {
-    /* 64 total slots = 8 tokens x 8 Group-32 blocks; 128 threads -> first 64 stage 1 block each */
-    if (tid < 64) {
+    if (can_cp_async) {
+        /* Each token row of 8 BlockQ8_1 = 288 B = 18 x 16B chunks.
+         * 8 tokens x 18 chunks = 144 chunks across 128 threads -> 2 iterations! */
+        constexpr int kChunksPerTok = (kTcTileG32 * static_cast<int>(sizeof(BlockQ8_1))) / 16; /* 18 */
+        constexpr int kTotalChunks  = 8 * kChunksPerTok; /* 144 */
+        for (int c = tid; c < kTotalChunks; c += kTcThreads) {
+            const int tok = c / kChunksPerTok;
+            const int ch  = c - tok * kChunksPerTok;
+            uint8_t* dst  = reinterpret_cast<uint8_t*>(s_x[tok]) + ch * 16;
+            if (tok < num_tokens) {
+                const uint8_t* src = reinterpret_cast<const uint8_t*>(
+                    x_q8 + static_cast<int64_t>(tok) * static_cast<int64_t>(n_g32) + g_tile) + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    } else if (tid < 64) {
         const int tok = tid >> 3;
         const int gi  = tid & 7;
         if (tok < num_tokens && gi < tile_g) {
@@ -167,38 +303,58 @@ __device__ __forceinline__ void tc_stage_x_tile(
     }
 }
 
-__device__ __forceinline__ void tc_stage_q4_1_warp(
-    uint32_t                      s_w[16][32],
-    uint16_t                      s_sc[16][kTcTileG32],
-    uint16_t                      s_mn[16][kTcTileG32],
+__device__ __forceinline__ void tc_stage_w_async_or_sync(
+    BlockQ4_1                     s_w[16][kTcTileG32],
     const BlockQ4_1* __restrict__ weights,
     int                           base_row,
     int                           out_features,
     int                           n_g32,
     int                           g_tile,
     int                           tile_g,
-    int                           lane
+    int                           lane,
+    bool                          can_cp_async
 ) {
-    const int c8 = lane & 7;  /* 0..7 Group-32 index within tile */
-    const int r4 = lane >> 3; /* 0..3 row sub-index */
-
+    if (can_cp_async) {
+        /* Each row of 8 BlockQ4_1 = 160 B = 10 x 16B chunks.
+         * 16 rows x 10 chunks = 160 chunks across 32 warp lanes -> exactly 5 cp.async/lane! */
+        constexpr int kChunksPerRow = (kTcTileG32 * static_cast<int>(sizeof(BlockQ4_1))) / 16; /* 10 */
+        constexpr int kTotalChunks  = 16 * kChunksPerRow; /* 160 */
 #pragma unroll
-    for (int rb = 0; rb < 16; rb += 4) {
-        const int r_loc = rb + r4;
-        const int global_row = base_row + r_loc;
-        const int clamped_row = (global_row < out_features) ? global_row : (out_features - 1);
-
-        if (c8 < tile_g) {
-            const BlockQ4_1* blk =
-                weights + static_cast<int64_t>(clamped_row) * static_cast<int64_t>(n_g32) +
-                static_cast<int64_t>(g_tile + c8);
-            s_sc[r_loc][c8] = __ldg(&blk->d);
-            s_mn[r_loc][c8] = __ldg(&blk->m);
-            const uint32_t* qs_u32 = reinterpret_cast<const uint32_t*>(blk->qs);
-            s_w[r_loc][c8 * 4 + 0] = __ldg(qs_u32 + 0);
-            s_w[r_loc][c8 * 4 + 1] = __ldg(qs_u32 + 1);
-            s_w[r_loc][c8 * 4 + 2] = __ldg(qs_u32 + 2);
-            s_w[r_loc][c8 * 4 + 3] = __ldg(qs_u32 + 3);
+        for (int c = lane; c < kTotalChunks; c += 32) {
+            const int r_loc       = c / kChunksPerRow;
+            const int ch          = c - r_loc * kChunksPerRow;
+            const int global_row  = base_row + r_loc;
+            const int clamped_row = (global_row < out_features) ? global_row : (out_features - 1);
+            uint8_t* dst = reinterpret_cast<uint8_t*>(s_w[r_loc]) + ch * 16;
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(
+                weights + static_cast<int64_t>(clamped_row) * static_cast<int64_t>(n_g32) + g_tile) + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+        }
+    } else {
+        const int c8 = lane & 7;
+        const int r4 = lane >> 3;
+#pragma unroll
+        for (int rb = 0; rb < 16; rb += 4) {
+            const int r_loc       = rb + r4;
+            const int global_row  = base_row + r_loc;
+            const int clamped_row = (global_row < out_features) ? global_row : (out_features - 1);
+            if (c8 < tile_g) {
+                const BlockQ4_1* blk =
+                    weights + static_cast<int64_t>(clamped_row) * static_cast<int64_t>(n_g32) +
+                    static_cast<int64_t>(g_tile + c8);
+                s_w[r_loc][c8].d = __ldg(&blk->d);
+                s_w[r_loc][c8].m = __ldg(&blk->m);
+                const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(blk->qs);
+                uint32_t* dst_u32       = reinterpret_cast<uint32_t*>(s_w[r_loc][c8].qs);
+                dst_u32[0] = __ldg(src_u32 + 0);
+                dst_u32[1] = __ldg(src_u32 + 1);
+                dst_u32[2] = __ldg(src_u32 + 2);
+                dst_u32[3] = __ldg(src_u32 + 3);
+            }
         }
     }
 }
@@ -227,46 +383,64 @@ __global__ __launch_bounds__(kTcThreads, 2) void q4_1_tc_m8_bf16_kernel(
     const int n_g32   = in_features >> 5;
     const int n_tiles = (n_g32 + kTcTileG32 - 1) / kTcTileG32;
 
-    __shared__ BlockQ8_1 s_x[2][8][kTcTileG32];
-    __shared__ uint32_t  s_w[2][kTcWarpsPerCta][16][32];
-    __shared__ uint16_t  s_sc[2][kTcWarpsPerCta][16][kTcTileG32];
-    __shared__ uint16_t  s_mn[2][kTcWarpsPerCta][16][kTcTileG32];
+    /* 16B-aligned raw SMEM buffers for true cp.async.cg.L2::256B double-buffering */
+    __shared__ alignas(16) BlockQ8_1 s_x[2][8][kTcTileG32];                   /* 4,608 B */
+    __shared__ alignas(16) BlockQ4_1 s_w[2][kTcWarpsPerCta][16][kTcTileG32];  /* 20,480 B */
+
+    const bool ptrs_aligned =
+        ((reinterpret_cast<uintptr_t>(weights) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(activations) & 15u) == 0u) &&
+        ((n_g32 & 3) == 0); /* 4 * 20B = 80B (16B aligned), 4 * 36B = 144B (16B aligned) */
 
     float f0 = 0.0f;
     float f1 = 0.0f;
     float f2 = 0.0f;
     float f3 = 0.0f;
 
+    /* Prologue: issue async fetch of tile 0 into stage 0 */
     if (n_tiles > 0) {
-        const int tg0 = (n_g32 < kTcTileG32) ? n_g32 : kTcTileG32;
-        tc_stage_x_tile(s_x[0], activations, tid, num_tokens, n_g32, 0, tg0);
-        tc_stage_q4_1_warp(
-            s_w[0][warp_id], s_sc[0][warp_id], s_mn[0][warp_id],
-            weights, base_row, out_features, n_g32, 0, tg0, lane);
+        const int  tg0    = (n_g32 < kTcTileG32) ? n_g32 : kTcTileG32;
+        const bool async0 = ptrs_aligned && (tg0 == kTcTileG32);
+        tc_stage_x_async_or_sync(s_x[0], activations, tid, num_tokens, n_g32, 0, tg0, async0);
+        tc_stage_w_async_or_sync(s_w[0][warp_id], weights, base_row, out_features, n_g32, 0, tg0, lane, async0);
+        if (async0) {
+            ult::ptx::cp_async_commit();
+        }
     }
-    __syncthreads();
 
     for (int it = 0; it < n_tiles; ++it) {
-        const int cur = it & 1;
-        const int nxt = cur ^ 1;
+        const int cur    = it & 1;
+        const int nxt    = cur ^ 1;
         const int g_tile = it * kTcTileG32;
         const int tile_g = ((n_g32 - g_tile) < kTcTileG32) ? (n_g32 - g_tile) : kTcTileG32;
 
+        bool issued_next_async = false;
         if (it + 1 < n_tiles) {
-            const int ng_tile = (it + 1) * kTcTileG32;
-            const int ntile_g = ((n_g32 - ng_tile) < kTcTileG32) ? (n_g32 - ng_tile) : kTcTileG32;
-            tc_stage_x_tile(s_x[nxt], activations, tid, num_tokens, n_g32, ng_tile, ntile_g);
-            tc_stage_q4_1_warp(
-                s_w[nxt][warp_id], s_sc[nxt][warp_id], s_mn[nxt][warp_id],
-                weights, base_row, out_features, n_g32, ng_tile, ntile_g, lane);
+            const int  ng_tile = (it + 1) * kTcTileG32;
+            const int  ntile_g = ((n_g32 - ng_tile) < kTcTileG32) ? (n_g32 - ng_tile) : kTcTileG32;
+            const bool async_n = ptrs_aligned && (ntile_g == kTcTileG32);
+            tc_stage_x_async_or_sync(s_x[nxt], activations, tid, num_tokens, n_g32, ng_tile, ntile_g, async_n);
+            tc_stage_w_async_or_sync(s_w[nxt][warp_id], weights, base_row, out_features, n_g32, ng_tile, ntile_g, lane, async_n);
+            if (async_n) {
+                ult::ptx::cp_async_commit();
+                issued_next_async = true;
+            }
         }
+
+        if (issued_next_async) {
+            ult::ptx::cp_async_wait_group<1>();
+        } else {
+            ult::ptx::cp_async_wait_all();
+        }
+        __syncthreads();
 
 #pragma unroll
         for (int gi = 0; gi < kTcTileG32; ++gi) {
             if (gi < tile_g) {
-                const int off = gi * 4 + t;
-                const uint32_t w_r0 = s_w[cur][warp_id][g][off];
-                const uint32_t w_r1 = s_w[cur][warp_id][g + 8][off];
+                const BlockQ4_1& bw0 = s_w[cur][warp_id][g][gi];
+                const BlockQ4_1& bw1 = s_w[cur][warp_id][g + 8][gi];
+                const uint32_t w_r0  = reinterpret_cast<const uint32_t*>(bw0.qs)[t];
+                const uint32_t w_r1  = reinterpret_cast<const uint32_t*>(bw1.qs)[t];
 
                 uint32_t a[4];
                 a[0] = w_r0 & 0x0F0F0F0Fu;
@@ -283,10 +457,10 @@ __global__ __launch_bounds__(kTcThreads, 2) void q4_1_tc_m8_bf16_kernel(
                 int32_t d[4];
                 ult::ptx::mma_m16n8k32_s8(d, a, b, c);
 
-                const float sc0 = ult::f16_to_f32(s_sc[cur][warp_id][g][gi]);
-                const float mn0 = ult::f16_to_f32(s_mn[cur][warp_id][g][gi]);
-                const float sc1 = ult::f16_to_f32(s_sc[cur][warp_id][g + 8][gi]);
-                const float mn1 = ult::f16_to_f32(s_mn[cur][warp_id][g + 8][gi]);
+                const float sc0 = ult::f16_to_f32(bw0.d);
+                const float mn0 = ult::f16_to_f32(bw0.m);
+                const float sc1 = ult::f16_to_f32(bw1.d);
+                const float mn1 = ult::f16_to_f32(bw1.m);
 
                 const float dx0 = ult::f16_to_f32(s_x[cur][col0][gi].d_f16);
                 const float sx0 = ult::f16_to_f32(s_x[cur][col0][gi].s_f16);
@@ -302,7 +476,6 @@ __global__ __launch_bounds__(kTcThreads, 2) void q4_1_tc_m8_bf16_kernel(
         __syncthreads();
     }
 
-    /* Explicit bounds guards: safe for ANY out_features (including N % 64 != 0) and T in [1..8] */
     const int64_t n_stride = static_cast<int64_t>(out_features);
     if (row0 < out_features && col0 < num_tokens) {
         out_bf16[static_cast<int64_t>(col0) * n_stride + row0] = ult::f32_to_bf16(f0);
@@ -369,6 +542,41 @@ ULT_API ult_status_t ult_w4a16_lop3_gemv_bf16(
                                   0, cuda_stream>>>(
         w_q4, w_scales_bf16, w_zeros_bf16, x_bf16, out_bf16,
         out_features, in_features, apply_silu);
+
+    return cuda_err_to_ult_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_bf16(
+    const uint32_t* w_gate_q4,
+    const uint16_t* w_gate_scales_bf16,
+    const uint16_t* w_gate_zeros_bf16,
+    const uint32_t* w_up_q4,
+    const uint16_t* w_up_scales_bf16,
+    const uint16_t* w_up_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    void*           stream
+) {
+    if (w_gate_q4 == nullptr || w_gate_scales_bf16 == nullptr || w_gate_zeros_bf16 == nullptr ||
+        w_up_q4 == nullptr || w_up_scales_bf16 == nullptr || w_up_zeros_bf16 == nullptr ||
+        x_bf16 == nullptr || out_bf16 == nullptr) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return ULT_ERR_INVALID_ARG;
+    }
+
+    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    w4a16_lop3_gate_up_swiglu_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                            dim3(static_cast<unsigned int>(kW4Threads), 1u, 1u),
+                                            0, cuda_stream>>>(
+        w_gate_q4, w_gate_scales_bf16, w_gate_zeros_bf16,
+        w_up_q4, w_up_scales_bf16, w_up_zeros_bf16,
+        x_bf16, out_bf16, out_features, in_features);
 
     return cuda_err_to_ult_status(cudaGetLastError());
 }
