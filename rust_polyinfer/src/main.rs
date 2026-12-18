@@ -9,6 +9,7 @@ mod nanbeige;
 mod nanbeige_dflash2;
 mod qwen4;
 mod qwen4_bpe;
+mod ult_aot;
 
 use std::collections::HashMap;
 use std::env;
