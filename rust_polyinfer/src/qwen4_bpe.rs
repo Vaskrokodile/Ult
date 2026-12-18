@@ -3,14 +3,13 @@
 //! - Zero external crates, zero Python, zero allocations in hot paths.
 //! - Direct integer-ID BPE merge table (open-addressing Fibonacci hash table, ~8 MB).
 //! - Hand-written single-pass byte-level pre-tokenizer matching Qwen4's exact regex
-//!   (`(?:'s|'t|'re|'ve|'m|'ll|'d)| ?[A-Za-z]+| ?[0-9]| ?[^\sA-Za-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`)
+//!   (`(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?\p{L}+| ?[0-9]| ?[^\s\p{L}0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`)
 //!   with 100% token-ID parity against `Qwen4Tokenizer` / `E:\strata_bench\prompts\*.tok`.
 //! - Supports `encode()` (stateless with per-call piece cache, >10M tok/s), `encode_nocache()`,
 //!   and `decode()`.
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -171,6 +170,8 @@ pub struct Qwen4BpeTokenizer {
     tok_offs: Vec<(u32, u16)>,
     // Special tokens sorted longest-first: (utf8_bytes, token_id)
     specials: Vec<(Vec<u8>, u32)>,
+    // 256-bit bitmap of first bytes of all registered special tokens
+    special_first_byte: [u64; 4],
     merges: MergeTable,
 }
 
@@ -234,8 +235,17 @@ impl Qwen4BpeTokenizer {
             if pos + len > data.len() {
                 return Err("Truncated vocab.bin in special bytes".to_string());
             }
-            specials.push((data[pos..pos + len].to_vec(), sid));
+            if len > 0 {
+                specials.push((data[pos..pos + len].to_vec(), sid));
+            }
             pos += len;
+        }
+        // Sort longest-first so shorter prefix specials cannot shadow longer ones
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut special_first_byte = [0u64; 4];
+        for (sb, _) in &specials {
+            let b0 = sb[0] as usize;
+            special_first_byte[b0 >> 6] |= 1u64 << (b0 & 63);
         }
 
         let mut merges = MergeTable::new(n_merges);
@@ -258,13 +268,21 @@ impl Qwen4BpeTokenizer {
             tok_arena,
             tok_offs,
             specials,
+            special_first_byte,
             merges,
         })
     }
 
     #[inline(always)]
+    fn has_special_starting_with(&self, b: u8) -> bool {
+        let idx = (b as usize) >> 6;
+        let bit = (b as usize) & 63;
+        (self.special_first_byte[idx] & (1u64 << bit)) != 0
+    }
+
+    #[inline(always)]
     fn match_special(&self, bytes: &[u8], pos: usize) -> Option<(usize, u32)> {
-        if bytes[pos] != b'<' {
+        if !self.has_special_starting_with(bytes[pos]) {
             return None;
         }
         let rem = &bytes[pos..];
@@ -372,7 +390,10 @@ impl Qwen4BpeTokenizer {
             // Find end of current non-special chunk (up to next special token or EOF)
             let mut chunk_end = pos + 1;
             while chunk_end < n {
-                if bytes[chunk_end] == b'<' && self.match_special(bytes, chunk_end).is_some() {
+                if (bytes[chunk_end] & 0xC0) != 0x80
+                    && self.has_special_starting_with(bytes[chunk_end])
+                    && self.match_special(bytes, chunk_end).is_some()
+                {
                     break;
                 }
                 chunk_end += 1;
@@ -440,20 +461,42 @@ fn is_ws_at(text: &str, bytes: &[u8], pos: usize) -> (bool, usize) {
     }
 }
 
+#[inline(always)]
+fn is_alpha_at(text: &str, bytes: &[u8], pos: usize) -> (bool, usize) {
+    let b = bytes[pos];
+    if b < 128 {
+        (b.is_ascii_alphabetic(), 1)
+    } else {
+        let ch = text[pos..].chars().next().unwrap();
+        (ch.is_alphabetic(), ch.len_utf8())
+    }
+}
+
+#[inline(always)]
+fn is_non_ws_non_alnum_at(text: &str, bytes: &[u8], pos: usize) -> (bool, usize) {
+    let b = bytes[pos];
+    if b < 128 {
+        (!is_ascii_ws(b) && !b.is_ascii_alphanumeric(), 1)
+    } else {
+        let ch = text[pos..].chars().next().unwrap();
+        (!ch.is_whitespace() && !ch.is_alphabetic(), ch.len_utf8())
+    }
+}
+
 /// Exact single-pass pre-tokenizer for:
-/// `(?:'s|'t|'re|'ve|'m|'ll|'d)| ?[A-Za-z]+| ?[0-9]| ?[^\sA-Za-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?\p{L}+| ?[0-9]| ?[^\s\p{L}0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 #[inline(always)]
 fn next_pretoken_end(text: &str, bytes: &[u8], pos: usize, limit: usize) -> usize {
     let b0 = bytes[pos];
 
-    // 1. Contractions: 's|'t|'re|'ve|'m|'ll|'d
+    // 1. Case-insensitive contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
     if b0 == b'\'' && pos + 1 < limit {
-        let b1 = bytes[pos + 1];
+        let b1 = bytes[pos + 1].to_ascii_lowercase();
         if b1 == b's' || b1 == b't' || b1 == b'm' || b1 == b'd' {
             return pos + 2;
         }
         if pos + 2 < limit {
-            let b2 = bytes[pos + 2];
+            let b2 = bytes[pos + 2].to_ascii_lowercase();
             if (b1 == b'r' && b2 == b'e')
                 || (b1 == b'v' && b2 == b'e')
                 || (b1 == b'l' && b2 == b'l')
@@ -463,20 +506,32 @@ fn next_pretoken_end(text: &str, bytes: &[u8], pos: usize, limit: usize) -> usiz
         }
     }
 
-    // 2. ` ?[A-Za-z]+`
-    if b0.is_ascii_alphabetic() {
-        let mut e = pos + 1;
-        while e < limit && bytes[e].is_ascii_alphabetic() {
-            e += 1;
+    // 2. ` ?\p{L}+` (Unicode letters)
+    let (a0, clen0) = is_alpha_at(text, bytes, pos);
+    if a0 {
+        let mut e = pos + clen0;
+        while e < limit {
+            let (a, clen) = is_alpha_at(text, bytes, e);
+            if !a {
+                break;
+            }
+            e += clen;
         }
         return e;
     }
-    if b0 == b' ' && pos + 1 < limit && bytes[pos + 1].is_ascii_alphabetic() {
-        let mut e = pos + 2;
-        while e < limit && bytes[e].is_ascii_alphabetic() {
-            e += 1;
+    if b0 == b' ' && pos + 1 < limit {
+        let (a1, clen1) = is_alpha_at(text, bytes, pos + 1);
+        if a1 {
+            let mut e = pos + 1 + clen1;
+            while e < limit {
+                let (a, clen) = is_alpha_at(text, bytes, e);
+                if !a {
+                    break;
+                }
+                e += clen;
+            }
+            return e;
         }
-        return e;
     }
 
     // 3. ` ?[0-9]`
@@ -487,36 +542,21 @@ fn next_pretoken_end(text: &str, bytes: &[u8], pos: usize, limit: usize) -> usiz
         return pos + 2;
     }
 
-    // 4. ` ?[^\sA-Za-z0-9]+[\r\n]*`
+    // 4. ` ?[^\s\p{L}0-9]+[\r\n]*`
     let non_ws_alnum_start = if b0 == b' ' {
         if pos + 1 < limit {
-            let b1 = bytes[pos + 1];
-            if b1 < 128 {
-                if !is_ascii_ws(b1) && !b1.is_ascii_alphanumeric() {
-                    Some(pos + 2)
-                } else {
-                    None
-                }
+            let (ok, clen) = is_non_ws_non_alnum_at(text, bytes, pos + 1);
+            if ok {
+                Some(pos + 1 + clen)
             } else {
-                let (ws, clen) = is_ws_at(text, bytes, pos + 1);
-                if !ws {
-                    Some(pos + 1 + clen)
-                } else {
-                    None
-                }
+                None
             }
         } else {
             None
         }
-    } else if b0 < 128 {
-        if !is_ascii_ws(b0) && !b0.is_ascii_alphanumeric() {
-            Some(pos + 1)
-        } else {
-            None
-        }
     } else {
-        let (ws, clen) = is_ws_at(text, bytes, pos);
-        if !ws {
+        let (ok, clen) = is_non_ws_non_alnum_at(text, bytes, pos);
+        if ok {
             Some(pos + clen)
         } else {
             None
@@ -525,19 +565,11 @@ fn next_pretoken_end(text: &str, bytes: &[u8], pos: usize, limit: usize) -> usiz
 
     if let Some(mut e) = non_ws_alnum_start {
         while e < limit {
-            let bx = bytes[e];
-            if bx < 128 {
-                if is_ascii_ws(bx) || bx.is_ascii_alphanumeric() {
-                    break;
-                }
-                e += 1;
-            } else {
-                let (ws, clen) = is_ws_at(text, bytes, e);
-                if ws {
-                    break;
-                }
-                e += clen;
+            let (ok, clen) = is_non_ws_non_alnum_at(text, bytes, e);
+            if !ok {
+                break;
             }
+            e += clen;
         }
         while e < limit && (bytes[e] == b'\r' || bytes[e] == b'\n') {
             e += 1;
@@ -685,7 +717,178 @@ pub fn run_bench_bpe(model_dir: &Path, input_path: &Path, runs: usize) -> Result
         tok_s_nc,
     );
 
-    // Quick sanity check on decode round-trip
-    let _ = HashMap::<u32, u32>::new; // keep unused check clean
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid `Q4BPE1` binary blob in memory with:
+    /// - 256 single-byte base tokens (IDs 0..256)
+    /// - optional merged tokens (IDs 256..)
+    /// - optional special tokens (passed in arbitrary/unsorted order to test sorting)
+    fn build_test_vocab(
+        extra_tokens: &[&[u8]],
+        merges: &[(u32, u32, u32)],
+        specials: &[(&[u8], u32)],
+    ) -> Qwen4BpeTokenizer {
+        let n_vocab = 256 + extra_tokens.len();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&(n_vocab as u32).to_le_bytes());
+        buf.extend_from_slice(&(merges.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(specials.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // eos_id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pad_id
+
+        // byte_to_id[0..256]
+        for b in 0..256u32 {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+        // tokens table: 256 single-byte tokens + extra_tokens
+        for b in 0..=255u8 {
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.push(b);
+        }
+        for tok in extra_tokens {
+            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tok);
+        }
+        // specials table (intentionally unsorted)
+        for &(sb, sid) in specials {
+            buf.extend_from_slice(&sid.to_le_bytes());
+            buf.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(sb);
+        }
+        // merges table
+        for &(l, r, m) in merges {
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+            buf.extend_from_slice(&m.to_le_bytes());
+        }
+
+        Qwen4BpeTokenizer::from_bytes(&buf).expect("synthetic vocab.bin must parse")
+    }
+
+    fn pretokenize_all(text: &str) -> Vec<&str> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut p = 0usize;
+        while p < bytes.len() {
+            let end = next_pretoken_end(text, bytes, p, bytes.len());
+            assert!(end > p, "pre-tokenizer must strictly advance at pos {}", p);
+            out.push(&text[p..end]);
+            p = end;
+        }
+        out
+    }
+
+    #[test]
+    fn test_empty_string() {
+        let tok = build_test_vocab(&[], &[], &[(b"<|im_start|>", 300), (b"<|im_end|>", 301)]);
+        assert!(tok.encode("").is_empty());
+        assert!(tok.encode_nocache("").is_empty());
+        assert_eq!(tok.decode(&[]), "");
+    }
+
+    #[test]
+    fn test_contractions_case_insensitive() {
+        let text = "I'm don't IT'S DON'T WE'RE I'LL You'Ve He'D";
+        let pieces = pretokenize_all(text);
+        assert_eq!(
+            pieces,
+            vec![
+                "I", "'m", " don", "'t", " IT", "'S", " DON", "'T", " WE", "'RE", " I", "'LL",
+                " You", "'Ve", " He", "'D"
+            ]
+        );
+
+        let tok = build_test_vocab(&[], &[], &[]);
+        let ids = tok.encode(text);
+        assert_eq!(ids, tok.encode_nocache(text));
+        assert_eq!(tok.decode(&ids), text);
+    }
+
+    #[test]
+    fn test_utf8_multibyte_unicode_letters_and_emojis() {
+        let text = "café naïve Ωmega Привет 日本語 🚀✨ !café 🚀é";
+        let pieces = pretokenize_all(text);
+        assert_eq!(
+            pieces,
+            vec![
+                "café",
+                " naïve",
+                " Ωmega",
+                " Привет",
+                " 日本語",
+                " 🚀✨",
+                " !",
+                "café",
+                " 🚀",
+                "é",
+            ]
+        );
+
+        let tok = build_test_vocab(&[], &[], &[]);
+        let ids = tok.encode(text);
+        assert_eq!(ids, tok.encode_nocache(text));
+        assert_eq!(tok.decode(&ids), text);
+    }
+
+    #[test]
+    fn test_special_tokens_im_start_im_end_unsorted_and_non_angle() {
+        // IDs 256..260 correspond to extra_tokens below
+        let extra: &[&[u8]] = &[
+            b"<|im_start|>",       // 256
+            b"<|im_end|>",         // 257
+            b"<|im_start|>system", // 258 (longer prefix of <|im_start|>)
+            b"[CLS]",              // 259 (non-'<' ASCII special)
+            "§END§".as_bytes(),    // 260 (non-'<' multi-byte UTF-8 special)
+        ];
+        // Deliberately list shorter prefix BEFORE longer special to verify sorting!
+        let specials: &[(&[u8], u32)] = &[
+            (b"<|im_start|>", 256),
+            (b"<|im_end|>", 257),
+            (b"<|im_start|>system", 258),
+            (b"[CLS]", 259),
+            ("§END§".as_bytes(), 260),
+        ];
+
+        let tok = build_test_vocab(extra, &[], specials);
+        let text = "<|im_start|>system\nHello 🚀[CLS]café§END§<|im_end|>";
+        let ids = tok.encode(text);
+        assert_eq!(ids, tok.encode_nocache(text));
+
+        // First token must be the longest match <|im_start|>system (258), not 256
+        assert_eq!(ids[0], 258);
+        assert!(ids.contains(&259), "non-'<' ASCII special [CLS] must match");
+        assert!(ids.contains(&260), "multi-byte UTF-8 special §END§ must match");
+        assert_eq!(*ids.last().unwrap(), 257);
+        assert_eq!(tok.decode(&ids), text);
+
+        // Standalone <|im_start|> and <|im_end|>
+        let chat = "<|im_start|>user\nHi<|im_end|>";
+        let chat_ids = tok.encode(chat);
+        assert_eq!(chat_ids[0], 256);
+        assert_eq!(*chat_ids.last().unwrap(), 257);
+        assert_eq!(tok.decode(&chat_ids), chat);
+    }
+
+    #[test]
+    fn test_bpe_merges_and_piece_cache_parity() {
+        // Merge 'c'+'a' -> 256 ("ca"), "ca"+'f' -> 257 ("caf")
+        let extra: &[&[u8]] = &[b"ca", b"caf"];
+        let merges: &[(u32, u32, u32)] = &[
+            (b'c' as u32, b'a' as u32, 256),
+            (256, b'f' as u32, 257),
+        ];
+        let tok = build_test_vocab(extra, merges, &[]);
+        let text = "café café\r\n   42  café";
+        let cached = tok.encode(text);
+        let nocache = tok.encode_nocache(text);
+        assert_eq!(cached, nocache);
+        assert!(cached.contains(&257), "expected merged token 'caf' (257)");
+        assert_eq!(tok.decode(&cached), text);
+    }
 }
