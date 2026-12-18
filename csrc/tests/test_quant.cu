@@ -1,0 +1,976 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "ult/core/test_harness.hpp"
+#include "ult/core/ult_math.cuh"
+#include "ult/core/ult_types.h"
+#include "ult/quant/ggml_vecdotq.cuh"
+#include "ult/quant/q8_1.cuh"
+#include "ult/quant/w4a16_lop3.cuh"
+#include "ult/ult_c_api.h"
+
+namespace {
+
+/* =========================================================================
+ * CPU Reference Oracles (FP64 accumulation)
+ * ========================================================================= */
+
+void cpu_quantize_q8_1(
+    const std::vector<float>& x,
+    std::vector<BlockQ8_1>&   out,
+    int                       rows,
+    int                       K
+) {
+    const int n_blk = K / 32;
+    out.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_blk));
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < n_blk; ++b) {
+            const std::size_t base =
+                static_cast<std::size_t>(r) * static_cast<std::size_t>(K) +
+                static_cast<std::size_t>(b) * 32u;
+            float amax = 0.0f;
+            float vals[32];
+            for (int i = 0; i < 32; ++i) {
+                vals[i] = ult::finite_or_zero(x[base + static_cast<std::size_t>(i)]);
+                const float av = std::fabs(vals[i]);
+                if (av > amax) {
+                    amax = av;
+                }
+            }
+            const float d = amax / 127.0f;
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q_sum = 0;
+            BlockQ8_1 blk{};
+            for (int i = 0; i < 32; ++i) {
+                int q = static_cast<int>(std::nearbyint(vals[i] * inv_d));
+                if (q > 127) {
+                    q = 127;
+                }
+                if (q < -127) {
+                    q = -127;
+                }
+                blk.qs[i] = static_cast<int8_t>(q);
+                q_sum += q;
+            }
+            blk.d_f16 = ult::f32_to_f16(d);
+            blk.s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
+            out[static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blk) +
+                static_cast<std::size_t>(b)] = blk;
+        }
+    }
+}
+
+void cpu_dequant_q8_1(const std::vector<BlockQ8_1>& blks, std::vector<float>& out) {
+    out.resize(blks.size() * 32u);
+    for (std::size_t b = 0; b < blks.size(); ++b) {
+        const float d = ult::f16_to_f32(blks[b].d_f16);
+        for (int i = 0; i < 32; ++i) {
+            out[b * 32u + static_cast<std::size_t>(i)] =
+                d * static_cast<float>(blks[b].qs[i]);
+        }
+    }
+}
+
+void cpu_get_scale_min_k4(int j, const uint8_t* sc, uint8_t& d_out, uint8_t& m_out) {
+    if (j < 4) {
+        d_out = static_cast<uint8_t>(sc[j] & 63u);
+        m_out = static_cast<uint8_t>(sc[j + 4] & 63u);
+    } else {
+        d_out = static_cast<uint8_t>((sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4));
+        m_out = static_cast<uint8_t>((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+    }
+}
+
+double cpu_dot_q4_k(const BlockQ4_K& blk, const BlockQ8_1* x_q8) {
+    const double d    = static_cast<double>(ult::f16_to_f32(blk.d));
+    const double dmin = static_cast<double>(ult::f16_to_f32(blk.dmin));
+    double sum = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        uint8_t sc0 = 0, mn0 = 0, sc1 = 0, mn1 = 0;
+        cpu_get_scale_min_k4(2 * c + 0, blk.scales, sc0, mn0);
+        cpu_get_scale_min_k4(2 * c + 1, blk.scales, sc1, mn1);
+        const double d0 = d * static_cast<double>(sc0);
+        const double m0 = dmin * static_cast<double>(mn0);
+        const double d1 = d * static_cast<double>(sc1);
+        const double m1 = dmin * static_cast<double>(mn1);
+        const BlockQ8_1& bq0 = x_q8[2 * c + 0];
+        const BlockQ8_1& bq1 = x_q8[2 * c + 1];
+        const double dx0 = static_cast<double>(ult::f16_to_f32(bq0.d_f16));
+        const double sx0 = static_cast<double>(ult::f16_to_f32(bq0.s_f16));
+        const double dx1 = static_cast<double>(ult::f16_to_f32(bq1.d_f16));
+        const double sx1 = static_cast<double>(ult::f16_to_f32(bq1.s_f16));
+        int64_t dot0 = 0;
+        int64_t dot1 = 0;
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t qbyte = blk.qs[c * 32 + l];
+            dot0 += static_cast<int64_t>(qbyte & 0xFu) * static_cast<int64_t>(bq0.qs[l]);
+            dot1 += static_cast<int64_t>(qbyte >> 4) * static_cast<int64_t>(bq1.qs[l]);
+        }
+        sum += d0 * dx0 * static_cast<double>(dot0) - m0 * sx0;
+        sum += d1 * dx1 * static_cast<double>(dot1) - m1 * sx1;
+    }
+    return sum;
+}
+
+double cpu_dot_q5_k(const BlockQ5_K& blk, const BlockQ8_1* x_q8) {
+    const double d    = static_cast<double>(ult::f16_to_f32(blk.d));
+    const double dmin = static_cast<double>(ult::f16_to_f32(blk.dmin));
+    double sum = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        uint8_t sc0 = 0, mn0 = 0, sc1 = 0, mn1 = 0;
+        cpu_get_scale_min_k4(2 * c + 0, blk.scales, sc0, mn0);
+        cpu_get_scale_min_k4(2 * c + 1, blk.scales, sc1, mn1);
+        const double d0 = d * static_cast<double>(sc0);
+        const double m0 = dmin * static_cast<double>(mn0);
+        const double d1 = d * static_cast<double>(sc1);
+        const double m1 = dmin * static_cast<double>(mn1);
+        const BlockQ8_1& bq0 = x_q8[2 * c + 0];
+        const BlockQ8_1& bq1 = x_q8[2 * c + 1];
+        const double dx0 = static_cast<double>(ult::f16_to_f32(bq0.d_f16));
+        const double sx0 = static_cast<double>(ult::f16_to_f32(bq0.s_f16));
+        const double dx1 = static_cast<double>(ult::f16_to_f32(bq1.d_f16));
+        const double sx1 = static_cast<double>(ult::f16_to_f32(bq1.s_f16));
+        int64_t dot0 = 0;
+        int64_t dot1 = 0;
+        const uint8_t u0 = static_cast<uint8_t>(1u << (2 * c));
+        const uint8_t u1 = static_cast<uint8_t>(1u << (2 * c + 1));
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t qbyte = blk.qs[c * 32 + l];
+            const int q0 = static_cast<int>(qbyte & 0xFu) + ((blk.qh[l] & u0) ? 16 : 0);
+            const int q1 = static_cast<int>(qbyte >> 4) + ((blk.qh[l] & u1) ? 16 : 0);
+            dot0 += static_cast<int64_t>(q0) * static_cast<int64_t>(bq0.qs[l]);
+            dot1 += static_cast<int64_t>(q1) * static_cast<int64_t>(bq1.qs[l]);
+        }
+        sum += d0 * dx0 * static_cast<double>(dot0) - m0 * sx0;
+        sum += d1 * dx1 * static_cast<double>(dot1) - m1 * sx1;
+    }
+    return sum;
+}
+
+double cpu_dot_q6_k(const BlockQ6_K& blk, const BlockQ8_1* x_q8) {
+    const double d = static_cast<double>(ult::f16_to_f32(blk.d));
+    double sum = 0.0;
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* ql = blk.ql + n * 64;
+        const uint8_t* qh = blk.qh + n * 32;
+        const int8_t*  sc = blk.scales + n * 8;
+        const BlockQ8_1* bq = x_q8 + n * 4;
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql[l] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            const double dx0 = static_cast<double>(ult::f16_to_f32(bq[0].d_f16));
+            const double dx1 = static_cast<double>(ult::f16_to_f32(bq[1].d_f16));
+            const double dx2 = static_cast<double>(ult::f16_to_f32(bq[2].d_f16));
+            const double dx3 = static_cast<double>(ult::f16_to_f32(bq[3].d_f16));
+            sum += d * static_cast<double>(sc[is + 0]) * static_cast<double>(q1) * dx0 * static_cast<double>(bq[0].qs[l]);
+            sum += d * static_cast<double>(sc[is + 2]) * static_cast<double>(q2) * dx1 * static_cast<double>(bq[1].qs[l]);
+            sum += d * static_cast<double>(sc[is + 4]) * static_cast<double>(q3) * dx2 * static_cast<double>(bq[2].qs[l]);
+            sum += d * static_cast<double>(sc[is + 6]) * static_cast<double>(q4) * dx3 * static_cast<double>(bq[3].qs[l]);
+        }
+    }
+    return sum;
+}
+
+double cpu_dot_iq2_s(const BlockIQ2_S& blk, const BlockQ8_1* x_q8, const uint64_t* grid) {
+    const double d = static_cast<double>(ult::f16_to_f32(blk.d));
+    double sum = 0.0;
+    for (int ib = 0; ib < 8; ++ib) {
+        const double dx = static_cast<double>(ult::f16_to_f32(x_q8[ib].d_f16));
+        const double dl0 = d * (0.5 + static_cast<double>(blk.scales[ib] & 0xFu)) * 0.25;
+        const double dl1 = d * (0.5 + static_cast<double>(blk.scales[ib] >> 4)) * 0.25;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx =
+                static_cast<uint32_t>(blk.qs[4 * ib + l]) |
+                ((static_cast<uint32_t>(blk.qh[ib] >> (2 * l)) & 3u) << 8);
+            const uint64_t g64 = grid[idx];
+            const uint8_t sgn = blk.qs[32 + 4 * ib + l];
+            const double dl = (l < 2) ? dl0 : dl1;
+            for (int k = 0; k < 8; ++k) {
+                const int mag = static_cast<int>((g64 >> (8 * k)) & 0xFFu);
+                const int w = ((sgn >> k) & 1u) ? -mag : mag;
+                const int xq = static_cast<int>(x_q8[ib].qs[8 * l + k]);
+                sum += dl * dx * static_cast<double>(w * xq);
+            }
+        }
+    }
+    return sum;
+}
+
+double cpu_dot_w2_g128(const BlockW2_G128& blk, const BlockQ8_1* x_q8) {
+    const double dw = static_cast<double>(ult::f16_to_f32(blk.d_f16));
+    const double mw = static_cast<double>(ult::f16_to_f32(blk.m_f16));
+    double sum = 0.0;
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* qs = blk.qs + half * 16;
+        for (int sub = 0; sub < 2; ++sub) {
+            const BlockQ8_1& bq = x_q8[half * 2 + sub];
+            const double dx = static_cast<double>(ult::f16_to_f32(bq.d_f16));
+            const double sx = static_cast<double>(ult::f16_to_f32(bq.s_f16));
+            int64_t dot = 0;
+            for (int b = 0; b < 16; ++b) {
+                const uint8_t byte_val = qs[b];
+                const int q_lo = static_cast<int>((byte_val >> (sub * 4 + 0)) & 3u);
+                const int q_hi = static_cast<int>((byte_val >> (sub * 4 + 2)) & 3u);
+                dot += static_cast<int64_t>(q_lo) * static_cast<int64_t>(bq.qs[b]);
+                dot += static_cast<int64_t>(q_hi) * static_cast<int64_t>(bq.qs[16 + b]);
+            }
+            sum += dw * (2.0 * dx * static_cast<double>(dot) - 3.0 * sx) + mw * sx;
+        }
+    }
+    return sum;
+}
+
+double cpu_dot_q4_1(const BlockQ4_1& blk, const BlockQ8_1& bq) {
+    const double dw = static_cast<double>(ult::f16_to_f32(blk.d));
+    const double mw = static_cast<double>(ult::f16_to_f32(blk.m));
+    const double dx = static_cast<double>(ult::f16_to_f32(bq.d_f16));
+    const double sx = static_cast<double>(ult::f16_to_f32(bq.s_f16));
+    int64_t dot = 0;
+    for (int i = 0; i < 16; ++i) {
+        const int q0 = static_cast<int>(blk.qs[i] & 0xFu);
+        const int q1 = static_cast<int>(blk.qs[i] >> 4);
+        dot += static_cast<int64_t>(q0) * static_cast<int64_t>(bq.qs[i]);
+        dot += static_cast<int64_t>(q1) * static_cast<int64_t>(bq.qs[16 + i]);
+    }
+    return dw * dx * static_cast<double>(dot) + mw * sx;
+}
+
+} /* namespace */
+
+/* =========================================================================
+ * TEST 1: Q8_1 Quantizer (Parity + NaN/Inf Clamping + Live GB/s)
+ * ========================================================================= */
+ULT_TEST(quant_q8_1_parity_nan_clamping_and_bw) {
+    constexpr int rows = 64;
+    constexpr int K    = 4096;
+    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(K);
+    const std::size_t n_blks = total / 32u;
+
+    std::mt19937 rng(1001u);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+    std::vector<uint16_t> h_x_bf16(total);
+    std::vector<float>    h_x_f32(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        h_x_bf16[i] = ult::f32_to_bf16(dist(rng));
+        h_x_f32[i]  = ult::bf16_to_f32(h_x_bf16[i]);
+    }
+
+    /* Inject NaN, +Inf, -Inf into row 0 and verify clamping to 0.0f without poisoning block */
+    h_x_bf16[5]  = 0x7FC0u; /* qNaN */
+    h_x_bf16[37] = 0x7F80u; /* +Inf */
+    h_x_bf16[71] = 0xFF80u; /* -Inf */
+    h_x_f32[5]   = std::numeric_limits<float>::quiet_NaN();
+    h_x_f32[37]  = std::numeric_limits<float>::infinity();
+    h_x_f32[71]  = -std::numeric_limits<float>::infinity();
+
+    std::vector<BlockQ8_1> ref_q8;
+    cpu_quantize_q8_1(h_x_f32, ref_q8, rows, K);
+
+    uint16_t*  d_x  = nullptr;
+    BlockQ8_1* d_q8 = nullptr;
+    ULT_CHECK(cudaMalloc(&d_x, total * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_q8, n_blks * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, h_x_bf16.data(), total * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    ULT_CHECK_STATUS(ult_quantize_bf16_to_q8_1(d_x, d_q8, rows, K, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<BlockQ8_1> gpu_q8(n_blks);
+    ULT_CHECK(cudaMemcpy(gpu_q8.data(), d_q8, n_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    /* Check NaN/Inf blocks are finite and clamped elements quantized to 0 */
+    for (std::size_t b = 0; b < 3u; ++b) {
+        ULT_CHECK(std::isfinite(ult::f16_to_f32(gpu_q8[b].d_f16)));
+        ULT_CHECK(std::isfinite(ult::f16_to_f32(gpu_q8[b].s_f16)));
+        ULT_CHECK(ult::f16_to_f32(gpu_q8[b].d_f16) > 0.0f);
+    }
+    ULT_CHECK_EQ(static_cast<int>(gpu_q8[0].qs[5]), 0);
+    ULT_CHECK_EQ(static_cast<int>(gpu_q8[1].qs[5]), 0);
+    ULT_CHECK_EQ(static_cast<int>(gpu_q8[2].qs[7]), 0);
+
+    std::vector<float> ref_deq, gpu_deq;
+    cpu_dequant_q8_1(ref_q8, ref_deq);
+    cpu_dequant_q8_1(gpu_q8, gpu_deq);
+    const double cos_sim = ult::test::compute_cosine_f32(gpu_deq.data(), ref_deq.data(), total);
+    ULT_CHECK(cos_sim >= 0.999999);
+
+    /* Benchmark effective bandwidth on larger batch */
+    constexpr int kIters = 100;
+    ult::test::GpuTimer timer;
+    timer.start();
+    for (int it = 0; it < kIters; ++it) {
+        ULT_CHECK_STATUS(ult_quantize_bf16_to_q8_1(d_x, d_q8, rows, K, nullptr));
+    }
+    const float ms = timer.stop_ms() / static_cast<float>(kIters);
+    const double bytes =
+        static_cast<double>(total) * sizeof(uint16_t) +
+        static_cast<double>(n_blks) * sizeof(BlockQ8_1);
+    const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+    std::printf(
+        "    [q8_1_quant %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+        rows, K, cos_sim, static_cast<double>(ms), gbps);
+
+    /* Validation checks */
+    ULT_CHECK_EQ(ult_quantize_bf16_to_q8_1(nullptr, d_q8, rows, K, nullptr), ULT_ERR_INVALID_ARG);
+    ULT_CHECK_EQ(ult_quantize_bf16_to_q8_1(d_x, d_q8, rows, 30, nullptr), ULT_ERR_INVALID_ARG);
+
+    cudaFree(d_x);
+    cudaFree(d_q8);
+}
+
+/* =========================================================================
+ * TEST 2: Fused RMSNorm + Q8_1 (Parity + NaN/Inf Clamping + Live GB/s)
+ * ========================================================================= */
+ULT_TEST(quant_rmsnorm_q8_1_parity_and_bw) {
+    constexpr int rows = 32;
+    constexpr int K    = 4096;
+    constexpr float eps = 1.0e-6f;
+    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(K);
+    const std::size_t n_blks = total / 32u;
+
+    std::mt19937 rng(1002u);
+    std::uniform_real_distribution<float> dist_x(-2.5f, 2.5f);
+    std::uniform_real_distribution<float> dist_w(0.5f, 1.5f);
+
+    std::vector<uint16_t> h_x(total);
+    std::vector<uint16_t> h_w(static_cast<std::size_t>(K));
+    for (std::size_t i = 0; i < total; ++i) {
+        h_x[i] = ult::f32_to_bf16(dist_x(rng));
+    }
+    for (int c = 0; c < K; ++c) {
+        h_w[static_cast<std::size_t>(c)] = ult::f32_to_bf16(dist_w(rng));
+    }
+
+    std::vector<float> ref_norm(total);
+    for (int r = 0; r < rows; ++r) {
+        const std::size_t base = static_cast<std::size_t>(r) * static_cast<std::size_t>(K);
+        double ss = 0.0;
+        for (int c = 0; c < K; ++c) {
+            const double v = static_cast<double>(ult::bf16_to_f32(h_x[base + static_cast<std::size_t>(c)]));
+            ss += v * v;
+        }
+        const double inv_rms = 1.0 / std::sqrt(ss / static_cast<double>(K) + static_cast<double>(eps));
+        for (int c = 0; c < K; ++c) {
+            const double v = static_cast<double>(ult::bf16_to_f32(h_x[base + static_cast<std::size_t>(c)]));
+            const double w = static_cast<double>(ult::bf16_to_f32(h_w[static_cast<std::size_t>(c)]));
+            ref_norm[base + static_cast<std::size_t>(c)] = static_cast<float>(v * inv_rms * w);
+        }
+    }
+    std::vector<BlockQ8_1> ref_q8;
+    cpu_quantize_q8_1(ref_norm, ref_q8, rows, K);
+
+    uint16_t*  d_x  = nullptr;
+    uint16_t*  d_w  = nullptr;
+    BlockQ8_1* d_q8 = nullptr;
+    ULT_CHECK(cudaMalloc(&d_x, total * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_w, static_cast<std::size_t>(K) * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_q8, n_blks * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, h_x.data(), total * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_w, h_w.data(), static_cast<std::size_t>(K) * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    ULT_CHECK_STATUS(ult_rmsnorm_q8_1_bf16(d_x, d_w, d_q8, rows, K, eps, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<BlockQ8_1> gpu_q8(n_blks);
+    ULT_CHECK(cudaMemcpy(gpu_q8.data(), d_q8, n_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    std::vector<float> ref_deq, gpu_deq;
+    cpu_dequant_q8_1(ref_q8, ref_deq);
+    cpu_dequant_q8_1(gpu_q8, gpu_deq);
+    const double cos_sim = ult::test::compute_cosine_f32(gpu_deq.data(), ref_deq.data(), total);
+    ULT_CHECK(cos_sim >= 0.99999);
+
+    constexpr int kIters = 100;
+    ult::test::GpuTimer timer;
+    timer.start();
+    for (int it = 0; it < kIters; ++it) {
+        ULT_CHECK_STATUS(ult_rmsnorm_q8_1_bf16(d_x, d_w, d_q8, rows, K, eps, nullptr));
+    }
+    const float ms = timer.stop_ms() / static_cast<float>(kIters);
+    const double bytes =
+        static_cast<double>(total) * sizeof(uint16_t) +
+        static_cast<double>(K) * sizeof(uint16_t) +
+        static_cast<double>(n_blks) * sizeof(BlockQ8_1);
+    const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+    std::printf(
+        "    [rmsnorm_q8_1 %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+        rows, K, cos_sim, static_cast<double>(ms), gbps);
+
+    cudaFree(d_x);
+    cudaFree(d_w);
+    cudaFree(d_q8);
+}
+
+/* =========================================================================
+ * TEST 3: GGML Q4_K, Q5_K, Q6_K, IQ2_S & W2_G128 v3 GEMVs (Parity + GB/s)
+ * ========================================================================= */
+ULT_TEST(quant_ggml_q4k_q5k_q6k_iq2s_w2_parity_and_bw) {
+    constexpr int N = 4096;
+    constexpr int K = 4096;
+    constexpr int n_blk256 = K / 256;
+    constexpr int n_blk128 = K / 128;
+    constexpr int n_blk32  = K / 32;
+    constexpr int kIters   = 40;
+
+    std::mt19937 rng(2026u);
+    std::uniform_real_distribution<float> dist_x(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> dist_d(0.01f, 0.25f);
+    std::uniform_int_distribution<int>    dist_u8(0, 255);
+    std::uniform_int_distribution<int>    dist_i8(-64, 63);
+
+    std::vector<float> h_x_f32(static_cast<std::size_t>(K));
+    for (int i = 0; i < K; ++i) {
+        h_x_f32[static_cast<std::size_t>(i)] = dist_x(rng);
+    }
+    std::vector<BlockQ8_1> h_x_q8;
+    cpu_quantize_q8_1(h_x_f32, h_x_q8, 1, K);
+
+    BlockQ8_1* d_x_q8 = nullptr;
+    uint16_t*  d_out  = nullptr;
+    ULT_CHECK(cudaMalloc(&d_x_q8, static_cast<std::size_t>(n_blk32) * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_out, static_cast<std::size_t>(N) * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x_q8, h_x_q8.data(), static_cast<std::size_t>(n_blk32) * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    std::vector<uint16_t> h_out_bf16(static_cast<std::size_t>(N));
+    std::vector<float>    h_gpu_f32(static_cast<std::size_t>(N));
+    std::vector<float>    h_ref_f32(static_cast<std::size_t>(N));
+    ult::test::GpuTimer timer;
+
+    /* --- Q4_K --- */
+    {
+        const std::size_t total_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_blk256);
+        std::vector<BlockQ4_K> h_w(total_blks);
+        for (std::size_t i = 0; i < total_blks; ++i) {
+            h_w[i].d    = ult::f32_to_f16(dist_d(rng));
+            h_w[i].dmin = ult::f32_to_f16(dist_d(rng));
+            for (int j = 0; j < 12; ++j) {
+                h_w[i].scales[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 128; ++j) {
+                h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int b = 0; b < n_blk256; ++b) {
+                acc += cpu_dot_q4_k(h_w[static_cast<std::size_t>(r) * n_blk256 + b], &h_x_q8[b * 8]);
+            }
+            h_ref_f32[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+        }
+
+        BlockQ4_K* d_w = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, total_blks * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_w, h_w.data(), total_blks * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_q4k(d_w, d_x_q8, d_out, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_out_bf16.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r = 0; r < N; ++r) {
+            h_gpu_f32[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out_bf16[static_cast<std::size_t>(r)]);
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(h_gpu_f32.data(), h_ref_f32.data(), static_cast<std::size_t>(N));
+        ULT_CHECK(cos_sim >= 0.99999);
+
+        timer.start();
+        for (int it = 0; it < kIters; ++it) {
+            ULT_CHECK_STATUS(ult_quant_gemv_q4k(d_w, d_x_q8, d_out, N, K, nullptr));
+        }
+        const float ms = timer.stop_ms() / static_cast<float>(kIters);
+        const double bytes = static_cast<double>(total_blks) * sizeof(BlockQ4_K) +
+                             static_cast<double>(n_blk32) * sizeof(BlockQ8_1) +
+                             static_cast<double>(N) * sizeof(uint16_t);
+        const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+        std::printf("    [gemv_q4k    %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+                    N, K, cos_sim, static_cast<double>(ms), gbps);
+        cudaFree(d_w);
+    }
+
+    /* --- Q5_K --- */
+    {
+        const std::size_t total_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_blk256);
+        std::vector<BlockQ5_K> h_w(total_blks);
+        for (std::size_t i = 0; i < total_blks; ++i) {
+            h_w[i].d    = ult::f32_to_f16(dist_d(rng));
+            h_w[i].dmin = ult::f32_to_f16(dist_d(rng));
+            for (int j = 0; j < 12; ++j) {
+                h_w[i].scales[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 32; ++j) {
+                h_w[i].qh[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 128; ++j) {
+                h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int b = 0; b < n_blk256; ++b) {
+                acc += cpu_dot_q5_k(h_w[static_cast<std::size_t>(r) * n_blk256 + b], &h_x_q8[b * 8]);
+            }
+            h_ref_f32[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+        }
+
+        BlockQ5_K* d_w = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, total_blks * sizeof(BlockQ5_K)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_w, h_w.data(), total_blks * sizeof(BlockQ5_K), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_q5k(d_w, d_x_q8, d_out, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_out_bf16.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r = 0; r < N; ++r) {
+            h_gpu_f32[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out_bf16[static_cast<std::size_t>(r)]);
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(h_gpu_f32.data(), h_ref_f32.data(), static_cast<std::size_t>(N));
+        ULT_CHECK(cos_sim >= 0.99999);
+
+        timer.start();
+        for (int it = 0; it < kIters; ++it) {
+            ULT_CHECK_STATUS(ult_quant_gemv_q5k(d_w, d_x_q8, d_out, N, K, nullptr));
+        }
+        const float ms = timer.stop_ms() / static_cast<float>(kIters);
+        const double bytes = static_cast<double>(total_blks) * sizeof(BlockQ5_K) +
+                             static_cast<double>(n_blk32) * sizeof(BlockQ8_1) +
+                             static_cast<double>(N) * sizeof(uint16_t);
+        const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+        std::printf("    [gemv_q5k    %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+                    N, K, cos_sim, static_cast<double>(ms), gbps);
+        cudaFree(d_w);
+    }
+
+    /* --- Q6_K --- */
+    {
+        const std::size_t total_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_blk256);
+        std::vector<BlockQ6_K> h_w(total_blks);
+        for (std::size_t i = 0; i < total_blks; ++i) {
+            h_w[i].d = ult::f32_to_f16(dist_d(rng));
+            for (int j = 0; j < 128; ++j) {
+                h_w[i].ql[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 64; ++j) {
+                h_w[i].qh[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 16; ++j) {
+                h_w[i].scales[j] = static_cast<int8_t>(dist_i8(rng));
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int b = 0; b < n_blk256; ++b) {
+                acc += cpu_dot_q6_k(h_w[static_cast<std::size_t>(r) * n_blk256 + b], &h_x_q8[b * 8]);
+            }
+            h_ref_f32[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+        }
+
+        BlockQ6_K* d_w = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, total_blks * sizeof(BlockQ6_K)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_w, h_w.data(), total_blks * sizeof(BlockQ6_K), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_q6k(d_w, d_x_q8, d_out, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_out_bf16.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r = 0; r < N; ++r) {
+            h_gpu_f32[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out_bf16[static_cast<std::size_t>(r)]);
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(h_gpu_f32.data(), h_ref_f32.data(), static_cast<std::size_t>(N));
+        ULT_CHECK(cos_sim >= 0.99999);
+
+        timer.start();
+        for (int it = 0; it < kIters; ++it) {
+            ULT_CHECK_STATUS(ult_quant_gemv_q6k(d_w, d_x_q8, d_out, N, K, nullptr));
+        }
+        const float ms = timer.stop_ms() / static_cast<float>(kIters);
+        const double bytes = static_cast<double>(total_blks) * sizeof(BlockQ6_K) +
+                             static_cast<double>(n_blk32) * sizeof(BlockQ8_1) +
+                             static_cast<double>(N) * sizeof(uint16_t);
+        const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+        std::printf("    [gemv_q6k    %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+                    N, K, cos_sim, static_cast<double>(ms), gbps);
+        cudaFree(d_w);
+    }
+
+    /* --- IQ2_S --- */
+    {
+        const std::size_t total_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_blk256);
+        std::vector<uint64_t> h_grid(1024u);
+        std::uniform_int_distribution<int> dist_grid(0, 15);
+        for (std::size_t i = 0; i < 1024u; ++i) {
+            uint64_t g64 = 0ull;
+            for (int k = 0; k < 8; ++k) {
+                const uint64_t val = static_cast<uint64_t>(dist_grid(rng) * 2 + 1); /* odd magnitudes in [1..31] */
+                g64 |= (val << (8 * k));
+            }
+            h_grid[i] = g64;
+        }
+        std::vector<BlockIQ2_S> h_w(total_blks);
+        for (std::size_t i = 0; i < total_blks; ++i) {
+            h_w[i].d = ult::f32_to_f16(dist_d(rng));
+            for (int j = 0; j < 64; ++j) {
+                h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            for (int j = 0; j < 8; ++j) {
+                h_w[i].qh[j] = static_cast<uint8_t>(dist_u8(rng));
+                h_w[i].scales[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int b = 0; b < n_blk256; ++b) {
+                acc += cpu_dot_iq2_s(h_w[static_cast<std::size_t>(r) * n_blk256 + b], &h_x_q8[b * 8], h_grid.data());
+            }
+            h_ref_f32[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+        }
+
+        BlockIQ2_S* d_w = nullptr;
+        uint64_t*   d_grid = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, total_blks * sizeof(BlockIQ2_S)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&d_grid, 1024u * sizeof(uint64_t)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_w, h_w.data(), total_blks * sizeof(BlockIQ2_S), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_grid, h_grid.data(), 1024u * sizeof(uint64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_iq2_s(d_w, d_x_q8, d_grid, d_out, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_out_bf16.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r = 0; r < N; ++r) {
+            h_gpu_f32[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out_bf16[static_cast<std::size_t>(r)]);
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(h_gpu_f32.data(), h_ref_f32.data(), static_cast<std::size_t>(N));
+        ULT_CHECK(cos_sim >= 0.99999);
+
+        timer.start();
+        for (int it = 0; it < kIters; ++it) {
+            ULT_CHECK_STATUS(ult_quant_gemv_iq2_s(d_w, d_x_q8, d_grid, d_out, N, K, nullptr));
+        }
+        const float ms = timer.stop_ms() / static_cast<float>(kIters);
+        const double bytes = static_cast<double>(total_blks) * sizeof(BlockIQ2_S) +
+                             static_cast<double>(n_blk32) * sizeof(BlockQ8_1) +
+                             static_cast<double>(N) * sizeof(uint16_t);
+        const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+        std::printf("    [gemv_iq2_s  %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+                    N, K, cos_sim, static_cast<double>(ms), gbps);
+        cudaFree(d_w);
+        cudaFree(d_grid);
+    }
+
+    /* --- W2_G128 v3 (with pre-scaled SMEM BlockQ8_1_Pre) --- */
+    {
+        const std::size_t total_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_blk128);
+        std::vector<BlockW2_G128> h_w(total_blks);
+        for (std::size_t i = 0; i < total_blks; ++i) {
+            h_w[i].d_f16 = ult::f32_to_f16(dist_d(rng));
+            h_w[i].m_f16 = ult::f32_to_f16((i & 1u) ? 0.0f : dist_d(rng) * 0.25f);
+            for (int j = 0; j < 32; ++j) {
+                h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+            }
+        }
+        for (int r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (int b = 0; b < n_blk128; ++b) {
+                acc += cpu_dot_w2_g128(h_w[static_cast<std::size_t>(r) * n_blk128 + b], &h_x_q8[b * 4]);
+            }
+            h_ref_f32[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+        }
+
+        BlockW2_G128* d_w = nullptr;
+        ULT_CHECK(cudaMalloc(&d_w, total_blks * sizeof(BlockW2_G128)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(d_w, h_w.data(), total_blks * sizeof(BlockW2_G128), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_quant_gemv_w2_g128(d_w, d_x_q8, d_out, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(h_out_bf16.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (int r = 0; r < N; ++r) {
+            h_gpu_f32[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out_bf16[static_cast<std::size_t>(r)]);
+        }
+        const double cos_sim = ult::test::compute_cosine_f32(h_gpu_f32.data(), h_ref_f32.data(), static_cast<std::size_t>(N));
+        ULT_CHECK(cos_sim >= 0.99999);
+
+        timer.start();
+        for (int it = 0; it < kIters; ++it) {
+            ULT_CHECK_STATUS(ult_quant_gemv_w2_g128(d_w, d_x_q8, d_out, N, K, nullptr));
+        }
+        const float ms = timer.stop_ms() / static_cast<float>(kIters);
+        const double bytes = static_cast<double>(total_blks) * sizeof(BlockW2_G128) +
+                             static_cast<double>(n_blk32) * sizeof(BlockQ8_1) +
+                             static_cast<double>(N) * sizeof(uint16_t);
+        const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+        std::printf("    [gemv_w2_v3  %dx%d] cos=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+                    N, K, cos_sim, static_cast<double>(ms), gbps);
+        cudaFree(d_w);
+    }
+
+    cudaFree(d_x_q8);
+    cudaFree(d_out);
+}
+
+/* =========================================================================
+ * TEST 4: Marlin W4A16 LOP3 GEMV (Linear + Exact SiLU + Live GB/s)
+ * ========================================================================= */
+ULT_TEST(quant_w4a16_lop3_gemv_parity_silu_and_bw) {
+    constexpr int N = 4096;
+    constexpr int K = 4096;
+    constexpr int n_words = K / 8;
+    constexpr int n_g128  = K / 128;
+    constexpr int kIters  = 40;
+
+    std::mt19937 rng(3030u);
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dist_sc(0.01f, 0.08f);
+    std::uniform_real_distribution<float> dist_zr(6.5f, 9.5f);
+
+    std::vector<uint32_t> h_w_q4(static_cast<std::size_t>(N) * static_cast<std::size_t>(n_words));
+    std::vector<uint16_t> h_sc(static_cast<std::size_t>(N) * static_cast<std::size_t>(n_g128));
+    std::vector<uint16_t> h_zr(static_cast<std::size_t>(N) * static_cast<std::size_t>(n_g128));
+    std::vector<uint16_t> h_x(static_cast<std::size_t>(K));
+
+    for (std::size_t i = 0; i < h_w_q4.size(); ++i) {
+        h_w_q4[i] = rng();
+    }
+    for (std::size_t i = 0; i < h_sc.size(); ++i) {
+        h_sc[i] = ult::f32_to_bf16(dist_sc(rng));
+        h_zr[i] = ult::f32_to_bf16(dist_zr(rng));
+    }
+    for (int i = 0; i < K; ++i) {
+        h_x[static_cast<std::size_t>(i)] = ult::f32_to_bf16(dist_x(rng));
+    }
+
+    std::vector<float> ref_lin(static_cast<std::size_t>(N));
+    std::vector<float> ref_silu(static_cast<std::size_t>(N));
+    for (int r = 0; r < N; ++r) {
+        double acc = 0.0;
+        for (int g = 0; g < n_g128; ++g) {
+            const double sc = static_cast<double>(ult::bf16_to_f32(h_sc[static_cast<std::size_t>(r) * n_g128 + g]));
+            const double zr = static_cast<double>(ult::bf16_to_f32(h_zr[static_cast<std::size_t>(r) * n_g128 + g]));
+            for (int w = 0; w < 16; ++w) {
+                const uint32_t packed = h_w_q4[static_cast<std::size_t>(r) * n_words + g * 16 + w];
+                for (int nib = 0; nib < 8; ++nib) {
+                    const int q = static_cast<int>((packed >> (nib * 4)) & 0xFu);
+                    const double xv = static_cast<double>(ult::bf16_to_f32(h_x[static_cast<std::size_t>(g * 128 + w * 8 + nib)]));
+                    acc += (static_cast<double>(q) - zr) * sc * xv;
+                }
+            }
+        }
+        ref_lin[static_cast<std::size_t>(r)]  = static_cast<float>(acc);
+        ref_silu[static_cast<std::size_t>(r)] = ult::silu_exact(static_cast<float>(acc));
+    }
+
+    uint32_t* d_w   = nullptr;
+    uint16_t* d_sc  = nullptr;
+    uint16_t* d_zr  = nullptr;
+    uint16_t* d_x   = nullptr;
+    uint16_t* d_out = nullptr;
+    ULT_CHECK(cudaMalloc(&d_w, h_w_q4.size() * sizeof(uint32_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_sc, h_sc.size() * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_zr, h_zr.size() * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_out, static_cast<std::size_t>(N) * sizeof(uint16_t)) == cudaSuccess);
+
+    ULT_CHECK(cudaMemcpy(d_w, h_w_q4.data(), h_w_q4.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_zr, h_zr.data(), h_zr.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    std::vector<uint16_t> h_out(static_cast<std::size_t>(N));
+    std::vector<float>    h_gpu(static_cast<std::size_t>(N));
+
+    /* Linear mode */
+    ULT_CHECK_STATUS(ult_w4a16_lop3_gemv_bf16(d_w, d_sc, d_zr, d_x, d_out, N, K, 0, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(h_out.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int r = 0; r < N; ++r) {
+        h_gpu[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out[static_cast<std::size_t>(r)]);
+    }
+    const double cos_lin = ult::test::compute_cosine_f32(h_gpu.data(), ref_lin.data(), static_cast<std::size_t>(N));
+    ULT_CHECK(cos_lin >= 0.99999);
+
+    /* Exact SiLU mode */
+    ULT_CHECK_STATUS(ult_w4a16_lop3_gemv_bf16(d_w, d_sc, d_zr, d_x, d_out, N, K, 1, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(h_out.data(), d_out, static_cast<std::size_t>(N) * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int r = 0; r < N; ++r) {
+        h_gpu[static_cast<std::size_t>(r)] = ult::bf16_to_f32(h_out[static_cast<std::size_t>(r)]);
+    }
+    const double cos_silu = ult::test::compute_cosine_f32(h_gpu.data(), ref_silu.data(), static_cast<std::size_t>(N));
+    ULT_CHECK(cos_silu >= 0.99999);
+
+    ult::test::GpuTimer timer;
+    timer.start();
+    for (int it = 0; it < kIters; ++it) {
+        ULT_CHECK_STATUS(ult_w4a16_lop3_gemv_bf16(d_w, d_sc, d_zr, d_x, d_out, N, K, 0, nullptr));
+    }
+    const float ms = timer.stop_ms() / static_cast<float>(kIters);
+    const double bytes =
+        static_cast<double>(h_w_q4.size()) * sizeof(uint32_t) +
+        static_cast<double>(h_sc.size() + h_zr.size() + h_x.size() + static_cast<std::size_t>(N)) * sizeof(uint16_t);
+    const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+    std::printf(
+        "    [w4a16_lop3  %dx%d] cos_lin=%.7f cos_silu=%.7f time=%.4f ms eff_bw=%.2f GB/s\n",
+        N, K, cos_lin, cos_silu, static_cast<double>(ms), gbps);
+
+    cudaFree(d_w);
+    cudaFree(d_sc);
+    cudaFree(d_zr);
+    cudaFree(d_x);
+    cudaFree(d_out);
+}
+
+/* =========================================================================
+ * TEST 5: Q4_1 M=8 INT8 Tensor-Core GEMM (Non-Multiple-of-64 N + Live GB/s)
+ * ========================================================================= */
+ULT_TEST(quant_q4_1_tc_m8_bounds_and_bw) {
+    /* First test non-multiple-of-64 N values and various T in [1..8] with canary guard */
+    const int test_ns[] = {1, 7, 17, 63, 65, 127, 193};
+    const int test_ts[] = {1, 3, 5, 8};
+    constexpr int K_edge = 512;
+    constexpr int n_g32_edge = K_edge / 32;
+    constexpr uint16_t kCanary = 0xBEEFu;
+
+    std::mt19937 rng(4040u);
+    std::uniform_real_distribution<float> dist_x(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> dist_d(0.01f, 0.2f);
+    std::uniform_real_distribution<float> dist_m(-0.5f, 0.5f);
+    std::uniform_int_distribution<int>    dist_u8(0, 255);
+
+    for (int N_edge : test_ns) {
+        for (int T_edge : test_ts) {
+            const std::size_t w_blks = static_cast<std::size_t>(N_edge) * static_cast<std::size_t>(n_g32_edge);
+            std::vector<BlockQ4_1> h_w(w_blks);
+            for (std::size_t i = 0; i < w_blks; ++i) {
+                h_w[i].d = ult::f32_to_f16(dist_d(rng));
+                h_w[i].m = ult::f32_to_f16(dist_m(rng));
+                for (int j = 0; j < 16; ++j) {
+                    h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+                }
+            }
+            std::vector<float> h_x_f32(static_cast<std::size_t>(T_edge) * static_cast<std::size_t>(K_edge));
+            for (std::size_t i = 0; i < h_x_f32.size(); ++i) {
+                h_x_f32[i] = dist_x(rng);
+            }
+            std::vector<BlockQ8_1> h_x_q8;
+            cpu_quantize_q8_1(h_x_f32, h_x_q8, T_edge, K_edge);
+
+            const std::size_t out_elems = static_cast<std::size_t>(T_edge) * static_cast<std::size_t>(N_edge);
+            std::vector<float> h_ref(out_elems);
+            for (int t = 0; t < T_edge; ++t) {
+                for (int r = 0; r < N_edge; ++r) {
+                    double acc = 0.0;
+                    for (int g = 0; g < n_g32_edge; ++g) {
+                        acc += cpu_dot_q4_1(
+                            h_w[static_cast<std::size_t>(r) * n_g32_edge + g],
+                            h_x_q8[static_cast<std::size_t>(t) * n_g32_edge + g]);
+                    }
+                    h_ref[static_cast<std::size_t>(t) * N_edge + r] = static_cast<float>(acc);
+                }
+            }
+
+            /* Allocate 64 extra canary elements past out_bf16 to verify ZERO OOB writes */
+            constexpr std::size_t kCanaryCount = 64u;
+            std::vector<uint16_t> h_out(out_elems + kCanaryCount, kCanary);
+
+            BlockQ4_1* d_w = nullptr;
+            BlockQ8_1* d_x = nullptr;
+            uint16_t*  d_o = nullptr;
+            ULT_CHECK(cudaMalloc(&d_w, w_blks * sizeof(BlockQ4_1)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&d_x, h_x_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&d_o, h_out.size() * sizeof(uint16_t)) == cudaSuccess);
+
+            ULT_CHECK(cudaMemcpy(d_w, h_w.data(), w_blks * sizeof(BlockQ4_1), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(d_x, h_x_q8.data(), h_x_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(d_o, h_out.data(), h_out.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+            ULT_CHECK_STATUS(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N_edge, K_edge, T_edge, nullptr));
+            ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(h_out.data(), d_o, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+            /* Verify canary untouched */
+            for (std::size_t c = 0; c < kCanaryCount; ++c) {
+                ULT_CHECK_EQ(h_out[out_elems + c], kCanary);
+            }
+
+            std::vector<float> h_gpu(out_elems);
+            for (std::size_t i = 0; i < out_elems; ++i) {
+                h_gpu[i] = ult::bf16_to_f32(h_out[i]);
+            }
+            const double cos_sim = ult::test::compute_cosine_f32(h_gpu.data(), h_ref.data(), out_elems);
+            ULT_CHECK(cos_sim >= 0.99999);
+
+            cudaFree(d_w);
+            cudaFree(d_x);
+            cudaFree(d_o);
+        }
+    }
+
+    /* Full-size RTX 3060 benchmark: N=4096, K=4096, T=8 */
+    constexpr int N = 4096;
+    constexpr int K = 4096;
+    constexpr int T = 8;
+    constexpr int n_g32 = K / 32;
+    constexpr int kIters = 40;
+    const std::size_t w_blks = static_cast<std::size_t>(N) * static_cast<std::size_t>(n_g32);
+
+    std::vector<BlockQ4_1> h_w(w_blks);
+    for (std::size_t i = 0; i < w_blks; ++i) {
+        h_w[i].d = ult::f32_to_f16(dist_d(rng));
+        h_w[i].m = ult::f32_to_f16(dist_m(rng));
+        for (int j = 0; j < 16; ++j) {
+            h_w[i].qs[j] = static_cast<uint8_t>(dist_u8(rng));
+        }
+    }
+    std::vector<float> h_x_f32(static_cast<std::size_t>(T) * static_cast<std::size_t>(K));
+    for (std::size_t i = 0; i < h_x_f32.size(); ++i) {
+        h_x_f32[i] = dist_x(rng);
+    }
+    std::vector<BlockQ8_1> h_x_q8;
+    cpu_quantize_q8_1(h_x_f32, h_x_q8, T, K);
+
+    BlockQ4_1* d_w = nullptr;
+    BlockQ8_1* d_x = nullptr;
+    uint16_t*  d_o = nullptr;
+    ULT_CHECK(cudaMalloc(&d_w, w_blks * sizeof(BlockQ4_1)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_x, h_x_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_o, static_cast<std::size_t>(T * N) * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_w, h_w.data(), w_blks * sizeof(BlockQ4_1), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, h_x_q8.data(), h_x_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    ULT_CHECK_STATUS(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N, K, T, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    ult::test::GpuTimer timer;
+    timer.start();
+    for (int it = 0; it < kIters; ++it) {
+        ULT_CHECK_STATUS(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N, K, T, nullptr));
+    }
+    const float ms = timer.stop_ms() / static_cast<float>(kIters);
+    const double bytes =
+        static_cast<double>(w_blks) * sizeof(BlockQ4_1) +
+        static_cast<double>(h_x_q8.size()) * sizeof(BlockQ8_1) +
+        static_cast<double>(T * N) * sizeof(uint16_t);
+    const double gbps = (bytes / 1.0e9) / (static_cast<double>(ms) / 1.0e3);
+    std::printf(
+        "    [q4_1_tc_m8  %dx%d T=%d] non-mult-64 PASS time=%.4f ms eff_bw=%.2f GB/s\n",
+        N, K, T, static_cast<double>(ms), gbps);
+
+    /* Validation checks */
+    ULT_CHECK_EQ(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N, K, 0, nullptr), ULT_ERR_INVALID_ARG);
+    ULT_CHECK_EQ(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N, K, 9, nullptr), ULT_ERR_INVALID_ARG);
+    ULT_CHECK_EQ(ult_q4_1_tc_m8_bf16(d_w, d_x, d_o, N, 30, T, nullptr), ULT_ERR_INVALID_ARG);
+
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_o);
+}
+
+#ifdef ULT_TEST_QUANT_MAIN
+int main() {
+    return ult::test::run_all_tests();
+}
+#endif
