@@ -74,14 +74,10 @@ flowchart TD
 
 ### Track 2: `inference/` — PolyInfer (`LiquidAI/LFM3-1.7B`)
 - **Model Anatomy:** 24-layer hybrid (`13×` ShortConv `L=7` + `5×` Sliding GQA `w=256` + `6×` Full GQA `n_kv_heads=4, head_dim=128`, `max_position_embeddings=262,144`), `1.7B` params.
-- **Key Breakthroughs:**
-  - `U=16` Autonomous GPU-Feedback `CUDAGraph` (16 full tokens decoded per single `cuGraphLaunch` with zero CPU sync).
-  - Pure `LOP3 + FP16x2` BitPlane-Split Exact `W1` across all 24 layers (`370.1 tok/s` Python, `410.2 tok/s` Pure Rust).
-  - **`128K` `uint4`+`__dp4a` Exact Full-Scan & 64-Tok Super-Page Quest (`192.37` Exact Full / `355.69 tok/s` Quest-32 Pure Rust @ `128K`, `2.62 GiB` alloc VRAM):** 8-lane sub-warp `LDG.E.128` + `4× __dp4a` + lossless softmax V-Skip (`255 GB/s` effective, `cos=1.0000000`) plus `12 MiB` 64-token Super-Page Quest (`dp4a(q_pos, k_max) + dp4a(q_neg, k_min)` guaranteed upper bound, `100%` needle recall at `131,072` tokens, `cos=0.9973–0.9990`).
-  - ShortConv `C ⊙ y` sparse K-transposed `out_proj_T` + `W3A16` fused `conv.in_proj`.
-  - Rank-128 Stride-256 Coarse-to-Fine LM Head (`coarse_lm_head_r128_top2_m5`).
-  - **Pure Rust `--suffix-m5` (`710.0 tok/s`):** `<0.4 µs` CPU Suffix-Trie proposer + 1-read `M=5` BitPlane-LOP3 FFN + fused next-layer RMSNorm (`0 MB` extra weights, `v_tau = 4.04–4.88`, `alpha = 76–97%`).
-- **Key Modules:** `cuda_runtime.py`, `engine.py`, `kernels.py`, `quant_factor.py`, `lfm3_bitplane_1pass.py`, `lfm3_superfuse_kernels.py`, `lfm3_tc_m5_kernels.py`, `lfm3_ampere_conv_attn.py`, `lfm3_uberkernel.py`, `lfm3_v10_sign_scout.py`, `lfm3_eagle_conv1_engine.py`, `export_rust_lfm3*.py`.
+- **Audited High-Fidelity Path (`alien_w4a16` Exact SiLU + Full LM Head + INT8 `uint4+dp4a` Split-KV):**
+  - Fused per-op NVRTC CUDA kernels captured inside `U=16` `CUDAGraph`s (**`PPL = 31.43`** vs BF16 `26.95`, `DEGEN_PASS=True`, **`224.3 tok/s`** median non-spec, **`382.4 tok/s`** exact `--suffix-m5` code-edit `6/6 EXACT=True`, **`202.3 tok/s` @ `16K`** real prefill with `PASS` needle retrieval).
+  - *Audit Note:* Older `alien_v8` (`poly_silu` + `C2F-128` + `gate_thresh=0.15`) was retired from headline claims after real PPL auditing measured `PPL = 80.00` (`+53.05` vs BF16).
+- **Key Modules:** `cuda_runtime.py`, `engine.py`, `kernels.py`, `quant_factor.py`, `eval_lfm3_honest.py`, `run_lfm3_audit_r2.py`, `lfm3_suffix_spec_bench.py`, `bench_lfm3_128k.py`.
 
 ### Track 3: `qwen4_moe/` — Qwen4-35B-A3B (`UD-IQ2_S`, `qwen4exp`)
 - **Model Anatomy:** 40-layer hybrid MoE (`35B` total, `3B` active, `256` experts/layer, `K=8` routed + shared expert), 4-branch Hyper-Connections, 30× Gated DeltaNet (GDN), 10× Qwen Sparse Attention (QSA with `kpool=4` MQA indexer), `248K` vocab, `blk.40` native MTP head, plus `10.73 GB` Layer-1 PLE Engram table.
@@ -112,13 +108,11 @@ flowchart TD
 
 ### Track 4: `nanbeige_engine/` — Nanbeige4.3-3B Looped Transformer
 - **Model Anatomy:** `22` physical layers looped `×2` = `44` logical layers, `V = 166,144` vocab, paired with official `Nanbeige4.3-3B-Dflash2` block-8 parallel diffusion drafter.
-- **Key Breakthroughs (Waves 1–22):**
-  - Full `131,072` (`128K`) Group-32 `INT4` KV cache + Cross-Loop Shared `Every-4-Tok` / `quest_cycle_stride=2` Quest `INT8` page index — **100% resident in `8.39–9.11 GiB` VRAM**.
-  - Sensitivity-guided Hybrid `Q3_1` Group-64 middle MLPs + Pure `Q4_1` Attn/LM Head (`cos=0.95`).
-  - `DFlash2` Block-8 parallel diffusion drafter + Native `sm_86` **INT8 Tensor Core (`mma.sync.aligned.m16n8k32` + `cp.async`) `M=8` Verifier** (`4.69×` faster `128K` shared-KV attention).
-  - 2-Slice Zero-VRAM BPE Shortlist (`[0..16K) ∪ [151552..153600)`) + `2.39×` Fused Top-16 Shortlist for the drafter, verified by the **Full Exact `166K` Verifier LM Head (`100% EXACT=True`)**.
-  - 32-Row/CTA High-Occupancy `Q4_1` QKV + Zero-Fence `O_proj + Res + 1-Pass RMSNorm` (`-4.25 ms/cyc`) → **`278.65 tok/s`** Direct Code (`250.47 @ 128K`), **`22.68 ms/cyc`** Py / `22.71 ms/cyc` Rust, **`126.25`** Chat-Code, **`178.77`** HashTable.
-- **Key Modules:** `engine_nanbeige.py`, `quant_nanbeige.py`, `quant_dflash2.py`, `nanbeige_kernels.py`, `nanbeige_wave4_kernels.py`, `nanbeige_m8_kernels.py`, `nanbeige_m8_turbo_down_qkv.py`, `nanbeige_m8_turbo_gateup.py`, `nanbeige_attn_tc_m8.py`, `nanbeige_dflash2_engine.py`, `nanbeige_dflash2_superfuse.py`, `nanbeige_dflash2_turbo_t8.py`, `nanbeige_shortlist_topk16_t7.py`, `nanbeige_fused_cycle_kernel.py`, `export_rust_nanbeige*.py`.
+- **Audited Exact Path (Pure `Q4_1`, `mlp_q3=0`, Chronological Split-KV, Post-Accept 1-Launch Quest):**
+  - Full `131,072` (`128K`) Group-32 `INT4` KV cache + 22L shared Quest `INT8` super-page index (`9.41 GiB` VRAM).
+  - Pure `Q4_1` (`mlp_q3=0`) preserves **`PPL = 5.0338` vs Official HF BF16 `4.9914` (`+0.85%`)**, passes **5/5 Degeneration Gate**, achieves **100% dynamically verified `exact_match=True (128/128)`** across `U=4/8` & `df_vlim`, and runs **`113.39 tok/s` median** (`143.68` valid `Direct_FibDP`, `125.37` `HashTable`, `113.39` `Chat_Code`, `101.29` `Chat_Math`, `83.92` `Chat_Prose`).
+  - *Audit Note:* Older `Hybrid 16L Q3_1` `278.65 / 250.47` claims were retired after the 2026-12-18 audit exposed pure-whitespace collapse on `Direct_FibDP`.
+- **Key Modules:** `engine_nanbeige.py`, `nanbeige_m8_kernels.py`, `nanbeige_fused_cycle_kernel.py`, `nanbeige_dflash2_engine.py`, `bench_nanbeige_honest_audit.py`.
 
 ### Track 5: `rust_polyinfer/` — Zero-Crate Pure Rust CUDA Runtime
 - **Source Files (`rust_polyinfer/src/`):**

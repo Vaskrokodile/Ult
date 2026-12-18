@@ -1,6 +1,6 @@
 # `ult` — Complete Experiments Index (`docs/EXPERIMENTS_INDEX.md`)
 
-> Machine-readable index of all **50 experiment artifacts** in [`experiments/`](../experiments/) across every track, including both verified breakthroughs and honest rejected ablations.
+> Machine-readable index of all **51 experiment artifacts** in [`experiments/`](../experiments/) across every track, including verified breakthroughs, honest rejected ablations, and the **2026-12-18 Honesty & Red-Team Audit** ([honest_audit_2026_12_18.md](../experiments/honest_audit_2026_12_18.md)).
 
 ---
 
@@ -45,7 +45,8 @@
 | 17 | [qwen4_exp17_wave25_fastload_w2v3_rust_bpe.md](../experiments/qwen4_exp17_wave25_fastload_w2v3_rust_bpe.md) | Wave 25: Win32 Direct I/O (`24.58 s` load), `W2_G128 v3` (`213.8 GB/s`), `208/256` VRAM (`2.00 GiB` RAM), Zero-Crate Rust BPE | **`78.08`** Prose, **`76.84`** Code, **`24.58 s`** cold load, **`38.45M tok/s`** Rust BPE | Champion (Loader/BPE) |
 | 18 | [qwen4_exp18_wave24_all256_w2_mtp.md](../experiments/qwen4_exp18_wave24_all256_w2_mtp.md) | Wave 24 R1+R2: All-256-W2 `blk.40` MTP (`204 MiB`) + Coalesced `M=3/4` `BlockQ8_1_Pre v3` + 8T `OVERLAPPED` PLE + Suffix Trie | **`96.74 tok/s`** Code (`20.9×` Strata MTP), **`87.99`** 100% `Q5_K`, **`78.45`** Prose, **`79.57`** @ `128K` | Champion (Spec Decode) |
 | 19 | [qwen4_exp19_chunked_prefill_prefix_cache.md](../experiments/qwen4_exp19_chunked_prefill_prefix_cache.md) | Chunked Tensor-Core GEMM Prefill (Dual-Fused Dequant + Register GDN + Tiled FA2) & Contiguous Pinned Prefix Cache | **`1,248.8 tok/s`** @ `4K` (`1.60×` Strata), **`767.2`** @ `512` (`45.3×`), **`1,121.5`** @ `16K`, **`0.34–0.37 s`** Multi-Turn (`cos=1.0`) | Champion (Prefill/Cache) |
-| 20 | [qwen4_exp20_ult_vs_strata_total_victory.md](../experiments/qwen4_exp20_ult_vs_strata_total_victory.md) | Complete 12-Category Same-Machine Head-to-Head (`ult` vs `Strata q4_lite 0.1.83`) + Pure Rust R4 (`92.05 / 86.08 @ 128K`) | **`12 / 12` Clean Sweep** over Strata on RTX 3060 12 GB + 16 GB RAM | Champion (Head-to-Head) |
+| 20 | [qwen4_exp20_ult_vs_strata_total_victory.md](../experiments/qwen4_exp20_ult_vs_strata_total_victory.md) | Honest Apples-to-Apples (`Tier 1 Exact Native UD-IQ2_S` `51.60 tok/s` Prose = `4.39×` Strata) & Lossy `W2_G128` Comparison | **`51.60`** Prose / **`27.13`** Code Exact Native (`PPL 11.02`) · **`66.93 / 72.39`** Lossy | Audited (2026-12-18) |
+| 21 | [honest_audit_2026_12_18.md](../experiments/honest_audit_2026_12_18.md) | **Full Engineering & Honesty Audit (All 4 Tracks + Security + SOTA Comparison)** | All 6 CRITICAL + 7 HIGH bugs fixed; PPL/KL-verified honest baselines across all 4 tracks | **Canonical Audit** |
 
 ---
 
