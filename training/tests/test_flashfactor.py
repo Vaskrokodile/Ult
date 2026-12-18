@@ -721,6 +721,51 @@ def test_21_set_lr_decays_other_lr():
     print("[PASS] Test 21: set_lr() decays other_lr on exact schedule for FlashFactorOptimizer & MonarchOptimizer")
 
 
+def test_22_token_gated_backward_unbiased():
+    """Verify MEDIUM-3 fix: token-gated backward (grad_sample_ratio < 1.0) is unbiased in expectation."""
+    dev = _device()
+    torch.manual_seed(22)
+
+    for in_f, out_f, rank in [(128, 64, 16), (64, 128, 16)]:
+        ff_full = FlashFactorLinear(
+            in_f, out_f, rank=rank, bias=False, compute_dtype=torch.float32, grad_sample_ratio=1.0, device=dev
+        )
+        ff_gated = FlashFactorLinear(
+            in_f, out_f, rank=rank, bias=False, compute_dtype=torch.float32, grad_sample_ratio=0.5, device=dev
+        )
+        with torch.no_grad():
+            ff_gated.weight.copy_(ff_full.weight)
+            ff_gated.basis.copy_(ff_full.basis)
+
+        # Create non-uniform token energies (mix of outlier tokens and normal tokens)
+        N = 512
+        x = torch.randn(N, in_f, device=dev, dtype=torch.float32)
+        dy = torch.randn(N, out_f, device=dev, dtype=torch.float32)
+        dy[:32] *= 4.0  # strong energy skew to stress-test unbiasedness
+
+        ff_full._proj_grad = None
+        y_full = ff_full(x)
+        y_full.backward(dy)
+        R_exact = ff_full._proj_grad.clone()
+
+        # Average Monte Carlo token-gated backward over trials -> must converge to R_exact
+        n_trials = 256
+        R_accum = torch.zeros_like(R_exact)
+        for _ in range(n_trials):
+            ff_gated._proj_grad = None
+            y_g = ff_gated(x)
+            y_g.backward(dy)
+            R_accum.add_(ff_gated._proj_grad)
+        R_mean = R_accum / n_trials
+
+        rel_err = (R_mean - R_exact).norm().item() / (R_exact.norm().item() + 1e-8)
+        norm_ratio = R_mean.norm().item() / (R_exact.norm().item() + 1e-8)
+        assert rel_err < 0.10, f"Token-gated backward ({ff_gated.side}) biased: rel_err={rel_err:.4f}"
+        assert 0.94 < norm_ratio < 1.06, f"Token-gated backward ({ff_gated.side}) scale drift: ratio={norm_ratio:.4f}"
+
+    print("[PASS] Test 22: Token-gated backward (grad_sample_ratio=0.5) is unbiased across left & right projections")
+
+
 if __name__ == "__main__":
     test_1_forward_matches_linear()
     test_2_backward_dx_dbias_match()
@@ -743,4 +788,5 @@ if __name__ == "__main__":
     test_19_spectral_mdl_regularizer()
     test_20_monarch_cautious_and_polar_convergence()
     test_21_set_lr_decays_other_lr()
-    print("\nALL 21 MATHEMATICAL & NUMERICAL TESTS PASSED!")
+    test_22_token_gated_backward_unbiased()
+    print("\nALL 22 MATHEMATICAL & NUMERICAL TESTS PASSED!")

@@ -123,15 +123,23 @@ class FlashFactorLinearFn(torch.autograd.Function):
                     else:
                         B_comp = module.basis.to(dtype=comp_dtype)
 
-                    # Token-gated backward (Moonshot #10): select top-energy tokens for R when ratio < 1.0
+                    # Unbiased token-gated backward (defensive Horvitz-Thompson importance sampling):
+                    # p_i = 0.5 * (||dy_i||^2 / sum ||dy||^2) + 0.5 / N, w_i = 1 / (k_tok * p_i).
+                    # Guarantees E[R_fp32] == R_exact with bounded importance weights (<= 2 * N / k_tok).
                     N = x_2d.shape[0]
                     if module.grad_sample_ratio < 1.0 and N >= 256:
                         k_tok = max(min(N, max(128, 2 * module.rank)), int(N * module.grad_sample_ratio))
                         if k_tok < N:
                             scores = dy_2d.float().pow(2).sum(dim=1)
-                            idx = torch.topk(scores, k_tok, sorted=False).indices
-                            x_g = x_2d[idx]
-                            dy_g = dy_2d[idx]
+                            total_energy = scores.sum()
+                            if total_energy > 0.0:
+                                probs = 0.5 * (scores / total_energy) + (0.5 / N)
+                                idx = torch.multinomial(probs, k_tok, replacement=True)
+                                inv_w = (1.0 / (k_tok * probs[idx])).to(dtype=comp_dtype)
+                                x_g = x_2d[idx]
+                                dy_g = dy_2d[idx] * inv_w.unsqueeze(1)
+                            else:
+                                x_g, dy_g = x_2d, dy_2d
                         else:
                             x_g, dy_g = x_2d, dy_2d
                     else:
