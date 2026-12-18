@@ -9,7 +9,8 @@
 
 | Track | Directory | Target / Scope | Peak Verified Performance (RTX 3060 12 GB, `B=1`) | Primary Entrypoints |
 |---|---|---|---|---|
-| **1. Training** | `training/` | `FlashFactor v3` (Subspace + Monarch + Polar Express, synthetic 256-vocab LM) | Same-param `122.57M` `FlashFactor-v2`: `1.3888 val_loss` (`-37.5%` VRAM, `1.10×` Dense); `FF-v3-Monarch-Polar` (**`22.53M` actual**): `1.2860 val_loss` vs `22.49M` Dense `1.4672` (`21/21` pass) | `training/bench_micro.py`, `training/bench_transformer.py`, `training/tests/test_flashfactor.py` |
+| **0. AOT Kernel Library** | `include/ult/`, `csrc/`, `python/ult/` | Production AOT C++20 / CUDA 13.3 (`ult_kernels.dll`, zero `--use_fast_math`, `static_assert` ABI) | **`19/19` CTest PASS**, `Q5_K` `299.5 GB/s`, INT8 TC Prefill `20.32 TFLOP/s`, Persistent Megakernel `2.15×` (`cos=1.0`), `python/ult/` + `app/` **`17/17` pytest PASS** | `scripts/build_aot.ps1`, `include/ult/ult_c_api.h`, `python/ult/ops.py` |
+| **1. Training** | `training/` | `FlashFactor v3` (Subspace + Monarch + Polar Express, synthetic 256-vocab LM) | Same-param `122.57M` `FlashFactor-v2`: `1.3888 val_loss` (`-37.5%` VRAM, `1.10×` Dense); `FF-v3-Monarch-Polar` (**`22.53M` actual**): `1.2860 val_loss` vs `22.49M` Dense `1.4672` (**`22/22` pass**) | `training/bench_micro.py`, `training/bench_transformer.py`, `training/tests/test_flashfactor.py` |
 | **2. LFM3-1.7B** | `inference/` | `LiquidAI/LFM3-1.7B` (`13` ShortConv + `5` Sliding + `6` Full GQA) | **`224.3 tok/s`** median (`alien_w4a16` Exact SiLU + INT8 Split-KV, `PPL 31.43`, `DEGEN_PASS=True`); **`382.4`** exact code-edit (`6/6 EXACT=True`); **`202.3 @ 16K`** real needle PASS | `inference/engine.py`, `inference/run_lfm3_audit_r2.py`, `inference/lfm3_suffix_spec_bench.py` |
 | **3. Qwen4-35B-A3B** | `qwen4_moe/` | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_S`, 35B MoE + 10.73 GB SSD Engram) | **Tier 1 Exact Native (`K=8`, Fixed `QSA=2048`):** **`51.60`** Prose (`4.39×` Strata) / **`27.13`** Code (`PPL 11.02`); **Lossy `W2_G128`:** `66.93–72.39` Prose (`KL=0.128–0.206`), `1,248.8` pp4K, `0.372 s` Prefix Cache | `qwen4_moe/bench_qwen4_honest_audit.py`, `qwen4_moe/test_qsa_tail_fix.py`, `qwen4_moe/qwen4_chunked_prefill.py` |
 | **4. Nanbeige4.3-3B** | `nanbeige_engine/` | `Nanbeige/Nanbeige4.3-3B` Looped Transformer (`22L × 2 = 44L`, `128K` INT4 KV) | **Pure `Q4_1` (`mlp_q3=0`):** **`113.39 tok/s`** median (`143.68` valid FibDP, `125.37` Hash, `113.39` ChatCode), **`PPL 5.0338` (`+0.85%` vs BF16 `4.99`)**, **100% dynamically verified `128/128` exact**, `5/5 DEGEN_PASS` | `nanbeige_engine/bench_nanbeige_honest_audit.py`, `nanbeige_engine/nanbeige_dflash2_engine.py` |
@@ -25,6 +26,7 @@ Use this table to jump straight to the right files without scanning the whole re
 
 | If your task is... | Read / Edit These Files First | Run This Verification Command |
 |---|---|---|
+| **Build or test AOT C++20/CUDA kernels (`ult_kernels.dll`)** | `CMakeLists.txt`, `include/ult/`, `csrc/`, `python/ult/ops.py`, `rust_polyinfer/src/ult_aot.rs` | `.\scripts\build_aot.ps1` then `python -m pytest -q python/ult/tests/` then `cd rust_polyinfer; cargo test -q` |
 | **Fix or extend NVRTC compilation / CUDA Driver API / L2 pinning** | `inference/cuda_runtime.py` | `python -u inference/test_kernels.py` |
 | **Modify LFM3-1.7B kernels (W4/W3/BitPlane-LOP3/ShortConv/GQA/LM Head)** | `inference/kernels.py`, `inference/lfm3_bitplane_1pass.py`, `inference/lfm3_superfuse_kernels.py`, `inference/lfm3_tc_m5_kernels.py`, `inference/engine.py` | `python -u inference/test_quant.py` then `python -u inference/test_kernels.py` then `python -u inference/bench_b1.py --gate-thresh 0.15 --conv-keep-frac 0.50 --coarse-rank 128` |
 | **Modify Qwen4-35B-A3B GGUF loader, 3-tier VRAM/RAM/SSD offloading, or Zipf pinning** | `qwen4_moe/gguf_loader.py`, `qwen4_moe/expert_cache.py`, `qwen4_moe/build_multidomain_zipf.py` | `python -u qwen4_moe/test_gguf_loader.py` |
@@ -96,6 +98,7 @@ Agents should review these documented negative results before proposing similar 
 
 ## 6. Related Agent Docs
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Deep technical reference: all 5 tracks, custom quantization bit layouts (`W4`, `W3`, `BitPlane-LOP3`, `W2_G128 v2`, `Q4_1`, `Q3_1`, `INT4` KV), megakernel dataflows, and complete module catalog.
+- **[docs/AOT_ARCHITECTURE.md](docs/AOT_ARCHITECTURE.md)** — Production AOT C++20/CUDA 13.3 library (`CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`), Ampere `sm_86` Persistent Decode Megakernel, Direct-Quantized INT8 TC Prefill, `python/ult/` SDK, and Rust `ult_aot.rs` FFI.
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Deep technical reference: all tracks, custom quantization bit layouts (`W4`, `W3`, `BitPlane-LOP3`, `W2_G128 v2`, `Q4_1`, `Q3_1`, `INT4` KV), megakernel dataflows, and complete module catalog.
 - **[GPU_PORTABILITY.md](GPU_PORTABILITY.md)** — RTX 30xx/40xx/50xx & datacenter (`A100`/`H100`) compatibility matrix, the exact 4 RTX-3060-specific defaults to unlock on bigger GPUs, and Linux porting checklist.
 - **[docs/EXPERIMENTS_INDEX.md](docs/EXPERIMENTS_INDEX.md)** — Indexed catalog of all 51 experiment reports across every track, including the 2026-12-18 Honesty Audit.

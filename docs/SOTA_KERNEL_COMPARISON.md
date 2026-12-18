@@ -154,3 +154,20 @@ Every upgrade below preserves **100% mathematical fidelity** (zero lossy approxi
   3. Retire `poly_silu` (`kernels.py:362-376`, `1e-3` error, ~0% speedup) in favor of exact `silu`.
   4. Add `static_assert` on `BlockQ8_1` size/alignment and `base_row + g < N` bounds guards in `nanbeige_m8_kernels.py:1378-1381`.
 - **Expected Gain:** ~0.0% runtime cost, **100% un-roastable numerical fidelity** in perplexity and exactness audits.
+
+---
+
+## 5. Post-AOT-Refactor Re-Assessment (2026-12-18)
+
+Following the Production AOT C++20 / CUDA 13.3 refactor (see [`docs/AOT_ARCHITECTURE.md`](AOT_ARCHITECTURE.md)), all 5 top upgrades above have been implemented as compiler-verified AOT kernels in `include/ult/` + `csrc/` (`ult_kernels.dll`, built via `scripts/build_aot.ps1` with `/W4` and **zero `--use_fast_math`**):
+
+| Upgrade / Dimension | Before (Inline NVRTC Audit) | After (AOT C++20/CUDA 13.3 Refactor) |
+|---|---|---|
+| **1. Prefill GEMM** | 64 MiB BF16 HBM expansion + cuBLAS (`3.5×–6.4×` HBM amplification) | **Direct-Quantized INT8 TC Prefill** (`csrc/moe/moe_prefill_tc.cu`): **`20.32 TFLOP/s` (`W2_G128`)**, **`13.44 TFLOP/s` (`Q4_1`)**, `cos = 0.9999986`, zero BF16 HBM round-trip |
+| **2. Paged Decode Attention** | `(n_q_heads, B)`, `uint2`, 43% idle SMs | **GQA-Shared Split-KV `uint4` INT8 `dp4a`** (`csrc/attn/gqa_paged_splitk.cu`): **`1.25 ms` @ `131,072`**, `cos = 0.9999969`; Quest-64 `6/6 (100%)` 3-needle recall in `0.227 ms`; Fixed `QSA=2048/512` `16/16` tail & 0 dupes (`cos = 0.9999984`) |
+| **3. `vecdotq.cuh` Inner Loops** | Extra `dp4a` / 6-op SWAR / branching byte scales | **Exact `vecdotq.cuh` + Strata branchless unpack** (`csrc/quant/ggml_gemv.cu`): **`Q5_K` `290.90–299.55 GB/s`**, **`Q6_K` `268.26–271.44 GB/s`**, **`W2_v3` `243.12 GB/s`**, **`Q4_K` `240.79–294.19 GB/s`**, **`IQ2_S` `159.97 GB/s`** |
+| **4. Persistent Megakernel** | ~200 separate launches inside CUDAGraph | **Real Ampere `sm_86` Cooperative Persistent Decode Megakernel** (`csrc/megakernel/persistent_decode.cu`): 4-layer / 36 ops in **1 launch**, `cos = 1.00000000`, `214.70 µs` vs `462.56 µs` (**`2.15×`**) |
+| **5. Numerical Hygiene & Maintainability** | Global `--use_fast_math`, 15K+ lines inline Python CUDA, 146 dead wave files | **0 global `--use_fast_math`**, `static_assert` on all 11 quant structs, `isfinite()` guards in all `Q8_1` quantizers, **`19/19` CTest** + **`17/17` pytest** + **`9/9` Rust** + **`22/22` FlashFactor** PASS, **146 dead files (`-56,396` lines) purged** |
+
+**Updated Verdict:** **A-** across Bandwidth/Hardware Utilization, Kernel Craft, Numerical Hygiene, and AOT Maintainability (`ult_kernels.dll` + `python/ult/` + `rust_polyinfer/src/ult_aot.rs`). Full end-to-end model drivers still incrementally migrate from legacy NVRTC paths onto the new `ult_kernels.dll` ABI.
+

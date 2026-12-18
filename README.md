@@ -3,8 +3,8 @@
 
   <br /><br />
 
-  <a href="GPU_PORTABILITY.md"><img src="https://img.shields.io/badge/CUDA-sm__86%2B%20(RTX%2030%2F40%2F50)-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="CUDA sm_86+" /></a>
-  <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20nvcuda.dll-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
+  <a href="docs/AOT_ARCHITECTURE.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-19%2F19%20CTest%20PASS-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
+  <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20AOT%20FFI%20(9%2F9)-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
   <a href="experiments/honest_audit_2026_12_18.md"><img src="https://img.shields.io/badge/Audit-2026--12--18%20PPL%20%26%20Red--Team%20Verified-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-18" /></a>
   <a href="docs/SOTA_KERNEL_COMPARISON.md"><img src="https://img.shields.io/badge/SOTA%20Review-vs%20llama.cpp%20%2F%20vLLM%20%2F%20Strata-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="SOTA Comparison" /></a>
   <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-51%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="51 Experiments" /></a>
@@ -12,6 +12,7 @@
   <p>
     <a href="#quick-launch"><strong>Quick Launch</strong></a> ·
     <a href="#audited-headline-benchmarks"><strong>Benchmarks</strong></a> ·
+    <a href="docs/AOT_ARCHITECTURE.md"><strong>AOT C++/CUDA</strong></a> ·
     <a href="experiments/honest_audit_2026_12_18.md"><strong>Honesty Audit</strong></a> ·
     <a href="docs/REDTEAM_BUG_AUDIT.md"><strong>Red-Team Audit</strong></a> ·
     <a href="docs/SOTA_KERNEL_COMPARISON.md"><strong>SOTA Comparison</strong></a> ·
@@ -36,15 +37,24 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 | **[`FlashFactor v3`](training/)** (Training, synthetic 256-vocab LM, matched LR `1.2e-3`) | **Same-param `122.57M` `FlashFactor-v2`:** `16,612 tok/s` (`1.10×` Dense), `-37.5%` VRAM | **`FF-v3-Monarch-Polar` (`22.53M` actual params):** `23,567 tok/s` *(vs param-matched `22.49M` Dense `53,837 tok/s`)* | — | — | **16-batch held-out `val_loss`:** `FlashFactor-v2` `1.3888` vs Dense `1.5978` · Monarch `1.2860` vs `22.5M` Dense `1.4672` (`21/21` tests pass) |
 
 > [!NOTE]
-> **Architecture Honesty Note:** `ult` uses **fused per-operation NVRTC CUDA kernels captured inside CUDA Graphs** (e.g., ~200 kernel launches per LFM3 decode step inside a `U=16` CUDAGraph), NOT single-launch whole-model megakernels. `rust_polyinfer` is a Windows-only zero-crate `nvcuda.dll` replay runtime over Python-exported `.ptx` + `.bin` weight bundles (with a zero-crate `38.45M tok/s` Qwen4 BPE tokenizer at `100%` parity across `20,992` tokens). See [docs/SOTA_KERNEL_COMPARISON.md](docs/SOTA_KERNEL_COMPARISON.md) for a brutally honest comparison against `llama.cpp`, `vLLM`, `SGLang`/`FlashInfer`, and `Strata`.
+> **Architecture Honesty Note:** End-to-end model runners currently execute fused per-operation CUDA kernels captured inside CUDA Graphs (e.g., ~200 launches per LFM3 step in a `U=16` CUDAGraph), while our new **Production AOT C++20/CUDA 13.3 library** (`CMakeLists.txt`, `include/ult/`, `csrc/` → `ult_kernels.dll`, `19/19` CTest PASS, **zero `--use_fast_math`**) provides compiler-verified `vecdotq.cuh` GEMVs (`Q5_K` `299.5 GB/s`), Direct-Quantized INT8 TC Prefill (`20.32 TFLOP/s`), GQA-shared Split-KV attention, and a real Ampere `sm_86` Cooperative Persistent Decode Megakernel (`2.15×` over 36 unfused ops, `cos=1.00000000`). See [docs/AOT_ARCHITECTURE.md](docs/AOT_ARCHITECTURE.md) and [docs/SOTA_KERNEL_COMPARISON.md](docs/SOTA_KERNEL_COMPARISON.md).
 
 ---
 
 ## Quick Launch
 
-### 1. Audited Native Inference & Training Benchmarks (`main` & `ult-desktop`)
+### 1. Build Production AOT C++20/CUDA Library & Run All Test Suites (`main` & `ult-desktop`)
 ```powershell
-# Track 1: FlashFactor v3 unit tests (21/21) & honest matched-LR benchmark
+# Build ult_kernels.dll (C++20 + CUDA 13.3, sm_86, /W4, zero --use_fast_math) + 19/19 CTest PASS
+.\scripts\build_aot.ps1
+
+# Python AOT ctypes bindings + CUDAGraph parity (python/ult/) & Dashboard tests (17/17 PASS)
+python -m pytest -q python/ult/tests/ app/server/test_ult_server.py
+
+# Pure Rust AOT FFI (ult_aot.rs) + audited Qwen4 BPE unit tests (9/9 PASS)
+cd rust_polyinfer; cargo test -q; cd ..
+
+# Track 1: FlashFactor v3 unit tests (22/22 PASS) & honest matched-LR benchmark
 python -u training/tests/test_flashfactor.py
 python -u training/bench_transformer.py
 
@@ -77,6 +87,7 @@ python -u app/server/ult_server.py
 
 | Path | Role |
 |---|---|
+| **[`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md)** | **Production AOT C++20/CUDA Architecture** — `CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`, Persistent Megakernel (`2.15×`), Direct-Quantized INT8 TC Prefill (`20.32 TFLOP/s`), `python/ult/`, and Rust `ult_aot.rs`. |
 | **[`experiments/honest_audit_2026_12_18.md`](experiments/honest_audit_2026_12_18.md)** | **2026-12-18 Honesty & Audit Changelog** — every retired claim, every code fix, and before/after verified PPL/KL/speed results. |
 | **[`docs/REDTEAM_BUG_AUDIT.md`](docs/REDTEAM_BUG_AUDIT.md)** | **Hostile Red-Team Audit** — all 6 CRITICAL, 7 HIGH, 6 MEDIUM, 4 LOW bugs found across all 6 tracks + post-fix verification status. |
 | **[`docs/SOTA_KERNEL_COMPARISON.md`](docs/SOTA_KERNEL_COMPARISON.md)** | **Principal GPU Architect Comparison** — line-by-line audit of `ult` vs `llama.cpp`, `vLLM` (Marlin), `SGLang`/`FlashInfer`, and `Strata`. |
