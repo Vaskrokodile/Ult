@@ -2,9 +2,11 @@
   "gpu": "NVIDIA GeForce RTX 3060",
   "model": "Qwen4-35B-A3B-UD-IQ2_S",
   "qsa_fix_verified": true,
+  "vecdotq_upgrades_verified": true,
   "qsa_top_k": 2048,
   "lm_head": "Full_Q5_K",
-  "ppl_eval_source": "E:\\strata_bench\\prompts\\pp512.tok[:256]",
+  "ppl_eval_source": "Plain English held-out technical prose (NO chat template)",
+  "n_timed_runs": 3,
   "tiers": {
     "tier1_exact_native": {
       "config": {
@@ -16,27 +18,33 @@
         "min_k": 8,
         "qsa_top_k": 2048,
         "lm_head": "Full_Q5_K",
+        "parallel_ple_win32": true,
+        "zipf_vram_experts_per_layer": 158,
         "max_ctx": 8192
       },
-      "load_time_s": 92.4,
+      "load_time_s": 112.2,
       "vram_allocated_gb": 8.284,
       "pinned_ram_gb": 4.085,
       "quality": {
-        "eval_tokens": 256,
-        "n_predictions": 255,
-        "mean_nll": 5.933958,
-        "ppl": 377.6464,
-        "eval_s": 16.32
+        "eval_tokens": 271,
+        "n_predictions": 270,
+        "mean_nll": 2.399696,
+        "ppl": 11.0198,
+        "eval_s": 5.75
       },
       "prose": {
         "label": "prose",
         "prompt_tokens": 34,
         "generated_tokens": 128,
-        "prefill_s": 2.277,
-        "prefill_tok_s": 14.93,
-        "decode_s": 9.132,
-        "decode_tok_s": 13.91,
-        "decode_ms_tok": 71.91,
+        "n_runs": 3,
+        "prefill_median_tok_s": 62.53,
+        "decode_median_tok_s": 51.6,
+        "decode_all_runs_tok_s": [
+          51.6,
+          52.12,
+          51.46
+        ],
+        "decode_median_ms_tok": 19.38,
         "k_avg": 8.0,
         "w2_hits_per_layer": 0.0,
         "repetition": {
@@ -50,42 +58,46 @@
       "code": {
         "label": "code",
         "prompt_tokens": 40,
-        "generated_tokens": 128,
-        "prefill_s": 3.357,
-        "prefill_tok_s": 11.91,
-        "decode_s": 10.235,
-        "decode_tok_s": 12.41,
-        "decode_ms_tok": 80.59,
+        "generated_tokens": 384,
+        "n_runs": 3,
+        "prefill_median_tok_s": 54.94,
+        "decode_median_tok_s": 27.13,
+        "decode_all_runs_tok_s": [
+          19.51,
+          27.39,
+          27.13
+        ],
+        "decode_median_ms_tok": 36.86,
         "k_avg": 8.0,
         "w2_hits_per_layer": 0.0,
         "repetition": {
-          "unique_token_ratio": 0.5703,
-          "max_4gram_repeat": 3,
-          "max_8gram_repeat": 1,
+          "unique_token_ratio": 0.3281,
+          "max_4gram_repeat": 5,
+          "max_8gram_repeat": 2,
           "degenerated": false
         },
-        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Overview\n\nThe Fibonacci sequence is defined as:\n- `F(0) = 0`\n- `F(1) = 1`\n- `F(n) = F(n-1) + F(n-2)` for `n >= 2`\n\nBelow are two implementations: an **iterative** approach (recommended for performance) and a **memoized recursive** approach (for educational clarity).\n\n---\n\n## Implementation\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.",
+        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Overview\n\nThe Fibonacci sequence is defined as:\n- `F(0) = 0`\n- `F(1) = 1`\n- `F(n) = F(n-1) + F(n-2)` for `n >= 2`\n\nBelow are two implementations: an **iterative** approach (recommended for performance) and a **memoized recursive** approach (for educational clarity).\n\n---\n\n## Implementation\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Args:\n        n: A non-negative integer representing the position in the sequence.\n\n    Returns:\n        The nth Fibonacci number as an integer.\n\n    Raises:\n        ValueError: If n is negative.\n\n    Examples:\n        >>> fibonacci(0)\n        0\n        >>> fibonacci(1)\n        1\n        >>> fibonacci(2)\n        1\n        >>> fibonacci(10)\n        55\n        >>> fibonacci(50)\n        12586269025\n    \"\"\"\n    if n < 0:\n        raise ValueError(f\"Fibonacci is not defined for negative indices. Got: {n}\")\n\n    if n <= 1:\n        return n\n\n    # Initialize the first two Fibonacci numbers\n    prev, curr = 0, 1\n\n    # Iteratively compute F(n) by summing the two previous values\n    for _ in range(2,",
         "python_ast": {
           "has_code_block": true,
           "complete_code_block": false,
-          "truncated_at_128": true,
+          "truncated": true,
           "ast_valid": false,
-          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 3))",
-          "code_lines": 3
+          "ast_error": "code_block_truncated_before_closing_fence",
+          "code_lines": 41
         }
       },
       "prefill": {
         "pp512": {
           "label": "pp512",
           "prompt_tokens": 512,
-          "prefill_s": 34.087,
-          "prefill_tok_s": 15.02
+          "prefill_s": 15.622,
+          "prefill_tok_s": 32.77
         },
         "pp4096": {
           "label": "pp4096",
           "prompt_tokens": 4096,
-          "prefill_s": 287.996,
-          "prefill_tok_s": 14.22
+          "prefill_s": 206.878,
+          "prefill_tok_s": 19.8
         }
       }
     },
@@ -101,34 +113,39 @@
         "min_k": 8,
         "qsa_top_k": 2048,
         "lm_head": "Full_Q5_K",
+        "parallel_ple_win32": true,
         "max_ctx": 131072
       },
-      "load_time_s": 109.68,
+      "load_time_s": 113.47,
       "vram_allocated_gb": 9.625,
       "pinned_ram_gb": 2.001,
       "quality": {
-        "eval_tokens": 256,
-        "n_predictions": 255,
-        "mean_nll": 5.641006,
-        "ppl": 281.7459,
-        "eval_s": 7.71,
-        "mean_kl_vs_tier1": 0.834884,
-        "max_kl_vs_tier1": 14.424036,
-        "mean_cos_vs_tier1": 0.804969,
-        "min_cos_vs_tier1": 0.053662,
-        "top1_agreement_vs_tier1": 0.8039,
-        "delta_ppl_vs_tier1": -95.9005,
-        "delta_ppl_pct_vs_tier1": -25.39
+        "eval_tokens": 271,
+        "n_predictions": 270,
+        "mean_nll": 2.289877,
+        "ppl": 9.8737,
+        "eval_s": 7.24,
+        "mean_kl_vs_tier1": 0.128065,
+        "max_kl_vs_tier1": 2.48189,
+        "mean_cos_vs_tier1": 0.956852,
+        "min_cos_vs_tier1": 0.816224,
+        "top1_agreement_vs_tier1": 0.837,
+        "delta_ppl_vs_tier1": -1.1461,
+        "delta_ppl_pct_vs_tier1": -10.4
       },
       "prose": {
         "label": "prose",
         "prompt_tokens": 34,
         "generated_tokens": 128,
-        "prefill_s": 0.595,
-        "prefill_tok_s": 57.14,
-        "decode_s": 2.68,
-        "decode_tok_s": 47.39,
-        "decode_ms_tok": 21.1,
+        "n_runs": 3,
+        "prefill_median_tok_s": 70.28,
+        "decode_median_tok_s": 66.93,
+        "decode_all_runs_tok_s": [
+          62.37,
+          66.93,
+          67.05
+        ],
+        "decode_median_ms_tok": 14.94,
         "k_avg": 8.0,
         "w2_hits_per_layer": 2.83,
         "repetition": {
@@ -148,34 +165,37 @@
       "code": {
         "label": "code",
         "prompt_tokens": 40,
-        "generated_tokens": 128,
-        "prefill_s": 0.665,
-        "prefill_tok_s": 60.14,
-        "decode_s": 2.816,
-        "decode_tok_s": 45.11,
-        "decode_ms_tok": 22.17,
+        "generated_tokens": 384,
+        "n_runs": 3,
+        "prefill_median_tok_s": 68.11,
+        "decode_median_tok_s": 42.79,
+        "decode_all_runs_tok_s": [
+          42.46,
+          44.73,
+          42.79
+        ],
+        "decode_median_ms_tok": 23.37,
         "k_avg": 8.0,
-        "w2_hits_per_layer": 3.0,
+        "w2_hits_per_layer": 3.53,
         "repetition": {
-          "unique_token_ratio": 0.5781,
-          "max_4gram_repeat": 2,
+          "unique_token_ratio": 0.3333,
+          "max_4gram_repeat": 4,
           "max_8gram_repeat": 1,
           "degenerated": false
         },
-        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Approach\n\nI'll provide two implementations: an **iterative** version (efficient and recommended) and a **memoized recursive** version (for educational purposes).\n\n---\n\n## Iterative Solution (Recommended)\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= ",
+        "generated_text": "# Computing the Nth Fibonacci Number\n\n## Approach\n\nI'll provide two implementations: an **iterative** version (efficient and recommended) and a **memoized recursive** version (for educational purposes).\n\n---\n\n## Iterative Solution (Recommended)\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Args:\n        n: The index in the Fibonacci sequence (must be a non-negative integer).\n\n    Returns:\n        The nth Fibonacci number as an integer.\n\n    Raises:\n        ValueError: If n is negative.\n\n    Examples:\n        >>> fibonacci(0)\n        0\n        >>> fibonacci(1)\n        1\n        >>> fibonacci(10)\n        55\n        >>> fibonacci(50)\n        12586014100946000\n    \"\"\"\n    if not isinstance(n, int):\n        raise TypeError(\"n must be an integer.\")\n    if n < 0:\n        raise ValueError(\"n must be a non-negative integer.\")\n\n    # Base cases\n    if n == 0:\n        return 0\n    if n == 1:\n        return 1\n\n    # Iteratively build up from the base cases\n    prev, curr = 0, 1\n    for _ in range(2, n + 1):\n        prev, curr = curr, prev + curr\n\n    return curr\n```\n\n### Why This Is Better\n\n| Aspect | Iter",
         "python_ast": {
           "has_code_block": true,
-          "complete_code_block": false,
-          "truncated_at_128": true,
-          "ast_valid": false,
-          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 8))",
-          "code_lines": 8
+          "complete_code_block": true,
+          "ast_valid": true,
+          "ast_error": null,
+          "code_lines": 45
         },
         "vs_tier1_parity": {
           "exact_match": false,
-          "matched_tokens": 10,
+          "matched_tokens": 24,
           "prefix_match": 9,
-          "total_tokens": 128
+          "total_tokens": 384
         }
       }
     },
@@ -191,33 +211,38 @@
         "min_k": 4,
         "qsa_top_k": 2048,
         "lm_head": "Full_Q5_K",
+        "parallel_ple_win32": true,
         "max_ctx": 131072
       },
       "vram_allocated_gb": 9.633,
       "pinned_ram_gb": 2.001,
       "quality": {
-        "eval_tokens": 256,
-        "n_predictions": 255,
-        "mean_nll": 5.243845,
-        "ppl": 189.3969,
-        "eval_s": 3.62,
-        "mean_kl_vs_tier1": 1.078314,
-        "max_kl_vs_tier1": 14.657061,
-        "mean_cos_vs_tier1": 0.769699,
-        "min_cos_vs_tier1": 0.045134,
-        "top1_agreement_vs_tier1": 0.7686,
-        "delta_ppl_vs_tier1": -188.2495,
-        "delta_ppl_pct_vs_tier1": -49.85
+        "eval_tokens": 271,
+        "n_predictions": 270,
+        "mean_nll": 2.505691,
+        "ppl": 12.252,
+        "eval_s": 4.0,
+        "mean_kl_vs_tier1": 0.206479,
+        "max_kl_vs_tier1": 2.409291,
+        "mean_cos_vs_tier1": 0.938218,
+        "min_cos_vs_tier1": 0.774454,
+        "top1_agreement_vs_tier1": 0.7593,
+        "delta_ppl_vs_tier1": 1.2322,
+        "delta_ppl_pct_vs_tier1": 11.18
       },
       "prose": {
         "label": "prose",
         "prompt_tokens": 34,
         "generated_tokens": 128,
-        "prefill_s": 0.429,
-        "prefill_tok_s": 79.33,
-        "decode_s": 2.3,
-        "decode_tok_s": 55.23,
-        "decode_ms_tok": 18.11,
+        "n_runs": 3,
+        "prefill_median_tok_s": 75.09,
+        "decode_median_tok_s": 72.39,
+        "decode_all_runs_tok_s": [
+          72.25,
+          73.51,
+          72.39
+        ],
+        "decode_median_ms_tok": 13.81,
         "k_avg": 5.86,
         "w2_hits_per_layer": 2.29,
         "repetition": {
@@ -237,34 +262,38 @@
       "code": {
         "label": "code",
         "prompt_tokens": 40,
-        "generated_tokens": 128,
-        "prefill_s": 0.507,
-        "prefill_tok_s": 78.86,
-        "decode_s": 1.928,
-        "decode_tok_s": 65.87,
-        "decode_ms_tok": 15.18,
-        "k_avg": 5.83,
-        "w2_hits_per_layer": 2.16,
+        "generated_tokens": 384,
+        "n_runs": 3,
+        "prefill_median_tok_s": 75.03,
+        "decode_median_tok_s": 64.3,
+        "decode_all_runs_tok_s": [
+          65.68,
+          63.92,
+          64.3
+        ],
+        "decode_median_ms_tok": 15.55,
+        "k_avg": 5.66,
+        "w2_hits_per_layer": 2.52,
         "repetition": {
-          "unique_token_ratio": 0.5859,
-          "max_4gram_repeat": 2,
+          "unique_token_ratio": 0.3568,
+          "max_4gram_repeat": 4,
           "max_8gram_repeat": 1,
           "degenerated": false
         },
-        "generated_text": "# Computing the Nth Fibonacci Number\n\nHere are two approaches \u2014 a clean iterative solution (recommended) and a recursive one with memoization for comparison.\n\n## Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Args:\n        n: A non-negative integer representing the position in the",
+        "generated_text": "# Computing the Nth Fibonacci Number\n\nHere are two approaches \u2014 a clean iterative solution (recommended) and a recursive one with memoization for comparison.\n\n## Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the nth Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        F(0) = 0\n        F(1) = 1\n        F(n) = F(n-1) + F(n-2)  for n >= 2\n\n    Args:\n        n: A non-negative integer representing the position in the sequence.\n\n    Returns:\n        The nth Fibonacci number as a non-negative integer.\n\n    Raises:\n        ValueError: If n is negative.\n\n    Examples:\n        >>> fibonacci(0)\n        0\n        >>> fibonacci(1)\n        1\n        >>> fibonacci(10)\n        55\n        >>> fibonacci(50)\n        9220057169139397\n    \"\"\"\n    # --- Input validation ---\n    if not isinstance(n, int):\n        raise TypeError(f\"Expected an integer, got {type(n).__name__}\")\n    if n < 0:\n        raise ValueError(f\"Expected a non-negative integer, got {n}\")\n\n    # --- Base cases ---\n    if n == 0:\n        return 0\n    if n == 1:\n        return 1\n\n    # --- Iterative computation ---\n    # We only need the two most recent values at each step,\n    # so we keep track of them instead of storing the entire sequence.\n    prev, curr = 0, 1\n\n    for _ in range(2, n + 1):\n",
         "python_ast": {
           "has_code_block": true,
           "complete_code_block": false,
-          "truncated_at_128": true,
+          "truncated": true,
           "ast_valid": false,
-          "ast_error": "truncated_at_128_tokens (line 2: unterminated triple-quoted string literal (detected at line 11))",
-          "code_lines": 11
+          "ast_error": "code_block_truncated_before_closing_fence",
+          "code_lines": 46
         },
         "vs_tier1_parity": {
           "exact_match": false,
-          "matched_tokens": 9,
+          "matched_tokens": 15,
           "prefix_match": 8,
-          "total_tokens": 128
+          "total_tokens": 384
         }
       }
     }

@@ -176,6 +176,7 @@ __device__ __forceinline__ float w2v3_dot_g64_gmem(
 }
 
 __device__ __forceinline__ void w2v3_warp_quantize_q8_1_seq(float v, int lane, unsigned char* dst_blk) {
+    if (!isfinite(v)) v = 0.0f;
     float amax = fabsf(v);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

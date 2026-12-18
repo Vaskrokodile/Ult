@@ -182,9 +182,30 @@ class ParallelPLEBatchReader:
         ov = _Win32Overlapped(0, 0, 0, 0, 0)
         for i, r in items:
             off = base + (int(r) % n_rows) * rb
-            ov.Offset = off & 0xFFFFFFFF
-            ov.OffsetHigh = (off >> 32) & 0xFFFFFFFF
-            k32.ReadFile(h, ctypes.c_void_p(ptrs[i]), rb, ctypes.byref(nread), ctypes.byref(ov))
+            done = 0
+            ok_all = True
+            while done < rb:
+                cur_off = off + done
+                ov.Offset = cur_off & 0xFFFFFFFF
+                ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
+                nread.value = 0
+                ok = k32.ReadFile(
+                    h,
+                    ctypes.c_void_p(ptrs[i] + done),
+                    rb - done,
+                    ctypes.byref(nread),
+                    ctypes.byref(ov),
+                )
+                if not ok or nread.value == 0:
+                    ok_all = False
+                    break
+                done += int(nread.value)
+            if not ok_all or done != rb:
+                if self._raw_buf is not None:
+                    self._raw_buf[i].fill(0)
+                raise OSError(
+                    f"ParallelPLEBatchReader Win32 ReadFile failed for row {r}: read {done}/{rb} bytes"
+                )
 
     def gather_ple_rows(self, row_indices: Sequence[int] | np.ndarray | torch.Tensor) -> torch.Tensor:
         if isinstance(row_indices, torch.Tensor):
@@ -224,7 +245,7 @@ class ParallelPLEBatchReader:
     def close(self) -> None:
         if self._win_pool is not None:
             try:
-                self._win_pool.shutdown(wait=False)
+                self._win_pool.shutdown(wait=True)
             except Exception:
                 pass
             self._win_pool = None
@@ -232,7 +253,8 @@ class ParallelPLEBatchReader:
             k32 = _get_win32_k32()
             for h in self._win_handles:
                 try:
-                    k32.CloseHandle(h)
+                    if k32 is not None:
+                        k32.CloseHandle(h)
                 except Exception:
                     pass
             self._win_handles = []
@@ -242,6 +264,12 @@ class ParallelPLEBatchReader:
             except Exception:
                 pass
         self.available = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ============================================================================
