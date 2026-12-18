@@ -155,6 +155,7 @@ struct DfKernels {
     topk16_bf16_stage2: CUfunction,
     dflash2_grouped_conv_q8: CUfunction,
     dflash2_grouped_conv_add_res: CUfunction,
+    quest_update_accepted_all_layers: Option<CUfunction>,
     // fused_cycle (nanbeige_fused_cycle.ptx)
     embed_q4_1_lookup_t8: CUfunction,
     fused_dflash2_qknorm_rope_dpos_t8: CUfunction,
@@ -270,6 +271,9 @@ impl DfKernels {
                 .module_get_function(m_m8, "dflash2_grouped_conv_q8_kernel")?,
             dflash2_grouped_conv_add_res: drv
                 .module_get_function(m_m8, "dflash2_grouped_conv_add_res_kernel")?,
+            quest_update_accepted_all_layers: drv
+                .module_get_function(m_m8, "quest_update_accepted_all_layers_kernel")
+                .ok(),
 
             embed_q4_1_lookup_t8: drv.module_get_function(m_fc, "embed_q4_1_lookup_t8_kernel")?,
             fused_dflash2_qknorm_rope_dpos_t8: drv
@@ -2032,12 +2036,13 @@ impl NanbeigeDFlash2RustEngine {
             let mut p_ring = sc.d_out_ring;
             let mut p_ocnt = sc.d_out_count;
             let mut p_meta = sc.d_commit_meta;
+            let mut ring_cap_i32 = self.ring_cap as i32;
             let mut max_dc = cfg.max_draft_ctx as i32;
             let mut eos = cfg.eos_token_id;
             let mut params = [
                 arg_ptr(&mut p_blk), arg_ptr(&mut p_arg), arg_ptr(&mut p_pos), arg_ptr(&mut p_cl),
                 arg_ptr(&mut p_dfids), arg_ptr(&mut p_ring), arg_ptr(&mut p_ocnt), arg_ptr(&mut p_meta),
-                arg_ptr(&mut max_dc), arg_ptr(&mut eos),
+                arg_ptr(&mut ring_cap_i32), arg_ptr(&mut max_dc), arg_ptr(&mut eos),
             ];
             self.drv.launch_kernel(self.k.dflash2_accept_decide, (1, 1, 1), (1, 1, 1), 0, s, &mut params)?;
         }
@@ -2054,6 +2059,35 @@ impl NanbeigeDFlash2RustEngine {
                 arg_ptr(&mut p_meta), arg_ptr(&mut max_dc), arg_ptr(&mut kv_st),
             ];
             self.drv.launch_kernel(self.k.dflash2_commit_ctx_kv, (cfg.df_num_layers as u32, 8, 1), (128, 1, 1), 0, s, &mut params)?;
+        }
+        // 4. Red-Team CRITICAL-6 fix: 1-launch post-acceptance Quest super-page update
+        //    over ONLY the accepted tokens `[d_pos - n_acc .. d_pos - 1]` across all 22 Quest layers!
+        if let Some(f_quest_acc) = self.k.quest_update_accepted_all_layers {
+            let mut p_ki4 = self.kv.k_int4_base;
+            let mut p_ksc = self.kv.k_sc_base;
+            let mut p_pmn = self.kv.k_pmin_base;
+            let mut p_pmx = self.kv.k_pmax_base;
+            let mut p_psc = self.kv.k_psc_base;
+            let mut p_pos = sc.d_pos;
+            let mut p_meta = sc.d_commit_meta;
+            let mut host_n_acc: i32 = 0;
+            let mut max_ctx_i32 = cfg.max_ctx as i32;
+            let mut max_pages_i32 = ((cfg.max_ctx + 31) / 32) as i32;
+            let mut n_kv_i32 = n_kv;
+            let mut params = [
+                arg_ptr(&mut p_ki4), arg_ptr(&mut p_ksc),
+                arg_ptr(&mut p_pmn), arg_ptr(&mut p_pmx), arg_ptr(&mut p_psc),
+                arg_ptr(&mut p_pos), arg_ptr(&mut p_meta), arg_ptr(&mut host_n_acc),
+                arg_ptr(&mut max_ctx_i32), arg_ptr(&mut max_pages_i32), arg_ptr(&mut n_kv_i32),
+            ];
+            self.drv.launch_kernel(
+                f_quest_acc,
+                (n_kv as u32, cfg.num_layers as u32, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut params,
+            )?;
         }
         Ok(())
     }
