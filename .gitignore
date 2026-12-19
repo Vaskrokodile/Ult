@@ -20,3 +20,8 @@ app/dist/
 .ult_api_keys.json
 build/
 out/
+video_remake/
+video_studio/
+rust_polyinfer/target/
+formal/.lake/
+*.cubin

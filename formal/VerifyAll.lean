@@ -1,0 +1,49 @@
+import Formal
+
+/-!
+  VerifyAll.lean — Prints exact kernel axiom dependencies for every ULT theorem.
+  Verified automatically by `scripts/verify_lean_proofs.py` (ZERO sorry/admit/native_decide).
+-/
+#print axioms Ult.Formal.BitExactMarlin.lop3_0xEA_truth_table
+#print axioms Ult.Formal.BitExactMarlin.mask_bias_disjoint
+#print axioms Ult.Formal.BitExactMarlin.lop3_extract_lo_lane
+#print axioms Ult.Formal.BitExactMarlin.lop3_extract_hi_lane
+#print axioms Ult.Formal.BitExactMarlin.marlin_bias_fp16_fields
+#print axioms Ult.Formal.BitExactMarlin.marlin_decode_exact
+#print axioms Ult.Formal.BitExactMarlin.marlin_center_sub_exact
+#print axioms Ult.Formal.BitExactMarlin.marlin_zero_point_fold
+#print axioms Ult.Formal.BitExactMarlin.marlin_nibble_pair_extract
+
+#print axioms Ult.Formal.QuantBijections.w2_g128_prescale_identity
+#print axioms Ult.Formal.QuantBijections.w2_g128_levels
+#print axioms Ult.Formal.QuantBijections.q4k_scale_hi_fits_6bits
+#print axioms Ult.Formal.QuantBijections.q5k_reconstruct_exact
+#print axioms Ult.Formal.QuantBijections.q6k_reconstruct_exact
+
+#print axioms Ult.Formal.MegakernelInvariants.row_partition_covers
+#print axioms Ult.Formal.MegakernelInvariants.row_partition_disjoint
+#print axioms Ult.Formal.MegakernelInvariants.act_cache_8192_in_bounds
+#print axioms Ult.Formal.MegakernelInvariants.act_cache_smem_bytes
+#print axioms Ult.Formal.MegakernelInvariants.shortconv_slot_in_bounds
+#print axioms Ult.Formal.MegakernelInvariants.shortconv_taps_distinct
+#print axioms Ult.Formal.MegakernelInvariants.shortconv_hist_no_alias
+#print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_safety
+#print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_progress
+#print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_targets_strict_mono
+
+#print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
+#print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
+#print axioms Ult.Formal.AttentionAndSpeculative.online_softmax_rescale_exact
+#print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_in_bounds
+#print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_unique
+#print axioms Ult.Formal.AttentionAndSpeculative.qsa_head_tail_disjoint
+#print axioms Ult.Formal.AttentionAndSpeculative.verifyDraft_exact_equivalence
+#print axioms Ult.Formal.AttentionAndSpeculative.verifyDraft_progress_bounds
+
+#print axioms Ult.Formal.CubinAbiAndBounds.ult_mega_op_size_and_alignment
+#print axioms Ult.Formal.CubinAbiAndBounds.grid_ceil_covers
+#print axioms Ult.Formal.CubinAbiAndBounds.gguf_span_safe
+#print axioms Ult.Formal.CubinAbiAndBounds.alignUp_ge
+#print axioms Ult.Formal.CubinAbiAndBounds.alignUp_mod_zero
+#print axioms Ult.Formal.CubinAbiAndBounds.cp_async_tile_16b_aligned
+#print axioms Ult.Formal.CubinAbiAndBounds.gemv_m4_out_in_bounds
