@@ -195,3 +195,21 @@ target_include_directories(ult_run PRIVATE
 target_link_libraries(ult_run
     PRIVATE ult_kernels ult_compile_options CUDA::cudart
 )
+
+# =============================================================================
+# Round 4C: Hand-Vectorized x86-64 AVX2+FMA CPU Expert Microkernel
+# =============================================================================
+add_executable(ult_cpu_bench
+    csrc/cpu/avx2_quant_gemv.cpp
+    csrc/cpu/ult_cpu_bench.cpp
+)
+target_include_directories(ult_cpu_bench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu"
+)
+if(MSVC)
+    target_compile_options(ult_cpu_bench PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
+else()
+    target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3 -mavx2 -mfma)
+endif()
+add_test(NAME ult_cpu_avx2_parity COMMAND ult_cpu_bench --verify-only)

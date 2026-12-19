@@ -54,6 +54,20 @@ ULT_API ult_status_t ult_quant_gemv_w2_g128_swiglu(
     void*               stream
 );
 
+/* Multi-token (M in [1..4]) Q4_K GEMV reading each BlockQ4_K weight once across M tokens.
+ *   activations [num_tokens, in_features / 32] BlockQ8_1
+ *   out_bf16    [num_tokens, out_features]     BF16
+ */
+ULT_API ult_status_t ult_quant_gemv_q4k_m4(
+    const BlockQ4_K* weights,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

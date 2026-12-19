@@ -871,6 +871,121 @@ int main(int argc, char** argv) {
         bench_mega(24, 2048, 8192, "24L LFM3 H2048/I8K");
     }
 
+    /* -------------------------------------------------------------------------
+     * 8. Round 4 Moonshots (Paired A/B):
+     *    - 1x M=4 vs 4x M=1 W4A16 GEMV, W4A16 SwiGLU, and Q4_K GEMV
+     *    - Fused residual_rmsnorm_q8_1 vs unfused (separate rmsnorm + quant)
+     *    - Ampere L2 persisting cache window pinned vs unpinned (2 MiB hot weight)
+     * ------------------------------------------------------------------------- */
+    {
+        constexpr int N = 2048, K = 2048, M = 4;
+        const int n_g128 = K / 128;
+        const int n_q8   = K / 32;
+        const size_t q4_bytes = static_cast<size_t>(N) * (K / 8) * sizeof(uint32_t);
+        const size_t sc_bytes = static_cast<size_t>(N) * n_g128 * sizeof(uint16_t);
+        const double weight_bytes = static_cast<double>(q4_bytes + 2 * sc_bytes);
+
+        uint32_t *d_wg = nullptr, *d_wu = nullptr;
+        uint16_t *d_sg = nullptr, *d_zg = nullptr, *d_su = nullptr, *d_zu = nullptr;
+        uint16_t *d_x = nullptr, *d_o1 = nullptr, *d_o4 = nullptr;
+        BENCH_CUDA_CHECK(cudaMalloc(&d_wg, q4_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_wu, q4_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_sg, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_zg, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_su, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_zu, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_x, M * K * 2));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_o1, M * N * 2));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_o4, M * N * 2));
+        BENCH_CUDA_CHECK(cudaMemset(d_wg, 0x55, q4_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_wu, 0x66, q4_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_sg, 0x3C, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_zg, 0x41, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_su, 0x3C, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_zu, 0x41, sc_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_x, 0x3C, M * K * 2));
+
+        const double us_w4_4x1 = measure_median_us([&]() {
+            for (int m = 0; m < M; ++m) {
+                BENCH_ULT_CHECK(ult_w4a16_lop3_gemv_bf16(d_wg, d_sg, d_zg, d_x + m * K, d_o1 + m * N, N, K, 0, nullptr));
+            }
+        });
+        const double us_w4_m4 = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_w4a16_lop3_gemv_m4_bf16(d_wg, d_sg, d_zg, d_x, d_o4, N, K, M, 0, nullptr));
+        });
+        print_and_record(recs, "r4_w4a16_4xM1_ref", "round4_m4", "2048x2048", us_w4_4x1, 4.0 * weight_bytes, 8.0 * N * K, stream_read_gb_s);
+        print_and_record(recs, "r4_w4a16_1xM4", "round4_m4", "2048x2048", us_w4_m4, weight_bytes, 8.0 * N * K, stream_read_gb_s);
+
+        const double us_sw_4x1 = measure_median_us([&]() {
+            for (int m = 0; m < M; ++m) {
+                BENCH_ULT_CHECK(ult_w4a16_lop3_gate_up_swiglu_bf16(d_wg, d_sg, d_zg, d_wu, d_su, d_zu, d_x + m * K, d_o1 + m * N, N, K, nullptr));
+            }
+        });
+        const double us_sw_m4 = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_w4a16_lop3_gate_up_swiglu_m4_bf16(d_wg, d_sg, d_zg, d_wu, d_su, d_zu, d_x, d_o4, N, K, M, nullptr));
+        });
+        print_and_record(recs, "r4_w4a16_swiglu_4xM1", "round4_m4", "2048x2048", us_sw_4x1, 8.0 * weight_bytes, 16.0 * N * K, stream_read_gb_s);
+        print_and_record(recs, "r4_w4a16_swiglu_1xM4", "round4_m4", "2048x2048", us_sw_m4, 2.0 * weight_bytes, 16.0 * N * K, stream_read_gb_s);
+
+        /* L2 persisting cache window paired A/B on 2 MiB W4A16 hot weight */
+        const double us_l2_off = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_w4a16_lop3_gemv_bf16(d_wg, d_sg, d_zg, d_x, d_o1, N, K, 0, nullptr));
+        });
+        const ult_status_t pin_st = ult_l2_pin_window(d_wg, q4_bytes, 1.0f, nullptr);
+        const double us_l2_on = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_w4a16_lop3_gemv_bf16(d_wg, d_sg, d_zg, d_x, d_o1, N, K, 0, nullptr));
+        });
+        if (pin_st == ULT_OK) {
+            BENCH_ULT_CHECK(ult_l2_reset_window(nullptr));
+        }
+        print_and_record(recs, "r4_l2_unpinned_2MB", "round4_l2", "2048x2048", us_l2_off, weight_bytes, 2.0 * N * K, stream_read_gb_s);
+        print_and_record(recs, "r4_l2_pinned_2MB", "round4_l2", "2048x2048", us_l2_on, weight_bytes, 2.0 * N * K, stream_read_gb_s);
+
+        /* Q4_K M=4 vs 4x M=1 */
+        const size_t q4k_bytes = static_cast<size_t>(N) * (K / 256) * sizeof(BlockQ4_K);
+        BlockQ4_K* d_q4k = nullptr;
+        BlockQ8_1* d_q8  = nullptr;
+        BENCH_CUDA_CHECK(cudaMalloc(&d_q4k, q4k_bytes));
+        BENCH_CUDA_CHECK(cudaMalloc(&d_q8, M * n_q8 * sizeof(BlockQ8_1)));
+        BENCH_CUDA_CHECK(cudaMemset(d_q4k, 0x35, q4k_bytes));
+        BENCH_CUDA_CHECK(cudaMemset(d_q8, 0x11, M * n_q8 * sizeof(BlockQ8_1)));
+
+        const double us_q4k_4x1 = measure_median_us([&]() {
+            for (int m = 0; m < M; ++m) {
+                BENCH_ULT_CHECK(ult_quant_gemv_q4k(d_q4k, d_q8 + m * n_q8, d_o1 + m * N, N, K, nullptr));
+            }
+        });
+        const double us_q4k_m4 = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_quant_gemv_q4k_m4(d_q4k, d_q8, d_o4, N, K, M, nullptr));
+        });
+        print_and_record(recs, "r4_q4k_4xM1_ref", "round4_m4", "2048x2048", us_q4k_4x1, 4.0 * q4k_bytes, 8.0 * N * K, stream_read_gb_s);
+        print_and_record(recs, "r4_q4k_1xM4", "round4_m4", "2048x2048", us_q4k_m4, q4k_bytes, 8.0 * N * K, stream_read_gb_s);
+
+        /* Fused residual_rmsnorm_q8_1 vs unfused (rmsnorm_bf16 + quantize_bf16_to_q8_1) */
+        const double us_norm_unfused = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_rmsnorm_bf16(d_x, d_sg, d_o1, 1, K, 1e-5f, nullptr));
+            BENCH_ULT_CHECK(ult_quantize_bf16_to_q8_1(d_o1, d_q8, 1, K, nullptr));
+        });
+        const double us_norm_fused = measure_median_us([&]() {
+            BENCH_ULT_CHECK(ult_residual_rmsnorm_q8_1_bf16(d_x, d_x, d_sg, d_o4, d_q8, 1, K, 1e-5f, nullptr));
+        });
+        const double norm_bytes = static_cast<double>(3 * K * 2 + n_q8 * sizeof(BlockQ8_1));
+        print_and_record(recs, "r4_norm_q8_unfused", "round4_fuse", "1x2048", us_norm_unfused, norm_bytes, 0.0, stream_read_gb_s);
+        print_and_record(recs, "r4_res_rmsnorm_q8_fused", "round4_fuse", "1x2048", us_norm_fused, norm_bytes, 0.0, stream_read_gb_s);
+
+        BENCH_CUDA_CHECK(cudaFree(d_q4k));
+        BENCH_CUDA_CHECK(cudaFree(d_q8));
+        BENCH_CUDA_CHECK(cudaFree(d_wg));
+        BENCH_CUDA_CHECK(cudaFree(d_wu));
+        BENCH_CUDA_CHECK(cudaFree(d_sg));
+        BENCH_CUDA_CHECK(cudaFree(d_zg));
+        BENCH_CUDA_CHECK(cudaFree(d_su));
+        BENCH_CUDA_CHECK(cudaFree(d_zu));
+        BENCH_CUDA_CHECK(cudaFree(d_x));
+        BENCH_CUDA_CHECK(cudaFree(d_o1));
+        BENCH_CUDA_CHECK(cudaFree(d_o4));
+    }
+
     std::printf("====================================================================================================\n");
 
     if (!json_path.empty()) {

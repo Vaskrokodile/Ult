@@ -20,6 +20,15 @@ ult_status_t launch_rmsnorm_bf16(
     void*           stream
 );
 
+ult_status_t l2_pin_window(
+    const void* ptr,
+    size_t      bytes,
+    float       hit_ratio,
+    void*       stream
+);
+
+ult_status_t l2_reset_window(void* stream);
+
 } /* namespace ult::detail */
 
 #endif /* ULT_CORE_RUNTIME_INTERNAL_HPP */

@@ -340,7 +340,9 @@ void gqa_decode_f16_kernel(
 }
 
 /* Fused 1-launch BlockQ4_K Gate + Up + exact IEEE SwiGLU GEMV (reads Q8_1 once!).
- * __launch_bounds__(128, 6) keeps REG <= 80, STACK:0, LOCAL:0 (was REG:123!). */
+ * 4-lanes-per-block (b_lane = lid >> 2, c = lid & 3, b += 8) eliminates the
+ * 75-87.5% warp-lane underutilization on LFM2 (n_blocks=4) and LFM3 (n_blocks=8).
+ * Sequential gate-then-up passes keep __launch_bounds__(128, 6), STACK:0, LOCAL:0. */
 __global__ __launch_bounds__(128, 6)
 void gemv_q4k_swiglu_kernel(
     const BlockQ4_K* __restrict__ w_gate,
@@ -355,19 +357,59 @@ void gemv_q4k_swiglu_kernel(
     const int row = static_cast<int>(blockIdx.x) * 4 + wid;
     if (row >= out_features) return;
 
-    const size_t off = static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
-    const BlockQ4_K* gw = w_gate + off;
-    const BlockQ4_K* uw = w_up + off;
-    float ga = 0.0f;
-    for (int b = lid; b < n_blocks; b += 32) {
-        ga += ult::quant::vecdot_q4_k_q8_1(gw + b, activations + (b << 3));
-    }
-    ga = ult::warp_reduce_sum(ga);
-    float ua = 0.0f;
-    for (int b = lid; b < n_blocks; b += 32) {
-        ua += ult::quant::vecdot_q4_k_q8_1(uw + b, activations + (b << 3));
-    }
-    ua = ult::warp_reduce_sum(ua);
+    const size_t off    = static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
+    const int    b_lane = lid >> 2;
+    const int    c      = lid & 3;
+    const int    shift0 = (c & 1) * 16;
+    const int    shift1 = shift0 + 8;
+
+    auto dot_row = [&](const BlockQ4_K* row_w) -> float {
+        float acc = 0.0f;
+        for (int b = b_lane; b < n_blocks; b += 8) {
+            const BlockQ4_K* blk = row_w + b;
+            const float d    = ult::f16_to_f32(__ldg(&blk->d));
+            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+
+            uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+
+            const uint32_t d_pack = (c < 2) ? d03 : d47;
+            const uint32_t m_pack = (c < 2) ? m03 : m47;
+            const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
+            const float sc1 = static_cast<float>((d_pack >> shift1) & 0xFFu);
+            const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
+            const float mn1 = static_cast<float>((m_pack >> shift1) & 0xFFu);
+
+            const BlockQ8_1* bq0 = activations + (b << 3) + (2 * c + 0);
+            const BlockQ8_1* bq1 = activations + (b << 3) + (2 * c + 1);
+            const int32_t* x0_u32 = reinterpret_cast<const int32_t*>(bq0->qs);
+            const int32_t* x1_u32 = reinterpret_cast<const int32_t*>(bq1->qs);
+            const uint8_t* qs_ptr = blk->qs + c * 32;
+
+            int32_t dot0 = 0;
+            int32_t dot1 = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t v = ult::quant::load_u32_a4(qs_ptr + k * 4);
+                dot0 = ult::quant::dp4a(static_cast<int32_t>(v & 0x0F0F0F0Fu), __ldg(x0_u32 + k), dot0);
+                dot1 = ult::quant::dp4a(static_cast<int32_t>((v >> 4) & 0x0F0F0F0Fu), __ldg(x1_u32 + k), dot1);
+            }
+
+            const float dx0 = ult::f16_to_f32(__ldg(&bq0->d_f16));
+            const float sx0 = ult::f16_to_f32(__ldg(&bq0->s_f16));
+            const float dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16));
+            const float sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
+
+            const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dot0),
+                                     sc1 * dx1 * static_cast<float>(dot1));
+            const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
+            acc = fmaf(d, sum_d, fmaf(-dmin, sum_m, acc));
+        }
+        return ult::warp_reduce_sum(acc);
+    };
+
+    const float ga = dot_row(w_gate + off);
+    const float ua = dot_row(w_up + off);
     if (lid == 0) {
         out_bf16[row] = ult::f32_to_bf16(ult::silu_exact(ga) * ua);
     }
@@ -384,22 +426,28 @@ void add_bf16_kernel(
     if (i < n) dst[i] = ult::f32_to_bf16(ult::bf16_to_f32(dst[i]) + ult::bf16_to_f32(b[i]));
 }
 
+/* 2-Stage Multi-Block Argmax (32 x 256 -> 1 x 32) with optional GPU token chaining
+ * for zero-sync autoregressive CUDA Graph replay. */
+constexpr int kArgmaxBlocks = 32;
+
 __global__ __launch_bounds__(256, 4)
-void argmax_bf16_kernel(
+void argmax_bf16_stage1_kernel(
     const uint16_t* __restrict__ logits,
-    int32_t*        __restrict__ out_tok,
-    int32_t*        __restrict__ d_pos,
+    float*          __restrict__ part_val,
+    int32_t*        __restrict__ part_idx,
     int                          vocab
 ) {
     __shared__ float   s_v[8];
     __shared__ int32_t s_i[8];
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lid = tid & 31;
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int wid    = tid >> 5;
+    const int lid    = tid & 31;
+    const int bid    = static_cast<int>(blockIdx.x);
+    const int stride = kArgmaxBlocks * 256;
 
     float   bv = -FLT_MAX;
-    int32_t bi = 0;
-    for (int i = tid; i < vocab; i += 256) {
+    int32_t bi = INT32_MAX;
+    for (int i = bid * 256 + tid; i < vocab; i += stride) {
         const float v = ult::bf16_to_f32(logits[i]);
         if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
     }
@@ -419,9 +467,42 @@ void argmax_bf16_kernel(
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         if (lid == 0) {
-            *out_tok = wi;
-            if (d_pos != nullptr) *d_pos = (*d_pos) + 1;
+            part_val[bid] = wv;
+            part_idx[bid] = wi;
         }
+    }
+}
+
+__global__ __launch_bounds__(32, 1)
+void argmax_bf16_stage2_kernel(
+    const float*   __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    int32_t*       __restrict__ out_tok,
+    int32_t*       __restrict__ d_pos,
+    int32_t*       __restrict__ d_tok_in_chain,
+    int32_t*       __restrict__ d_gen_ring,
+    int32_t*       __restrict__ d_gen_idx,
+    int                         gen_ring_cap
+) {
+    const int lid = static_cast<int>(threadIdx.x);
+    float   wv = (lid < kArgmaxBlocks) ? part_val[lid] : -FLT_MAX;
+    int32_t wi = (lid < kArgmaxBlocks) ? part_idx[lid] : INT32_MAX;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_down_sync(0xffffffffu, wv, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
+        if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+    }
+    if (lid == 0) {
+        if (out_tok != nullptr) *out_tok = wi;
+        if (d_tok_in_chain != nullptr) *d_tok_in_chain = wi;
+        if (d_gen_ring != nullptr && d_gen_idx != nullptr) {
+            const int g = *d_gen_idx;
+            if (g >= 0 && g < gen_ring_cap) {
+                d_gen_ring[g] = wi;
+            }
+            *d_gen_idx = g + 1;
+        }
+        if (d_pos != nullptr) *d_pos = (*d_pos) + 1;
     }
 }
 
@@ -454,8 +535,22 @@ void launch_q4k_swiglu(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1
 void launch_add_bf16(uint16_t* dst, const uint16_t* b, int n, cudaStream_t s) {
     add_bf16_kernel<<<(n + 127) / 128, 128, 0, s>>>(dst, b, n);
 }
-void launch_argmax_bf16(const uint16_t* logits, int32_t* out_tok, int32_t* d_pos, int vocab, cudaStream_t s) {
-    argmax_bf16_kernel<<<1, 256, 0, s>>>(logits, out_tok, d_pos, vocab);
+void launch_argmax_bf16_2stage(
+    const uint16_t* logits,
+    float*          part_val,
+    int32_t*        part_idx,
+    int32_t*        out_tok,
+    int32_t*        d_pos,
+    int32_t*        d_tok_in_chain,
+    int32_t*        d_gen_ring,
+    int32_t*        d_gen_idx,
+    int             gen_ring_cap,
+    int             vocab,
+    cudaStream_t    s
+) {
+    argmax_bf16_stage1_kernel<<<kArgmaxBlocks, 256, 0, s>>>(logits, part_val, part_idx, vocab);
+    argmax_bf16_stage2_kernel<<<1, 32, 0, s>>>(
+        part_val, part_idx, out_tok, d_pos, d_tok_in_chain, d_gen_ring, d_gen_idx, gen_ring_cap);
 }
 
 } /* namespace ult::runtime::ops */

@@ -66,4 +66,56 @@ theorem gemv_m4_out_in_bounds (N r m : Nat) (hr : r < N) (hm : m < 4) :
   rw [Nat.add_mul, Nat.one_mul] at this
   omega
 
+/-- AVX2 32-byte SIMD chunk coverage:
+    for any `K` divisible by 32 and any element index `i < K`,
+    chunk `c = i / 32 < K / 32`, lane `l = i % 32 < 32`, and `c * 32 + l = i`. -/
+theorem avx2_chunk32_covers (K i : Nat) (hi : i < K) :
+    i / 32 < (K + 31) / 32 ∧ i % 32 < 32 ∧ (i / 32) * 32 + (i % 32) = i := by
+  have h1 : i / 32 < (K + 31) / 32 := by omega
+  have h2 : i % 32 < 32 := Nat.mod_lt i (by decide)
+  have h3 : (i / 32) * 32 + (i % 32) = i := by
+    have hd := Nat.div_add_mod i 32
+    omega
+  exact ⟨h1, h2, h3⟩
+
+/-- Ampere L2 persisting cache window clamping:
+    `clamped = min req (min max_persist max_window)` never exceeds hardware limits or `req`. -/
+theorem l2_persist_window_clamped (req max_persist max_window : Nat) :
+    let cap     := Nat.min max_persist max_window
+    let clamped := Nat.min req cap
+    clamped ≤ req ∧ clamped ≤ max_persist ∧ clamped ≤ max_window := by
+  dsimp only
+  refine ⟨Nat.min_le_left req _, ?_, ?_⟩
+  · exact Nat.le_trans (Nat.min_le_right req _) (Nat.min_le_left max_persist max_window)
+  · exact Nat.le_trans (Nat.min_le_right req _) (Nat.min_le_right max_persist max_window)
+
+/-- 2-stage deterministic argmax tie-breaking relation (higher value wins; ties go to lower index).
+    Strictly associative merge preserves exact global winner across any partition into 32 blocks. -/
+def argmaxBetter (a b : Int × Nat) : Bool :=
+  (a.1 > b.1) || (a.1 == b.1 && a.2 < b.2)
+
+def argmaxMerge (a b : Int × Nat) : Int × Nat :=
+  if argmaxBetter b a then b else a
+
+theorem two_stage_argmax_exact (a b c : Int × Nat) :
+    argmaxMerge (argmaxMerge a b) c = argmaxMerge a (argmaxMerge b c) := by
+  have hb_iff (x y : Int × Nat) :
+      argmaxBetter x y = true ↔ (x.1 > y.1 ∨ (x.1 = y.1 ∧ x.2 < y.2)) := by
+    simp [argmaxBetter]
+  by_cases h1 : argmaxBetter b a = true
+  · by_cases h2 : argmaxBetter c b = true
+    · have h3 : argmaxBetter c a = true := by
+        rw [hb_iff] at h1 h2 ⊢; omega
+      simp [argmaxMerge, h1, h2, h3]
+    · simp [argmaxMerge, h1, h2]
+  · by_cases h2 : argmaxBetter c b = true
+    · simp [argmaxMerge, h1, h2]
+    · have h3 : argmaxBetter c a ≠ true := by
+        intro hc
+        rw [hb_iff] at hc
+        have h1' : ¬(b.1 > a.1 ∨ (b.1 = a.1 ∧ b.2 < a.2)) := by rwa [← hb_iff]
+        have h2' : ¬(c.1 > b.1 ∨ (c.1 = b.1 ∧ c.2 < b.2)) := by rwa [← hb_iff]
+        omega
+      simp [argmaxMerge, h1, h2, h3]
+
 end Ult.Formal.CubinAbiAndBounds

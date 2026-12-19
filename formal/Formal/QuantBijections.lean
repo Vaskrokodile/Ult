@@ -71,4 +71,27 @@ theorem q6k_reconstruct_exact (ql : Fin 16) (qh : Fin 4) :
   revert ql qh
   decide
 
+/-- 4-lanes-per-block Q4_K warp mapping: `(lane / 4, lane % 4)` is a bijection on `Fin 32`
+    to `(b_lane ∈ 0..7, c ∈ 0..3)` with exact inverse `4 * b_lane + c = lane`. -/
+theorem q4k_4lane_mapping_bijection (lane : Fin 32) :
+    let b_lane := lane.val / 4
+    let c      := lane.val % 4
+    b_lane < 8 ∧ c < 4 ∧ 4 * b_lane + c = lane.val := by
+  omega
+
+/-- Multi-token (`M=4`) W4A16 weight-reuse linearity:
+    sharing decoded `(q - 8)` and `(8 - z)` across tokens `m` yields the exact affine dot
+    `s * ((q - 8) * x_m + (8 - z) * x_m) = s * (q - z) * x_m` with zero cross-token mixing. -/
+theorem m4_weight_reuse_linearity (s q z x0 x1 x2 x3 : Int) :
+    let step (x : Int) := s * ((q - 8) * x + (8 - z) * x)
+    step x0 = s * (q - z) * x0 ∧
+    step x1 = s * (q - z) * x1 ∧
+    step x2 = s * (q - z) * x2 ∧
+    step x3 = s * (q - z) * x3 := by
+  have h (x : Int) : s * ((q - 8) * x + (8 - z) * x) = s * (q - z) * x := by
+    rw [← Int.add_mul]
+    have hqz : (q - 8) + (8 - z) = q - z := by omega
+    rw [hqz, Int.mul_assoc]
+  exact ⟨h x0, h x1, h x2, h x3⟩
+
 end Ult.Formal.QuantBijections
