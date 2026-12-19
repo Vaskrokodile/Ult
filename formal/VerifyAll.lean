@@ -30,6 +30,10 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_safety
 #print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_progress
 #print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_targets_strict_mono
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_ne
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_involutive
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_last_arriver_unique
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_epoch_parity
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm

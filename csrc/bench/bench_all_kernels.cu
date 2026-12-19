@@ -780,12 +780,78 @@ int main(int argc, char** argv) {
             const double total_bytes = bytes_per_layer * static_cast<double>(num_layers);
             const double total_flops = 2.0 * static_cast<double>(num_layers) * (2.0 * H * H + 3.0 * H * I);
 
-            const double us = measure_median_us([&]() {
-                BENCH_ULT_CHECK(ult_megakernel_decode_step(&params, nullptr, num_layers, 3, nullptr));
-            }, 20, 80);
-            print_and_record(recs, "ult_megakernel_decode_step", "megakernel", label,
-                             us, total_bytes, total_flops, stream_read_gb_s);
+            uint32_t* d_bar = nullptr;
+            BENCH_CUDA_CHECK(cudaMalloc(&d_bar, 2 * sizeof(uint32_t)));
+            BENCH_CUDA_CHECK(cudaMemset(d_bar, 0, 2 * sizeof(uint32_t)));
 
+            /* Build fused v2 tape (6 ops/layer vs 9 ops/layer: fuses Residual+RMSNorm & GEMV+Residual!) */
+            std::vector<UltMegaOp> h_ops_fused;
+            for (int l = 0; l < num_layers; ++l) {
+                UltMegaOp op{};
+                /* 1. W4A16 in_proj */
+                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
+                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp;
+                h_ops_fused.push_back(op);
+                /* 2. ShortConv L=7 */
+                op = {}; op.op_type = ULT_MEGA_OP_SHORTCONV_L7; op.dim_k = H; op.aux_u32 = 7;
+                op.flags = ULT_MEGA_FLAG_NO_STATE_UPDATE;
+                op.src_a = d_tmp; op.src_b = d_cw; op.dst = d_tmp; op.aux_ptr = d_st;
+                h_ops_fused.push_back(op);
+                /* 3. Fused W4A16 out_proj + Residual */
+                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
+                op.scalar_f32 = 1.0f; op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.aux_ptr = d_x; op.dst = d_tmp;
+                h_ops_fused.push_back(op);
+                /* 4. Fused Residual + RMSNorm (updates d_x and writes norm to d_tmp) */
+                op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
+                op.src_a = d_x; op.src_b = d_tmp; op.src_c = d_rw; op.aux_ptr = d_x; op.dst = d_tmp;
+                h_ops_fused.push_back(op);
+                /* 5. Fused SwiGLU Gate+Up */
+                op = {}; op.op_type = ULT_MEGA_OP_SWIGLU_MLP; op.dim_m = I; op.dim_k = H; op.aux_u32 = 32;
+                op.src_a = d_tmp; op.src_b = d_wgu; op.src_c = d_sgu; op.dst = d_mlp;
+                h_ops_fused.push_back(op);
+                /* 6. Fused W4A16 down_proj + Residual -> d_x */
+                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = H; op.dim_k = I; op.aux_u32 = 32;
+                op.scalar_f32 = 1.0f; op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.aux_ptr = d_x; op.dst = d_x;
+                h_ops_fused.push_back(op);
+            }
+            h_ops_fused.push_back(end_op);
+            UltMegaOp* d_ops_fused = nullptr;
+            BENCH_CUDA_CHECK(cudaMalloc(&d_ops_fused, h_ops_fused.size() * sizeof(UltMegaOp)));
+            BENCH_CUDA_CHECK(cudaMemcpy(d_ops_fused, h_ops_fused.data(), h_ops_fused.size() * sizeof(UltMegaOp), cudaMemcpyHostToDevice));
+            UltMegaDecodeParams params_fused{d_ops_fused, static_cast<int>(h_ops_fused.size()), H, 0};
+
+            const double us_v1 = measure_median_us([&]() {
+                BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v1_ref(&params, nullptr, num_layers, 3, nullptr));
+            }, 15, 60);
+            print_and_record(recs, "ult_mega_v1_ref_cpasync", "megakernel", label,
+                             us_v1, total_bytes, total_flops, stream_read_gb_s);
+
+            const double us_v2_cg = measure_median_us([&]() {
+                BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params, nullptr, num_layers, 3, nullptr, 0, nullptr));
+            }, 15, 60);
+            print_and_record(recs, "ult_mega_v2_cg_9op", "megakernel", label,
+                             us_v2_cg, total_bytes, total_flops, stream_read_gb_s);
+
+            const double us_v2_sense = measure_median_us([&]() {
+                BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params, nullptr, num_layers, 3, d_bar, 1, nullptr));
+            }, 15, 60);
+            print_and_record(recs, "ult_mega_v2_sense_9op", "megakernel", label,
+                             us_v2_sense, total_bytes, total_flops, stream_read_gb_s);
+
+            const double us_v2_fused_cg = measure_median_us([&]() {
+                BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params_fused, nullptr, num_layers, 3, nullptr, 0, nullptr));
+            }, 15, 60);
+            print_and_record(recs, "ult_mega_v2_fused6op_cg", "megakernel", label,
+                             us_v2_fused_cg, total_bytes, total_flops, stream_read_gb_s);
+
+            const double us_v2_fused_sn = measure_median_us([&]() {
+                BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params_fused, nullptr, num_layers, 3, d_bar, 1, nullptr));
+            }, 15, 60);
+            print_and_record(recs, "ult_mega_v2_fused6op_sn", "megakernel", label,
+                             us_v2_fused_sn, total_bytes, total_flops, stream_read_gb_s);
+
+            BENCH_CUDA_CHECK(cudaFree(d_bar));
+            BENCH_CUDA_CHECK(cudaFree(d_ops_fused));
             BENCH_CUDA_CHECK(cudaFree(d_ops));
             BENCH_CUDA_CHECK(cudaFree(d_x));
             BENCH_CUDA_CHECK(cudaFree(d_tmp));

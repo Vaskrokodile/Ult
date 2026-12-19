@@ -16,12 +16,17 @@ extern "C" {
  * ========================================================================= */
 
 typedef enum UltMegaOpType {
-    ULT_MEGA_OP_END          = 0u,
-    ULT_MEGA_OP_RMSNORM      = 1u,
-    ULT_MEGA_OP_W4A16_GEMV   = 2u,
-    ULT_MEGA_OP_SHORTCONV_L7 = 3u,
-    ULT_MEGA_OP_RESIDUAL_ADD = 4u,
-    ULT_MEGA_OP_SWIGLU_MLP   = 5u
+    ULT_MEGA_OP_END                 = 0u,
+    ULT_MEGA_OP_RMSNORM             = 1u,
+    ULT_MEGA_OP_W4A16_GEMV          = 2u,
+    ULT_MEGA_OP_SHORTCONV_L7        = 3u,
+    ULT_MEGA_OP_RESIDUAL_ADD        = 4u,
+    ULT_MEGA_OP_SWIGLU_MLP          = 5u,
+    ULT_MEGA_OP_W4A16_GEMV_RESIDUAL = 6u, /* dst[r] = resid[r] + scale * (W @ x)[r] (aux_ptr = resid) */
+    ULT_MEGA_OP_RESIDUAL_RMSNORM    = 7u, /* h = a + b; dst = rmsnorm(h, src_c); if aux_ptr != null: *aux_ptr = h */
+    ULT_MEGA_OP_Q4K_GEMV            = 8u, /* native GGUF BlockQ4_K GEMV (src_a = BlockQ8_1*, src_b = BlockQ4_K*) */
+    ULT_MEGA_OP_Q4K_SWIGLU          = 9u, /* fused native Q4_K Gate+Up+SwiGLU (src_a = Q8_1*, src_b = gate, src_c = up) */
+    ULT_MEGA_OP_ARGMAX_BF16         = 11u /* dim_k = vocab, src_a = logits_bf16, dst = int32_t* out_tok */
 } UltMegaOpType;
 
 /* Per-op execution flags */
@@ -94,7 +99,7 @@ typedef struct UltMegaDecodeParams {
     const UltMegaOp* d_ops;
     int              num_ops;
     int              hidden_dim;
-    int              reserved;
+    int              reserved; /* 0 = pure W4A16 fast megakernel, 1 = mixed Q4_K + W4A16 megakernel */
 } UltMegaDecodeParams;
 
 /* Optional device scratch workspace passed as workspace */
@@ -122,13 +127,15 @@ namespace megakernel {
  * into page[stage ^ 1] while the current tile computes from page[stage].
  * ========================================================================= */
 
-static constexpr uint32_t kPageBytes       = 16384u; /* 16 KiB per SMEM page */
-static constexpr uint32_t kNumPages        = 2u;     /* 2-stage ping-pong */
-static constexpr uint32_t kPagedSmemBytes  = kPageBytes * kNumPages; /* 32 KiB */
-static constexpr uint32_t kBlockThreads    = 256u;   /* 8 warps per SM block */
+static constexpr uint32_t kPageBytes       = 16384u; /* 16 KiB per SMEM page (v1 ref) */
+static constexpr uint32_t kNumPages        = 2u;     /* 2-stage ping-pong (v1 ref) */
+static constexpr uint32_t kPagedSmemBytes  = kPageBytes * kNumPages; /* 32 KiB (v1 ref) */
+static constexpr uint32_t kBlockThreads    = 256u;   /* v1 ref: 8 warps/CTA */
 static constexpr uint32_t kWarpsPerBlock   = kBlockThreads / 32u;
-static constexpr uint32_t kActCacheElems   = 4096u;  /* 8 KiB static FP16x2 activation cache (512 x uint4) */
-static constexpr uint32_t kW4GroupSize     = 32u;    /* 32 int4 weights = 16 bytes = 1 cp.async */
+static constexpr uint32_t kV2BlockThreads  = 128u;   /* v2: 4 warps/CTA -> 2-3x higher occ */
+static constexpr uint32_t kV2WarpsPerBlock = kV2BlockThreads / 32u;
+static constexpr uint32_t kActCacheElems   = 8192u;  /* 16 KiB static FP16x2 act cache (1024 x uint4, covers dim_k<=8192!) */
+static constexpr uint32_t kW4GroupSize     = 32u;    /* 32 int4 weights = 16 bytes = 1 LDG.E.128 */
 static constexpr uint32_t kShortConvLen    = 7u;
 static constexpr uint32_t kShortConvStateL = 6u;     /* L - 1 history slots in ring buffer */
 
@@ -139,11 +146,33 @@ struct alignas(16) UltMegaSmemPages {
 static_assert(sizeof(UltMegaSmemPages) == kPagedSmemBytes,
               "UltMegaSmemPages must be exactly 2 x 16 KiB (32768 bytes)");
 
-/* Query the exact cooperative grid block count that will be used on device_id */
+/* Query the exact cooperative grid block count for v2 (default) on device_id */
 ULT_API ult_status_t query_cooperative_grid_blocks(
     int  device_id,
     int* out_grid_blocks,
     int* out_blocks_per_sm
+);
+
+/* Megakernel v2 launcher (barrier_mode: 0 = cg::grid.sync(), 1 = lock-free atomic ticket barrier).
+ * When barrier_mode == 1, d_barrier_counter must point to a valid zero-initialized uint32_t device word
+ * (reset to 0 before each launch, or automatically reset inside block 0 epilogue when launch completes). */
+ULT_API ult_status_t ult_megakernel_decode_step_v2(
+    const void* layer_params,
+    void*       workspace,
+    int         num_layers,
+    int         position,
+    uint32_t*   d_barrier_counter,
+    int         barrier_mode,
+    void*       stream
+);
+
+/* Preserved v1 reference launcher for apples-to-apples paired A/B benchmarks. */
+ULT_API ult_status_t ult_megakernel_decode_step_v1_ref(
+    const void* layer_params,
+    void*       workspace,
+    int         num_layers,
+    int         position,
+    void*       stream
 );
 
 } /* namespace megakernel */
