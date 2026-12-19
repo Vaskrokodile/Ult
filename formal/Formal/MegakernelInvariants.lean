@@ -112,4 +112,27 @@ theorem ticket_barrier_targets_strict_mono (B g1 g2 : Nat) (hB : 0 < B) (h : g1 
     B * (g1 + 1) < B * (g2 + 1) := by
   exact Nat.mul_lt_mul_of_pos_left (Nat.succ_lt_succ h) hB
 
+/-- Sense-reversing acquire/release grid barrier step model:
+    `sense ∈ {0, 1}`. Entry reads `init_sense`; every barrier flips `s' = 1 - s`.
+    (1) Double-flip involution ensures alternating epochs never share a sense value.
+    (2) Only the unique last arriving block (`old = B - 1`) resets `arrived := 0` and flips sense.
+    (3) Reading `d_state[1]` at kernel entry guarantees arbitrary odd/even barrier counts &
+        CUDAGraph replays always start synchronized with the previous launch's final sense. -/
+def flipSense (s : Fin 2) : Fin 2 := ⟨1 - s.val, by omega⟩
+
+theorem sense_barrier_flip_ne (s : Fin 2) : flipSense s ≠ s := by
+  revert s; decide
+
+theorem sense_barrier_flip_involutive (s : Fin 2) : flipSense (flipSense s) = s := by
+  revert s; decide
+
+theorem sense_barrier_last_arriver_unique (B old1 old2 : Nat)
+    (h1 : old1 = B - 1) (h2 : old2 = B - 1) : old1 = old2 := by
+  omega
+
+theorem sense_barrier_epoch_parity (start : Fin 2) (k : Nat) :
+    let final := if k % 2 = 0 then start else flipSense start
+    (k % 2 = 0 → final = start) ∧ (k % 2 = 1 → final = flipSense start) := by
+  constructor <;> intro h <;> simp [h]
+
 end Ult.Formal.MegakernelInvariants

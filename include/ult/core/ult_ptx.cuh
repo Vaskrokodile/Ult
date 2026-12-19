@@ -82,6 +82,50 @@ __device__ __forceinline__ uint4 ldg_u4(const void* ptr) {
     return val;
 }
 
+__device__ __forceinline__ uint4 ldg_u4_cs(const void* ptr) {
+    uint4 val;
+    asm("ld.global.cs.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+        : "l"(ptr));
+    return val;
+}
+
+__device__ __forceinline__ uint4 ldg_u4_l1_noalloc(const void* ptr) {
+    uint4 val;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
+        : "l"(ptr));
+    return val;
+}
+
+/* Acquire-ordered GPU-scope load for lock-free atomic ticket grid barrier (sm_70+). */
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.global.acquire.gpu.u32 %0, [%1];"
+                 : "=r"(val)
+                 : "l"(ptr)
+                 : "memory");
+    return val;
+}
+
+/* Release-ordered GPU-scope store for lock-free grid barrier (sm_70+). */
+__device__ __forceinline__ void st_release_gpu_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.global.release.gpu.u32 [%0], %1;"
+                 :
+                 : "l"(ptr), "r"(val)
+                 : "memory");
+}
+
+/* Release-ordered GPU-scope atomic increment for ticket grid barrier (sm_70+). */
+__device__ __forceinline__ uint32_t atom_add_release_gpu_u32(uint32_t* ptr, uint32_t inc) {
+    uint32_t old;
+    asm volatile("atom.global.release.gpu.add.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(ptr), "r"(inc)
+                 : "memory");
+    return old;
+}
+
 #endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
 
 } /* namespace ptx */

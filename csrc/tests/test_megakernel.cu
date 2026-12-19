@@ -945,3 +945,244 @@ ULT_TEST(megakernel_4layer_benchmark_500_iters) {
     ULT_CHECK(mega_us_per_step > 0.0);
     ULT_CHECK(seq_us_per_step > 0.0);
 }
+
+ULT_TEST(megakernel_v2_fused_ops_and_sense_barrier) {
+    using namespace ult::megakernel;
+
+    /* 1. Test W4A16_GEMV_RESIDUAL + RESIDUAL_RMSNORM + ARGMAX_BF16 + Q4K_GEMV + Q4K_SWIGLU
+     *    across BOTH cg::grid.sync() (mode=0) and PTX sense-reversing barrier (mode=1). */
+    constexpr uint32_t kH = 256u;
+    constexpr uint32_t kI = 512u;
+    constexpr uint32_t kVocab = 1024u;
+    constexpr uint32_t kNumGroupsH = kH / 32u;
+    constexpr uint32_t kSuperH = kH / 256u;
+    constexpr float kEps = 1.0e-5f;
+
+    std::mt19937 rng(20261219u);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::uniform_real_distribution<float> sdist(0.01f, 0.08f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    std::vector<uint16_t> h_x(kH), h_resid(kH), h_rw(kH), h_logits(kVocab);
+    for (uint32_t i = 0; i < kH; ++i) {
+        h_x[i]     = ult::f32_to_bf16(dist(rng));
+        h_resid[i] = ult::f32_to_bf16(dist(rng));
+        h_rw[i]    = ult::f32_to_bf16(0.5f + sdist(rng) * 8.0f);
+    }
+    int32_t cpu_argmax = 0;
+    float   cpu_max    = -1.0e30f;
+    for (uint32_t i = 0; i < kVocab; ++i) {
+        h_logits[i] = ult::f32_to_bf16(dist(rng) * 4.0f);
+        const float v = ult::bf16_to_f32(h_logits[i]);
+        if (v > cpu_max) {
+            cpu_max = v;
+            cpu_argmax = static_cast<int32_t>(i);
+        }
+    }
+    /* Force a tie at a higher index to verify lowest-index-wins determinism */
+    if (cpu_argmax > 10) {
+        h_logits[cpu_argmax + 3 < static_cast<int32_t>(kVocab) ? cpu_argmax + 3 : cpu_argmax] =
+            h_logits[cpu_argmax];
+    }
+
+    std::vector<uint8_t>  h_w(static_cast<size_t>(kH) * (kH / 2u));
+    std::vector<uint16_t> h_s(static_cast<size_t>(kH) * kNumGroupsH);
+    for (auto& b : h_w) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& s : h_s) s = ult::f32_to_bf16(sdist(rng));
+
+    /* CPU oracle: W4A16_GEMV_RESIDUAL */
+    std::vector<float> cpu_res_out(kH, 0.0f);
+    for (uint32_t r = 0; r < kH; ++r) {
+        float acc = 0.0f;
+        for (uint32_t g = 0; g < kNumGroupsH; ++g) {
+            float gd = 0.0f;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                const uint8_t b = h_w[static_cast<size_t>(r) * (kH / 2u) + g * 16u + i];
+                const float w0 = static_cast<float>(static_cast<int>(b & 0xFu) - 8);
+                const float w1 = static_cast<float>(static_cast<int>(b >> 4) - 8);
+                gd = fmaf(w0, ult::bf16_to_f32(h_x[g * 32u + i * 2u]), gd);
+                gd = fmaf(w1, ult::bf16_to_f32(h_x[g * 32u + i * 2u + 1u]), gd);
+            }
+            acc = fmaf(gd, ult::bf16_to_f32(h_s[r * kNumGroupsH + g]), acc);
+        }
+        cpu_res_out[r] = ult::bf16_to_f32(ult::f32_to_bf16(acc + ult::bf16_to_f32(h_resid[r])));
+    }
+
+    /* CPU oracle: RESIDUAL_RMSNORM(a=cpu_res_out, b=h_x, w=h_rw) */
+    std::vector<float> cpu_h(kH), cpu_norm(kH);
+    float sq = 0.0f;
+    for (uint32_t i = 0; i < kH; ++i) {
+        const float hv = ult::bf16_to_f32(ult::f32_to_bf16(cpu_res_out[i] + ult::bf16_to_f32(h_x[i])));
+        cpu_h[i] = hv;
+        sq += hv * hv;
+    }
+    const float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(kH) + kEps);
+    for (uint32_t i = 0; i < kH; ++i) {
+        cpu_norm[i] = ult::bf16_to_f32(ult::f32_to_bf16(cpu_h[i] * inv_rms * ult::bf16_to_f32(h_rw[i])));
+    }
+
+    /* Build synthetic BlockQ4_K & BlockQ8_1 fixtures for Q4K_GEMV + Q4K_SWIGLU */
+    std::vector<BlockQ8_1> h_xq8(kSuperH * 8u);
+    for (auto& blk : h_xq8) {
+        blk.d_f16 = ult::f32_to_f16(0.03f);
+        float s = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const int8_t q = static_cast<int8_t>((i * 7 + byte_dist(rng)) % 25 - 12);
+            blk.qs[i] = q;
+            s += static_cast<float>(q) * 0.03f;
+        }
+        blk.s_f16 = ult::f32_to_f16(s);
+    }
+    std::vector<BlockQ4_K> h_qg(static_cast<size_t>(kI) * kSuperH);
+    std::vector<BlockQ4_K> h_qu(static_cast<size_t>(kI) * kSuperH);
+    auto fill_q4k = [&](std::vector<BlockQ4_K>& v) {
+        for (auto& b : v) {
+            b.d    = ult::f32_to_f16(0.02f);
+            b.dmin = ult::f32_to_f16(0.005f);
+            for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(byte_dist(rng) & 0x3Fu);
+            for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(byte_dist(rng));
+        }
+    };
+    fill_q4k(h_qg);
+    fill_q4k(h_qu);
+
+    auto cpu_q4k_row = [&](const std::vector<BlockQ4_K>& mat, uint32_t r) -> float {
+        const BlockQ4_K& blk = mat[r];
+        const float d = ult::f16_to_f32(blk.d);
+        const float dm = ult::f16_to_f32(blk.dmin);
+        float sd = 0.0f, sm = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const int j0 = 2 * c, j1 = 2 * c + 1;
+            auto gsc = [&](int j) -> int {
+                if (j < 4) return blk.scales[j] & 63;
+                return (blk.scales[j + 4] & 0x0F) | ((blk.scales[j - 4] >> 6) << 4);
+            };
+            auto gmn = [&](int j) -> int {
+                if (j < 4) return blk.scales[j + 4] & 63;
+                return (blk.scales[j + 4] >> 4) | ((blk.scales[j] >> 6) << 4);
+            };
+            int32_t dot0 = 0, dot1 = 0;
+            for (int i = 0; i < 32; ++i) {
+                const uint8_t qv = blk.qs[c * 32 + i];
+                dot0 += static_cast<int32_t>(qv & 0x0F) * static_cast<int32_t>(h_xq8[j0].qs[i]);
+                dot1 += static_cast<int32_t>(qv >> 4)   * static_cast<int32_t>(h_xq8[j1].qs[i]);
+            }
+            sd += static_cast<float>(gsc(j0)) * ult::f16_to_f32(h_xq8[j0].d_f16) * static_cast<float>(dot0);
+            sd += static_cast<float>(gsc(j1)) * ult::f16_to_f32(h_xq8[j1].d_f16) * static_cast<float>(dot1);
+            sm += static_cast<float>(gmn(j0)) * ult::f16_to_f32(h_xq8[j0].s_f16);
+            sm += static_cast<float>(gmn(j1)) * ult::f16_to_f32(h_xq8[j1].s_f16);
+        }
+        return d * sd - dm * sm;
+    };
+
+    std::vector<float> cpu_q4k_lin(kI), cpu_q4k_swi(kI);
+    for (uint32_t r = 0; r < kI; ++r) {
+        const float gv = cpu_q4k_row(h_qg, r);
+        const float uv = cpu_q4k_row(h_qu, r);
+        cpu_q4k_lin[r] = gv;
+        cpu_q4k_swi[r] = ult::bf16_to_f32(ult::f32_to_bf16((gv / (1.0f + std::exp(-gv))) * uv));
+    }
+
+    /* Allocate device buffers */
+    uint16_t *d_x = nullptr, *d_resid = nullptr, *d_rw = nullptr, *d_out_res = nullptr;
+    uint16_t *d_out_h = nullptr, *d_out_norm = nullptr, *d_logits = nullptr;
+    uint16_t *d_q4k_lin = nullptr, *d_q4k_swi = nullptr, *d_s = nullptr;
+    uint8_t  *d_w = nullptr;
+    BlockQ8_1* d_xq8 = nullptr;
+    BlockQ4_K *d_qg = nullptr, *d_qu = nullptr;
+    int32_t  *d_argmax = nullptr;
+    uint32_t *d_bar = nullptr;
+    UltMegaOp* d_ops = nullptr;
+
+    auto dalloc_copy = [&](auto** ptr, const auto& vec) {
+        const size_t nb = vec.size() * sizeof(vec[0]);
+        ULT_CHECK(cudaMalloc(ptr, nb) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(*ptr, vec.data(), nb, cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    dalloc_copy(&d_x, h_x);
+    dalloc_copy(&d_resid, h_resid);
+    dalloc_copy(&d_rw, h_rw);
+    dalloc_copy(&d_w, h_w);
+    dalloc_copy(&d_s, h_s);
+    dalloc_copy(&d_logits, h_logits);
+    dalloc_copy(&d_xq8, h_xq8);
+    dalloc_copy(&d_qg, h_qg);
+    dalloc_copy(&d_qu, h_qu);
+    ULT_CHECK(cudaMalloc(&d_out_res,  kH * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_out_h,    kH * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_out_norm, kH * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_q4k_lin,  kI * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_q4k_swi,  kI * sizeof(uint16_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_argmax,   sizeof(int32_t)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_bar,      2 * sizeof(uint32_t)) == cudaSuccess);
+    ULT_CHECK(cudaMemset(d_bar, 0,    2 * sizeof(uint32_t)) == cudaSuccess);
+
+    /* Intentionally odd number of barriers (5 active ops + END) to stress sense-reversing replay! */
+    std::vector<UltMegaOp> ops;
+    UltMegaOp op{};
+    op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = kH; op.dim_k = kH; op.aux_u32 = 32;
+    op.scalar_f32 = 1.0f; op.src_a = d_x; op.src_b = d_w; op.src_c = d_s; op.aux_ptr = d_resid; op.dst = d_out_res;
+    ops.push_back(op);
+    op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_RMSNORM; op.dim_k = kH; op.scalar_f32 = kEps;
+    op.src_a = d_out_res; op.src_b = d_x; op.src_c = d_rw; op.aux_ptr = d_out_h; op.dst = d_out_norm;
+    ops.push_back(op);
+    op = {}; op.op_type = ULT_MEGA_OP_Q4K_GEMV; op.dim_m = kI; op.dim_k = kH;
+    op.src_a = d_xq8; op.src_b = d_qg; op.dst = d_q4k_lin;
+    ops.push_back(op);
+    op = {}; op.op_type = ULT_MEGA_OP_Q4K_SWIGLU; op.dim_m = kI; op.dim_k = kH;
+    op.src_a = d_xq8; op.src_b = d_qg; op.src_c = d_qu; op.dst = d_q4k_swi;
+    ops.push_back(op);
+    op = {}; op.op_type = ULT_MEGA_OP_ARGMAX_BF16; op.dim_k = kVocab;
+    op.src_a = d_logits; op.dst = d_argmax;
+    ops.push_back(op);
+    op = {}; op.op_type = ULT_MEGA_OP_END;
+    ops.push_back(op);
+    dalloc_copy(&d_ops, ops);
+
+    UltMegaDecodeParams params{};
+    params.d_ops = d_ops;
+    params.num_ops = static_cast<int>(ops.size());
+    params.hidden_dim = static_cast<int>(kH);
+    params.reserved = 1; /* mixed Q4_K + W4A16 megakernel variant */
+
+    for (int mode = 0; mode <= 1; ++mode) {
+        const int reps = (mode == 1) ? 200 : 2;
+        for (int r = 0; r < reps; ++r) {
+            ULT_CHECK_STATUS(ult_megakernel_decode_step_v2(&params, nullptr, 1, r, d_bar, mode, nullptr));
+        }
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::vector<uint16_t> g_res(kH), g_h(kH), g_norm(kH), g_qlin(kI), g_qswi(kI);
+        int32_t g_argmax = -1;
+        ULT_CHECK(cudaMemcpy(g_res.data(),  d_out_res,  kH * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(g_h.data(),    d_out_h,    kH * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(g_norm.data(), d_out_norm, kH * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(g_qlin.data(), d_q4k_lin,  kI * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(g_qswi.data(), d_q4k_swi,  kI * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(&g_argmax,   d_argmax,   4,      cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        auto bf16_cos = [](const std::vector<uint16_t>& g, const std::vector<float>& c) {
+            std::vector<float> gf(g.size());
+            for (size_t i = 0; i < g.size(); ++i) gf[i] = ult::bf16_to_f32(g[i]);
+            return ult::test::compute_cosine_f32(gf.data(), c.data(), g.size());
+        };
+        const double c_res  = bf16_cos(g_res,  cpu_res_out);
+        const double c_h    = bf16_cos(g_h,    cpu_h);
+        const double c_norm = bf16_cos(g_norm, cpu_norm);
+        const double c_qlin = bf16_cos(g_qlin, cpu_q4k_lin);
+        const double c_qswi = bf16_cos(g_qswi, cpu_q4k_swi);
+        std::printf("    [megakernel_v2 mode=%d reps=%d] res=%.6f h=%.6f norm=%.6f q4k=%.6f q4k_swi=%.6f argmax=%d/%d\n",
+                    mode, reps, c_res, c_h, c_norm, c_qlin, c_qswi, g_argmax, cpu_argmax);
+        ULT_CHECK(c_res  >= 0.99995);
+        ULT_CHECK(c_h    >= 0.99995);
+        ULT_CHECK(c_norm >= 0.99995);
+        ULT_CHECK(c_qlin >= 0.99995);
+        ULT_CHECK(c_qswi >= 0.99995);
+        ULT_CHECK(g_argmax == cpu_argmax);
+    }
+
+    cudaFree(d_x); cudaFree(d_resid); cudaFree(d_rw); cudaFree(d_out_res);
+    cudaFree(d_out_h); cudaFree(d_out_norm); cudaFree(d_logits); cudaFree(d_q4k_lin);
+    cudaFree(d_q4k_swi); cudaFree(d_s); cudaFree(d_w); cudaFree(d_xq8); cudaFree(d_qg);
+    cudaFree(d_qu); cudaFree(d_argmax); cudaFree(d_bar); cudaFree(d_ops);
+}
