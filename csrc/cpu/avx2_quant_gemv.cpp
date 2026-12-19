@@ -1,21 +1,190 @@
 #include "avx2_quant_gemv.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
-#if defined(__AVX2__) || defined(_MSC_VER)
+#if defined(_MSC_VER)
+#  include <intrin.h>
 #  include <immintrin.h>
-#  define ULT_HAVE_AVX2 1
+#  define ULT_COMPILE_AVX2 1
+#elif defined(__AVX2__)
+#  include <immintrin.h>
+#  define ULT_COMPILE_AVX2 1
 #else
-#  define ULT_HAVE_AVX2 0
+#  define ULT_COMPILE_AVX2 0
 #endif
 
 namespace ult::cpu {
+
+namespace {
+
+bool cpu_supports_avx2_fma() {
+    static const bool supported = []() -> bool {
+#if ULT_COMPILE_AVX2
+#  if defined(_MSC_VER)
+        int info[4] = {0, 0, 0, 0};
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        __cpuid(info, 1);
+        const bool osxsave = (info[2] & (1 << 27)) != 0;
+        const bool fma     = (info[2] & (1 << 12)) != 0;
+        if (!osxsave || !fma) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ull) != 0x6ull) return false;
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;
+#  elif defined(__GNUC__) || defined(__clang__)
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#  else
+        return false;
+#  endif
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+
+class PersistentPool {
+public:
+    PersistentPool() = default;
+    ~PersistentPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& th : workers_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    PersistentPool(const PersistentPool&) = delete;
+    PersistentPool& operator=(const PersistentPool&) = delete;
+
+    void parallel_for(int n_tasks, int num_threads, const std::function<void(int)>& fn) {
+        const int want_workers = std::max(0, num_threads - 1);
+        ensure_workers(want_workers);
+
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        std::exception_ptr first_exc;
+        task_fn_   = &fn;
+        exc_out_   = &first_exc;
+        n_tasks_   = n_tasks;
+        next_task_.store(0, std::memory_order_relaxed);
+        const int active = std::min(want_workers, static_cast<int>(workers_.size()));
+        if (active <= 0) {
+            try {
+                for (int t = 0; t < n_tasks; ++t) fn(t);
+            } catch (...) {
+                first_exc = std::current_exception();
+            }
+            task_fn_ = nullptr;
+            exc_out_ = nullptr;
+            if (first_exc) std::rethrow_exception(first_exc);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_workers_ = active;
+            pending_        = active;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+
+        struct WaitGuard {
+            PersistentPool* self;
+            ~WaitGuard() {
+                std::unique_lock<std::mutex> lk(self->mu_);
+                self->cv_done_.wait(lk, [&]() { return self->pending_ == 0; });
+                self->task_fn_ = nullptr;
+                self->exc_out_ = nullptr;
+            }
+        } guard{this};
+
+        run_loop();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() { return pending_ == 0; });
+            task_fn_ = nullptr;
+            exc_out_ = nullptr;
+        }
+        if (first_exc) std::rethrow_exception(first_exc);
+    }
+
+private:
+    void ensure_workers(int want) {
+        std::lock_guard<std::mutex> lk(spawn_mu_);
+        while (static_cast<int>(workers_.size()) < want) {
+            const int id = static_cast<int>(workers_.size());
+            workers_.emplace_back([this, id]() { worker_main(id); });
+        }
+    }
+    void run_loop() {
+        const int total = n_tasks_;
+        const auto* fn  = task_fn_;
+        while (true) {
+            const int idx = next_task_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= total) break;
+            try {
+                (*fn)(idx);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (exc_out_ && !(*exc_out_)) *exc_out_ = std::current_exception();
+                next_task_.store(total, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    void worker_main(int id) {
+        uint64_t seen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || (epoch_ != seen && id < active_workers_); });
+                if (stop_) return;
+                seen = epoch_;
+            }
+            run_loop();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--pending_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex call_mu_;
+    std::mutex spawn_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    const std::function<void(int)>* task_fn_ = nullptr;
+    std::exception_ptr* exc_out_ = nullptr;
+    int n_tasks_ = 0;
+    int active_workers_ = 0;
+    int pending_ = 0;
+    uint64_t epoch_ = 0;
+    bool stop_ = false;
+    std::atomic<int> next_task_{0};
+};
+
+PersistentPool& get_pool() {
+    static PersistentPool pool;
+    return pool;
+}
+
+} /* namespace */
 
 float f16_to_f32_host(uint16_t h) {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
@@ -82,7 +251,7 @@ inline float dot_w2_g64_scalar(
     return (mw != 0.0f) ? (term_w + mw * s_pair) : term_w;
 }
 
-#if ULT_HAVE_AVX2
+#if ULT_COMPILE_AVX2
 inline int32_t hsum_epi32_avx2(__m256i v) {
     const __m128i lo  = _mm256_castsi256_si128(v);
     const __m128i hi  = _mm256_extracti128_si256(v, 1);
@@ -221,6 +390,9 @@ void gemv_w2_g128_scalar(
     int                 out_features,
     int                 in_features
 ) {
+    if (!weights || !activations || !out_f32 || out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return;
+    }
     const int n_g128 = in_features / 128;
     for (int r = 0; r < out_features; ++r) {
         const BlockW2_G128* row_w = weights + static_cast<size_t>(r) * static_cast<size_t>(n_g128);
@@ -244,6 +416,9 @@ void gemv_q4k_scalar(
     int              out_features,
     int              in_features
 ) {
+    if (!weights || !activations || !out_f32 || out_features <= 0 || in_features <= 0 || (in_features % 256) != 0) {
+        return;
+    }
     const int n_blocks = in_features / 256;
     for (int r = 0; r < out_features; ++r) {
         const BlockQ4_K* row_w = weights + static_cast<size_t>(r) * static_cast<size_t>(n_blocks);
@@ -291,23 +466,28 @@ void gemv_w2_g128_avx2(
     int                 in_features,
     int                 num_threads
 ) {
-#if ULT_HAVE_AVX2
+    if (!weights || !activations || !out_f32 || out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return;
+    }
+#if ULT_COMPILE_AVX2
+    if (!cpu_supports_avx2_fma()) {
+        gemv_w2_g128_scalar(weights, activations, out_f32, out_features, in_features);
+        return;
+    }
     const int n_g128 = in_features / 128;
     const int nt = std::max(1, std::min(num_threads, out_features));
     if (nt == 1) {
         run_w2_rows_avx2(weights, activations, out_f32, 0, out_features, n_g128);
         return;
     }
-    std::vector<std::thread> threads;
-    threads.reserve(static_cast<size_t>(nt));
-    const int chunk = (out_features + nt - 1) / nt;
-    for (int t = 0; t < nt; ++t) {
+    const int n_chunks = std::min(out_features, nt * 4);
+    const int64_t chunk64 = (static_cast<int64_t>(out_features) + n_chunks - 1) / n_chunks;
+    const int chunk = static_cast<int>(chunk64);
+    get_pool().parallel_for(n_chunks, nt, [&](int t) {
         const int r0 = t * chunk;
         const int r1 = std::min(out_features, r0 + chunk);
-        if (r0 >= r1) break;
-        threads.emplace_back(run_w2_rows_avx2, weights, activations, out_f32, r0, r1, n_g128);
-    }
-    for (auto& th : threads) th.join();
+        if (r0 < r1) run_w2_rows_avx2(weights, activations, out_f32, r0, r1, n_g128);
+    });
 #else
     (void)num_threads;
     gemv_w2_g128_scalar(weights, activations, out_f32, out_features, in_features);
@@ -322,23 +502,28 @@ void gemv_q4k_avx2(
     int              in_features,
     int              num_threads
 ) {
-#if ULT_HAVE_AVX2
+    if (!weights || !activations || !out_f32 || out_features <= 0 || in_features <= 0 || (in_features % 256) != 0) {
+        return;
+    }
+#if ULT_COMPILE_AVX2
+    if (!cpu_supports_avx2_fma()) {
+        gemv_q4k_scalar(weights, activations, out_f32, out_features, in_features);
+        return;
+    }
     const int n_blocks = in_features / 256;
     const int nt = std::max(1, std::min(num_threads, out_features));
     if (nt == 1) {
         run_q4k_rows_avx2(weights, activations, out_f32, 0, out_features, n_blocks);
         return;
     }
-    std::vector<std::thread> threads;
-    threads.reserve(static_cast<size_t>(nt));
-    const int chunk = (out_features + nt - 1) / nt;
-    for (int t = 0; t < nt; ++t) {
+    const int n_chunks = std::min(out_features, nt * 4);
+    const int64_t chunk64 = (static_cast<int64_t>(out_features) + n_chunks - 1) / n_chunks;
+    const int chunk = static_cast<int>(chunk64);
+    get_pool().parallel_for(n_chunks, nt, [&](int t) {
         const int r0 = t * chunk;
         const int r1 = std::min(out_features, r0 + chunk);
-        if (r0 >= r1) break;
-        threads.emplace_back(run_q4k_rows_avx2, weights, activations, out_f32, r0, r1, n_blocks);
-    }
-    for (auto& th : threads) th.join();
+        if (r0 < r1) run_q4k_rows_avx2(weights, activations, out_f32, r0, r1, n_blocks);
+    });
 #else
     (void)num_threads;
     gemv_q4k_scalar(weights, activations, out_f32, out_features, in_features);

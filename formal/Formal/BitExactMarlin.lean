@@ -74,20 +74,26 @@ theorem marlin_bias_fp16_fields (q : Fin 16) :
   revert q
   decide
 
+/-- Exact integer decoding directly from IEEE-754 half-precision bit fields (`fp16_exp`, `fp16_mant`). -/
+def marlin_decode_from_bits (h : BitVec 16) : Nat :=
+  ((1 <<< (fp16_exp h - 15)) * (1024 + fp16_mant h)) / 1024
+
 /-- Exact integer decoding of `(0x6400 | q)`: value is literally `1024 + q` (no rounding!). -/
 def marlin_decode_value (q : Nat) : Nat :=
-  -- 2^(25-15) * (1024 + q) / 1024 = 1024 + q
-  ((1 <<< (25 - 15)) * (1024 + q)) / 1024
+  marlin_decode_from_bits (kBiasLo ||| (BitVec.ofNat 16 q))
 
 theorem marlin_decode_exact (q : Fin 16) :
     marlin_decode_value q.val = 1024 + q.val := by
-  simp [marlin_decode_value]
+  revert q
+  decide
 
 /-- Exact bias subtraction: `(1024 + q) - 1032 = q - 8 ∈ [-8, 7]` for every nibble q ∈ [0..15]. -/
 theorem marlin_center_sub_exact (q : Fin 16) :
     let centered : Int := (marlin_decode_value q.val : Int) - 1032
     centered = (q.val : Int) - 8 ∧ -8 ≤ centered ∧ centered ≤ 7 := by
-  simp [marlin_decode_value]
+  have h := marlin_decode_exact q
+  dsimp only
+  rw [h]
   omega
 
 /-- Zero-point fold linearity used in `w4a16_lop3_gemv_bf16_kernel`:

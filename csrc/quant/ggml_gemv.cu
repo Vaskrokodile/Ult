@@ -618,7 +618,9 @@ ULT_API ult_status_t ult_quant_gemv_q4k(
     }
 
     const int n_blocks = in_features >> 8;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_q4k_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -645,7 +647,9 @@ ULT_API ult_status_t ult_quant_gemv_q5k(
     }
 
     const int n_blocks = in_features >> 8;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_q5k_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -672,7 +676,9 @@ ULT_API ult_status_t ult_quant_gemv_q6k(
     }
 
     const int n_blocks = in_features >> 8;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_q6k_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -700,7 +706,9 @@ ULT_API ult_status_t ult_quant_gemv_iq2_s(
     }
 
     const int n_blocks = in_features >> 8;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_iq2_s_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -730,13 +738,17 @@ ULT_API ult_status_t ult_quant_gemv_w2_g128(
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     if (n_g128 <= 8) {
-        const int grid_x = (out_features + 15) / 16;
+        const int64_t grid_x64 = (static_cast<int64_t>(out_features) + 15) / 16;
+        if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+        const int grid_x = static_cast<int>(grid_x64);
         gemv_w2_g128_v3_smallk_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
                                         dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                         0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_g128);
     } else {
-        const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+        const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+        if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+        const int grid_x = static_cast<int>(grid_x64);
         gemv_w2_g128_v3_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
                                  dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                  0, cuda_stream>>>(
@@ -763,7 +775,9 @@ ULT_API ult_status_t ult_quant_gemv_w2_g128_swiglu(
     }
 
     const int n_g128 = in_features >> 7;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_w2_g128_v3_swiglu_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -794,7 +808,9 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m4(
     }
 
     const int n_blocks = in_features >> 8;
-    const int grid_x = (out_features + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kGemvWarpsPerCta - 1) / kGemvWarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     gemv_q4k_m4_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),

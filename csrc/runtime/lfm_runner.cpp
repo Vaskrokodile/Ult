@@ -14,7 +14,7 @@
 #include "ult/ult_c_api.h"
 
 namespace ult::runtime::ops {
-void launch_embed_lookup_q6k(const BlockQ6_K* embd, const int32_t* d_tok, uint16_t* out, int n_embd, cudaStream_t s);
+void launch_embed_lookup_q6k(const BlockQ6_K* embd, const int32_t* d_tok, uint16_t* out, int n_embd, int vocab_size, cudaStream_t s);
 void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_rmsnorm_f32w_bf16(const uint16_t* x, const float* w, uint16_t* out, int n, float eps, cudaStream_t s);
@@ -22,6 +22,7 @@ void launch_shortconv_gated(const uint16_t* bcx, const float* w, float* st, uint
 void launch_qk_norm_rope_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int n_q, int n_kv, int hd, float eps, float base, cudaStream_t s);
 void launch_gqa_decode_f16(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* gate, uint16_t* out, const int32_t* d_pos, int n_q, int n_kv, int hd, float scale, cudaStream_t s);
 void launch_q4k_swiglu(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq, uint16_t* out, int M, int K, cudaStream_t s);
+void launch_silu_mul_bf16(uint16_t* up_dst, const uint16_t* gate, int n, cudaStream_t s);
 void launch_add_bf16(uint16_t* dst, const uint16_t* b, int n, cudaStream_t s);
 void launch_argmax_bf16_2stage(const uint16_t* logits, float* part_val, int32_t* part_idx, int32_t* out_tok, int32_t* d_pos, int32_t* d_tok_in_chain, int32_t* d_gen_ring, int32_t* d_gen_idx, int gen_ring_cap, int vocab, cudaStream_t s);
 } /* namespace ult::runtime::ops */
@@ -76,10 +77,17 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     const auto t0 = std::chrono::steady_clock::now();
     max_ctx_ = max_ctx;
 
+    if (max_ctx <= 1) {
+        std::fprintf(stderr, "[LfmRunner] max_ctx must be > 1 (got %d)\n", max_ctx);
+        return false;
+    }
     if (!gguf_.open(gguf_path)) return false;
     cfg_ = gguf_.config();
-    if (cfg_.n_layers <= 0 || cfg_.n_embd <= 0 || cfg_.n_ff <= 0 || cfg_.vocab_size <= 0) {
-        std::fprintf(stderr, "[LfmRunner] Invalid model config in %s\n", gguf_path.c_str());
+    if (cfg_.n_layers <= 0 || cfg_.n_embd <= 0 || cfg_.n_ff <= 0 || cfg_.vocab_size <= 0 ||
+        (cfg_.n_embd % 256) != 0 || (cfg_.n_ff % 256) != 0 ||
+        cfg_.n_head <= 0 || cfg_.head_dim <= 0 || cfg_.head_dim > 128) {
+        std::fprintf(stderr, "[LfmRunner] Invalid model config in %s (head_dim=%d)\n",
+                     gguf_path.c_str(), cfg_.head_dim);
         return false;
     }
 
@@ -127,6 +135,11 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
         }
 
         if (lw.is_attn) {
+            if (n_kv <= 0 || cfg_.n_head < n_kv || (cfg_.n_head % n_kv) != 0) {
+                std::fprintf(stderr, "[LfmRunner] Invalid GQA ratio n_head=%d n_kv=%d at layer %d\n",
+                             cfg_.n_head, n_kv, l);
+                return false;
+            }
             lw.wq     = upload_tensor(pfx + "attn_q.weight", &lw.wq_t, true);
             lw.wk     = upload_tensor(pfx + "attn_k.weight", &lw.wk_t, true);
             lw.wv     = upload_tensor(pfx + "attn_v.weight", &lw.wv_t, true);
@@ -165,7 +178,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_gate_    = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.n_head) * 2));
     d_ff_      = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.n_ff) * 2));
     d_logits_  = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.vocab_size) * 2));
-    d_xq8_     = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(max_tmp / 32) * sizeof(BlockQ8_1)));
+    d_xq8_     = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
     d_pos_        = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
     d_tok_in_     = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
     d_tok_out_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
@@ -173,6 +186,12 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_argmax_idx_ = static_cast<int32_t*>(alloc_zero(32 * sizeof(int32_t)));
     d_gen_ring_   = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kGenRingCap) * sizeof(int32_t)));
     d_gen_idx_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    if (!d_x_ || !d_tmp_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ || !d_ff_ || !d_logits_ ||
+        !d_xq8_ || !d_pos_ || !d_tok_in_ || !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ ||
+        !d_gen_ring_ || !d_gen_idx_) {
+        std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
+        return false;
+    }
 
     if (!build_decode_graph()) {
         std::fprintf(stderr, "[LfmRunner] Warning: CUDA Graph capture failed; falling back to eager\n");
@@ -215,7 +234,7 @@ bool LfmRunner::launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, ui
     return rc == ULT_OK;
 }
 
-void LfmRunner::record_decode_ops(bool chain_gpu) {
+bool LfmRunner::record_decode_ops(bool chain_gpu) {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
     const int I = cfg_.n_ff;
@@ -224,8 +243,8 @@ void LfmRunner::record_decode_ops(bool chain_gpu) {
     const float eps = cfg_.rms_eps;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    /* 1. Embedding lookup straight from Q6_K table */
-    ops::launch_embed_lookup_q6k(static_cast<const BlockQ6_K*>(d_embd_), d_tok_in_, d_x_, H, st);
+    /* 1. Embedding lookup straight from Q6_K table (bounds-checked against vocab_size). */
+    ops::launch_embed_lookup_q6k(static_cast<const BlockQ6_K*>(d_embd_), d_tok_in_, d_x_, H, cfg_.vocab_size, st);
 
     bool pending_add = false;
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -241,23 +260,23 @@ void LfmRunner::record_decode_ops(bool chain_gpu) {
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
-            launch_gemv(lw.wq, lw.wq_t, d_xq8_, d_q_, n_q * hd, H);
-            launch_gemv(lw.wk, lw.wk_t, d_xq8_, d_k_, n_kv * hd, H);
-            launch_gemv(lw.wv, lw.wv_t, d_xq8_, d_v_, n_kv * hd, H);
+            if (!launch_gemv(lw.wq, lw.wq_t, d_xq8_, d_q_, n_q * hd, H)) return false;
+            if (!launch_gemv(lw.wk, lw.wk_t, d_xq8_, d_k_, n_kv * hd, H)) return false;
+            if (!launch_gemv(lw.wv, lw.wv_t, d_xq8_, d_v_, n_kv * hd, H)) return false;
             if (lw.wgate) {
-                launch_gemv(lw.wgate, lw.wgate_t, d_xq8_, d_gate_, n_q, H);
+                if (!launch_gemv(lw.wgate, lw.wgate_t, d_xq8_, d_gate_, n_q, H)) return false;
             }
             ops::launch_qk_norm_rope_kv(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm,
                                         lw.k_cache, lw.v_cache, d_pos_, n_q, n_kv, hd, eps, cfg_.rope_freq_base, st);
             ops::launch_gqa_decode_f16(d_q_, lw.k_cache, lw.v_cache, lw.wgate ? d_gate_ : nullptr,
                                        d_tmp_, d_pos_, n_q, n_kv, hd, attn_scale, st);
-            ult_quantize_bf16_to_q8_1(d_tmp_, d_xq8_, 1, H, stream_);
-            launch_gemv(lw.wo, lw.wo_t, d_xq8_, d_tmp_, H, H);
+            if (ult_quantize_bf16_to_q8_1(d_tmp_, d_xq8_, 1, H, stream_) != ULT_OK) return false;
+            if (!launch_gemv(lw.wo, lw.wo_t, d_xq8_, d_tmp_, H, H)) return false;
         } else {
-            launch_gemv(lw.conv_in, lw.conv_in_t, d_xq8_, d_tmp_, 3 * H, H);
+            if (!launch_gemv(lw.conv_in, lw.conv_in_t, d_xq8_, d_tmp_, 3 * H, H)) return false;
             ops::launch_shortconv_gated(d_tmp_, lw.conv_w, lw.conv_state, d_q_, H, cfg_.conv_l_cache, st);
-            ult_quantize_bf16_to_q8_1(d_q_, d_xq8_, 1, H, stream_);
-            launch_gemv(lw.conv_out, lw.conv_out_t, d_xq8_, d_tmp_, H, H);
+            if (ult_quantize_bf16_to_q8_1(d_q_, d_xq8_, 1, H, stream_) != ULT_OK) return false;
+            if (!launch_gemv(lw.conv_out, lw.conv_out_t, d_xq8_, d_tmp_, H, H)) return false;
         }
 
         if (lw.post_attn_norm) {
@@ -267,17 +286,19 @@ void LfmRunner::record_decode_ops(bool chain_gpu) {
         /* Fused Residual + FFN RMSNorm + Q8_1 */
         ops::launch_res_rmsnorm_f32w_q8_1(d_x_, d_tmp_, lw.ffn_norm, d_x_, d_xq8_, H, eps, st);
 
-        /* SwiGLU FFN: fused 1-launch 4-lane Q4_K Gate+Up+SwiGLU when both are Q4_K! */
+        /* SwiGLU FFN: fused 1-launch 4-lane Q4_K Gate+Up+SwiGLU when both are Q4_K,
+         * else exact separate Gate + Up + silu_mul_bf16 fallback! */
         if (lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
             ops::launch_q4k_swiglu(static_cast<const BlockQ4_K*>(lw.ffn_gate),
                                    static_cast<const BlockQ4_K*>(lw.ffn_up),
                                    d_xq8_, d_ff_, I, H, st);
         } else {
-            launch_gemv(lw.ffn_gate, lw.fg_t, d_xq8_, d_tmp_, I, H);
-            launch_gemv(lw.ffn_up,   lw.fu_t, d_xq8_, d_ff_,  I, H);
+            if (!launch_gemv(lw.ffn_gate, lw.fg_t, d_xq8_, d_tmp_, I, H)) return false;
+            if (!launch_gemv(lw.ffn_up,   lw.fu_t, d_xq8_, d_ff_,  I, H)) return false;
+            ops::launch_silu_mul_bf16(d_ff_, d_tmp_, I, st);
         }
-        ult_quantize_bf16_to_q8_1(d_ff_, d_xq8_, 1, I, stream_);
-        launch_gemv(lw.ffn_down, lw.fd_t, d_xq8_, d_tmp_, H, I);
+        if (ult_quantize_bf16_to_q8_1(d_ff_, d_xq8_, 1, I, stream_) != ULT_OK) return false;
+        if (!launch_gemv(lw.ffn_down, lw.fd_t, d_xq8_, d_tmp_, H, I)) return false;
 
         if (lw.post_ffw_norm) {
             ops::launch_rmsnorm_f32w_bf16(d_tmp_, lw.post_ffw_norm, d_tmp_, H, eps, st);
@@ -291,7 +312,7 @@ void LfmRunner::record_decode_ops(bool chain_gpu) {
     } else {
         ops::launch_rmsnorm_f32w_q8_1(d_x_, d_out_norm_, d_xq8_, H, eps, st);
     }
-    launch_gemv(d_embd_, embd_t_, d_xq8_, d_logits_, cfg_.vocab_size, H);
+    if (!launch_gemv(d_embd_, embd_t_, d_xq8_, d_logits_, cfg_.vocab_size, H)) return false;
     ops::launch_argmax_bf16_2stage(
         d_logits_, d_argmax_val_, d_argmax_idx_, d_tok_out_, d_pos_,
         chain_gpu ? d_tok_in_ : nullptr,
@@ -300,6 +321,7 @@ void LfmRunner::record_decode_ops(bool chain_gpu) {
         kGenRingCap,
         cfg_.vocab_size,
         st);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool LfmRunner::build_decode_graph() {
@@ -308,8 +330,12 @@ bool LfmRunner::build_decode_graph() {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
         if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
-        record_decode_ops(chain_gpu);
-        if (cudaStreamEndCapture(st, &g) != cudaSuccess || !g) return false;
+        const bool ok_ops = record_decode_ops(chain_gpu);
+        const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+        if (!ok_ops || end_err != cudaSuccess || !g) {
+            if (g) cudaGraphDestroy(g);
+            return false;
+        }
         if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess || !ge) {
             cudaGraphDestroy(g);
             return false;
@@ -325,15 +351,19 @@ bool LfmRunner::build_decode_graph() {
 int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     if (host_pos_ >= max_ctx_ - 1) return cfg_.eos_id;
-    cudaMemcpyAsync(d_tok_in_, &token_id, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    if (cudaMemcpyAsync(d_tok_in_, &token_id, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return cfg_.eos_id;
+    }
     if (use_graph && gexec_) {
-        cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st);
+        if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st) != cudaSuccess) return cfg_.eos_id;
     } else {
-        record_decode_ops(false);
+        if (!record_decode_ops(false)) return cfg_.eos_id;
     }
     int32_t next_tok = 0;
-    cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
+    if (cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        return cfg_.eos_id;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) return cfg_.eos_id;
     ++host_pos_;
     return next_tok;
 }
@@ -352,7 +382,9 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
     }
 
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
-    cudaMemcpyAsync(d_tok_in_, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    if (cudaMemcpyAsync(d_tok_in_, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return cfg_.eos_id;
+    }
 
     const int eff_chunk = (chunk_size > 0) ? std::min(chunk_size, kGenRingCap) : std::min(n_gen, kGenRingCap);
     std::vector<int32_t> h_ring(static_cast<size_t>(eff_chunk));
@@ -362,13 +394,17 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
     int produced = 0;
     while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
         const int batch = std::min({eff_chunk, n_gen - produced, max_ctx_ - 1 - host_pos_});
-        cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st);
+        if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess) return cfg_.eos_id;
         for (int i = 0; i < batch; ++i) {
-            cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st);
+            if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) != cudaSuccess) {
+                return cfg_.eos_id;
+            }
         }
-        cudaMemcpyAsync(h_ring.data(), d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
+        if (cudaMemcpyAsync(h_ring.data(), d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            return cfg_.eos_id;
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) return cfg_.eos_id;
         host_pos_ += batch;
 
         bool hit_eos = false;

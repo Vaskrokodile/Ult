@@ -62,6 +62,7 @@ public:
 
     /* Zero-sync GPU-chained greedy generation: replays CUDA graph n_gen times
      * without per-token H2D/D2H or cudaStreamSynchronize.
+     * Note: chunk_size == 0 disables early EOS stopping for fixed-length benchmarking.
      * Writes generated tokens (starting with first_tok) into out_tokens and
      * returns the next predicted token after the sequence. */
     int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0);
@@ -77,7 +78,7 @@ public:
 
 private:
     bool build_decode_graph();
-    void record_decode_ops(bool chain_gpu);
+    bool record_decode_ops(bool chain_gpu);
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true);
 

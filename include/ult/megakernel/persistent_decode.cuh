@@ -26,6 +26,7 @@ typedef enum UltMegaOpType {
     ULT_MEGA_OP_RESIDUAL_RMSNORM    = 7u, /* h = a + b; dst = rmsnorm(h, src_c); if aux_ptr != null: *aux_ptr = h */
     ULT_MEGA_OP_Q4K_GEMV            = 8u, /* native GGUF BlockQ4_K GEMV (src_a = BlockQ8_1*, src_b = BlockQ4_K*) */
     ULT_MEGA_OP_Q4K_SWIGLU          = 9u, /* fused native Q4_K Gate+Up+SwiGLU (src_a = Q8_1*, src_b = gate, src_c = up) */
+    /* 10u reserved */
     ULT_MEGA_OP_ARGMAX_BF16         = 11u /* dim_k = vocab, src_a = logits_bf16, dst = int32_t* out_tok */
 } UltMegaOpType;
 
@@ -37,7 +38,7 @@ enum UltMegaOpFlags : uint32_t {
 };
 
 /*
- * 64-byte cache-line-aligned Meta-Instruction descriptor.
+ * 64-byte Meta-Instruction descriptor (8-byte natural alignment, exact 1 L1/L2 cache line size).
  *
  * Operand mapping by op_type:
  *   ULT_MEGA_OP_RMSNORM:
@@ -153,15 +154,16 @@ ULT_API ult_status_t query_cooperative_grid_blocks(
     int* out_blocks_per_sm
 );
 
-/* Megakernel v2 launcher (barrier_mode: 0 = cg::grid.sync(), 1 = lock-free atomic ticket barrier).
- * When barrier_mode == 1, d_barrier_counter must point to a valid zero-initialized uint32_t device word
- * (reset to 0 before each launch, or automatically reset inside block 0 epilogue when launch completes). */
+/* Megakernel v2 launcher (barrier_mode: 0 = cg::grid.sync(), 1 = sense-reversing acq_rel GPU barrier).
+ * When barrier_mode == 1, d_barrier_state must point to a valid 2-word zero-initialized
+ * uint32_t device array {arrived_count, sense} = {0, 0} (8 bytes total).
+ * The kernel reads initial sense at entry, so odd barrier counts & CUDAGraph replays are safe. */
 ULT_API ult_status_t ult_megakernel_decode_step_v2(
     const void* layer_params,
     void*       workspace,
     int         num_layers,
     int         position,
-    uint32_t*   d_barrier_counter,
+    uint32_t*   d_barrier_state,
     int         barrier_mode,
     void*       stream
 );

@@ -85,7 +85,8 @@ __global__ __launch_bounds__(kRmsNormThreads, 4) void rmsnorm_q8_1_bf16_kernel(
         block_sum_sq = ult::warp_reduce_sum(block_sum_sq);
         if (lane_id == 0) {
             const float mean_sq = block_sum_sq / static_cast<float>(hidden_dim);
-            smem_warp_sums[0] = 1.0f / sqrtf(mean_sq + eps);
+            const float denom   = mean_sq + eps;
+            smem_warp_sums[0] = (denom > 0.0f) ? (1.0f / sqrtf(denom)) : 0.0f;
         }
     }
     __syncthreads();
@@ -123,13 +124,13 @@ __global__ __launch_bounds__(kRmsNormThreads, 4) void rmsnorm_q8_1_bf16_kernel(
 }
 
 /* Fused Residual Add (BF16) + IEEE-exact RMSNorm + Group-32 BlockQ8_1 quantizer.
- * Safe for in-place aliasing when out_residual_bf16 == x_bf16 or residual_bf16.
- * Pass 1 computes BF16-rounded residual sum, stores it, and accumulates exact FP32 sum_sq.
- * Pass 2 normalizes out_residual_bf16 * inv_rms * weight and quantizes via 4-lane sub-warps.
+ * Safe for in-place aliasing when out_residual_bf16 == x_bf16 or residual_bf16,
+ * and when x_bf16 == residual_bf16 (__restrict__ omitted intentionally).
+ * Overflowed sums are sanitized with finite_or_zero before storing so both outputs agree.
  */
 __global__ __launch_bounds__(kRmsNormThreads, 4) void residual_rmsnorm_q8_1_bf16_kernel(
-    const uint16_t* __restrict__ x_bf16,
-    const uint16_t* __restrict__ residual_bf16,
+    const uint16_t*              x_bf16,
+    const uint16_t*              residual_bf16,
     const uint16_t* __restrict__ weight_bf16,
     uint16_t*                    out_residual_bf16,
     BlockQ8_1* __restrict__      out_q8_1,
@@ -152,16 +153,16 @@ __global__ __launch_bounds__(kRmsNormThreads, 4) void residual_rmsnorm_q8_1_bf16
         const int64_t col = static_cast<int64_t>(v_idx << 3);
         float vx[8];
         float vr[8];
-        ult::quant::load_bf16x8(x_row + col, vx);
-        ult::quant::load_bf16x8(r_row + col, vr);
+        ult::quant::load_bf16x8_coherent(x_row + col, vx);
+        ult::quant::load_bf16x8_coherent(r_row + col, vr);
 
         uint16_t packed[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float sum = ult::finite_or_zero(vx[i]) + ult::finite_or_zero(vr[i]);
+            const float sum = ult::finite_or_zero(ult::finite_or_zero(vx[i]) + ult::finite_or_zero(vr[i]));
             const uint16_t sb = ult::f32_to_bf16(sum);
-            packed[i] = sb;
             const float sf = ult::finite_or_zero(ult::bf16_to_f32(sb));
+            packed[i] = ult::f32_to_bf16(sf);
             thread_sum_sq = fmaf(sf, sf, thread_sum_sq);
         }
         if ((reinterpret_cast<uintptr_t>(o_row + col) & 15u) == 0u) {
@@ -191,7 +192,8 @@ __global__ __launch_bounds__(kRmsNormThreads, 4) void residual_rmsnorm_q8_1_bf16
         block_sum_sq = ult::warp_reduce_sum(block_sum_sq);
         if (lane_id == 0) {
             const float mean_sq = block_sum_sq / static_cast<float>(hidden_dim);
-            smem_warp_sums[0] = 1.0f / sqrtf(mean_sq + eps);
+            const float denom   = mean_sq + eps;
+            smem_warp_sums[0] = (denom > 0.0f) ? (1.0f / sqrtf(denom)) : 0.0f;
         }
     }
     __syncthreads();
@@ -212,7 +214,7 @@ __global__ __launch_bounds__(kRmsNormThreads, 4) void residual_rmsnorm_q8_1_bf16
             const int64_t col = static_cast<int64_t>(blk << 5) + static_cast<int64_t>(sub_lane << 3);
             float vs[8];
             float vw[8];
-            ult::quant::load_bf16x8(o_row + col, vs);
+            ult::quant::load_bf16x8_coherent(o_row + col, vs);
             ult::quant::load_bf16x8(weight_bf16 + col, vw);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {

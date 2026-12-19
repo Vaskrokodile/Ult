@@ -85,23 +85,73 @@ theorem shortconv_taps_distinct (cur_slot : Fin 6) (t1 t2 : Fin 6)
   revert cur_slot t1 t2 heq
   decide
 
-/-- ShortConv reads previous positions (t-1..t-6) cleanly before updating `cur_slot`
+/-- ShortConv reads previous positions (t-1..t-5) cleanly without aliasing `cur_slot`
     (for taps 1..5, slot ≠ cur_slot). -/
 theorem shortconv_hist_no_alias (cur_slot : Fin 6) (tap : Fin 5) :
     (cur_slot.val + 6 - (tap.val + 1)) % 6 ≠ cur_slot.val := by
   revert cur_slot tap
   decide
 
-/-- Monotonic atomic ticket grid-barrier safety theorem:
-    If every block b < B increments `counter` once per generation before spinning until
-    `counter ≥ B * (gen + 1)`, then:
-    (1) When any block exits generation `gen`, ALL B blocks have arrived at generation `gen`.
-    (2) No block can observe the exit condition of generation `gen` prematurely during `gen`. -/
-theorem ticket_barrier_safety (B gen arrived : Nat)
-    (_hgen_bound : arrived ≤ B * (gen + 1))
-    (hnot_all : arrived < B * (gen + 1)) :
-    ¬ (arrived ≥ B * (gen + 1)) := by
+/-- Tap 6 maps directly onto `cur_slot`, so ShortConv MUST read tap 6 BEFORE overwriting `cur_slot`. -/
+theorem shortconv_tap6_aliases_cur_slot (cur_slot : Fin 6) :
+    (cur_slot.val + 6 - 6) % 6 = cur_slot.val := by
   omega
+
+def flipSense (s : Fin 2) : Fin 2 := ⟨1 - s.val, by omega⟩
+
+theorem sense_barrier_flip_ne (s : Fin 2) : flipSense s ≠ s := by
+  revert s; decide
+
+theorem sense_barrier_flip_involutive (s : Fin 2) : flipSense (flipSense s) = s := by
+  revert s; decide
+
+/-- Sense-reversing acquire/release grid barrier model (with explicit publication state).
+    Models `atom.global.acq_rel.gpu.add.u32` on `d_state[0]` + `st.release` / `ld.acquire` on `d_state[1]`. -/
+structure SenseBarrierState where
+  numBlocks : Nat
+  arrived   : Nat
+  sense     : Fin 2
+  published : Nat   -- number of CTAs whose pre-barrier writes are acquired by the last arriver
+  deriving DecidableEq, Repr
+
+def arriveNonLast (st : SenseBarrierState) (_h : st.arrived + 1 < st.numBlocks) : SenseBarrierState :=
+  { st with arrived := st.arrived + 1, published := st.published + 1 }
+
+def arriveLast (st : SenseBarrierState) (_h : st.arrived + 1 = st.numBlocks) : SenseBarrierState :=
+  { numBlocks := st.numBlocks, arrived := 0, sense := flipSense st.sense, published := st.published + 1 }
+
+theorem sense_barrier_not_last_preserves_sense (st : SenseBarrierState)
+    (h : st.arrived + 1 < st.numBlocks) :
+    (arriveNonLast st h).sense = st.sense := rfl
+
+/-- When the last arriver executes `acq_rel` and flips `sense`, ALL `numBlocks` CTAs' writes
+    have been acquired/published into the releasing synchronization edge. -/
+theorem sense_barrier_flip_implies_all_published (st : SenseBarrierState)
+    (hinv : st.published = st.arrived)
+    (hlast : st.arrived + 1 = st.numBlocks) :
+    (arriveLast st hlast).published = st.numBlocks ∧
+    (arriveLast st hlast).sense = flipSense st.sense ∧
+    (arriveLast st hlast).arrived = 0 := by
+  simp only [arriveLast]
+  exact ⟨by omega, trivial, trivial⟩
+
+/-- Inductive multi-barrier epoch parity: after `k` consecutive barriers starting at `start`,
+    the sense equals `start` iff `k` is even and `flipSense start` iff `k` is odd. -/
+def flipN : Nat → Fin 2 → Fin 2
+  | 0, s => s
+  | k + 1, s => flipSense (flipN k s)
+
+theorem sense_barrier_iter_parity (start : Fin 2) (k : Nat) :
+    flipN k start = (if k % 2 = 0 then start else flipSense start) := by
+  induction k with
+  | zero => simp [flipN]
+  | succ n ih =>
+    simp only [flipN, ih]
+    by_cases hn : n % 2 = 0
+    · have h1 : (n + 1) % 2 = 1 := by omega
+      simp [hn, h1]
+    · have h0 : (n + 1) % 2 = 0 := by omega
+      simp [hn, h0, sense_barrier_flip_involutive]
 
 theorem ticket_barrier_progress (B gen : Nat) :
     B * gen + B = B * (gen + 1) := by
@@ -118,21 +168,8 @@ theorem ticket_barrier_targets_strict_mono (B g1 g2 : Nat) (hB : 0 < B) (h : g1 
     (2) Only the unique last arriving block (`old = B - 1`) resets `arrived := 0` and flips sense.
     (3) Reading `d_state[1]` at kernel entry guarantees arbitrary odd/even barrier counts &
         CUDAGraph replays always start synchronized with the previous launch's final sense. -/
-def flipSense (s : Fin 2) : Fin 2 := ⟨1 - s.val, by omega⟩
-
-theorem sense_barrier_flip_ne (s : Fin 2) : flipSense s ≠ s := by
-  revert s; decide
-
-theorem sense_barrier_flip_involutive (s : Fin 2) : flipSense (flipSense s) = s := by
-  revert s; decide
-
 theorem sense_barrier_last_arriver_unique (B old1 old2 : Nat)
     (h1 : old1 = B - 1) (h2 : old2 = B - 1) : old1 = old2 := by
   omega
-
-theorem sense_barrier_epoch_parity (start : Fin 2) (k : Nat) :
-    let final := if k % 2 = 0 then start else flipSense start
-    (k % 2 = 0 → final = start) ∧ (k % 2 = 1 → final = flipSense start) := by
-  constructor <;> intro h <;> simp [h]
 
 end Ult.Formal.MegakernelInvariants

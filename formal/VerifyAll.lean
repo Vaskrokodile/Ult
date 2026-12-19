@@ -17,6 +17,7 @@ import Formal
 #print axioms Ult.Formal.QuantBijections.w2_g128_prescale_identity
 #print axioms Ult.Formal.QuantBijections.w2_g128_levels
 #print axioms Ult.Formal.QuantBijections.q4k_scale_hi_fits_6bits
+#print axioms Ult.Formal.QuantBijections.q4k_branchless_hi2_equiv
 #print axioms Ult.Formal.QuantBijections.q5k_reconstruct_exact
 #print axioms Ult.Formal.QuantBijections.q6k_reconstruct_exact
 #print axioms Ult.Formal.QuantBijections.q4k_4lane_mapping_bijection
@@ -29,16 +30,20 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.shortconv_slot_in_bounds
 #print axioms Ult.Formal.MegakernelInvariants.shortconv_taps_distinct
 #print axioms Ult.Formal.MegakernelInvariants.shortconv_hist_no_alias
-#print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_safety
+#print axioms Ult.Formal.MegakernelInvariants.shortconv_tap6_aliases_cur_slot
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_not_last_preserves_sense
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_implies_all_published
+#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_iter_parity
 #print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_progress
 #print axioms Ult.Formal.MegakernelInvariants.ticket_barrier_targets_strict_mono
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_ne
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_involutive
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_last_arriver_unique
-#print axioms Ult.Formal.MegakernelInvariants.sense_barrier_epoch_parity
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
+#print axioms Ult.Formal.AttentionAndSpeculative.splitk_max_merge_den_pos
+#print axioms Ult.Formal.AttentionAndSpeculative.splitk_max_merge_comm
 #print axioms Ult.Formal.AttentionAndSpeculative.online_softmax_rescale_exact
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_in_bounds
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_unique
@@ -48,6 +53,8 @@ import Formal
 
 #print axioms Ult.Formal.CubinAbiAndBounds.ult_mega_op_size_and_alignment
 #print axioms Ult.Formal.CubinAbiAndBounds.grid_ceil_covers
+#print axioms Ult.Formal.CubinAbiAndBounds.gguf_u64_mul_no_overflow
+#print axioms Ult.Formal.CubinAbiAndBounds.gguf_u64_span_safe
 #print axioms Ult.Formal.CubinAbiAndBounds.gguf_span_safe
 #print axioms Ult.Formal.CubinAbiAndBounds.alignUp_ge
 #print axioms Ult.Formal.CubinAbiAndBounds.alignUp_mod_zero

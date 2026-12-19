@@ -178,14 +178,31 @@ size_t GgufFile::compute_tensor_bytes(GgmlType type, const std::vector<int64_t>&
         ne *= ud;
     }
     uint64_t bytes = 0;
+    const uint64_t u64_max = (std::numeric_limits<uint64_t>::max)();
     switch (type) {
-        case GgmlType::F32:  bytes = ne * 4ull; break;
-        case GgmlType::F16:  bytes = ne * 2ull; break;
-        case GgmlType::Q4_K: if (ne % 256ull != 0) return 0; bytes = (ne / 256ull) * 144ull; break;
-        case GgmlType::Q5_K: if (ne % 256ull != 0) return 0; bytes = (ne / 256ull) * 176ull; break;
-        case GgmlType::Q6_K: if (ne % 256ull != 0) return 0; bytes = (ne / 256ull) * 210ull; break;
+        case GgmlType::F32:
+            if (ne > u64_max / 4ull) return 0;
+            bytes = ne * 4ull;
+            break;
+        case GgmlType::F16:
+            if (ne > u64_max / 2ull) return 0;
+            bytes = ne * 2ull;
+            break;
+        case GgmlType::Q4_K:
+            if (ne % 256ull != 0 || (ne / 256ull) > u64_max / 144ull) return 0;
+            bytes = (ne / 256ull) * 144ull;
+            break;
+        case GgmlType::Q5_K:
+            if (ne % 256ull != 0 || (ne / 256ull) > u64_max / 176ull) return 0;
+            bytes = (ne / 256ull) * 176ull;
+            break;
+        case GgmlType::Q6_K:
+            if (ne % 256ull != 0 || (ne / 256ull) > u64_max / 210ull) return 0;
+            bytes = (ne / 256ull) * 210ull;
+            break;
         default: return 0;
     }
+    if (bytes > (std::numeric_limits<size_t>::max)()) return 0;
     if (ok) *ok = true;
     return static_cast<size_t>(bytes);
 }
@@ -235,7 +252,8 @@ bool GgufFile::open(const std::string& path) {
     }
 
     uint64_t alignment = 32;
-    auto skip_val = [&](auto& self, uint32_t t) -> bool {
+    auto skip_val = [&](auto& self, uint32_t t, int depth) -> bool {
+        if (depth > 16) return false;
         if (t == 8u) { std::string s; return r.read_str(s); }
         if (t == 9u) {
             uint32_t et = 0; uint64_t cnt = 0;
@@ -246,13 +264,29 @@ bool GgufFile::open(const std::string& path) {
                 return r.skip(static_cast<size_t>(cnt) * ss);
             }
             for (uint64_t i = 0; i < cnt; ++i) {
-                if (!self(self, et)) return false;
+                if (!self(self, et, depth + 1)) return false;
             }
             return true;
         }
         const size_t ss = gguf_scalar_size(t);
         if (ss == 0) return false;
         return r.skip(ss);
+    };
+
+    auto match_arch_suffix = [&](const std::string& k, const char* suffix) -> bool {
+        const size_t slen = std::strlen(suffix);
+        if (!cfg_.arch.empty()) {
+            const std::string exact = cfg_.arch + suffix;
+            return k == exact;
+        }
+        return k.size() >= slen && k.compare(k.size() - slen, slen, suffix) == 0;
+    };
+
+    auto read_u32_checked = [&](int& out) -> bool {
+        uint32_t v = 0;
+        if (!r.read(v) || v > static_cast<uint32_t>((std::numeric_limits<int>::max)())) return false;
+        out = static_cast<int>(v);
+        return true;
     };
 
     for (uint64_t i = 0; i < n_kv; ++i) {
@@ -274,38 +308,46 @@ bool GgufFile::open(const std::string& path) {
                 if (!r.read_str(vocab_[static_cast<size_t>(j)])) { close(); return false; }
             }
         } else if (key == "tokenizer.ggml.bos_token_id" && vt == 4u) {
-            uint32_t v = 1; if (!r.read(v)) { close(); return false; } cfg_.bos_id = static_cast<int>(v);
+            if (!read_u32_checked(cfg_.bos_id)) { close(); return false; }
         } else if (key == "tokenizer.ggml.eos_token_id" && vt == 4u) {
-            uint32_t v = 7; if (!r.read(v)) { close(); return false; } cfg_.eos_id = static_cast<int>(v);
-        } else if (key.find(".block_count") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.n_layers = static_cast<int>(v);
-        } else if (key.find(".embedding_length") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.n_embd = static_cast<int>(v);
-        } else if (key.find(".feed_forward_length") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.n_ff = static_cast<int>(v);
-        } else if (key.find(".attention.head_count_kv") != std::string::npos && vt == 9u) {
+            if (!read_u32_checked(cfg_.eos_id)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".block_count") && vt == 4u) {
+            if (!read_u32_checked(cfg_.n_layers)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".embedding_length") && vt == 4u) {
+            if (!read_u32_checked(cfg_.n_embd)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".feed_forward_length") && vt == 4u) {
+            if (!read_u32_checked(cfg_.n_ff)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".attention.head_count_kv") && vt == 9u) {
             uint32_t et = 0; uint64_t cnt = 0;
             if (!r.read(et) || !r.read(cnt) || (et != 4u && et != 5u) || cnt > 256ull) { close(); return false; }
             cfg_.n_head_kv.resize(static_cast<size_t>(cnt));
             for (uint64_t j = 0; j < cnt; ++j) {
-                int32_t v = 0; if (!r.read(v)) { close(); return false; }
-                cfg_.n_head_kv[static_cast<size_t>(j)] = v;
+                if (et == 4u) {
+                    int iv = 0;
+                    if (!read_u32_checked(iv)) { close(); return false; }
+                    cfg_.n_head_kv[static_cast<size_t>(j)] = iv;
+                } else {
+                    int32_t v = 0;
+                    if (!r.read(v) || v < 0) { close(); return false; }
+                    cfg_.n_head_kv[static_cast<size_t>(j)] = v;
+                }
             }
-        } else if (key.find(".attention.head_count_kv") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; }
-            cfg_.n_head_kv.assign(1, static_cast<int>(v));
-        } else if (key.find(".attention.head_count") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.n_head = static_cast<int>(v);
-        } else if (key.find(".shortconv.l_cache") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.conv_l_cache = static_cast<int>(v);
-        } else if (key.find(".rope.freq_base") != std::string::npos && vt == 6u) {
+        } else if (match_arch_suffix(key, ".attention.head_count_kv") && vt == 4u) {
+            int iv = 0;
+            if (!read_u32_checked(iv)) { close(); return false; }
+            cfg_.n_head_kv.assign(1, iv);
+        } else if (match_arch_suffix(key, ".attention.head_count") && vt == 4u) {
+            if (!read_u32_checked(cfg_.n_head)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".shortconv.l_cache") && vt == 4u) {
+            if (!read_u32_checked(cfg_.conv_l_cache)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".rope.freq_base") && vt == 6u) {
             if (!r.read(cfg_.rope_freq_base)) { close(); return false; }
-        } else if (key.find(".layer_norm_rms_epsilon") != std::string::npos && vt == 6u) {
+        } else if (match_arch_suffix(key, ".layer_norm_rms_epsilon") && vt == 6u) {
             if (!r.read(cfg_.rms_eps)) { close(); return false; }
-        } else if (key.find(".vocab_size") != std::string::npos && vt == 4u) {
-            uint32_t v = 0; if (!r.read(v)) { close(); return false; } cfg_.vocab_size = static_cast<int>(v);
+        } else if (match_arch_suffix(key, ".vocab_size") && vt == 4u) {
+            if (!read_u32_checked(cfg_.vocab_size)) { close(); return false; }
         } else {
-            if (!skip_val(skip_val, vt)) { close(); return false; }
+            if (!skip_val(skip_val, vt, 0)) { close(); return false; }
         }
     }
 
@@ -313,13 +355,24 @@ bool GgufFile::open(const std::string& path) {
         cfg_.vocab_size = static_cast<int>(vocab_.size());
     }
     if (cfg_.n_head > 0 && cfg_.n_embd > 0) {
+        if ((cfg_.n_embd % cfg_.n_head) != 0) {
+            std::fprintf(stderr, "[GgufFile] n_embd (%d) not divisible by n_head (%d)\n", cfg_.n_embd, cfg_.n_head);
+            close();
+            return false;
+        }
         cfg_.head_dim = cfg_.n_embd / cfg_.n_head;
     }
-    if (cfg_.n_head_kv.size() == 1 && cfg_.n_layers > 1) {
+    if (cfg_.n_head_kv.size() == 1 && cfg_.n_layers > 1 && cfg_.n_layers <= 256) {
         cfg_.n_head_kv.assign(static_cast<size_t>(cfg_.n_layers), cfg_.n_head_kv[0]);
     }
     cfg_.has_post_norms = (cfg_.arch == "lfm3");
 
+    if (n_tensors > static_cast<uint64_t>(file_size_ / 24u)) {
+        std::fprintf(stderr, "[GgufFile] Unreasonable n_tensors=%llu for file_size=%zu\n",
+                     static_cast<unsigned long long>(n_tensors), file_size_);
+        close();
+        return false;
+    }
     std::vector<GgufTensor> parsed;
     parsed.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {

@@ -3,11 +3,11 @@
 
   <br /><br />
 
-  <a href="docs/AOT_ARCHITECTURE.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-20%2F20%20CTest%20PASS-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
+  <a href="docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-22%2F22%20CTest%20%7C%200%20Spills-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
+  <a href="formal/"><img src="https://img.shields.io/badge/Lean%204.34.1-55%20Theorems%20%7C%200%20Sorry-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Lean 4.34.1" /></a>
   <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20AOT%20FFI%20(10%2F10)-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
-  <a href="experiments/honest_audit_2026_12_18.md"><img src="https://img.shields.io/badge/Audit-2026--12--18%20PPL%20%26%20Red--Team%20Verified-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-18" /></a>
+  <a href="docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md"><img src="https://img.shields.io/badge/Audit-2026--12--19%20Red--Team%20Hardened-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-19" /></a>
   <a href="docs/SOTA_KERNEL_COMPARISON.md"><img src="https://img.shields.io/badge/SOTA%20Review-vs%20llama.cpp%20%2F%20vLLM%20%2F%20Strata-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="SOTA Comparison" /></a>
-  <a href="docs/EXPERIMENTS_INDEX.md"><img src="https://img.shields.io/badge/Experiments-51%20Reports-0a0f1e?style=flat-square&labelColor=050812&color=1d4ed8" alt="51 Experiments" /></a>
 
   <p>
     <a href="#quick-launch"><strong>Quick Launch</strong></a> ·
@@ -37,7 +37,13 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 | **[`FlashFactor v3`](training/)** (Training, synthetic 256-vocab LM, matched LR `1.2e-3`) | **Same-param `122.57M` `FlashFactor-v2`:** `16,612 tok/s` (`1.10×` Dense), `-37.5%` VRAM | **`FF-v3-Monarch-Polar` (`22.53M` actual params):** `23,567 tok/s` *(vs param-matched `22.49M` Dense `53,837 tok/s`)* | — | — | **16-batch held-out `val_loss`:** `FlashFactor-v2` `1.3888` vs Dense `1.5978` · Monarch `1.2860` vs `22.5M` Dense `1.4672` (`21/21` tests pass) |
 
 > [!NOTE]
-> **Architecture Honesty Note:** End-to-end model runners currently execute fused per-operation CUDA kernels captured inside CUDA Graphs (e.g., ~200 launches per LFM3 step in a `U=16` CUDAGraph), while our new **Production AOT C++20/CUDA 13.3 library** (`CMakeLists.txt`, `include/ult/`, `csrc/` → `ult_kernels.dll`, `19/19` CTest PASS, **zero `--use_fast_math`**) provides compiler-verified `vecdotq.cuh` GEMVs (`Q5_K` `299.5 GB/s`), Direct-Quantized INT8 TC Prefill (`20.32 TFLOP/s`), GQA-shared Split-KV attention, and a real Ampere `sm_86` Cooperative Persistent Decode Megakernel (`2.15×` over 36 unfused ops, `cos=1.00000000`). See [docs/AOT_ARCHITECTURE.md](docs/AOT_ARCHITECTURE.md) and [docs/SOTA_KERNEL_COMPARISON.md](docs/SOTA_KERNEL_COMPARISON.md).
+> **Pure Native C++20, Raw `sm_86` CUBIN & Lean 4.34.1 Breakthroughs (2026-12-19):** See [docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md) for the live-verified RTX 3060 audit:
+> - **Pure C++20 Zero-Sync GGUF Runner (`ult_run.exe`, zero Python/NVRTC, `12/12 STACK:0, LOCAL:0`):** `LFM2-350M-Q4_K_M` hits **`267.01 tok/s` median (`250.18–294.85`)** vs live `llama-bench.exe` **`202.53 ± 9.22 tok/s`** (**`+31.8%`**, `128/128` exact bit-for-bit parity); `ctx_fill=512` **`158.23 tok/s`** (`128/128` parity); `LFM3-1.7B-Q4_K_M` **`59.12 tok/s`** zero-sync (`64/64` parity).
+> - **Raw `sm_86` CUBIN Machine-Code Engine (`ult_bare_bench.exe`, zero `cudart`):** `31,008 B` embedded ELF SASS, `596.9 us` cold load, **`285.38 GB/s` (`87.5%` STREAM)** W4A16 SwiGLU.
+> - **Persistent Decode Megakernel v2 (`43/43 STACK:0, LOCAL:0` in `ult_kernels.dll`):** `acq_rel` sense-reversing barrier, **`1.77×`** faster on `24L LFM3` (`20.21 → 11.45 ms`, `cos=1.0000000`), **`4.19×`** vs 36-launch unfused.
+> - **Round 4 Moonshots (paired A/B):** `M=4` fused GEMVs **`1.40×–1.64×`**, fused `res_add+rmsnorm+q8_1` **`1.71×`**, AVX2+FMA persistent-pool CPU experts **`8.11×–15.03×`** vs scalar (`14.64 GB/s` `Q4_K 2048×2048`, `cos=1.0`). *(Honest negative: `2 MiB` L2 persisting cache pin was `0.93×` on RTX 3060.)*
+> - **Lean 4.34.1 (`formal/`):** **5 modules, 55 theorems, `0 sorry`, `0 admit`, `0 native_decide`, `0 custom axioms`.**
+> - **Red-Team Audit Pass 3:** **`PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)`**.
 
 ---
 
@@ -45,13 +51,20 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 
 ### 1. Build Production AOT C++20/CUDA Library & Run All Test Suites (`main` & `ult-desktop`)
 ```powershell
-# Build ult_kernels.dll (C++20 + CUDA 13.3, sm_86, /W4, zero --use_fast_math) + 19/19 CTest PASS
-.\scripts\build_aot.ps1
+# Build ult_kernels.dll + ult_run.exe + ult_bare_bench.exe + ult_cpu_bench.exe (C++20 + CUDA 13.3, sm_86, /W4, zero --use_fast_math)
+.\scripts\build_aot.cmd
 
-# Python AOT ctypes bindings + CUDAGraph parity (python/ult/) & Dashboard tests (17/17 PASS)
+# Verify all 55 Lean 4.34.1 theorems (strictly serialized 1 lean.exe, 0 sorry/admit/native_decide/custom axioms)
+python scripts/verify_lean_proofs.py
+
+# Run native C++/CUDA suites (22/22 CTest, raw CUBIN, AVX2+FMA CPU experts, zero-sync GGUF runner)
+.\build\bin\ult_tests.exe
+.\build\bin\ult_bare_bench.exe
+.\build\bin\ult_cpu_bench.exe
+.\build\bin\ult_run.exe E:\lfm-bench\LFM2-350M-Q4_K_M.gguf --n-gen 128 --reps 5 --verify-parity
+
+# Python AOT ctypes bindings + Dashboard tests (19/19 PASS) & Rust AOT FFI tests (10/10 PASS)
 python -m pytest -q python/ult/tests/ app/server/test_ult_server.py
-
-# Pure Rust AOT FFI (ult_aot.rs) + audited Qwen4 BPE unit tests (9/9 PASS)
 cd rust_polyinfer; cargo test -q; cd ..
 
 # Track 1: FlashFactor v3 unit tests (22/22 PASS) & honest matched-LR benchmark
@@ -87,6 +100,8 @@ python -u app/server/ult_server.py
 
 | Path | Role |
 |---|---|
+| **[`docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md`](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md)** | **Overnight Breakthrough & Formal Verification Audit (`2026-12-19`)** — Megakernel v2 (`1.77×`), zero-`cudart` raw `sm_86` CUBIN (`285.4 GB/s`), pure C++20 `ult_run.exe` (`LFM2 267.0 tok/s` vs `llama.cpp 202.5`), Round 4 `M=4` & AVX2+FMA pool (`15.0×`), `100% STACK:0 & LOCAL:0`, **55 Lean 4.34.1 theorems**, and 3-pass Red-Team **`PASS (0 CRIT/HIGH/MED)`**. |
+| **[`formal/`](formal/)** | **Lean 4.34.1 Formal Verification Library** — 5 kernel-invariant modules, 55 theorems, `VerifyAll.lean` axiom checker, `scripts/verify_lean_proofs.py` lockfile runner. |
 | **[`docs/FULL_KERNEL_AUDIT_2026_12_18.md`](docs/FULL_KERNEL_AUDIT_2026_12_18.md)** | **Full Line-by-Line Kernel Audit & SOTA Benchmark** — empirical RTX 3060 STREAM roofline (`336.08 GB/s`), `llama-bench` & cuBLAS/SDPA head-to-head, BEFORE vs AFTER AOT kernel gains (`306.6 GB/s` W4A16 SwiGLU, `31.66 TFLOP/s` INT8 TC Prefill, `4.12 ms` 24L Persistent Megakernel), and `cuobjdump` SASS audit (`30/30` `LOCAL:0`). |
 | **[`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md)** | **Production AOT C++20/CUDA Architecture** — `CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`, Persistent Megakernel, Direct-Quantized INT8 TC Prefill, `python/ult/`, and Rust `ult_aot.rs`. |
 | **[`experiments/honest_audit_2026_12_18.md`](experiments/honest_audit_2026_12_18.md)** | **2026-12-18 Honesty & Audit Changelog** — every retired claim, every code fix, and before/after verified PPL/KL/speed results. |

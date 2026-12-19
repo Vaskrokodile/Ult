@@ -20,11 +20,11 @@ namespace Ult.Formal.CubinAbiAndBounds
     void*  src_c    @ 40 (8)
     void*  dst      @ 48 (8)
     void*  aux_ptr  @ 56 (8)
-    Total           = 64 bytes (exact 1 L1/L2 cache line / 2 sectors). -/
+    Total           = 64 bytes (8-byte natural alignment, exact 1 L1/L2 cache line size). -/
 theorem ult_mega_op_size_and_alignment :
     (4 + 4 + 4 + 4 + 4 + 4 + 8 + 8 + 8 + 8 + 8 = 64) ∧
     (24 % 8 = 0) ∧ (32 % 8 = 0) ∧ (40 % 8 = 0) ∧
-    (48 % 8 = 0) ∧ (56 % 8 = 0) ∧ (64 % 64 = 0) := by
+    (48 % 8 = 0) ∧ (56 % 8 = 0) ∧ (64 % 8 = 0) := by
   decide
 
 /-- Ceiling division launch-bound coverage theorem: `((N + B - 1) / B) * B ≥ N`. -/
@@ -33,6 +33,30 @@ theorem grid_ceil_covers (N B : Nat) (hB : 0 < B) :
   have hd := Nat.div_add_mod (N + B - 1) B
   have hmod := Nat.mod_lt (N + B - 1) hB
   have hcomm : B * ((N + B - 1) / B) = ((N + B - 1) / B) * B := Nat.mul_comm _ _
+  omega
+
+/-- Overflow-safe GGUF tensor byte multiplication precondition matching `compute_tensor_bytes`:
+    if `count ≤ UINT64_MAX / elem_bytes` and `0 < elem_bytes`, exact product fits in `uint64_t`. -/
+theorem gguf_u64_mul_no_overflow (count elem_bytes : Nat) (he : 0 < elem_bytes)
+    (h : count ≤ (2^64 - 1) / elem_bytes) :
+    count * elem_bytes ≤ 2^64 - 1 := by
+  have h1 : count * elem_bytes ≤ ((2^64 - 1) / elem_bytes) * elem_bytes :=
+    Nat.mul_le_mul_right elem_bytes h
+  have h2 : ((2^64 - 1) / elem_bytes) * elem_bytes ≤ 2^64 - 1 := by
+    have hd := Nat.div_add_mod (2^64 - 1) elem_bytes
+    rw [Nat.mul_comm] at hd
+    omega
+  exact Nat.le_trans h1 h2
+
+/-- Subtraction-based `uint64_t` GGUF span check matching `gguf_loader.cpp`:
+    no wraparound occurs when checking `rel_off ≤ file_size - data_base` and
+    `byte_len ≤ (file_size - data_base) - rel_off` under `data_base ≤ file_size`. -/
+theorem gguf_u64_span_safe (data_base rel_off byte_len file_size : Nat)
+    (hfs : file_size < 2^64)
+    (hdb : data_base ≤ file_size)
+    (hrel : rel_off ≤ file_size - data_base)
+    (hbl : byte_len ≤ (file_size - data_base) - rel_off) :
+    data_base + rel_off + byte_len ≤ file_size ∧ data_base + rel_off + byte_len < 2^64 := by
   omega
 
 /-- Overflow-safe GGUF tensor span check:
@@ -90,7 +114,7 @@ theorem l2_persist_window_clamped (req max_persist max_window : Nat) :
   · exact Nat.le_trans (Nat.min_le_right req _) (Nat.min_le_right max_persist max_window)
 
 /-- 2-stage deterministic argmax tie-breaking relation (higher value wins; ties go to lower index).
-    Strictly associative merge preserves exact global winner across any partition into 32 blocks. -/
+    Strictly associative on finite/NaN-sanitized scores (CUDA sanitizes `NaN` -> `-FLT_MAX`). -/
 def argmaxBetter (a b : Int × Nat) : Bool :=
   (a.1 > b.1) || (a.1 == b.1 && a.2 < b.2)
 

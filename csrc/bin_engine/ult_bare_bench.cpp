@@ -42,11 +42,17 @@ inline uint16_t f32_to_f16_host(float f) {
     uint32_t u = 0u;
     std::memcpy(&u, &f, 4);
     const uint32_t s = (u >> 16) & 0x8000u;
-    const int32_t  e = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t abs_e = (u >> 23) & 0xFFu;
     const uint32_t m = u & 0x007FFFFFu;
+    if (abs_e == 0xFFu) return static_cast<uint16_t>(s | 0x7C00u | (m ? 0x0200u : 0u));
+    const int32_t e = static_cast<int32_t>(abs_e) - 127 + 15;
     if (e <= 0) return static_cast<uint16_t>(s);
-    if (e >= 31) return static_cast<uint16_t>(s | 0x7BFFu);
-    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | (m >> 13));
+    if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+    uint32_t h = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+    const uint32_t rbit = 0x00001000u;
+    const uint32_t sticky = (m & 0x00000FFFu) != 0u;
+    if ((m & rbit) && (sticky || (h & 1u))) ++h;
+    return static_cast<uint16_t>(s | h);
 }
 
 inline float bf16_to_f32_host(uint16_t b) {
@@ -245,22 +251,51 @@ int main(int argc, char** argv) {
                 cos_sw, sw_direct_us, sw_direct_gb, 100.0 * sw_direct_gb / stream_gb_s,
                 sw_graph_us, sw_graph_gb, 100.0 * sw_graph_gb / stream_gb_s);
 
-    /* 3. W4A16 linear GEMV sanity check */
+    /* 3. W4A16 linear GEMV parity + speed check */
     void* w4_args[] = { &d_wg, &d_sg, &d_zg, &d_x, &d_out, &m_arg, &k_arg, &silu_arg };
+    if (!eng.launch(fn_w4, sw_grid, 1, 1, 128, 1, 1, 0, st, w4_args) || !eng.stream_sync(st)) {
+        std::fprintf(stderr, "FATAL: W4A16 GEMV launch failed\n");
+        return 1;
+    }
+    eng.memcpy_dtoh(h_out.data(), d_out, kM * 2);
+    std::vector<float> cpu_w4(kCheckRows), gpu_w4(kCheckRows);
+    for (int r = 0; r < kCheckRows; ++r) {
+        double gs = 0.0;
+        for (int g = 0; g < kK / 128; ++g) {
+            const float scg = bf16_to_f32_host(h_sg[r * (kK / 128) + g]);
+            const float zrg = bf16_to_f32_host(h_zg[r * (kK / 128) + g]);
+            for (int w = 0; w < 16; ++w) {
+                const uint32_t wg = h_wg[static_cast<size_t>(r) * (kK / 8) + g * 16 + w];
+                for (int n = 0; n < 8; ++n) {
+                    const float xv = bf16_to_f32_host(h_x[g * 128 + w * 8 + n]);
+                    const float qg = static_cast<float>((wg >> (n * 4)) & 0xFu);
+                    gs += static_cast<double>((qg - zrg) * scg * xv);
+                }
+            }
+        }
+        cpu_w4[r] = bf16_to_f32_host(f32_to_bf16_host(static_cast<float>(gs)));
+        gpu_w4[r] = bf16_to_f32_host(h_out[r]);
+    }
+    const double cos_w4 = cosine_f32(gpu_w4.data(), cpu_w4.data(), kCheckRows);
     const double w4_us = measure_median_us(eng, st, [&]() {
         eng.launch(fn_w4, sw_grid, 1, 1, 128, 1, 1, 0, st, w4_args);
     }, 20, 100);
-    const double w4_gb = ((sw_bytes * 0.5) / 1.0e9) / (w4_us * 1.0e-6);
-    std::printf("[CUBIN W4A16 GEMV]    cuLaunch=%.2f us (%.2f GB/s, %.1f%%)\n",
-                w4_us, w4_gb, 100.0 * w4_gb / stream_gb_s);
+    const double w4_bytes = (sw_bytes * 0.5) + static_cast<double>(kK + kM) * 2.0;
+    const double w4_gb = (w4_bytes / 1.0e9) / (w4_us * 1.0e-6);
+    std::printf("[CUBIN W4A16 GEMV]    cos=%.7f | cuLaunch=%.2f us (%.2f GB/s, %.1f%%)\n",
+                cos_w4, w4_us, w4_gb, 100.0 * w4_gb / stream_gb_s);
+    if (cos_w4 < 0.9999) {
+        std::fprintf(stderr, "FATAL: W4A16 GEMV parity failed (cos=%.7f)\n", cos_w4);
+        return 1;
+    }
 
-    /* 4. Q4_K GEMV (4096 x 4096) parity + speed */
+    /* 4. Q4_K GEMV (4096 x 4096) parity + speed (full 0xFF scale bytes testing upper 2 bits!) */
     constexpr int kQM = 4096, kQK = 4096, kQBlk = kQK / 256;
     std::vector<BlockQ4_K> h_qw(static_cast<size_t>(kQM) * kQBlk);
     std::vector<BlockQ8_1> h_qx(kQBlk * 8);
     for (auto& b : h_qw) {
         b.d = f32_to_f16_host(0.02f); b.dmin = f32_to_f16_host(0.005f);
-        for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(udist(rng) & 0x3Fu);
+        for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(udist(rng) & 0xFFu);
         for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(udist(rng) & 0xFFu);
     }
     for (auto& b : h_qx) {

@@ -72,6 +72,16 @@ __global__ void stream_read_u4_kernel(const uint4* __restrict__ src, uint32_t* _
     }
 }
 
+__global__ void bench_res_add_bf16_kernel(
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    uint16_t*       __restrict__ out,
+    int                          n
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i < n) out[i] = ult::f32_to_bf16(ult::bf16_to_f32(a[i]) + ult::bf16_to_f32(b[i]));
+}
+
 __global__ void stream_copy_u4_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n) {
     const size_t tid    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -696,8 +706,10 @@ int main(int argc, char** argv) {
             uint8_t*  d_wdn = nullptr;
             uint16_t* d_sdn = nullptr;
 
+            uint16_t* d_tmp2 = nullptr;
             BENCH_CUDA_CHECK(cudaMalloc(&d_x, H * sizeof(uint16_t)));
             BENCH_CUDA_CHECK(cudaMalloc(&d_tmp, H * sizeof(uint16_t)));
+            BENCH_CUDA_CHECK(cudaMalloc(&d_tmp2, H * sizeof(uint16_t)));
             BENCH_CUDA_CHECK(cudaMalloc(&d_mlp, I * sizeof(uint16_t)));
             BENCH_CUDA_CHECK(cudaMalloc(&d_rw, H * sizeof(uint16_t)));
             BENCH_CUDA_CHECK(cudaMalloc(&d_cw, H * 7 * sizeof(uint16_t)));
@@ -728,22 +740,22 @@ int main(int argc, char** argv) {
                 op = {}; op.op_type = ULT_MEGA_OP_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
                 op.src_a = d_x; op.src_b = d_rw; op.dst = d_tmp;
                 h_ops.push_back(op);
-                /* 2. W4A16 in_proj */
+                /* 2. W4A16 in_proj (non-aliasing d_tmp -> d_tmp2) */
                 op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
-                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_x;
+                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp2;
                 h_ops.push_back(op);
-                /* 3. ShortConv L=7 */
+                /* 3. ShortConv L=7 (non-aliasing d_tmp2 -> d_tmp) */
                 op = {}; op.op_type = ULT_MEGA_OP_SHORTCONV_L7; op.dim_k = H; op.aux_u32 = 7;
                 op.flags = ULT_MEGA_FLAG_NO_STATE_UPDATE;
-                op.src_a = d_x; op.src_b = d_cw; op.dst = d_tmp; op.aux_ptr = d_st;
+                op.src_a = d_tmp2; op.src_b = d_cw; op.dst = d_tmp; op.aux_ptr = d_st;
                 h_ops.push_back(op);
-                /* 4. W4A16 out_proj */
+                /* 4. W4A16 out_proj (non-aliasing d_tmp -> d_tmp2) */
                 op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
-                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_x;
+                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp2;
                 h_ops.push_back(op);
                 /* 5. Residual Add */
                 op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_ADD; op.dim_k = H; op.scalar_f32 = 1.0f;
-                op.src_a = d_x; op.src_b = d_tmp; op.dst = d_x;
+                op.src_a = d_x; op.src_b = d_tmp2; op.dst = d_x;
                 h_ops.push_back(op);
                 /* 6. Post-Attn RMSNorm */
                 op = {}; op.op_type = ULT_MEGA_OP_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
@@ -755,11 +767,11 @@ int main(int argc, char** argv) {
                 h_ops.push_back(op);
                 /* 8. W4A16 down_proj */
                 op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = I; op.aux_u32 = 32;
-                op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.dst = d_tmp;
+                op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.dst = d_tmp2;
                 h_ops.push_back(op);
                 /* 9. Residual Add */
                 op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_ADD; op.dim_k = H; op.scalar_f32 = 1.0f;
-                op.src_a = d_x; op.src_b = d_tmp; op.dst = d_x;
+                op.src_a = d_x; op.src_b = d_tmp2; op.dst = d_x;
                 h_ops.push_back(op);
             }
             UltMegaOp end_op{};
@@ -784,41 +796,68 @@ int main(int argc, char** argv) {
             BENCH_CUDA_CHECK(cudaMalloc(&d_bar, 2 * sizeof(uint32_t)));
             BENCH_CUDA_CHECK(cudaMemset(d_bar, 0, 2 * sizeof(uint32_t)));
 
-            /* Build fused v2 tape (6 ops/layer vs 9 ops/layer: fuses Residual+RMSNorm & GEMV+Residual!) */
+            /* Build mathematically identical fused 7-op/layer tape (ZERO aliasing, ZERO double-residual!). */
             std::vector<UltMegaOp> h_ops_fused;
             for (int l = 0; l < num_layers; ++l) {
                 UltMegaOp op{};
-                /* 1. W4A16 in_proj */
+                if (l == 0) {
+                    op = {}; op.op_type = ULT_MEGA_OP_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
+                    op.src_a = d_x; op.src_b = d_rw; op.dst = d_tmp;
+                    h_ops_fused.push_back(op);
+                } else {
+                    op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
+                    op.src_a = d_x; op.src_b = d_tmp2; op.src_c = d_rw; op.aux_ptr = d_x; op.dst = d_tmp;
+                    h_ops_fused.push_back(op);
+                }
                 op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
-                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp;
+                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp2;
                 h_ops_fused.push_back(op);
-                /* 2. ShortConv L=7 */
                 op = {}; op.op_type = ULT_MEGA_OP_SHORTCONV_L7; op.dim_k = H; op.aux_u32 = 7;
                 op.flags = ULT_MEGA_FLAG_NO_STATE_UPDATE;
-                op.src_a = d_tmp; op.src_b = d_cw; op.dst = d_tmp; op.aux_ptr = d_st;
+                op.src_a = d_tmp2; op.src_b = d_cw; op.dst = d_tmp; op.aux_ptr = d_st;
                 h_ops_fused.push_back(op);
-                /* 3. Fused W4A16 out_proj + Residual */
-                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
-                op.scalar_f32 = 1.0f; op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.aux_ptr = d_x; op.dst = d_tmp;
+                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = H; op.aux_u32 = 32;
+                op.src_a = d_tmp; op.src_b = d_w1; op.src_c = d_s1; op.dst = d_tmp2;
                 h_ops_fused.push_back(op);
-                /* 4. Fused Residual + RMSNorm (updates d_x and writes norm to d_tmp) */
                 op = {}; op.op_type = ULT_MEGA_OP_RESIDUAL_RMSNORM; op.dim_k = H; op.scalar_f32 = 1.0e-5f;
-                op.src_a = d_x; op.src_b = d_tmp; op.src_c = d_rw; op.aux_ptr = d_x; op.dst = d_tmp;
+                op.src_a = d_x; op.src_b = d_tmp2; op.src_c = d_rw; op.aux_ptr = d_x; op.dst = d_tmp;
                 h_ops_fused.push_back(op);
-                /* 5. Fused SwiGLU Gate+Up */
                 op = {}; op.op_type = ULT_MEGA_OP_SWIGLU_MLP; op.dim_m = I; op.dim_k = H; op.aux_u32 = 32;
                 op.src_a = d_tmp; op.src_b = d_wgu; op.src_c = d_sgu; op.dst = d_mlp;
                 h_ops_fused.push_back(op);
-                /* 6. Fused W4A16 down_proj + Residual -> d_x */
-                op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = H; op.dim_k = I; op.aux_u32 = 32;
-                op.scalar_f32 = 1.0f; op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.aux_ptr = d_x; op.dst = d_x;
-                h_ops_fused.push_back(op);
+                if (l + 1 == num_layers) {
+                    op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV_RESIDUAL; op.dim_m = H; op.dim_k = I; op.aux_u32 = 32;
+                    op.scalar_f32 = 1.0f; op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.aux_ptr = d_x; op.dst = d_x;
+                    h_ops_fused.push_back(op);
+                } else {
+                    op = {}; op.op_type = ULT_MEGA_OP_W4A16_GEMV; op.dim_m = H; op.dim_k = I; op.aux_u32 = 32;
+                    op.src_a = d_mlp; op.src_b = d_wdn; op.src_c = d_sdn; op.dst = d_tmp2;
+                    h_ops_fused.push_back(op);
+                }
             }
             h_ops_fused.push_back(end_op);
             UltMegaOp* d_ops_fused = nullptr;
             BENCH_CUDA_CHECK(cudaMalloc(&d_ops_fused, h_ops_fused.size() * sizeof(UltMegaOp)));
             BENCH_CUDA_CHECK(cudaMemcpy(d_ops_fused, h_ops_fused.data(), h_ops_fused.size() * sizeof(UltMegaOp), cudaMemcpyHostToDevice));
             UltMegaDecodeParams params_fused{d_ops_fused, static_cast<int>(h_ops_fused.size()), H, 0};
+
+            /* Numerical parity check: fused 7-op tape vs 9-op v1_ref from identical initial d_x! */
+            std::vector<uint16_t> h_x_init(H, ult::f32_to_bf16(0.125f));
+            std::vector<uint16_t> h_out_v1(H), h_out_v2(H);
+            BENCH_CUDA_CHECK(cudaMemcpy(d_x, h_x_init.data(), H * 2, cudaMemcpyHostToDevice));
+            BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v1_ref(&params, nullptr, num_layers, 3, nullptr));
+            BENCH_CUDA_CHECK(cudaMemcpy(h_out_v1.data(), d_x, H * 2, cudaMemcpyDeviceToHost));
+            BENCH_CUDA_CHECK(cudaMemcpy(d_x, h_x_init.data(), H * 2, cudaMemcpyHostToDevice));
+            BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params_fused, nullptr, num_layers, 3, d_bar, 1, nullptr));
+            BENCH_CUDA_CHECK(cudaMemcpy(h_out_v2.data(), d_x, H * 2, cudaMemcpyDeviceToHost));
+            std::vector<float> fv1(H), fv2(H);
+            for (int i = 0; i < H; ++i) { fv1[i] = ult::bf16_to_f32(h_out_v1[i]); fv2[i] = ult::bf16_to_f32(h_out_v2[i]); }
+            const double mega_cos = ult::test::compute_cosine_f32(fv1.data(), fv2.data(), H);
+            if (mega_cos < 0.9999) {
+                std::fprintf(stderr, "FAIL: megakernel fused7op vs v1_ref parity %s cos=%.7f\n", label.c_str(), mega_cos);
+                std::exit(1);
+            }
+            std::printf("  [parity] %s v2_fused7op vs v1_ref_9op cos=%.7f\n", label.c_str(), mega_cos);
 
             const double us_v1 = measure_median_us([&]() {
                 BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v1_ref(&params, nullptr, num_layers, 3, nullptr));
@@ -841,13 +880,13 @@ int main(int argc, char** argv) {
             const double us_v2_fused_cg = measure_median_us([&]() {
                 BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params_fused, nullptr, num_layers, 3, nullptr, 0, nullptr));
             }, 15, 60);
-            print_and_record(recs, "ult_mega_v2_fused6op_cg", "megakernel", label,
+            print_and_record(recs, "ult_mega_v2_fused7op_cg", "megakernel", label,
                              us_v2_fused_cg, total_bytes, total_flops, stream_read_gb_s);
 
             const double us_v2_fused_sn = measure_median_us([&]() {
                 BENCH_ULT_CHECK(ult::megakernel::ult_megakernel_decode_step_v2(&params_fused, nullptr, num_layers, 3, d_bar, 1, nullptr));
             }, 15, 60);
-            print_and_record(recs, "ult_mega_v2_fused6op_sn", "megakernel", label,
+            print_and_record(recs, "ult_mega_v2_fused7op_sn", "megakernel", label,
                              us_v2_fused_sn, total_bytes, total_flops, stream_read_gb_s);
 
             BENCH_CUDA_CHECK(cudaFree(d_bar));
@@ -855,6 +894,7 @@ int main(int argc, char** argv) {
             BENCH_CUDA_CHECK(cudaFree(d_ops));
             BENCH_CUDA_CHECK(cudaFree(d_x));
             BENCH_CUDA_CHECK(cudaFree(d_tmp));
+            BENCH_CUDA_CHECK(cudaFree(d_tmp2));
             BENCH_CUDA_CHECK(cudaFree(d_mlp));
             BENCH_CUDA_CHECK(cudaFree(d_rw));
             BENCH_CUDA_CHECK(cudaFree(d_cw));
@@ -961,17 +1001,20 @@ int main(int argc, char** argv) {
         print_and_record(recs, "r4_q4k_4xM1_ref", "round4_m4", "2048x2048", us_q4k_4x1, 4.0 * q4k_bytes, 8.0 * N * K, stream_read_gb_s);
         print_and_record(recs, "r4_q4k_1xM4", "round4_m4", "2048x2048", us_q4k_m4, q4k_bytes, 8.0 * N * K, stream_read_gb_s);
 
-        /* Fused residual_rmsnorm_q8_1 vs unfused (rmsnorm_bf16 + quantize_bf16_to_q8_1) */
+        /* Fair paired A/B: unfused (res_add + rmsnorm_bf16 + quantize_q8_1) vs fused (res_rmsnorm_q8_1)
+         * using distinct non-aliasing input buffers d_x and d_x + K. */
+        const uint16_t* d_res_b = d_x + K;
         const double us_norm_unfused = measure_median_us([&]() {
-            BENCH_ULT_CHECK(ult_rmsnorm_bf16(d_x, d_sg, d_o1, 1, K, 1e-5f, nullptr));
+            bench_res_add_bf16_kernel<<<(K + 255) / 256, 256>>>(d_x, d_res_b, d_o4, K);
+            BENCH_ULT_CHECK(ult_rmsnorm_bf16(d_o4, d_sg, d_o1, 1, K, 1e-5f, nullptr));
             BENCH_ULT_CHECK(ult_quantize_bf16_to_q8_1(d_o1, d_q8, 1, K, nullptr));
         });
         const double us_norm_fused = measure_median_us([&]() {
-            BENCH_ULT_CHECK(ult_residual_rmsnorm_q8_1_bf16(d_x, d_x, d_sg, d_o4, d_q8, 1, K, 1e-5f, nullptr));
+            BENCH_ULT_CHECK(ult_residual_rmsnorm_q8_1_bf16(d_x, d_res_b, d_sg, d_o4, d_q8, 1, K, 1e-5f, nullptr));
         });
-        const double norm_bytes = static_cast<double>(3 * K * 2 + n_q8 * sizeof(BlockQ8_1));
-        print_and_record(recs, "r4_norm_q8_unfused", "round4_fuse", "1x2048", us_norm_unfused, norm_bytes, 0.0, stream_read_gb_s);
-        print_and_record(recs, "r4_res_rmsnorm_q8_fused", "round4_fuse", "1x2048", us_norm_fused, norm_bytes, 0.0, stream_read_gb_s);
+        const double norm_bytes = static_cast<double>(4 * K * 2 + n_q8 * sizeof(BlockQ8_1));
+        print_and_record(recs, "r4_res_norm_q8_unfused", "round4_fuse", "1x2048", us_norm_unfused, norm_bytes, 0.0, stream_read_gb_s);
+        print_and_record(recs, "r4_res_norm_q8_fused", "round4_fuse", "1x2048", us_norm_fused, norm_bytes, 0.0, stream_read_gb_s);
 
         BENCH_CUDA_CHECK(cudaFree(d_q4k));
         BENCH_CUDA_CHECK(cudaFree(d_q8));
