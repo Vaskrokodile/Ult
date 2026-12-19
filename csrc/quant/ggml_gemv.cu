@@ -462,9 +462,10 @@ __global__ __launch_bounds__(kGemvThreads, 8) void gemv_w2_g128_v3_swiglu_kernel
 
         if (row < out_features) {
             for (int g = lane; g < tile_g128; g += 32) {
-                const BlockQ8_1_Pre* sx4 = s_x + (g << 2);
-                g_acc += ult::quant::vecdot_w2_g128_pre(gate_w + g_base + g, sx4);
-                u_acc += ult::quant::vecdot_w2_g128_pre(up_w + g_base + g, sx4);
+                g_acc += ult::quant::vecdot_w2_g128_pre(gate_w + g_base + g, s_x + (g << 2));
+            }
+            for (int g = lane; g < tile_g128; g += 32) {
+                u_acc += ult::quant::vecdot_w2_g128_pre(up_w + g_base + g, s_x + (g << 2));
             }
         }
         __syncthreads();

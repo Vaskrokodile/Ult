@@ -1,0 +1,17 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "cubin_bytes": 29984,
+  "cubin_sha256": "885aaa627b70e7007731c9733865e584aae588da6fb0899e8c53b82716b244cd",
+  "cold_load_us": 579.5,
+  "stream_read_gb_s": 326.05,
+  "w4a16_swiglu_cos": 0.999999,
+  "w4a16_swiglu_direct_us": 62.464,
+  "w4a16_swiglu_direct_gb_s": 285.377,
+  "w4a16_swiglu_graph_us": 62.464,
+  "w4a16_swiglu_graph_gb_s": 285.377,
+  "w4a16_gemv_direct_us": 36.864,
+  "w4a16_gemv_direct_gb_s": 241.778,
+  "q4k_gemv_cos": 0.999999,
+  "q4k_gemv_direct_us": 52.224,
+  "q4k_gemv_direct_gb_s": 180.706
+}

@@ -125,3 +125,56 @@ add_executable(ult_bench
 target_link_libraries(ult_bench
     PRIVATE ult_kernels ult_compile_options CUDA::cudart
 )
+
+# =============================================================================
+# Round 2: Raw sm_86 CUBIN Machine-Code Binary Engine (ZERO cudart linkage!)
+# Compiles hot kernels directly to ELF SASS machine code, embeds into .rdata,
+# and executes strictly via dynamic nvcuda.dll Driver API calls.
+# =============================================================================
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm86.cubin")
+set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm86_embedded.hpp")
+
+add_custom_command(
+    OUTPUT "${ULT_HOT_CUBIN}"
+    COMMAND "${CMAKE_CUDA_COMPILER}"
+        -cubin -arch=sm_86 -std=c++20 -O3
+        --ptxas-options=-v
+        -allow-unsupported-compiler
+        -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
+        -o "${ULT_HOT_CUBIN}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_ptx.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/w4a16_lop3.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/ggml_vecdotq.cuh"
+    COMMENT "Compiling raw sm_86 ELF machine-code CUBIN (ult_hot_sm86.cubin)"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT "${ULT_CUBIN_HDR}"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_cubin.py"
+        "${ULT_HOT_CUBIN}"
+        "${ULT_CUBIN_HDR}"
+    DEPENDS
+        "${ULT_HOT_CUBIN}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_cubin.py"
+    COMMENT "Embedding ult_hot_sm86.cubin into C++20 constexpr header"
+    VERBATIM
+)
+
+add_executable(ult_bare_bench
+    csrc/bin_engine/ult_driver_engine.cpp
+    csrc/bin_engine/ult_bare_bench.cpp
+    "${ULT_CUBIN_HDR}"
+)
+target_include_directories(ult_bare_bench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine"
+    "${CMAKE_BINARY_DIR}/generated"
+)
+target_compile_options(ult_bare_bench PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>)
+target_link_libraries(ult_bare_bench PRIVATE kernel32)
