@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -143,16 +144,20 @@ int main(int argc, char** argv) {
     std::printf("===================================================================================\n");
 
     /* 1. Live 64 MiB STREAM read ceiling */
+    auto chk = [](bool ok, const char* msg) {
+        if (!ok) { std::fprintf(stderr, "FATAL: Driver API failure: %s\n", msg); std::exit(1); }
+    };
     constexpr size_t kStreamBytes = 64u * 1024u * 1024u;
     const int n_vec16 = static_cast<int>(kStreamBytes / 16u);
     auto d_sbuf = eng.alloc(kStreamBytes);
     auto d_sink = eng.alloc(16);
-    eng.memset_d8(d_sbuf, 0x33, kStreamBytes);
+    chk(d_sbuf != 0 && d_sink != 0, "alloc stream buffers");
+    chk(eng.memset_d8(d_sbuf, 0x33, kStreamBytes), "memset stream buffer");
     int n_v16_arg = n_vec16;
     void* s_args[] = { &d_sbuf, &d_sink, &n_v16_arg };
     const uint32_t s_grid = static_cast<uint32_t>(eng.device_sms() * 8);
     const double stream_us = measure_median_us(eng, st, [&]() {
-        eng.launch(fn_stream, s_grid, 1, 1, 128, 1, 1, 0, st, s_args);
+        chk(eng.launch(fn_stream, s_grid, 1, 1, 128, 1, 1, 0, st, s_args), "launch stream_read");
     }, 10, 40);
     const double stream_gb_s = (static_cast<double>(kStreamBytes) / 1.0e9) / (stream_us * 1.0e-6);
     std::printf("[ROOFLINE_STREAM_64MB]     %.2f us | %.2f GB/s (100.0%%)\n", stream_us, stream_gb_s);
@@ -185,22 +190,23 @@ int main(int argc, char** argv) {
     auto d_sg = eng.alloc(sc_cnt * 2), d_zg = eng.alloc(sc_cnt * 2);
     auto d_su = eng.alloc(sc_cnt * 2), d_zu = eng.alloc(sc_cnt * 2);
     auto d_x  = eng.alloc(kK * 2), d_out = eng.alloc(kM * 2);
-    eng.memcpy_htod(d_wg, h_wg.data(), w_words * 4);
-    eng.memcpy_htod(d_wu, h_wu.data(), w_words * 4);
-    eng.memcpy_htod(d_sg, h_sg.data(), sc_cnt * 2);
-    eng.memcpy_htod(d_zg, h_zg.data(), sc_cnt * 2);
-    eng.memcpy_htod(d_su, h_su.data(), sc_cnt * 2);
-    eng.memcpy_htod(d_zu, h_zu.data(), sc_cnt * 2);
-    eng.memcpy_htod(d_x,  h_x.data(),  kK * 2);
+    chk(d_wg && d_wu && d_sg && d_zg && d_su && d_zu && d_x && d_out, "alloc w4a16 buffers");
+    chk(eng.memcpy_htod(d_wg, h_wg.data(), w_words * 4), "htod wg");
+    chk(eng.memcpy_htod(d_wu, h_wu.data(), w_words * 4), "htod wu");
+    chk(eng.memcpy_htod(d_sg, h_sg.data(), sc_cnt * 2), "htod sg");
+    chk(eng.memcpy_htod(d_zg, h_zg.data(), sc_cnt * 2), "htod zg");
+    chk(eng.memcpy_htod(d_su, h_su.data(), sc_cnt * 2), "htod su");
+    chk(eng.memcpy_htod(d_zu, h_zu.data(), sc_cnt * 2), "htod zu");
+    chk(eng.memcpy_htod(d_x,  h_x.data(),  kK * 2), "htod x");
 
     int m_arg = kM, k_arg = kK, silu_arg = 0;
     void* sw_args[] = { &d_wg, &d_sg, &d_zg, &d_wu, &d_su, &d_zu, &d_x, &d_out, &m_arg, &k_arg };
     const uint32_t sw_grid = static_cast<uint32_t>((kM + 3) / 4);
     const double sw_bytes = static_cast<double>(2u * (w_words * 4u + sc_cnt * 4u));
 
-    eng.launch(fn_swiglu, sw_grid, 1, 1, 128, 1, 1, 0, st, sw_args);
-    eng.stream_sync(st);
-    eng.memcpy_dtoh(h_out.data(), d_out, kM * 2);
+    chk(eng.launch(fn_swiglu, sw_grid, 1, 1, 128, 1, 1, 0, st, sw_args), "launch swiglu");
+    chk(eng.stream_sync(st), "sync swiglu");
+    chk(eng.memcpy_dtoh(h_out.data(), d_out, kM * 2), "dtoh swiglu");
 
     /* CPU oracle check on first 128 rows */
     constexpr int kCheckRows = 128;
@@ -236,12 +242,14 @@ int main(int argc, char** argv) {
     const double sw_direct_gb = (sw_bytes / 1.0e9) / (sw_direct_us * 1.0e-6);
 
     /* Capture & benchmark cuGraphLaunch */
-    eng.begin_capture(st);
-    eng.launch(fn_swiglu, sw_grid, 1, 1, 128, 1, 1, 0, st, sw_args);
+    chk(eng.begin_capture(st), "begin_capture");
+    chk(eng.launch(fn_swiglu, sw_grid, 1, 1, 128, 1, 1, 0, st, sw_args), "capture launch swiglu");
     auto graph = eng.end_capture(st);
+    chk(graph != nullptr, "end_capture");
     auto gexec = eng.instantiate_graph(graph);
+    chk(gexec != nullptr, "instantiate_graph");
     const double sw_graph_us = measure_median_us(eng, st, [&]() {
-        eng.launch_graph(gexec, st);
+        chk(eng.launch_graph(gexec, st), "launch_graph");
     }, 20, 100);
     const double sw_graph_gb = (sw_bytes / 1.0e9) / (sw_graph_us * 1.0e-6);
     eng.destroy_graph_exec(gexec);
@@ -257,7 +265,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FATAL: W4A16 GEMV launch failed\n");
         return 1;
     }
-    eng.memcpy_dtoh(h_out.data(), d_out, kM * 2);
+    chk(eng.memcpy_dtoh(h_out.data(), d_out, kM * 2), "dtoh w4a16 gemv");
     std::vector<float> cpu_w4(kCheckRows), gpu_w4(kCheckRows);
     for (int r = 0; r < kCheckRows; ++r) {
         double gs = 0.0;
@@ -310,16 +318,17 @@ int main(int argc, char** argv) {
     auto d_qw = eng.alloc(h_qw.size() * sizeof(BlockQ4_K));
     auto d_qx = eng.alloc(h_qx.size() * sizeof(BlockQ8_1));
     auto d_qo = eng.alloc(kQM * 2);
-    eng.memcpy_htod(d_qw, h_qw.data(), h_qw.size() * sizeof(BlockQ4_K));
-    eng.memcpy_htod(d_qx, h_qx.data(), h_qx.size() * sizeof(BlockQ8_1));
+    chk(d_qw && d_qx && d_qo, "alloc q4k buffers");
+    chk(eng.memcpy_htod(d_qw, h_qw.data(), h_qw.size() * sizeof(BlockQ4_K)), "htod qw");
+    chk(eng.memcpy_htod(d_qx, h_qx.data(), h_qx.size() * sizeof(BlockQ8_1)), "htod qx");
     int qm_arg = kQM, qb_arg = kQBlk;
     void* q_args[] = { &d_qw, &d_qx, &d_qo, &qm_arg, &qb_arg };
     const uint32_t q_grid = static_cast<uint32_t>((kQM + 3) / 4);
     const double q_us = measure_median_us(eng, st, [&]() {
-        eng.launch(fn_q4k, q_grid, 1, 1, 128, 1, 1, 0, st, q_args);
+        chk(eng.launch(fn_q4k, q_grid, 1, 1, 128, 1, 1, 0, st, q_args), "launch q4k");
     }, 20, 100);
     std::vector<uint16_t> h_qo(kQM);
-    eng.memcpy_dtoh(h_qo.data(), d_qo, kQM * 2);
+    chk(eng.memcpy_dtoh(h_qo.data(), d_qo, kQM * 2), "dtoh q4k");
     /* Verify first 64 rows vs CPU oracle */
     std::vector<float> cpu_q(64), gpu_q(64);
     for (int r = 0; r < 64; ++r) {

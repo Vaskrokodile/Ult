@@ -121,3 +121,9 @@ import Formal
 #print axioms Ult.Formal.SpeculativeKvRollback.speculative_verify_kv_exact_state
 #print axioms Ult.Formal.SpeculativeKvRollback.paged_kv_rollback_block_table_safe
 #print axioms Ult.Formal.SpeculativeKvRollback.shortconv_rollback_snapshot_exact
+
+#print axioms Ult.Formal.ServerAndPrefixCache.http_body_cap_safe
+#print axioms Ult.Formal.ServerAndPrefixCache.prefix_cache_lcp_bounds
+#print axioms Ult.Formal.ServerAndPrefixCache.prefix_cache_lcp_exact_match
+#print axioms Ult.Formal.ServerAndPrefixCache.json_escape_reserve_bound
+#print axioms Ult.Formal.ServerAndPrefixCache.sha256_padded_len_valid
