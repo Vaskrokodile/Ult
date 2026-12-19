@@ -1,6 +1,7 @@
 #ifndef ULT_QUANT_GGML_VECDOTQ_CUH
 #define ULT_QUANT_GGML_VECDOTQ_CUH
 
+#include <cstddef>
 #include <cstdint>
 
 #include "ult/core/ult_math.cuh"
@@ -68,6 +69,44 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m4(
     void*            stream
 );
 
+/* Planar 16B-aligned Q6_K_SoA layout helpers (proven in Formal.QuantVecdotEquiv):
+ * Per row of nb = in_features/256 super-blocks:
+ *   ql[128*nb] @ 0 | qh[64*nb] @ 128*nb | scales[16*nb] @ 192*nb | d_f16[nb] @ 208*nb
+ *   row_stride = (210*nb + 15) & ~15  (always 16B aligned, < 1% overhead).
+ */
+ULT_API size_t ult_quant_q6k_soa_row_stride(int in_features);
+
+ULT_API ult_status_t ult_quant_repack_q6k_to_soa(
+    const BlockQ6_K* src,
+    uint8_t*         dst_soa,
+    int              out_features,
+    int              in_features
+);
+
+ULT_API ult_status_t ult_quant_gemv_q6k_soa(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    void*            stream
+);
+
+/* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (128 CTAs -> 128 partial max/idx pairs).
+ * Writes out_bf16[row] when out_bf16 != nullptr; eliminates separate argmax stage-1 launch
+ * and 256 KiB HBM re-read on greedy decode.
+ */
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_stage1(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    float*           part_val,
+    int32_t*         part_idx,
+    int              vocab_size,
+    int              in_features,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
@@ -109,6 +148,15 @@ __device__ __forceinline__ uint4 load_u4_a4(const uint8_t* ptr) {
         __ldg(p32 + 2),
         __ldg(p32 + 3)
     );
+}
+
+/* Unconditional 128-bit read-only global load for Lean-proven 16B-aligned pointers (zero branch). */
+__device__ __forceinline__ uint4 ldg_u4_exact(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return ult::ptx::ldg_u4(ptr);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ int32_t dp4a(int32_t a, int32_t b, int32_t c) {
@@ -180,14 +228,15 @@ __device__ __forceinline__ float vecdot_q4_k_q8_1(
             const uint32_t v = load_u32_a4(qs_ptr + k * 4);
             const int32_t q_lo = static_cast<int32_t>(v & 0x0F0F0F0Fu);
             const int32_t q_hi = static_cast<int32_t>((v >> 4) & 0x0F0F0F0Fu);
-            dot0 = dp4a(q_lo, __ldg(x0_u32 + k), dot0);
-            dot1 = dp4a(q_hi, __ldg(x1_u32 + k), dot1);
+            /* Use coherent regular loads for x_q8 (safe if mutated inside a persistent kernel). */
+            dot0 = dp4a(q_lo, x0_u32[k], dot0);
+            dot1 = dp4a(q_hi, x1_u32[k], dot1);
         }
 
-        const float dx0 = ult::f16_to_f32(__ldg(&bq0->d_f16));
-        const float sx0 = ult::f16_to_f32(__ldg(&bq0->s_f16));
-        const float dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16));
-        const float sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
+        const float dx0 = ult::f16_to_f32(bq0->d_f16);
+        const float sx0 = ult::f16_to_f32(bq0->s_f16);
+        const float dx1 = ult::f16_to_f32(bq1->d_f16);
+        const float sx1 = ult::f16_to_f32(bq1->s_f16);
 
         sum_d = fmaf(sc0 * dx0, static_cast<float>(dot0), sum_d);
         sum_d = fmaf(sc1 * dx1, static_cast<float>(dot1), sum_d);
@@ -268,7 +317,8 @@ __device__ __forceinline__ float vecdot_q5_k_q8_1(
  *    into signed [-32..+31] across 4 lanes in 2 ALU ops + __dp4a.
  * ========================================================================= */
 __device__ __forceinline__ int32_t q6_sub32_i8x4(uint32_t w) {
-    return static_cast<int32_t>((w + 0x60606060u) ^ 0x80808080u);
+    /* 1-instruction signed byte subtract (w in [0..63] -> [-32..+31]) on sm_80+. */
+    return static_cast<int32_t>(__vsubss4(w, 0x20202020u));
 }
 
 __device__ __forceinline__ float vecdot_q6_k_q8_1(
