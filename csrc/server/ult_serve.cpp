@@ -1,0 +1,60 @@
+#include "ult/runtime/lfm_runner.hpp"
+#include "ult/server/http_server.hpp"
+#include "ult/server/openai_router.hpp"
+#include "ult/server/sha256.hpp"
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+
+static ult::server::HttpServer* g_srv = nullptr;
+static void on_sigint(int) {
+    if (g_srv) g_srv->stop();
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "Usage: ult_serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--api-key KEY]\n");
+        return 2;
+    }
+    const std::string model_path = argv[1];
+    ult::server::ServerConfig scfg;
+    int max_ctx = 4096;
+    std::string api_key;
+
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) scfg.host = argv[++i];
+        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
+    }
+
+    ult::runtime::LfmRunner runner;
+    if (!runner.load(model_path, max_ctx)) {
+        std::fprintf(stderr, "[ult_serve] Failed to load %s\n", model_path.c_str());
+        return 1;
+    }
+
+    const std::string model_id = std::filesystem::path(model_path).stem().string();
+    ult::server::OpenAiRouterState state{
+        runner,
+        model_id,
+        api_key.empty() ? std::string() : ult::server::sha256_hex(api_key),
+        max_ctx,
+        {},
+        {},
+        0,
+        0
+    };
+
+    ult::server::HttpServer srv(scfg);
+    g_srv = &srv;
+    std::signal(SIGINT, on_sigint);
+    srv.set_handler([&](const ult::server::HttpRequest& req, const ult::server::StreamWriteFn& sse) {
+        return ult::server::handle_openai_request(state, req, sse);
+    });
+    return srv.start() ? 0 : 1;
+}

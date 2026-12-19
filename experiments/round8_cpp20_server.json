@@ -1,0 +1,90 @@
+{
+  "model": "E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf",
+  "port": 18089,
+  "tests": {
+    "health": {
+      "status": 200,
+      "body": {
+        "status": "ok",
+        "model": "LFM2-350M-Q4_K_M",
+        "max_ctx": 2048,
+        "prefix_cached_tokens": 0,
+        "prefix_hits": 0,
+        "requests": 0
+      }
+    },
+    "models": {
+      "status": 200,
+      "body": {
+        "object": "list",
+        "data": [
+          {
+            "id": "LFM2-350M-Q4_K_M",
+            "object": "model",
+            "owned_by": "ult-local"
+          }
+        ]
+      }
+    },
+    "auth_401": {
+      "missing": 401,
+      "bad": 401
+    },
+    "route_404": {
+      "status": 404
+    },
+    "bad_json_400": {
+      "status": 400
+    },
+    "oversized_413": {
+      "status_line": "HTTP/1.1 413 Payload Too Large"
+    },
+    "completions": {
+      "status": 200,
+      "text": ":\nA) Paris\nB) Lyon\nC) Marseille",
+      "usage": {
+        "prompt_tokens": 6,
+        "completion_tokens": 12,
+        "total_tokens": 18,
+        "prompt_tokens_reused": 0
+      },
+      "timings": {
+        "ttft_ms": 32.9271,
+        "total_ms": 68.5525
+      }
+    },
+    "completions_sse": {
+      "status": 200,
+      "has_done": true,
+      "chunks": 9
+    },
+    "chat_completions": {
+      "status": 200,
+      "reply": "Memory bandwidth directly influences autoregressive LLM speed on GP",
+      "usage": {
+        "prompt_tokens": 332,
+        "completion_tokens": 12,
+        "total_tokens": 344,
+        "prompt_tokens_reused": 0
+      },
+      "timings": {
+        "ttft_ms": 510.824,
+        "total_ms": 548.509
+      }
+    },
+    "chat_sse": {
+      "status": 200,
+      "has_done": true,
+      "chunks": 9
+    },
+    "prefix_cache": {
+      "turn1_prompt_tokens": 320,
+      "turn1_ttft_ms": 519.151,
+      "turn2_prompt_tokens": 326,
+      "turn2_reused_tokens": 320,
+      "turn2_ttft_ms": 12.2265,
+      "ttft_speedup": 42.46112951376109
+    }
+  },
+  "all_passed": true
+}

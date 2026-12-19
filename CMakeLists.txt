@@ -127,11 +127,15 @@ target_link_libraries(ult_bench
 )
 
 # =============================================================================
-# Round 2: Raw sm_86 CUBIN Machine-Code Binary Engine (ZERO cudart linkage!)
-# Compiles hot kernels directly to ELF SASS machine code, embeds into .rdata,
-# and executes strictly via dynamic nvcuda.dll Driver API calls.
+# Round 2 / 8: Raw sm_86 CUBIN Machine-Code Binary Engine (ZERO cudart, ZERO Python!)
+# Compiles hot kernels directly to ELF SASS machine code, embeds via pure C++20
+# ult_bin2h (FIPS 180-4 SHA-256), and executes strictly via nvcuda.dll Driver API.
 # =============================================================================
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_executable(ult_bin2h
+    csrc/tools/ult_bin2h.cpp
+)
+target_compile_options(ult_bin2h PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>)
+
 set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm86.cubin")
 set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm86_embedded.hpp")
 
@@ -155,14 +159,13 @@ add_custom_command(
 
 add_custom_command(
     OUTPUT "${ULT_CUBIN_HDR}"
-    COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_cubin.py"
+    COMMAND "$<TARGET_FILE:ult_bin2h>"
         "${ULT_HOT_CUBIN}"
         "${ULT_CUBIN_HDR}"
     DEPENDS
+        ult_bin2h
         "${ULT_HOT_CUBIN}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_cubin.py"
-    COMMENT "Embedding ult_hot_sm86.cubin into C++20 constexpr header"
+    COMMENT "Embedding ult_hot_sm86.cubin into C++20 constexpr header (zero-Python ult_bin2h)"
     VERBATIM
 )
 
@@ -239,3 +242,34 @@ else()
     target_compile_options(ult_cpu_bench PRIVATE -Wall -Wextra -O3 -mavx2 -mfma)
 endif()
 add_test(NAME ult_cpu_avx2_parity COMMAND ult_cpu_bench --verify-only)
+
+# =============================================================================
+# Round D: Zero-Dependency C++20 Winsock2 OpenAI HTTP/SSE Server (ult_serve)
+# =============================================================================
+add_executable(ult_serve
+    csrc/server/sha256.cpp
+    csrc/server/json_lite.cpp
+    csrc/server/http_server.cpp
+    csrc/server/openai_router.cpp
+    csrc/server/ult_serve.cpp
+)
+target_link_libraries(ult_serve
+    PRIVATE ult_runtime ult_kernels ult_compile_options CUDA::cudart
+)
+if(WIN32)
+    target_link_libraries(ult_serve PRIVATE ws2_32)
+endif()
+
+add_executable(ult_server_tests
+    csrc/tests/test_server_unit.cpp
+    csrc/server/sha256.cpp
+    csrc/server/json_lite.cpp
+    csrc/server/http_server.cpp
+)
+target_link_libraries(ult_server_tests
+    PRIVATE ult_compile_options
+)
+if(WIN32)
+    target_link_libraries(ult_server_tests PRIVATE ws2_32)
+endif()
+add_test(NAME ult_server_unit_tests COMMAND ult_server_tests)

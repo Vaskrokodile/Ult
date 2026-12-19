@@ -1,0 +1,254 @@
+#include "ult/server/openai_router.hpp"
+#include "ult/runtime/bpe_tokenizer.hpp"
+#include "ult/runtime/sampler.hpp"
+#include "ult/server/json_lite.hpp"
+#include "ult/server/sha256.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ult::server {
+
+static size_t compute_lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+static bool check_auth(const OpenAiRouterState& st, const HttpRequest& req) {
+    if (st.api_key_sha256.empty()) return true;
+    const std::string auth = req.header("authorization");
+    if (auth.size() < 8) return false;
+    if (auth.compare(0, 7, "Bearer ") != 0 && auth.compare(0, 7, "bearer ") != 0) return false;
+    const std::string provided = auth.substr(7);
+    return ct_equal(sha256_hex(provided), st.api_key_sha256);
+}
+
+static HttpResponse json_error(int status, const std::string& msg) {
+    HttpResponse r;
+    r.status = status;
+    r.body = "{\"error\":{\"message\":" + json_escape_string(msg) + ",\"type\":\"invalid_request_error\"}}";
+    return r;
+}
+
+HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req, const StreamWriteFn& write_sse) {
+    if (req.method == "GET" && req.path == "/health") {
+        std::lock_guard<std::mutex> lk(st.mu);
+        std::ostringstream oss;
+        oss << "{\"status\":\"ok\",\"model\":" << json_escape_string(st.model_id)
+            << ",\"max_ctx\":" << st.max_ctx
+            << ",\"prefix_cached_tokens\":" << st.cached_tokens.size()
+            << ",\"prefix_hits\":" << st.prefix_hits
+            << ",\"requests\":" << st.requests << "}";
+        HttpResponse r; r.status = 200; r.body = oss.str(); return r;
+    }
+
+    if (!check_auth(st, req)) {
+        return json_error(401, "Invalid or missing Bearer API key");
+    }
+
+    if (req.method == "GET" && req.path == "/v1/models") {
+        std::ostringstream oss;
+        oss << "{\"object\":\"list\",\"data\":[{\"id\":" << json_escape_string(st.model_id)
+            << ",\"object\":\"model\",\"owned_by\":\"ult-local\"}]}";
+        HttpResponse r; r.status = 200; r.body = oss.str(); return r;
+    }
+
+    const bool is_chat = (req.method == "POST" && req.path == "/v1/chat/completions");
+    const bool is_comp = (req.method == "POST" && req.path == "/v1/completions");
+    if (!is_chat && !is_comp) {
+        return json_error(404, "Endpoint not found");
+    }
+
+    JsonVal body;
+    std::string jerr;
+    if (!json_parse(req.body, body, jerr) || !body.is_object()) {
+        return json_error(400, "Invalid JSON body: " + jerr);
+    }
+
+    const bool stream = body.get("stream") ? body.get("stream")->as_bool(false) : false;
+    int max_tokens = 128;
+    if (const auto* mt = body.get("max_tokens")) max_tokens = static_cast<int>(mt->as_int(128));
+    if (max_tokens < 1 || max_tokens > 4096) max_tokens = std::clamp(max_tokens, 1, 4096);
+
+    ult::runtime::SamplerConfig scfg;
+    if (const auto* t = body.get("temperature")) scfg.temperature = std::max(0.0f, static_cast<float>(t->as_number(0.0)));
+    if (const auto* k = body.get("top_k")) scfg.top_k = std::max(0, static_cast<int>(k->as_int(0)));
+    if (const auto* p = body.get("top_p")) scfg.top_p = std::clamp(static_cast<float>(p->as_number(1.0)), 0.0f, 1.0f);
+    if (const auto* mp = body.get("min_p")) scfg.min_p = std::clamp(static_cast<float>(mp->as_number(0.0)), 0.0f, 1.0f);
+    if (const auto* rp = body.get("repeat_penalty")) scfg.repeat_penalty = std::clamp(static_cast<float>(rp->as_number(1.0)), 0.5f, 3.0f);
+    if (const auto* sd = body.get("seed")) scfg.seed = static_cast<uint64_t>(sd->as_int(42));
+
+    std::string prompt_text;
+    if (is_chat) {
+        const auto* msgs = body.get("messages");
+        if (!msgs || !msgs->is_array() || msgs->arr.empty()) {
+            return json_error(400, "Field 'messages' must be a non-empty array");
+        }
+        std::vector<std::pair<std::string, std::string>> pairs;
+        pairs.reserve(msgs->arr.size());
+        for (const auto& m : msgs->arr) {
+            if (!m.is_object()) return json_error(400, "Each message must be an object");
+            const auto* role = m.get("role");
+            const auto* content = m.get("content");
+            if (!role || !role->is_string() || !content || !content->is_string()) {
+                return json_error(400, "Each message requires string 'role' and 'content'");
+            }
+            pairs.emplace_back(role->as_string(), content->as_string());
+        }
+        if (st.runner.tokenizer().ready()) {
+            prompt_text = st.runner.tokenizer().format_chatml(pairs, true);
+        } else {
+            for (const auto& pr : pairs) prompt_text += pr.first + ": " + pr.second + "\n";
+            prompt_text += "assistant: ";
+        }
+    } else {
+        const auto* pr = body.get("prompt");
+        if (!pr || !pr->is_string()) {
+            return json_error(400, "Field 'prompt' must be a string");
+        }
+        prompt_text = pr->as_string();
+    }
+
+    std::lock_guard<std::mutex> lk(st.mu);
+    ++st.requests;
+
+    const bool add_bos = st.runner.tokenizer().ready() ? st.runner.tokenizer().add_bos_default() : true;
+    const std::vector<int32_t> prompt_ids = st.runner.encode_text(prompt_text, add_bos);
+    if (prompt_ids.empty()) return json_error(400, "Prompt encoded to 0 tokens");
+    if (static_cast<int>(prompt_ids.size()) >= st.max_ctx - 1) {
+        return json_error(400, "Prompt exceeds max_ctx");
+    }
+
+    /* Exact safe prefix-cache reuse (ShortConv-safe: only reuse when prompt strictly extends cached state!). */
+    const auto t0 = std::chrono::steady_clock::now();
+    int32_t next_tok = st.runner.config().bos_id;
+    size_t reused = 0;
+    if (!st.cached_tokens.empty() && st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
+        const size_t lcp = compute_lcp(st.cached_tokens, prompt_ids);
+        if (lcp == st.cached_tokens.size() && lcp < prompt_ids.size()) {
+            reused = lcp;
+            ++st.prefix_hits;
+            const std::vector<int32_t> tail(prompt_ids.begin() + static_cast<std::ptrdiff_t>(lcp), prompt_ids.end());
+            next_tok = st.runner.prefill(tail);
+        } else {
+            st.runner.reset_state();
+            next_tok = st.runner.prefill(prompt_ids);
+        }
+    } else {
+        st.runner.reset_state();
+        next_tok = st.runner.prefill(prompt_ids);
+    }
+    const auto t_prefill = std::chrono::steady_clock::now();
+    const double ttft_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
+
+    st.cached_tokens = prompt_ids; /* matches runner.position() == prompt_ids.size() */
+    const int32_t eos = st.runner.config().eos_id;
+    const int avail = std::max(0, st.max_ctx - 1 - st.runner.position());
+    const int limit = std::min(max_tokens, avail);
+
+    ult::runtime::Utf8StreamDecoder utf8;
+    ult::runtime::Sampler sampler(scfg);
+    std::vector<float> logits;
+    std::string full_text;
+    std::vector<int32_t> recent = prompt_ids;
+    int completion_tokens = 0;
+
+    const std::string req_id = "cmpl-" + std::to_string(st.requests);
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto emit_sse = [&](const std::string& delta, const char* finish_reason) -> bool {
+        std::ostringstream oss;
+        if (is_chat) {
+            oss << "data: {\"id\":" << json_escape_string(req_id)
+                << ",\"object\":\"chat.completion.chunk\",\"created\":" << now_s
+                << ",\"model\":" << json_escape_string(st.model_id)
+                << ",\"choices\":[{\"index\":0,\"delta\":{";
+            if (!delta.empty()) oss << "\"content\":" << json_escape_string(delta);
+            oss << "},\"finish_reason\":" << (finish_reason ? json_escape_string(finish_reason) : "null") << "}]}\n\n";
+        } else {
+            oss << "data: {\"id\":" << json_escape_string(req_id)
+                << ",\"object\":\"text_completion\",\"created\":" << now_s
+                << ",\"model\":" << json_escape_string(st.model_id)
+                << ",\"choices\":[{\"index\":0,\"text\":" << json_escape_string(delta)
+                << ",\"finish_reason\":" << (finish_reason ? json_escape_string(finish_reason) : "null") << "}]}\n\n";
+        }
+        const std::string msg = oss.str();
+        return write_sse(msg.data(), msg.size());
+    };
+
+    bool client_ok = true;
+    int32_t cur = next_tok;
+    for (int i = 0; i < limit; ++i) {
+        if (cur == eos) break;
+        const std::string piece = utf8.push(st.runner.decode_token_bytes(cur));
+        full_text += piece;
+        ++completion_tokens;
+        recent.push_back(cur);
+        if (stream && !piece.empty()) {
+            if (!emit_sse(piece, nullptr)) { client_ok = false; break; }
+        }
+        if (i + 1 >= limit) break;
+        int32_t nxt = st.runner.step_token(cur, true);
+        st.cached_tokens.push_back(cur);
+        if (scfg.temperature > 0.0f && st.runner.get_logits_f32(logits)) {
+            cur = sampler.sample(logits, recent);
+        } else {
+            cur = nxt;
+        }
+    }
+    const std::string tail_u = utf8.flush();
+    full_text += tail_u;
+
+    const auto t_end = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+
+    if (stream) {
+        if (client_ok) {
+            if (!tail_u.empty()) emit_sse(tail_u, nullptr);
+            emit_sse("", "stop");
+            static constexpr const char* kDone = "data: [DONE]\n\n";
+            write_sse(kDone, std::strlen(kDone));
+        }
+        HttpResponse r; r.status = 200; r.streamed = true; return r;
+    }
+
+    std::ostringstream oss;
+    if (is_chat) {
+        oss << "{\"id\":" << json_escape_string(req_id)
+            << ",\"object\":\"chat.completion\",\"created\":" << now_s
+            << ",\"model\":" << json_escape_string(st.model_id)
+            << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+            << json_escape_string(full_text) << "},\"finish_reason\":\"stop\"}],"
+            << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+            << ",\"completion_tokens\":" << completion_tokens
+            << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)
+            << ",\"prompt_tokens_reused\":" << reused << "},"
+            << "\"timings\":{\"ttft_ms\":" << ttft_ms << ",\"total_ms\":" << total_ms << "}}";
+    } else {
+        oss << "{\"id\":" << json_escape_string(req_id)
+            << ",\"object\":\"text_completion\",\"created\":" << now_s
+            << ",\"model\":" << json_escape_string(st.model_id)
+            << ",\"choices\":[{\"index\":0,\"text\":" << json_escape_string(full_text)
+            << ",\"finish_reason\":\"stop\"}],"
+            << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+            << ",\"completion_tokens\":" << completion_tokens
+            << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)
+            << ",\"prompt_tokens_reused\":" << reused << "},"
+            << "\"timings\":{\"ttft_ms\":" << ttft_ms << ",\"total_ms\":" << total_ms << "}}";
+    }
+    HttpResponse r;
+    r.status = 200;
+    r.body = oss.str();
+    return r;
+}
+
+} /* namespace ult::server */
