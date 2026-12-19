@@ -73,8 +73,14 @@ def q4k_branchless_min (sc : Fin 12 → Nat) (j : Fin 8) : Nat :=
     is bit-for-bit identical to `((b_hi >>> 6) <<< 4)`. -/
 theorem q4k_branchless_hi2_equiv (b_hi : Nat) (hb : b_hi < 256) :
     ((b_hi >>> 2) &&& 0x30) = ((b_hi >>> 6) <<< 4) := by
-  have h : ∀ (x : BitVec 8), ((x >>> 2) &&& (0x30 : BitVec 8)) = ((x >>> 6) <<< 4) := by decide
-  have hx := congrArg BitVec.toNat (h (BitVec.ofNat 8 b_hi))
+  have hbits : ((BitVec.ofNat 8 b_hi >>> 2) &&& (0x30 : BitVec 8)) =
+               ((BitVec.ofNat 8 b_hi >>> 6) <<< 4) := by
+    ext i hi
+    match i, hi with
+    | 0, _ | 1, _ | 2, _ | 3, _ | 6, _ | 7, _ => simp
+    | 4, _ => simp
+    | 5, _ => simp
+  have hx := congrArg BitVec.toNat hbits
   simp [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft,
         Nat.mod_eq_of_lt hb] at hx
   have hlt : b_hi >>> 6 <<< 4 < 256 := by

@@ -2,8 +2,31 @@ import Formal
 
 /-!
   VerifyAll.lean — Prints exact kernel axiom dependencies for every ULT theorem.
-  Verified automatically by `scripts/verify_lean_proofs.py` (ZERO sorry/admit/native_decide).
+  Verified automatically by `scripts/verify_lean_proofs.py` (ZERO sorry/admit/native_decide/custom axioms).
 -/
+#print axioms Ult.Formal.Common.mul_le_max_of_le_div
+#print axioms Ult.Formal.Common.sub_guard_add_le
+#print axioms Ult.Formal.Common.ceilDiv_mul_ge
+#print axioms Ult.Formal.Common.alignUp_ge
+#print axioms Ult.Formal.Common.alignUp_mod_zero
+#print axioms Ult.Formal.Common.idx2d_lt
+#print axioms Ult.Formal.Common.idx2d_inj
+#print axioms Ult.Formal.Common.idx3d_lt
+#print axioms Ult.Formal.Common.idx3d_inj
+#print axioms Ult.Formal.Common.tile_partition_bijection
+#print axioms Ult.Formal.Common.byteU8_and
+#print axioms Ult.Formal.Common.byteU8_or
+#print axioms Ult.Formal.Common.byteU8_xor
+#print axioms Ult.Formal.Common.swar_add_no_carry_u8x4
+#print axioms Ult.Formal.Common.dp4a_s32_add_acc
+#print axioms Ult.Formal.Common.dp4a_s32_bound
+#print axioms Ult.Formal.Common.warp_xor_butterfly_eq_sum
+#print axioms Ult.Formal.Common.warp_4lane_group_sum
+#print axioms Ult.Formal.Common.exp2Rat_zero
+#print axioms Ult.Formal.Common.exp2Rat_pos
+#print axioms Ult.Formal.Common.exp2Rat_add
+#print axioms Ult.Formal.Common.exp2Rat_sub_cancel
+
 #print axioms Ult.Formal.BitExactMarlin.lop3_0xEA_truth_table
 #print axioms Ult.Formal.BitExactMarlin.mask_bias_disjoint
 #print axioms Ult.Formal.BitExactMarlin.lop3_extract_lo_lane
@@ -42,9 +65,12 @@ import Formal
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
-#print axioms Ult.Formal.AttentionAndSpeculative.splitk_max_merge_den_pos
-#print axioms Ult.Formal.AttentionAndSpeculative.splitk_max_merge_comm
-#print axioms Ult.Formal.AttentionAndSpeculative.online_softmax_rescale_exact
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_merge_assoc
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_merge_comm
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_merge_den_pos
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_opt_merge_monoid
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_unscaled_ratio_invariant
+#print axioms Ult.Formal.AttentionAndSpeculative.flash_stage1_fold_eq_stage2_global_max
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_in_bounds
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_tail_unique
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_head_tail_disjoint

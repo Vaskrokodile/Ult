@@ -37,7 +37,7 @@ theorem grid_ceil_covers (N B : Nat) (hB : 0 < B) :
 
 /-- Overflow-safe GGUF tensor byte multiplication precondition matching `compute_tensor_bytes`:
     if `count ≤ UINT64_MAX / elem_bytes` and `0 < elem_bytes`, exact product fits in `uint64_t`. -/
-theorem gguf_u64_mul_no_overflow (count elem_bytes : Nat) (he : 0 < elem_bytes)
+theorem gguf_u64_mul_no_overflow (count elem_bytes : Nat) (_he : 0 < elem_bytes)
     (h : count ≤ (2^64 - 1) / elem_bytes) :
     count * elem_bytes ≤ 2^64 - 1 := by
   have h1 : count * elem_bytes ≤ ((2^64 - 1) / elem_bytes) * elem_bytes :=
