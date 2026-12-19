@@ -6,3 +6,6 @@ import Formal.AttentionAndSpeculative
 import Formal.CubinAbiAndBounds
 import Formal.QuantVecdotEquiv
 import Formal.RopeLutAndRotation
+import Formal.BpeAndGgufSafety
+import Formal.PrefillGemmAndCausal
+import Formal.SpeculativeKvRollback

@@ -92,6 +92,20 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa(
     void*            stream
 );
 
+/* Multi-token (M in [1..4]) Q6_K_SoA GEMV reading each planar row once across M tokens.
+ *   activations [num_tokens, in_features / 32] BlockQ8_1
+ *   out_bf16    [num_tokens, out_features]     BF16
+ */
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_m4(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
 /* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (128 CTAs -> 128 partial max/idx pairs).
  * Writes out_bf16[row] when out_bf16 != nullptr; eliminates separate argmax stage-1 launch
  * and 256 KiB HBM re-read on greedy decode.
