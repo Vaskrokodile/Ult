@@ -62,8 +62,8 @@ int32_t Sampler::sample(const std::vector<float>& logits, const std::vector<int3
             float best = -FLT_MAX;
             int32_t bi = 0;
             for (int i = 0; i < vocab; ++i) {
-                const float v = std::isfinite(logits[static_cast<size_t>(i)])
-                                    ? logits[static_cast<size_t>(i)] : -FLT_MAX;
+                const float raw = logits[static_cast<size_t>(i)];
+                const float v = std::isnan(raw) ? -FLT_MAX : (std::isinf(raw) ? (raw > 0.0f ? FLT_MAX : -FLT_MAX) : raw);
                 if (v > best) { best = v; bi = i; }
             }
             return bi;
@@ -74,7 +74,8 @@ int32_t Sampler::sample(const std::vector<float>& logits, const std::vector<int3
     cand.resize(static_cast<size_t>(vocab));
     for (int i = 0; i < vocab; ++i) {
         const float raw = logits[static_cast<size_t>(i)];
-        cand[static_cast<size_t>(i)] = {std::isfinite(raw) ? raw : -FLT_MAX, i};
+        const float v = std::isnan(raw) ? -FLT_MAX : (std::isinf(raw) ? (raw > 0.0f ? FLT_MAX : -FLT_MAX) : raw);
+        cand[static_cast<size_t>(i)] = {v, i};
     }
 
     if (cfg_.repeat_penalty != 1.0f && cfg_.repeat_penalty > 0.0f && !recent_tokens.empty()) {

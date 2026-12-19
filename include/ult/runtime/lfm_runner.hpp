@@ -101,11 +101,13 @@ public:
 
 private:
     bool build_decode_graph();
+    void cleanup();
     bool record_decode_ops(bool chain_gpu);
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
     bool launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true, bool repack_q6k_soa = true);
 
+    bool              state_dirty_ = false; /* True after EOS mid-batch; cleared by reset_state() */
     GgufFile     gguf_;
     BpeTokenizer tok_;
     LfmConfig    cfg_;

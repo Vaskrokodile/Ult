@@ -134,7 +134,10 @@ target_link_libraries(ult_bench
 add_executable(ult_bin2h
     csrc/tools/ult_bin2h.cpp
 )
-target_compile_options(ult_bin2h PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>)
+target_compile_options(ult_bin2h PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
+)
 
 set(ULT_HOT_CUBIN "${CMAKE_BINARY_DIR}/bin/ult_hot_sm86.cubin")
 set(ULT_CUBIN_HDR "${CMAKE_BINARY_DIR}/generated/ult_cubin_sm86_embedded.hpp")
@@ -151,6 +154,8 @@ add_custom_command(
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine/ult_hot_kernels.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_ptx.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_math.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/core/ult_types.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/w4a16_lop3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ult/quant/ggml_vecdotq.cuh"
     COMMENT "Compiling raw sm_86 ELF machine-code CUBIN (ult_hot_sm86.cubin)"
@@ -179,7 +184,10 @@ target_include_directories(ult_bare_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/bin_engine"
     "${CMAKE_BINARY_DIR}/generated"
 )
-target_compile_options(ult_bare_bench PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>)
+target_compile_options(ult_bare_bench PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -O2>
+)
 target_link_libraries(ult_bare_bench PRIVATE kernel32)
 
 # =============================================================================

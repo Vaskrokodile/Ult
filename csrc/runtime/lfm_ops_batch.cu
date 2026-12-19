@@ -550,7 +550,7 @@ void shortconv_gated_q8_1_ring_batch_kernel(
     const int lid = tid & 31;
     const int blk = static_cast<int>(blockIdx.x) * 8 + wid;
     const int i   = (blk << 5) + lid;
-    if (i >= H || L <= 0) return;
+    if (L <= 0 || H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
 
     const int hist_len = L - 1;
     const int n_q8     = H >> 5;
@@ -634,7 +634,7 @@ void qk_norm_rope_lut_kv_batch_kernel(
     int                          head_dim,
     float                        eps
 ) {
-    if (head_dim <= 0 || head_dim > 128) return;
+    if (head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
     const int m   = static_cast<int>(blockIdx.y);
     const int pos = base_pos + m;
     if (pos < 0 || pos >= max_ctx) return;
@@ -721,7 +721,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
 
     const int qh = static_cast<int>(blockIdx.x);
     const int m  = static_cast<int>(blockIdx.y);
-    if (qh >= n_q || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || head_dim <= 0 || head_dim > 128) return;
+    if (qh >= n_q || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -763,7 +763,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
             if (d1 < head_dim) dot = fmaf(s_q[d1], ult::f16_to_f32(kp[d1]), dot);
             if (d2 < head_dim) dot = fmaf(s_q[d2], ult::f16_to_f32(kp[d2]), dot);
             if (d3 < head_dim) dot = fmaf(s_q[d3], ult::f16_to_f32(kp[d3]), dot);
-            dot = ult::warp_reduce_sum(dot);
+            dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
 
             const float m_new = fmaxf(m_val, dot);
             const float alpha = __expf(m_val - m_new);
@@ -909,7 +909,10 @@ void launch_fused_qkv_gate_gemv_m4(const BlockQ4_K* wq, const BlockQ4_K* wk, con
                                    const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k,
                                    uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate,
                                    int K, int M, cudaStream_t s) {
+    if (M < 1 || M > 4 || K <= 0 || K > 2048 || (K & 255) != 0) return;
+    if (wv_is_q6k_soa && (reinterpret_cast<uintptr_t>(wv) & 15u) != 0u) return;
     const int total = dim_q + 2 * dim_kv + dim_gate;
+    if (total <= 0) return;
     const int gx = (total + 3) / 4;
     fused_qkv_gate_gemv_m4_kernel<<<gx, kGemvThreads, 0, s>>>(
         wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, K >> 8, M);
@@ -917,7 +920,8 @@ void launch_fused_qkv_gate_gemv_m4(const BlockQ4_K* wq, const BlockQ4_K* wk, con
 
 void launch_q4k_swiglu_q8_1_m4(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq,
                                BlockQ8_1* out_q8, int out_features, int K, int M, cudaStream_t s) {
-    const int gx = (out_features + 31) / 32;
+    if (M < 1 || M > 4 || out_features <= 0 || (out_features & 31) != 0 || K <= 0 || K > 2048 || (K & 255) != 0) return;
+    const int gx = out_features >> 5;
     gemv_q4k_swiglu_q8_1_m4_kernel<<<gx, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, out_features, K >> 8, M);
 }
 

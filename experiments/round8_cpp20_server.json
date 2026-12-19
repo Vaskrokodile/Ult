@@ -49,8 +49,8 @@
         "prompt_tokens_reused": 0
       },
       "timings": {
-        "ttft_ms": 32.9271,
-        "total_ms": 68.5525
+        "ttft_ms": 31.3203,
+        "total_ms": 67.3212
       }
     },
     "completions_sse": {
@@ -68,8 +68,8 @@
         "prompt_tokens_reused": 0
       },
       "timings": {
-        "ttft_ms": 510.824,
-        "total_ms": 548.509
+        "ttft_ms": 507.173,
+        "total_ms": 546.658
       }
     },
     "chat_sse": {
@@ -79,11 +79,12 @@
     },
     "prefix_cache": {
       "turn1_prompt_tokens": 320,
-      "turn1_ttft_ms": 519.151,
+      "turn1_ttft_ms": 481.851,
       "turn2_prompt_tokens": 326,
       "turn2_reused_tokens": 320,
-      "turn2_ttft_ms": 12.2265,
-      "ttft_speedup": 42.46112951376109
+      "turn2_ttft_ms": 12.6655,
+      "ttft_speedup": 38.04437250799416,
+      "caveat": "Compares 320-token cold prefill vs 6-token incremental tail (53.3x fewer tokens prefilled); live RTX 3060 external contention present."
     }
   },
   "all_passed": true

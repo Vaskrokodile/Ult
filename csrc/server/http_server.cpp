@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +90,7 @@ bool HttpServer::parse_request_head(const std::string& head, std::string& method
 
     if (line_end == std::string::npos) return true;
     size_t pos = line_end + 2;
+    bool seen_cl = false;
     while (pos < head.size()) {
         size_t next = head.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? head.substr(pos) : head.substr(pos, next - pos);
@@ -97,8 +99,13 @@ bool HttpServer::parse_request_head(const std::string& head, std::string& method
         if (colon == std::string::npos || colon == 0) return false;
         const std::string k = to_lower(trim(line.substr(0, colon)));
         const std::string v = trim(line.substr(colon + 1));
-        headers[k] = v;
+        if (k == "transfer-encoding") {
+            /* Reject chunked/transfer-encoded bodies to prevent HTTP request smuggling. */
+            return false;
+        }
         if (k == "content-length") {
+            if (seen_cl) return false; /* Reject duplicate Content-Length headers. */
+            seen_cl = true;
             if (v.empty()) return false;
             for (unsigned char ch : v) {
                 if (ch < '0' || ch > '9') return false; /* reject '-', '+', spaces, non-digits */
@@ -116,6 +123,7 @@ bool HttpServer::parse_request_head(const std::string& head, std::string& method
             }
             content_len = static_cast<size_t>(cl);
         }
+        headers[k] = v;
         if (next == std::string::npos) break;
         pos = next + 2;
     }
@@ -166,20 +174,30 @@ bool HttpServer::start() {
     }
 
     listen_sock_ = static_cast<uintptr_t>(ls);
-    running_ = true;
+    stop_requested_.store(false, std::memory_order_relaxed);
+    running_.store(true, std::memory_order_relaxed);
     std::printf("[ult_serve] Listening on http://%s:%u (pure C++20 Winsock2, ZERO Python)\n",
                 cfg_.host.c_str(), bound_port_);
     std::fflush(stdout);
 
-    while (running_) {
+    while (!stop_requested_.load(std::memory_order_relaxed)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ls, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000; /* 250 ms poll for clean async-signal-safe shutdown */
+        const int sel = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) continue;
         SOCKET cs = ::accept(ls, nullptr, nullptr);
         if (cs == INVALID_SOCKET) {
-            if (!running_) break;
+            if (stop_requested_.load(std::memory_order_relaxed)) break;
             continue;
         }
         serve_client(static_cast<uintptr_t>(cs));
         ::closesocket(cs);
     }
+    stop();
     return true;
 #else
     return false;
@@ -187,7 +205,8 @@ bool HttpServer::start() {
 }
 
 void HttpServer::stop() {
-    running_ = false;
+    stop_requested_.store(true, std::memory_order_relaxed);
+    running_.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
     if (listen_sock_ != ~uintptr_t(0)) {
         ::closesocket(static_cast<SOCKET>(listen_sock_));
@@ -205,6 +224,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     SOCKET s = static_cast<SOCKET>(sock_handle);
     DWORD to = static_cast<DWORD>(cfg_.recv_timeout_ms);
     ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.recv_timeout_ms);
 
     std::string buf;
     buf.reserve(4096);
@@ -212,6 +232,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     size_t hdr_end = std::string::npos;
 
     while (hdr_end == std::string::npos) {
+        if (std::chrono::steady_clock::now() > deadline) return;
         const int n = ::recv(s, tmp, sizeof(tmp), 0);
         if (n <= 0) return;
         buf.append(tmp, static_cast<size_t>(n));
@@ -243,6 +264,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
 
     req.body = buf.substr(hdr_end + 4);
     while (req.body.size() < content_len) {
+        if (std::chrono::steady_clock::now() > deadline) return;
         const size_t need = std::min(content_len - req.body.size(), sizeof(tmp));
         const int n = ::recv(s, tmp, static_cast<int>(need), 0);
         if (n <= 0) return;
@@ -250,10 +272,35 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     }
     if (req.body.size() > content_len) req.body.resize(content_len);
 
+    auto allowed_cors_origin = [&]() -> std::string {
+        const std::string orig = req.header("origin");
+        if (orig == "http://127.0.0.1" || orig == "http://localhost") return orig;
+        auto check_port = [](const std::string& s, const char* prefix) -> bool {
+            const size_t plen = std::strlen(prefix);
+            if (s.rfind(prefix, 0) != 0) return false;
+            const size_t rem = s.size() - plen;
+            if (rem == 0 || rem > 5) return false;
+            int port = 0;
+            for (size_t i = plen; i < s.size(); ++i) {
+                const unsigned char ch = static_cast<unsigned char>(s[i]);
+                if (ch < '0' || ch > '9') return false;
+                port = port * 10 + (ch - '0');
+            }
+            return port >= 1 && port <= 65535;
+        };
+        if (check_port(orig, "http://127.0.0.1:") || check_port(orig, "http://localhost:")) {
+            return orig;
+        }
+        return std::string();
+    };
+    const std::string cors_origin = allowed_cors_origin();
+    const std::string cors_hdr = cors_origin.empty()
+        ? std::string()
+        : ("Access-Control-Allow-Origin: " + cors_origin + "\r\nVary: Origin\r\n");
+
     if (req.method == "OPTIONS") {
         const std::string resp =
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: http://127.0.0.1\r\n"
+            "HTTP/1.1 204 No Content\r\n" + cors_hdr +
             "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             "Connection: close\r\n\r\n";
@@ -267,8 +314,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
             const std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: http://127.0.0.1\r\n"
+                "Cache-Control: no-cache\r\n" + cors_hdr +
                 "Connection: close\r\n\r\n";
             if (!send_all(s, sse_hdr.data(), sse_hdr.size())) return false;
             sse_started = true;
@@ -289,7 +335,7 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << res.status << " " << status_text(res.status) << "\r\n"
         << "Content-Type: " << res.content_type << "\r\n"
-        << "Access-Control-Allow-Origin: http://127.0.0.1\r\n"
+        << cors_hdr
         << "Content-Length: " << res.body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << res.body;

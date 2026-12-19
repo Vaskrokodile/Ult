@@ -23,7 +23,7 @@ void launch_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const fl
 void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w_post, const float* w_next, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8, const int32_t* d_pos, int H, int L, cudaStream_t s);
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s);
-void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s);
+void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s);
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s);
 void launch_q4k_swiglu_q8_1(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq, BlockQ8_1* out_q8, int M, int K, cudaStream_t s);
 void launch_silu_mul_bf16(uint16_t* up_dst, const uint16_t* gate, int n, cudaStream_t s);
@@ -76,16 +76,24 @@ static void* build_rope_lut_gpu(int max_ctx, int head_dim, float freq_base, cons
 
 } /* namespace */
 
-LfmRunner::~LfmRunner() {
-    if (gexec_chain_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_chain_));
-    if (graph_chain_) cudaGraphDestroy(static_cast<cudaGraph_t>(graph_chain_));
-    if (gexec_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_));
-    if (graph_) cudaGraphDestroy(static_cast<cudaGraph_t>(graph_));
+void LfmRunner::cleanup() {
+    if (gexec_chain_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_chain_)); gexec_chain_ = nullptr; }
+    if (graph_chain_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_chain_)); graph_chain_ = nullptr; }
+    if (gexec_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_)); gexec_ = nullptr; }
+    if (graph_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_)); graph_ = nullptr; }
     for (void* p : owned_allocs_) {
         if (p) cudaFree(p);
     }
     owned_allocs_.clear();
-    if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
+    layers_.clear();
+    if (stream_) { cudaStreamDestroy(static_cast<cudaStream_t>(stream_)); stream_ = nullptr; }
+    host_pos_ = 0;
+    vram_bytes_ = 0;
+    state_dirty_ = false;
+}
+
+LfmRunner::~LfmRunner() {
+    cleanup();
 }
 
 void* LfmRunner::upload_tensor(const std::string& name, GgmlType* out_type, bool required, bool repack_q6k_soa) {
@@ -95,10 +103,11 @@ void* LfmRunner::upload_tensor(const std::string& name, GgmlType* out_type, bool
         return nullptr;
     }
     if (repack_q6k_soa && t->type == GgmlType::Q6_K && t->dims.size() == 2) {
+        if (t->dims[0] <= 0 || t->dims[1] <= 0 || t->dims[0] > 65536 || t->dims[1] > 1048576) return nullptr;
         const int K = static_cast<int>(t->dims[0]);
         const int M = static_cast<int>(t->dims[1]);
         const size_t stride = ult_quant_q6k_soa_row_stride(K);
-        if (stride == 0) return nullptr;
+        if (stride == 0 || static_cast<size_t>(M) > (static_cast<size_t>(1) << 34) / stride) return nullptr;
         const size_t soa_bytes = stride * static_cast<size_t>(M);
         std::vector<uint8_t> tmp(soa_bytes);
         if (ult_quant_repack_q6k_to_soa(reinterpret_cast<const BlockQ6_K*>(t->data),
@@ -135,6 +144,7 @@ void* LfmRunner::upload_tensor(const std::string& name, GgmlType* out_type, bool
 }
 
 bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
+    cleanup();
     const auto t0 = std::chrono::steady_clock::now();
     max_ctx_ = max_ctx;
 
@@ -149,7 +159,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     }
     if (cfg_.n_layers <= 0 || cfg_.n_embd <= 0 || cfg_.n_ff <= 0 || cfg_.vocab_size <= 0 ||
         (cfg_.n_embd % 256) != 0 || (cfg_.n_ff % 256) != 0 ||
-        cfg_.n_head <= 0 || cfg_.head_dim <= 0 || cfg_.head_dim > 128) {
+        cfg_.n_head <= 0 || cfg_.head_dim <= 0 || cfg_.head_dim > 128 || (cfg_.head_dim % 32) != 0) {
         std::fprintf(stderr, "[LfmRunner] Invalid model config in %s (head_dim=%d)\n",
                      gguf_path.c_str(), cfg_.head_dim);
         return false;
@@ -308,6 +318,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
 void LfmRunner::reset_state() {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     host_pos_ = 0;
+    state_dirty_ = false;
     cudaMemsetAsync(d_pos_, 0, sizeof(int32_t), st);
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& lw = layers_[l];
@@ -395,7 +406,7 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
-            const bool can_fuse_qkv = (lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
+            const bool can_fuse_qkv = (H <= 4096 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
                                        (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
                                        (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
             if (can_fuse_qkv) {
@@ -420,7 +431,7 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
                                             lw.k_cache, lw.v_cache, d_pos_, max_ctx_, n_q, n_kv, hd, eps, st);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             ops::launch_gqa_splitk_f16_q8_1(d_q_, lw.k_cache, lw.v_cache, d_attn_acc_, d_attn_m_, d_attn_l_,
-                                            lw.wgate ? d_gate_ : nullptr, d_xq8_, d_pos_, n_q, n_kv, hd,
+                                            lw.wgate ? d_gate_ : nullptr, d_xq8_, d_pos_, max_ctx_, n_q, n_kv, hd,
                                             swa_win, attn_scale, st);
             if (!launch_gemv(lw.wo, lw.wo_t, d_xq8_, d_tmp_, H, H)) return false;
         } else {
@@ -438,7 +449,7 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
 
         /* SwiGLU FFN: fused 1-launch Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (separate d_ff_q8_!). */
         BlockQ8_1* ffn_down_in = d_ff_q8_;
-        if (lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
+        if (H <= 4096 && (I & 31) == 0 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
             ops::launch_q4k_swiglu_q8_1(static_cast<const BlockQ4_K*>(lw.ffn_gate),
                                         static_cast<const BlockQ4_K*>(lw.ffn_up),
                                         d_xq8_, d_ff_q8_, I, H, st);
@@ -508,6 +519,7 @@ bool LfmRunner::build_decode_graph() {
 }
 
 int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
+    if (state_dirty_) return cfg_.eos_id;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     if (host_pos_ >= max_ctx_ - 1) return cfg_.eos_id;
     if (cudaMemcpyAsync(d_tok_in_, &token_id, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
@@ -572,6 +584,8 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
             cur_tok = h_ring[static_cast<size_t>(i)];
             ++produced;
             if (chunk_size > 0 && cur_tok == cfg_.eos_id) {
+                /* GPU already stepped full `batch` tokens; require reset_state() before reuse. */
+                if (i + 1 < batch) state_dirty_ = true;
                 hit_eos = true;
                 break;
             }
@@ -582,7 +596,7 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
 }
 
 bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, int32_t* out_argmax, bool save_conv_snap) {
-    if (!tokens || M < 1 || M > kMaxBatch) return false;
+    if (state_dirty_ || !tokens || M < 1 || M > kMaxBatch) return false;
     if (host_pos_ + M > max_ctx_) return false;
 
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
@@ -805,7 +819,8 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
         for (int i = 0; i < n_draft; ++i) verify_in[1 + i] = draft[i];
 
         if (!step_batch(verify_in, M, true, arg, true)) {
-            /* Safe fallback on unexpected error. */
+            /* Restore KV/conv state cleanly before B=1 fallback! */
+            rollback_after_batch(base_pos, 0);
             out_tokens.push_back(cur_tok);
             ++produced;
             cur_tok = step_token(cur_tok, true);
@@ -832,10 +847,15 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
         for (int i = 0; i < k; ++i) {
             const int32_t dt = draft[i];
             if (dt == cfg_.eos_id) {
+                /* Roll back to exact EOS boundary so runner state stays valid. */
+                rollback_after_batch(base_pos, 1 + i);
                 hit_eos = true;
                 break;
             }
-            if (produced >= n_gen) break;
+            if (produced >= n_gen) {
+                rollback_after_batch(base_pos, 1 + i);
+                break;
+            }
             history.push_back(dt);
             matcher.index_last(history);
             out_tokens.push_back(dt);
@@ -857,7 +877,7 @@ int32_t LfmRunner::generate_sampled(int32_t first_tok, int n_gen, const SamplerC
                                     const std::vector<int32_t>& prompt_history, std::vector<int32_t>& out_tokens) {
     out_tokens.clear();
     if (n_gen <= 0) return first_tok;
-    if (scfg.temperature <= 0.0f) {
+    if (scfg.temperature <= 0.0f && scfg.repeat_penalty == 1.0f) {
         return generate_greedy_async(first_tok, n_gen, out_tokens, 16);
     }
     Sampler sampler(scfg);

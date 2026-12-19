@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -73,18 +74,24 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         return json_error(400, "Invalid JSON body: " + jerr);
     }
 
+    auto finite_num = [](const JsonVal* v, double def) -> double {
+        if (!v || !v->is_number()) return def;
+        return std::isfinite(v->n) ? v->n : def;
+    };
     const bool stream = body.get("stream") ? body.get("stream")->as_bool(false) : false;
     int max_tokens = 128;
-    if (const auto* mt = body.get("max_tokens")) max_tokens = static_cast<int>(mt->as_int(128));
-    if (max_tokens < 1 || max_tokens > 4096) max_tokens = std::clamp(max_tokens, 1, 4096);
+    if (const auto* mt = body.get("max_tokens")) {
+        const double mv = finite_num(mt, 128.0);
+        max_tokens = static_cast<int>(std::clamp(mv, 1.0, 4096.0));
+    }
 
     ult::runtime::SamplerConfig scfg;
-    if (const auto* t = body.get("temperature")) scfg.temperature = std::max(0.0f, static_cast<float>(t->as_number(0.0)));
-    if (const auto* k = body.get("top_k")) scfg.top_k = std::max(0, static_cast<int>(k->as_int(0)));
-    if (const auto* p = body.get("top_p")) scfg.top_p = std::clamp(static_cast<float>(p->as_number(1.0)), 0.0f, 1.0f);
-    if (const auto* mp = body.get("min_p")) scfg.min_p = std::clamp(static_cast<float>(mp->as_number(0.0)), 0.0f, 1.0f);
-    if (const auto* rp = body.get("repeat_penalty")) scfg.repeat_penalty = std::clamp(static_cast<float>(rp->as_number(1.0)), 0.5f, 3.0f);
-    if (const auto* sd = body.get("seed")) scfg.seed = static_cast<uint64_t>(sd->as_int(42));
+    if (const auto* t = body.get("temperature")) scfg.temperature = static_cast<float>(std::clamp(finite_num(t, 0.0), 0.0, 5.0));
+    if (const auto* k = body.get("top_k")) scfg.top_k = static_cast<int>(std::clamp(finite_num(k, 0.0), 0.0, 100000.0));
+    if (const auto* p = body.get("top_p")) scfg.top_p = static_cast<float>(std::clamp(finite_num(p, 1.0), 0.0, 1.0));
+    if (const auto* mp = body.get("min_p")) scfg.min_p = static_cast<float>(std::clamp(finite_num(mp, 0.0), 0.0, 1.0));
+    if (const auto* rp = body.get("repeat_penalty")) scfg.repeat_penalty = static_cast<float>(std::clamp(finite_num(rp, 1.0), 0.5, 3.0));
+    if (const auto* sd = body.get("seed")) scfg.seed = static_cast<uint64_t>(std::clamp(finite_num(sd, 42.0), 0.0, 9007199254740991.0));
 
     std::string prompt_text;
     if (is_chat) {
@@ -131,25 +138,41 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = st.runner.config().bos_id;
     size_t reused = 0;
+    const bool need_first_logits = (scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f);
+    auto run_prefill_exact = [&](const std::vector<int32_t>& seq) -> int32_t {
+        if (need_first_logits && !seq.empty()) {
+            /* Ensure d_logits_ (single-token buffer) is populated for the final prompt token. */
+            if (seq.size() > 1) {
+                std::vector<int32_t> head(seq.begin(), seq.end() - 1);
+                st.runner.prefill(head);
+            }
+            return st.runner.step_token(seq.back(), true);
+        }
+        return st.runner.prefill(seq);
+    };
     if (!st.cached_tokens.empty() && st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
         const size_t lcp = compute_lcp(st.cached_tokens, prompt_ids);
         if (lcp == st.cached_tokens.size() && lcp < prompt_ids.size()) {
             reused = lcp;
             ++st.prefix_hits;
             const std::vector<int32_t> tail(prompt_ids.begin() + static_cast<std::ptrdiff_t>(lcp), prompt_ids.end());
-            next_tok = st.runner.prefill(tail);
+            next_tok = run_prefill_exact(tail);
         } else {
             st.runner.reset_state();
-            next_tok = st.runner.prefill(prompt_ids);
+            next_tok = run_prefill_exact(prompt_ids);
         }
     } else {
         st.runner.reset_state();
-        next_tok = st.runner.prefill(prompt_ids);
+        next_tok = run_prefill_exact(prompt_ids);
     }
     const auto t_prefill = std::chrono::steady_clock::now();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
 
-    st.cached_tokens = prompt_ids; /* matches runner.position() == prompt_ids.size() */
+    if (st.runner.position() == static_cast<int>(prompt_ids.size())) {
+        st.cached_tokens = prompt_ids;
+    } else {
+        st.cached_tokens.clear();
+    }
     const int32_t eos = st.runner.config().eos_id;
     const int avail = std::max(0, st.max_ctx - 1 - st.runner.position());
     const int limit = std::min(max_tokens, avail);
@@ -186,9 +209,13 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     };
 
     bool client_ok = true;
+    const char* finish_reason = "length";
     int32_t cur = next_tok;
+    if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
+        cur = sampler.sample(logits, recent);
+    }
     for (int i = 0; i < limit; ++i) {
-        if (cur == eos) break;
+        if (cur == eos) { finish_reason = "stop"; break; }
         const std::string piece = utf8.push(st.runner.decode_token_bytes(cur));
         full_text += piece;
         ++completion_tokens;
@@ -196,10 +223,10 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         if (stream && !piece.empty()) {
             if (!emit_sse(piece, nullptr)) { client_ok = false; break; }
         }
-        if (i + 1 >= limit) break;
+        if (i + 1 >= limit) { finish_reason = "length"; break; }
         int32_t nxt = st.runner.step_token(cur, true);
-        st.cached_tokens.push_back(cur);
-        if (scfg.temperature > 0.0f && st.runner.get_logits_f32(logits)) {
+        if (!st.cached_tokens.empty()) st.cached_tokens.push_back(cur);
+        if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
             cur = sampler.sample(logits, recent);
         } else {
             cur = nxt;
@@ -214,7 +241,7 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     if (stream) {
         if (client_ok) {
             if (!tail_u.empty()) emit_sse(tail_u, nullptr);
-            emit_sse("", "stop");
+            emit_sse("", finish_reason);
             static constexpr const char* kDone = "data: [DONE]\n\n";
             write_sse(kDone, std::strlen(kDone));
         }
@@ -227,7 +254,7 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
             << ",\"object\":\"chat.completion\",\"created\":" << now_s
             << ",\"model\":" << json_escape_string(st.model_id)
             << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-            << json_escape_string(full_text) << "},\"finish_reason\":\"stop\"}],"
+            << json_escape_string(full_text) << "},\"finish_reason\":" << json_escape_string(finish_reason) << "}],"
             << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
             << ",\"completion_tokens\":" << completion_tokens
             << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)
@@ -238,7 +265,7 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
             << ",\"object\":\"text_completion\",\"created\":" << now_s
             << ",\"model\":" << json_escape_string(st.model_id)
             << ",\"choices\":[{\"index\":0,\"text\":" << json_escape_string(full_text)
-            << ",\"finish_reason\":\"stop\"}],"
+            << ",\"finish_reason\":" << json_escape_string(finish_reason) << "}],"
             << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
             << ",\"completion_tokens\":" << completion_tokens
             << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,8 +51,8 @@ int main(int argc, char** argv) {
     auto parse_float = [](const char* s, float min_v, float max_v, const char* flag) -> float {
         char* end = nullptr;
         const float v = std::strtof(s, &end);
-        if (!end || *end != '\0' || v < min_v || v > max_v) {
-            std::fprintf(stderr, "FATAL: Invalid %s value '%s' (must be in [%.3f, %.3f])\n", flag, s, min_v, max_v);
+        if (!end || *end != '\0' || !std::isfinite(v) || v < min_v || v > max_v) {
+            std::fprintf(stderr, "FATAL: Invalid %s value '%s' (must be finite in [%.3f, %.3f])\n", flag, s, min_v, max_v);
             std::exit(2);
         }
         return v;
