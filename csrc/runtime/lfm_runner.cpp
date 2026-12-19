@@ -23,7 +23,7 @@ void launch_qk_norm_rope_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, c
 void launch_gqa_decode_f16(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, const uint16_t* gate, uint16_t* out, const int32_t* d_pos, int n_q, int n_kv, int hd, float scale, cudaStream_t s);
 void launch_q4k_swiglu(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq, uint16_t* out, int M, int K, cudaStream_t s);
 void launch_add_bf16(uint16_t* dst, const uint16_t* b, int n, cudaStream_t s);
-void launch_argmax_bf16(const uint16_t* logits, int32_t* out_tok, int32_t* d_pos, int vocab, cudaStream_t s);
+void launch_argmax_bf16_2stage(const uint16_t* logits, float* part_val, int32_t* part_idx, int32_t* out_tok, int32_t* d_pos, int32_t* d_tok_in_chain, int32_t* d_gen_ring, int32_t* d_gen_idx, int gen_ring_cap, int vocab, cudaStream_t s);
 } /* namespace ult::runtime::ops */
 
 namespace ult::runtime {
@@ -40,6 +40,8 @@ inline float bf16_to_f32_host(uint16_t b) {
 } /* namespace */
 
 LfmRunner::~LfmRunner() {
+    if (gexec_chain_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_chain_));
+    if (graph_chain_) cudaGraphDestroy(static_cast<cudaGraph_t>(graph_chain_));
     if (gexec_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_));
     if (graph_) cudaGraphDestroy(static_cast<cudaGraph_t>(graph_));
     for (void* p : owned_allocs_) {
@@ -164,9 +166,13 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_ff_      = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.n_ff) * 2));
     d_logits_  = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.vocab_size) * 2));
     d_xq8_     = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(max_tmp / 32) * sizeof(BlockQ8_1)));
-    d_pos_     = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_tok_in_  = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_tok_out_ = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    d_pos_        = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    d_tok_in_     = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    d_tok_out_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    d_argmax_val_ = static_cast<float*>(alloc_zero(32 * sizeof(float)));
+    d_argmax_idx_ = static_cast<int32_t*>(alloc_zero(32 * sizeof(int32_t)));
+    d_gen_ring_   = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kGenRingCap) * sizeof(int32_t)));
+    d_gen_idx_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
 
     if (!build_decode_graph()) {
         std::fprintf(stderr, "[LfmRunner] Warning: CUDA Graph capture failed; falling back to eager\n");
@@ -209,7 +215,7 @@ bool LfmRunner::launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, ui
     return rc == ULT_OK;
 }
 
-void LfmRunner::record_decode_ops() {
+void LfmRunner::record_decode_ops(bool chain_gpu) {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
     const int I = cfg_.n_ff;
@@ -221,11 +227,17 @@ void LfmRunner::record_decode_ops() {
     /* 1. Embedding lookup straight from Q6_K table */
     ops::launch_embed_lookup_q6k(static_cast<const BlockQ6_K*>(d_embd_), d_tok_in_, d_x_, H, st);
 
+    bool pending_add = false;
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const auto& lw = layers_[static_cast<size_t>(l)];
 
-        /* Pre-attention/conv RMSNorm -> Q8_1 */
-        ops::launch_rmsnorm_f32w_q8_1(d_x_, lw.attn_norm, d_xq8_, H, eps, st);
+        /* Fuse previous layer's FFN residual add into this layer's attn RMSNorm+Q8_1! */
+        if (pending_add) {
+            ops::launch_res_rmsnorm_f32w_q8_1(d_x_, d_tmp_, lw.attn_norm, d_x_, d_xq8_, H, eps, st);
+            pending_add = false;
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1(d_x_, lw.attn_norm, d_xq8_, H, eps, st);
+        }
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
@@ -252,10 +264,10 @@ void LfmRunner::record_decode_ops() {
             ops::launch_rmsnorm_f32w_bf16(d_tmp_, lw.post_attn_norm, d_tmp_, H, eps, st);
         }
 
-        /* Fused Residual + FFN RMSNorm + Q8_1 (saves 2 launches & 2 HBM passes!) */
+        /* Fused Residual + FFN RMSNorm + Q8_1 */
         ops::launch_res_rmsnorm_f32w_q8_1(d_x_, d_tmp_, lw.ffn_norm, d_x_, d_xq8_, H, eps, st);
 
-        /* SwiGLU FFN: fused 1-launch Q4_K Gate+Up+SwiGLU when both are Q4_K! */
+        /* SwiGLU FFN: fused 1-launch 4-lane Q4_K Gate+Up+SwiGLU when both are Q4_K! */
         if (lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
             ops::launch_q4k_swiglu(static_cast<const BlockQ4_K*>(lw.ffn_gate),
                                    static_cast<const BlockQ4_K*>(lw.ffn_up),
@@ -270,29 +282,44 @@ void LfmRunner::record_decode_ops() {
         if (lw.post_ffw_norm) {
             ops::launch_rmsnorm_f32w_bf16(d_tmp_, lw.post_ffw_norm, d_tmp_, H, eps, st);
         }
-        ops::launch_add_bf16(d_x_, d_tmp_, H, st);
+        pending_add = true;
     }
 
-    /* Final RMSNorm -> Q8_1 -> tied Q6_K LM head -> GPU argmax + d_pos++ */
-    ops::launch_rmsnorm_f32w_q8_1(d_x_, d_out_norm_, d_xq8_, H, eps, st);
+    /* Fuse last layer's FFN residual add into final output RMSNorm+Q8_1! */
+    if (pending_add) {
+        ops::launch_res_rmsnorm_f32w_q8_1(d_x_, d_tmp_, d_out_norm_, d_x_, d_xq8_, H, eps, st);
+    } else {
+        ops::launch_rmsnorm_f32w_q8_1(d_x_, d_out_norm_, d_xq8_, H, eps, st);
+    }
     launch_gemv(d_embd_, embd_t_, d_xq8_, d_logits_, cfg_.vocab_size, H);
-    ops::launch_argmax_bf16(d_logits_, d_tok_out_, d_pos_, cfg_.vocab_size, st);
+    ops::launch_argmax_bf16_2stage(
+        d_logits_, d_argmax_val_, d_argmax_idx_, d_tok_out_, d_pos_,
+        chain_gpu ? d_tok_in_ : nullptr,
+        chain_gpu ? d_gen_ring_ : nullptr,
+        chain_gpu ? d_gen_idx_ : nullptr,
+        kGenRingCap,
+        cfg_.vocab_size,
+        st);
 }
 
 bool LfmRunner::build_decode_graph() {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
-    cudaGraph_t g = nullptr;
-    cudaGraphExec_t ge = nullptr;
-    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
-    record_decode_ops();
-    if (cudaStreamEndCapture(st, &g) != cudaSuccess || !g) return false;
-    if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess || !ge) {
-        cudaGraphDestroy(g);
-        return false;
-    }
-    graph_ = g;
-    gexec_ = ge;
-    return true;
+    auto capture_one = [&](bool chain_gpu, void*& out_g, void*& out_ge) -> bool {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
+        record_decode_ops(chain_gpu);
+        if (cudaStreamEndCapture(st, &g) != cudaSuccess || !g) return false;
+        if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess || !ge) {
+            cudaGraphDestroy(g);
+            return false;
+        }
+        out_g  = g;
+        out_ge = ge;
+        return true;
+    };
+    if (!capture_one(false, graph_, gexec_)) return false;
+    return capture_one(true, graph_chain_, gexec_chain_);
 }
 
 int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
@@ -302,13 +329,61 @@ int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
     if (use_graph && gexec_) {
         cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st);
     } else {
-        record_decode_ops();
+        record_decode_ops(false);
     }
     int32_t next_tok = 0;
     cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
     ++host_pos_;
     return next_tok;
+}
+
+int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size) {
+    out_tokens.clear();
+    if (n_gen <= 0) return first_tok;
+    if (!gexec_chain_) {
+        int32_t tok = first_tok;
+        for (int i = 0; i < n_gen; ++i) {
+            out_tokens.push_back(tok);
+            tok = step_token(tok, true);
+            if (chunk_size > 0 && tok == cfg_.eos_id) break;
+        }
+        return tok;
+    }
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    cudaMemcpyAsync(d_tok_in_, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+
+    const int eff_chunk = (chunk_size > 0) ? std::min(chunk_size, kGenRingCap) : std::min(n_gen, kGenRingCap);
+    std::vector<int32_t> h_ring(static_cast<size_t>(eff_chunk));
+    out_tokens.reserve(static_cast<size_t>(n_gen));
+
+    int32_t cur_tok = first_tok;
+    int produced = 0;
+    while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
+        const int batch = std::min({eff_chunk, n_gen - produced, max_ctx_ - 1 - host_pos_});
+        cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st);
+        for (int i = 0; i < batch; ++i) {
+            cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st);
+        }
+        cudaMemcpyAsync(h_ring.data(), d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        host_pos_ += batch;
+
+        bool hit_eos = false;
+        for (int i = 0; i < batch; ++i) {
+            out_tokens.push_back(cur_tok);
+            cur_tok = h_ring[static_cast<size_t>(i)];
+            ++produced;
+            if (chunk_size > 0 && cur_tok == cfg_.eos_id) {
+                hit_eos = true;
+                break;
+            }
+        }
+        if (hit_eos) break;
+    }
+    return cur_tok;
 }
 
 int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {

@@ -235,6 +235,224 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gate_up_swiglu_bf16_
 }
 
 /* =========================================================================
+ * 1C. Multi-Token (M in [1..4]) W4A16 LOP3 GEMV (Weight-Reuse 4x Multiplier)
+ *     Stages up to 4 tokens x 8 Group-128 (8,192 B SMEM), loads each uint4
+ *     weight tile ONCE, and accumulates acc[0..3] in registers with 0 spills.
+ * ========================================================================= */
+constexpr int kW4M4TileG128  = 8;
+constexpr int kW4M4TileWords = kW4M4TileG128 * 16; /* 128 uint32_t words/token */
+
+__global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gemv_m4_bf16_kernel(
+    const uint32_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_scales_bf16,
+    const uint16_t* __restrict__ w_zeros_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    uint16_t* __restrict__       out_bf16,
+    int                          out_features,
+    int                          in_features,
+    int                          num_tokens,
+    int                          apply_silu
+) {
+    __shared__ uint4 s_xh2[4][kW4M4TileWords];
+    __shared__ float s_xsum[4][kW4M4TileG128];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * kW4WarpsPerCta + warp_id;
+
+    const int n_g128         = in_features >> 7;
+    const int row_words      = in_features >> 3;
+    const int64_t row_w_off  = static_cast<int64_t>(row) * static_cast<int64_t>(row_words);
+    const int64_t row_sc_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_g128);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (int g_base = 0; g_base < n_g128; g_base += kW4M4TileG128) {
+        const int tile_g     = ((n_g128 - g_base) < kW4M4TileG128) ? (n_g128 - g_base) : kW4M4TileG128;
+        const int tile_words = tile_g * 16;
+
+        stage_w4_x_tile_u4(s_xh2[0], s_xsum[0], x_bf16, g_base, tile_words, tid);
+        if (num_tokens > 1) {
+            stage_w4_x_tile_u4(s_xh2[1], s_xsum[1], x_bf16 + static_cast<int64_t>(in_features), g_base, tile_words, tid);
+        }
+        if (num_tokens > 2) {
+            stage_w4_x_tile_u4(s_xh2[2], s_xsum[2], x_bf16 + static_cast<int64_t>(2) * in_features, g_base, tile_words, tid);
+        }
+        if (num_tokens > 3) {
+            stage_w4_x_tile_u4(s_xh2[3], s_xsum[3], x_bf16 + static_cast<int64_t>(3) * in_features, g_base, tile_words, tid);
+        }
+        __syncthreads();
+
+        if (row < out_features) {
+            const int g_in_step = lane >> 2;
+            const int q4_lane   = lane & 3;
+            if (g_in_step < tile_g) {
+                const int gl    = g_in_step;
+                const int g_idx = g_base + gl;
+                const int x_off = (gl << 4) + (q4_lane << 2);
+                const uint32_t* w_ptr =
+                    w_q4 + row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint4 w4 = ult::ptx::ldg_u4(w_ptr);
+#else
+                const uint4 w4 = *reinterpret_cast<const uint4*>(w_ptr);
+#endif
+                const float sc = ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx));
+                const float z_bias = (q4_lane == 0)
+                    ? (8.0f - ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx)))
+                    : 0.0f;
+
+                auto accum_tok = [&](int m, float& a) {
+                    const uint4* xp = s_xh2[m] + x_off;
+                    uint32_t ah2 = 0u;
+                    ah2 = ult::quant::dot_word8_lop3_h2(w4.x, xp[0], ah2);
+                    ah2 = ult::quant::dot_word8_lop3_h2(w4.y, xp[1], ah2);
+                    ah2 = ult::quant::dot_word8_lop3_h2(w4.z, xp[2], ah2);
+                    ah2 = ult::quant::dot_word8_lop3_h2(w4.w, xp[3], ah2);
+                    const float dc = ult::quant::h2_sum_to_f32(ah2);
+                    if (q4_lane == 0) {
+                        a += sc * fmaf(z_bias, s_xsum[m][gl], dc);
+                    } else {
+                        a = fmaf(sc, dc, a);
+                    }
+                };
+
+                accum_tok(0, acc0);
+                if (num_tokens > 1) accum_tok(1, acc1);
+                if (num_tokens > 2) accum_tok(2, acc2);
+                if (num_tokens > 3) accum_tok(3, acc3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float s0 = ult::warp_reduce_sum(acc0);
+    const float s1 = (num_tokens > 1) ? ult::warp_reduce_sum(acc1) : 0.0f;
+    const float s2 = (num_tokens > 2) ? ult::warp_reduce_sum(acc2) : 0.0f;
+    const float s3 = (num_tokens > 3) ? ult::warp_reduce_sum(acc3) : 0.0f;
+    if (lane == 0 && row < out_features) {
+        const int64_t n = static_cast<int64_t>(out_features);
+        out_bf16[row] = ult::f32_to_bf16((apply_silu != 0) ? ult::silu_exact(s0) : s0);
+        if (num_tokens > 1) out_bf16[n + row] = ult::f32_to_bf16((apply_silu != 0) ? ult::silu_exact(s1) : s1);
+        if (num_tokens > 2) out_bf16[2 * n + row] = ult::f32_to_bf16((apply_silu != 0) ? ult::silu_exact(s2) : s2);
+        if (num_tokens > 3) out_bf16[3 * n + row] = ult::f32_to_bf16((apply_silu != 0) ? ult::silu_exact(s3) : s3);
+    }
+}
+
+/* =========================================================================
+ * 1D. Multi-Token (M in [1..4]) Fused W4A16 LOP3 Gate + Up + IEEE SwiGLU
+ *     Sequential gate-then-up passes inside each tile ensure wg and wu are
+ *     never simultaneously live in registers (STACK:0, LOCAL:0).
+ * ========================================================================= */
+__global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gate_up_swiglu_m4_bf16_kernel(
+    const uint32_t* __restrict__ w_gate_q4,
+    const uint16_t* __restrict__ w_gate_scales_bf16,
+    const uint16_t* __restrict__ w_gate_zeros_bf16,
+    const uint32_t* __restrict__ w_up_q4,
+    const uint16_t* __restrict__ w_up_scales_bf16,
+    const uint16_t* __restrict__ w_up_zeros_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    uint16_t* __restrict__       out_bf16,
+    int                          out_features,
+    int                          in_features,
+    int                          num_tokens
+) {
+    __shared__ uint4 s_xh2[4][kW4M4TileWords];
+    __shared__ float s_xsum[4][kW4M4TileG128];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = static_cast<int>(blockIdx.x) * kW4WarpsPerCta + warp_id;
+
+    const int n_g128         = in_features >> 7;
+    const int row_words      = in_features >> 3;
+    const int64_t row_w_off  = static_cast<int64_t>(row) * static_cast<int64_t>(row_words);
+    const int64_t row_sc_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_g128);
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+
+    for (int g_base = 0; g_base < n_g128; g_base += kW4M4TileG128) {
+        const int tile_g     = ((n_g128 - g_base) < kW4M4TileG128) ? (n_g128 - g_base) : kW4M4TileG128;
+        const int tile_words = tile_g * 16;
+
+        stage_w4_x_tile_u4(s_xh2[0], s_xsum[0], x_bf16, g_base, tile_words, tid);
+        if (num_tokens > 1) {
+            stage_w4_x_tile_u4(s_xh2[1], s_xsum[1], x_bf16 + static_cast<int64_t>(in_features), g_base, tile_words, tid);
+        }
+        if (num_tokens > 2) {
+            stage_w4_x_tile_u4(s_xh2[2], s_xsum[2], x_bf16 + static_cast<int64_t>(2) * in_features, g_base, tile_words, tid);
+        }
+        if (num_tokens > 3) {
+            stage_w4_x_tile_u4(s_xh2[3], s_xsum[3], x_bf16 + static_cast<int64_t>(3) * in_features, g_base, tile_words, tid);
+        }
+        __syncthreads();
+
+        if (row < out_features) {
+            const int g_in_step = lane >> 2;
+            const int q4_lane   = lane & 3;
+            if (g_in_step < tile_g) {
+                const int gl    = g_in_step;
+                const int g_idx = g_base + gl;
+                const int x_off = (gl << 4) + (q4_lane << 2);
+                const int64_t w_off = row_w_off + (static_cast<int64_t>(g_idx) << 4) + (q4_lane << 2);
+
+                auto eval_matrix = [&](const uint32_t* wq, const uint16_t* ws, const uint16_t* wz,
+                                       float& a0, float& a1, float& a2, float& a3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint4 w4 = ult::ptx::ldg_u4(wq + w_off);
+#else
+                    const uint4 w4 = *reinterpret_cast<const uint4*>(wq + w_off);
+#endif
+                    const float sc = ult::bf16_to_f32(__ldg(ws + row_sc_off + g_idx));
+                    const float zb = (q4_lane == 0) ? (8.0f - ult::bf16_to_f32(__ldg(wz + row_sc_off + g_idx))) : 0.0f;
+                    auto dot_one = [&](int m, float& a) {
+                        const uint4* xp = s_xh2[m] + x_off;
+                        uint32_t ah2 = 0u;
+                        ah2 = ult::quant::dot_word8_lop3_h2(w4.x, xp[0], ah2);
+                        ah2 = ult::quant::dot_word8_lop3_h2(w4.y, xp[1], ah2);
+                        ah2 = ult::quant::dot_word8_lop3_h2(w4.z, xp[2], ah2);
+                        ah2 = ult::quant::dot_word8_lop3_h2(w4.w, xp[3], ah2);
+                        const float dc = ult::quant::h2_sum_to_f32(ah2);
+                        a = (q4_lane == 0) ? (a + sc * fmaf(zb, s_xsum[m][gl], dc)) : fmaf(sc, dc, a);
+                    };
+                    dot_one(0, a0);
+                    if (num_tokens > 1) dot_one(1, a1);
+                    if (num_tokens > 2) dot_one(2, a2);
+                    if (num_tokens > 3) dot_one(3, a3);
+                };
+
+                eval_matrix(w_gate_q4, w_gate_scales_bf16, w_gate_zeros_bf16, g0, g1, g2, g3);
+                eval_matrix(w_up_q4, w_up_scales_bf16, w_up_zeros_bf16, u0, u1, u2, u3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float gs0 = ult::warp_reduce_sum(g0);
+    const float us0 = ult::warp_reduce_sum(u0);
+    const float gs1 = (num_tokens > 1) ? ult::warp_reduce_sum(g1) : 0.0f;
+    const float us1 = (num_tokens > 1) ? ult::warp_reduce_sum(u1) : 0.0f;
+    const float gs2 = (num_tokens > 2) ? ult::warp_reduce_sum(g2) : 0.0f;
+    const float us2 = (num_tokens > 2) ? ult::warp_reduce_sum(u2) : 0.0f;
+    const float gs3 = (num_tokens > 3) ? ult::warp_reduce_sum(g3) : 0.0f;
+    const float us3 = (num_tokens > 3) ? ult::warp_reduce_sum(u3) : 0.0f;
+    if (lane == 0 && row < out_features) {
+        const int64_t n = static_cast<int64_t>(out_features);
+        out_bf16[row] = ult::f32_to_bf16(ult::silu_exact(gs0) * us0);
+        if (num_tokens > 1) out_bf16[n + row] = ult::f32_to_bf16(ult::silu_exact(gs1) * us1);
+        if (num_tokens > 2) out_bf16[2 * n + row] = ult::f32_to_bf16(ult::silu_exact(gs2) * us2);
+        if (num_tokens > 3) out_bf16[3 * n + row] = ult::f32_to_bf16(ult::silu_exact(gs3) * us3);
+    }
+}
+
+/* =========================================================================
  * 2. Q4_1 M<=8 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) GEMM
  *    Upgraded: REAL 2-stage cp.async.cg.shared.global.L2::256B pipeline!
  *      - 8 x BlockQ4_1 = 160 bytes = 10 x 16B (exact 16B aligned when K%128==0)
@@ -577,6 +795,80 @@ ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_bf16(
         w_gate_q4, w_gate_scales_bf16, w_gate_zeros_bf16,
         w_up_q4, w_up_scales_bf16, w_up_zeros_bf16,
         x_bf16, out_bf16, out_features, in_features);
+
+    return cuda_err_to_ult_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_w4a16_lop3_gemv_m4_bf16(
+    const uint32_t* w_q4,
+    const uint16_t* w_scales_bf16,
+    const uint16_t* w_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    int             num_tokens,
+    int             apply_silu,
+    void*           stream
+) {
+    if (w_q4 == nullptr || w_scales_bf16 == nullptr || w_zeros_bf16 == nullptr ||
+        x_bf16 == nullptr || out_bf16 == nullptr) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (num_tokens < 1 || num_tokens > 4) {
+        return ULT_ERR_INVALID_ARG;
+    }
+
+    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    w4a16_lop3_gemv_m4_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                     dim3(static_cast<unsigned int>(kW4Threads), 1u, 1u),
+                                     0, cuda_stream>>>(
+        w_q4, w_scales_bf16, w_zeros_bf16, x_bf16, out_bf16,
+        out_features, in_features, num_tokens, apply_silu);
+
+    return cuda_err_to_ult_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_m4_bf16(
+    const uint32_t* w_gate_q4,
+    const uint16_t* w_gate_scales_bf16,
+    const uint16_t* w_gate_zeros_bf16,
+    const uint32_t* w_up_q4,
+    const uint16_t* w_up_scales_bf16,
+    const uint16_t* w_up_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    int             num_tokens,
+    void*           stream
+) {
+    if (w_gate_q4 == nullptr || w_gate_scales_bf16 == nullptr || w_gate_zeros_bf16 == nullptr ||
+        w_up_q4 == nullptr || w_up_scales_bf16 == nullptr || w_up_zeros_bf16 == nullptr ||
+        x_bf16 == nullptr || out_bf16 == nullptr) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (out_features <= 0 || in_features <= 0 || (in_features % 128) != 0) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (num_tokens < 1 || num_tokens > 4) {
+        return ULT_ERR_INVALID_ARG;
+    }
+
+    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+    w4a16_lop3_gate_up_swiglu_m4_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                               dim3(static_cast<unsigned int>(kW4Threads), 1u, 1u),
+                                               0, cuda_stream>>>(
+        w_gate_q4, w_gate_scales_bf16, w_gate_zeros_bf16,
+        w_up_q4, w_up_scales_bf16, w_up_zeros_bf16,
+        x_bf16, out_bf16, out_features, in_features, num_tokens);
 
     return cuda_err_to_ult_status(cudaGetLastError());
 }

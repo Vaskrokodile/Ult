@@ -39,4 +39,17 @@ ULT_API ult_status_t ult_rmsnorm_bf16(
         x, weight, out, rows, hidden_dim, eps, stream);
 }
 
+ULT_API ult_status_t ult_l2_pin_window(
+    const void* ptr,
+    size_t      bytes,
+    float       hit_ratio,
+    void*       stream
+) {
+    return ult::detail::l2_pin_window(ptr, bytes, hit_ratio, stream);
+}
+
+ULT_API ult_status_t ult_l2_reset_window(void* stream) {
+    return ult::detail::l2_reset_window(stream);
+}
+
 } /* extern "C" */

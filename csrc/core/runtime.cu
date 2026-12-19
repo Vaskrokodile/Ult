@@ -138,4 +138,69 @@ ult_status_t launch_rmsnorm_bf16(
     return ULT_OK;
 }
 
+ult_status_t l2_pin_window(
+    const void* ptr,
+    size_t      bytes,
+    float       hit_ratio,
+    void*       stream
+) {
+    if (ptr == nullptr || bytes == 0u) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(hit_ratio) || hit_ratio <= 0.0f) {
+        return ULT_ERR_INVALID_ARG;
+    }
+    if (hit_ratio > 1.0f) {
+        hit_ratio = 1.0f;
+    }
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    int max_persist = 0;
+    int max_window  = 0;
+    if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+    if (max_persist <= 0 || max_window <= 0) {
+        return ULT_ERR_UNSUPPORTED;
+    }
+
+    const size_t cap = static_cast<size_t>((max_persist < max_window) ? max_persist : max_window);
+    const size_t clamped = (bytes < cap) ? bytes : cap;
+
+    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(max_persist)) != cudaSuccess) {
+        return ULT_ERR_CUDA;
+    }
+
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr  = const_cast<void*>(ptr);
+    attr.accessPolicyWindow.num_bytes = clamped;
+    attr.accessPolicyWindow.hitRatio  = hit_ratio;
+    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
+
+    const cudaError_t err = cudaStreamSetAttribute(
+        static_cast<cudaStream_t>(stream),
+        cudaStreamAttributeAccessPolicyWindow,
+        &attr);
+    return (err == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
+}
+
+ult_status_t l2_reset_window(void* stream) {
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr  = nullptr;
+    attr.accessPolicyWindow.num_bytes = 0u;
+    attr.accessPolicyWindow.hitRatio  = 0.0f;
+    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
+    const cudaError_t err = cudaStreamSetAttribute(
+        static_cast<cudaStream_t>(stream),
+        cudaStreamAttributeAccessPolicyWindow,
+        &attr);
+    return (err == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
+}
+
 } /* namespace ult::detail */

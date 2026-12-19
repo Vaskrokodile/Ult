@@ -39,6 +39,26 @@ ULT_API ult_status_t ult_rmsnorm_q8_1_bf16(
     void*           stream
 );
 
+/* Fused Residual Add (BF16) + IEEE-exact RMSNorm + Group-32 BlockQ8_1 quantizer.
+ * out_residual_bf16 may alias x_bf16 or residual_bf16 for in-place residual update.
+ * Input:  x_bf16            [rows, hidden_dim] BF16
+ *         residual_bf16     [rows, hidden_dim] BF16
+ *         weight_bf16       [hidden_dim]       BF16
+ * Output: out_residual_bf16 [rows, hidden_dim] BF16
+ *         out_q8_1          [rows, hidden_dim / 32] BlockQ8_1
+ */
+ULT_API ult_status_t ult_residual_rmsnorm_q8_1_bf16(
+    const uint16_t* x_bf16,
+    const uint16_t* residual_bf16,
+    const uint16_t* weight_bf16,
+    uint16_t*       out_residual_bf16,
+    BlockQ8_1*      out_q8_1,
+    int             rows,
+    int             hidden_dim,
+    float           eps,
+    void*           stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -48,6 +48,41 @@ ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_bf16(
     void*           stream
 );
 
+/* Multi-token (M in [1..4]) W4A16 LOP3 GEMV reading each weight tile once across M tokens.
+ *   x_bf16   [num_tokens, in_features]  BF16
+ *   out_bf16 [num_tokens, out_features] BF16
+ */
+ULT_API ult_status_t ult_w4a16_lop3_gemv_m4_bf16(
+    const uint32_t* w_q4,
+    const uint16_t* w_scales_bf16,
+    const uint16_t* w_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    int             num_tokens,
+    int             apply_silu,
+    void*           stream
+);
+
+/* Multi-token (M in [1..4]) fused W4A16 LOP3 Gate + Up + exact IEEE SwiGLU GEMV.
+ * Sequential gate-then-up passes keep wg and wu out of simultaneous register residency.
+ */
+ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_m4_bf16(
+    const uint32_t* w_gate_q4,
+    const uint16_t* w_gate_scales_bf16,
+    const uint16_t* w_gate_zeros_bf16,
+    const uint32_t* w_up_q4,
+    const uint16_t* w_up_scales_bf16,
+    const uint16_t* w_up_zeros_bf16,
+    const uint16_t* x_bf16,
+    uint16_t*       out_bf16,
+    int             out_features,
+    int             in_features,
+    int             num_tokens,
+    void*           stream
+);
+
 /* Q4_1 M<=8 INT8 Tensor-Core (mma.sync.aligned.m16n8k32) GEMM.
  * Explicitly bounds-guarded for arbitrary out_features (including N % 64 != 0)
  * and num_tokens in [1..8].

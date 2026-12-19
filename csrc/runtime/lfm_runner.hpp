@@ -60,6 +60,12 @@ public:
     /* Runs real prompt prefill token-by-token (fills real KV cache & ShortConv state). */
     int32_t prefill(const std::vector<int32_t>& prompt_ids);
 
+    /* Zero-sync GPU-chained greedy generation: replays CUDA graph n_gen times
+     * without per-token H2D/D2H or cudaStreamSynchronize.
+     * Writes generated tokens (starting with first_tok) into out_tokens and
+     * returns the next predicted token after the sequence. */
+    int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0);
+
     /* Copies current output logits (vocab_size floats) for parity auditing. */
     bool get_logits_f32(std::vector<float>& out);
 
@@ -71,7 +77,7 @@ public:
 
 private:
     bool build_decode_graph();
-    void record_decode_ops();
+    void record_decode_ops(bool chain_gpu);
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true);
 
@@ -98,13 +104,20 @@ private:
     uint16_t*  d_ff_      = nullptr; /* [n_ff] */
     uint16_t*  d_logits_  = nullptr; /* [vocab] */
     BlockQ8_1* d_xq8_     = nullptr; /* [max(H, n_ff) / 32] */
-    int32_t*   d_pos_     = nullptr;
-    int32_t*   d_tok_in_  = nullptr;
-    int32_t*   d_tok_out_ = nullptr;
+    int32_t*   d_pos_        = nullptr;
+    int32_t*   d_tok_in_     = nullptr;
+    int32_t*   d_tok_out_    = nullptr;
+    float*     d_argmax_val_ = nullptr; /* [32] */
+    int32_t*   d_argmax_idx_ = nullptr; /* [32] */
+    int32_t*   d_gen_ring_   = nullptr; /* [kGenRingCap] */
+    int32_t*   d_gen_idx_    = nullptr; /* [1] */
+    static constexpr int kGenRingCap = 1024;
 
-    void* stream_ = nullptr;
-    void* graph_  = nullptr;
-    void* gexec_  = nullptr;
+    void* stream_       = nullptr;
+    void* graph_        = nullptr;
+    void* gexec_        = nullptr;
+    void* graph_chain_  = nullptr;
+    void* gexec_chain_  = nullptr;
 };
 
 } /* namespace ult::runtime */

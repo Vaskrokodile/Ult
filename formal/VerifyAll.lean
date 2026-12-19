@@ -19,6 +19,8 @@ import Formal
 #print axioms Ult.Formal.QuantBijections.q4k_scale_hi_fits_6bits
 #print axioms Ult.Formal.QuantBijections.q5k_reconstruct_exact
 #print axioms Ult.Formal.QuantBijections.q6k_reconstruct_exact
+#print axioms Ult.Formal.QuantBijections.q4k_4lane_mapping_bijection
+#print axioms Ult.Formal.QuantBijections.m4_weight_reuse_linearity
 
 #print axioms Ult.Formal.MegakernelInvariants.row_partition_covers
 #print axioms Ult.Formal.MegakernelInvariants.row_partition_disjoint
@@ -51,3 +53,6 @@ import Formal
 #print axioms Ult.Formal.CubinAbiAndBounds.alignUp_mod_zero
 #print axioms Ult.Formal.CubinAbiAndBounds.cp_async_tile_16b_aligned
 #print axioms Ult.Formal.CubinAbiAndBounds.gemv_m4_out_in_bounds
+#print axioms Ult.Formal.CubinAbiAndBounds.avx2_chunk32_covers
+#print axioms Ult.Formal.CubinAbiAndBounds.l2_persist_window_clamped
+#print axioms Ult.Formal.CubinAbiAndBounds.two_stage_argmax_exact

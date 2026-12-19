@@ -32,6 +32,19 @@ ULT_API ult_status_t ult_rmsnorm_bf16(
     void*           stream
 );
 
+/* Ampere+ L2 persisting cache window pinning for hot weights/activations.
+ * Safely clamps bytes to min(max_persisting_l2, max_access_policy_window).
+ * Returns ULT_ERR_UNSUPPORTED if the device reports 0 persisting L2 capacity.
+ */
+ULT_API ult_status_t ult_l2_pin_window(
+    const void* ptr,
+    size_t      bytes,
+    float       hit_ratio,
+    void*       stream
+);
+
+ULT_API ult_status_t ult_l2_reset_window(void* stream);
+
 /* =========================================================================
  * Phase 2 Reserved ABI Declarations (quant, attn, moe, megakernel)
  * All GPU entry points accept an opaque cudaStream_t as `void* stream`.
