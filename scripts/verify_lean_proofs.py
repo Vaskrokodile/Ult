@@ -71,7 +71,28 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+_WIN_MUTEX_HANDLE = None
+
+
 def acquire_lock(timeout_s: float = 120.0) -> None:
+    global _WIN_MUTEX_HANDLE
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        handle = k32.CreateMutexW(None, 0, "Local\\UltLeanVerifierMutex")
+        if handle:
+            wait_ms = int(timeout_s * 1000)
+            rc = k32.WaitForSingleObject(handle, wait_ms)
+            # WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership safely.
+            if rc in (0x00000000, 0x00000080):
+                _WIN_MUTEX_HANDLE = handle
+                return
+            k32.CloseHandle(handle)
+            raise TimeoutError(f"Timed out waiting for Windows Lean mutex (rc=0x{rc:x})")
     deadline = time.monotonic() + timeout_s
     while True:
         try:
@@ -84,8 +105,10 @@ def acquire_lock(timeout_s: float = 120.0) -> None:
                 raw = LOCK_FILE.read_text(encoding="utf-8").strip()
                 owner_pid = int(raw) if raw.isdigit() else -1
                 if owner_pid > 0 and not _pid_alive(owner_pid):
-                    LOCK_FILE.unlink(missing_ok=True)
-                    continue
+                    # Re-check immediately before unlinking to minimize race window on POSIX.
+                    if LOCK_FILE.read_text(encoding="utf-8").strip() == raw:
+                        LOCK_FILE.unlink(missing_ok=True)
+                        continue
             except OSError:
                 pass
             if time.monotonic() >= deadline:
@@ -94,6 +117,14 @@ def acquire_lock(timeout_s: float = 120.0) -> None:
 
 
 def release_lock() -> None:
+    global _WIN_MUTEX_HANDLE
+    if _WIN_MUTEX_HANDLE is not None and os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.ReleaseMutex(_WIN_MUTEX_HANDLE)
+        k32.CloseHandle(_WIN_MUTEX_HANDLE)
+        _WIN_MUTEX_HANDLE = None
+        return
     try:
         LOCK_FILE.unlink(missing_ok=True)
     except OSError:
@@ -101,12 +132,28 @@ def release_lock() -> None:
 
 
 def strip_lean_comments(src: str) -> str:
-    # Handle nested block comments /- ... -/ accurately
+    # Handle nested block comments /- ... -/, line comments --, and string literals "..."
     out = []
     i = 0
     n = len(src)
     depth = 0
+    in_str = False
     while i < n:
+        if depth == 0 and in_str:
+            out.append(src[i])
+            if src[i] == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if src[i] == '"':
+                in_str = False
+            i += 1
+            continue
+        if depth == 0 and src[i] == '"':
+            in_str = True
+            out.append(src[i])
+            i += 1
+            continue
         if depth == 0 and i + 1 < n and src[i] == "-" and src[i + 1] == "-":
             while i < n and src[i] != "\n":
                 i += 1
@@ -354,20 +401,17 @@ def main() -> int:
                 print(check.stderr)
             return 1
 
-        lines = [ln.strip() for ln in check.stdout.splitlines() if ln.strip()]
+        flat_out = re.sub(r"\s+", " ", check.stdout)
         axiom_bad: list[tuple[str, str]] = []
-        n_checked = 0
-        for ln in lines:
-            if "depends on axioms:" in ln:
-                n_checked += 1
-                m = re.search(r"\[(.*?)\]", ln)
-                if m:
-                    ax = [a.strip() for a in m.group(1).split(",") if a.strip()]
-                    for a in ax:
-                        if a not in ALLOWED_AXIOMS:
-                            axiom_bad.append((ln, a))
-            elif "does not depend on any axioms" in ln:
-                n_checked += 1
+        reported_names: set[str] = set()
+        for m_dep in re.finditer(r"'([^']+)' depends on axioms: \[(.*?)\]", flat_out):
+            reported_names.add(m_dep.group(1))
+            ax = [a.strip() for a in m_dep.group(2).split(",") if a.strip()]
+            for a in ax:
+                if a not in ALLOWED_AXIOMS:
+                    axiom_bad.append((m_dep.group(0), a))
+        for m_non in re.finditer(r"'([^']+)' does not depend on any axioms", flat_out):
+            reported_names.add(m_non.group(1))
 
         if axiom_bad:
             print("FAIL: disallowed axioms detected:")
@@ -375,11 +419,13 @@ def main() -> int:
                 print(f"  {a} in: {ln}")
             return 1
 
-        if n_checked != len(discovered_theorems):
-            print(
-                f"FAIL: expected {len(discovered_theorems)} axiom reports, got {n_checked}"
-            )
+        expected_names = set(discovered_theorems)
+        if reported_names != expected_names:
+            missing = sorted(expected_names - reported_names)
+            extra = sorted(reported_names - expected_names)
+            print(f"FAIL: axiom report name mismatch (missing={missing}, extra={extra})")
             return 1
+        n_checked = len(reported_names)
 
         total_s = time.monotonic() - t0
         print(

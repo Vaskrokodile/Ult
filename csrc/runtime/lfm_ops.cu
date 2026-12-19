@@ -351,7 +351,7 @@ void shortconv_gated_q8_1_ring_kernel(
     const int lid = tid & 31;
     const int blk = static_cast<int>(blockIdx.x) * 8 + wid;
     const int i   = (blk << 5) + lid;
-    if (i >= H || L <= 0) return;
+    if (L <= 0 || H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
 
     const float b_g = ult::bf16_to_f32(bcx[i]);
     const float c_g = ult::bf16_to_f32(bcx[H + i]);
@@ -398,7 +398,7 @@ void qk_norm_rope_lut_kv_write_kernel(
     int                          head_dim,
     float                        eps
 ) {
-    if (head_dim <= 0 || head_dim > 128) return;
+    if (head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
     const int pos = *d_pos;
     if (pos < 0 || pos >= max_ctx) return;
 
@@ -470,6 +470,7 @@ void gqa_splitk_f16_stage1_kernel(
     float*          __restrict__ part_m,   /* [n_q, kMaxAttnSplits] */
     float*          __restrict__ part_l,   /* [n_q, kMaxAttnSplits] */
     const int32_t*  __restrict__ d_pos,
+    int                          max_ctx,
     int                          n_q,
     int                          n_kv,
     int                          head_dim,
@@ -484,9 +485,17 @@ void gqa_splitk_f16_stage1_kernel(
     const int qh  = static_cast<int>(blockIdx.x);
     const int sid = static_cast<int>(blockIdx.y);
     if (qh >= n_q || sid >= kMaxAttnSplits || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 ||
-        head_dim <= 0 || head_dim > 128) return;
+        head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
 
-    const int seq_len = (*d_pos) + 1;
+    const int pos = *d_pos;
+    if (pos < 0 || pos >= max_ctx) {
+        if (threadIdx.x == 0) {
+            part_m[qh * kMaxAttnSplits + sid] = -FLT_MAX;
+            part_l[qh * kMaxAttnSplits + sid] = 0.0f;
+        }
+        return;
+    }
+    const int seq_len = pos + 1;
     const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
     const int span    = seq_len - t_start;
     const int active  = choose_active_splits(span);
@@ -536,7 +545,7 @@ void gqa_splitk_f16_stage1_kernel(
         if (d1 < head_dim) dot = fmaf(s_q[d1], ult::f16_to_f32(kp[d1]), dot);
         if (d2 < head_dim) dot = fmaf(s_q[d2], ult::f16_to_f32(kp[d2]), dot);
         if (d3 < head_dim) dot = fmaf(s_q[d3], ult::f16_to_f32(kp[d3]), dot);
-        dot = ult::warp_reduce_sum(dot);
+        dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
 
         const float m_new = fmaxf(m_val, dot);
         const float alpha = __expf(m_val - m_new);
@@ -593,7 +602,7 @@ void gqa_splitk_f16_stage2_q8_1_kernel(
     int                          head_dim
 ) {
     const int qh  = static_cast<int>(blockIdx.x);
-    if (qh >= n_q || head_dim <= 0 || head_dim > 128) return;
+    if (qh >= n_q || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lid = tid & 31;
@@ -790,8 +799,10 @@ void argmax_stage2_kernel(
         if (d_tok_in_chain != nullptr) *d_tok_in_chain = wi;
         if (d_gen_ring != nullptr && d_gen_idx != nullptr) {
             const int g = *d_gen_idx;
-            if (g >= 0 && g < gen_ring_cap) d_gen_ring[g] = wi;
-            *d_gen_idx = g + 1;
+            if (g >= 0 && g < gen_ring_cap) {
+                d_gen_ring[g] = wi;
+                *d_gen_idx = g + 1;
+            }
         }
         if (d_pos != nullptr) *d_pos = (*d_pos) + 1;
     }
@@ -817,16 +828,21 @@ void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s) {
     qk_norm_rope_lut_kv_write_kernel<<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, d_pos, max_ctx, n_q, n_kv, hd, eps);
 }
-void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s) {
-    gqa_splitk_f16_stage1_kernel<<<dim3(n_q, kMaxAttnSplits), 128, 0, s>>>(q, kc, vc, part_acc, part_m, part_l, d_pos, n_q, n_kv, hd, swa_window, scale);
+void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s) {
+    if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || hd <= 0 || hd > 128 || (hd & 31) != 0) return;
+    gqa_splitk_f16_stage1_kernel<<<dim3(n_q, kMaxAttnSplits), 128, 0, s>>>(q, kc, vc, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale);
     gqa_splitk_f16_stage2_q8_1_kernel<<<n_q, 128, 0, s>>>(part_acc, part_m, part_l, gate, out_q8, n_q, hd);
 }
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s) {
+    if (K <= 0 || K > 4096 || (K & 255) != 0) return;
+    if (wv_is_q6k_soa && (reinterpret_cast<uintptr_t>(wv) & 15u) != 0u) return;
     const int total = dim_q + 2 * dim_kv + dim_gate;
+    if (total <= 0) return;
     fused_qkv_gate_gemv_kernel<<<(total + 3) / 4, kGemvThreads, 0, s>>>(
         wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, K >> 8);
 }
 void launch_q4k_swiglu_q8_1(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq, BlockQ8_1* out_q8, int M, int K, cudaStream_t s) {
+    if (M <= 0 || (M & 31) != 0 || K <= 0 || K > 4096 || (K & 255) != 0) return;
     gemv_q4k_swiglu_q8_1_kernel<<<M >> 5, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, M, K >> 8);
 }
 void launch_silu_mul_bf16(uint16_t* up_dst, const uint16_t* gate, int n, cudaStream_t s) {

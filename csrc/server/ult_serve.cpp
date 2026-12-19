@@ -12,23 +12,37 @@
 
 static ult::server::HttpServer* g_srv = nullptr;
 static void on_sigint(int) {
-    if (g_srv) g_srv->stop();
+    /* Async-signal-safe: sets only std::atomic<bool> stop flag. */
+    if (g_srv) g_srv->request_stop();
+}
+
+static int parse_int_arg(const char* s, int lo, int hi, const char* name) {
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (!end || *end != '\0' || v < lo || v > hi) {
+        std::fprintf(stderr, "[ult_serve] Invalid %s '%s' (expected [%d, %d])\n", name, s, lo, hi);
+        std::exit(2);
+    }
+    return static_cast<int>(v);
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: ult_serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--api-key KEY]\n");
+        std::fprintf(stderr, "Usage: ult_serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--api-key KEY | env ULT_API_KEY]\n");
         return 2;
     }
     const std::string model_path = argv[1];
     ult::server::ServerConfig scfg;
     int max_ctx = 4096;
     std::string api_key;
+    if (const char* env_key = std::getenv("ULT_API_KEY")) {
+        api_key = env_key;
+    }
 
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) scfg.host = argv[++i];
-        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::atoi(argv[++i]));
-        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) scfg.port = static_cast<uint16_t>(parse_int_arg(argv[++i], 1, 65535, "--port"));
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = parse_int_arg(argv[++i], 64, 131072, "--max-ctx");
         else if (std::strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
     }
 

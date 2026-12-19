@@ -1,6 +1,7 @@
 #include "ult/server/json_lite.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -87,7 +88,15 @@ private:
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(cp)) { err = "invalid \\u escape"; return false; }
-                        if (cp >= 0xD800u && cp <= 0xDBFFu && pos_ + 2 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                        if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            err = "unpaired low UTF-16 surrogate";
+                            return false;
+                        }
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                err = "unpaired high UTF-16 surrogate";
+                                return false;
+                            }
                             pos_ += 2;
                             uint32_t lo = 0;
                             if (!parse_hex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) { err = "invalid surrogate pair"; return false; }
@@ -107,11 +116,35 @@ private:
     }
 
     bool parse_number(double& out, std::string& err) {
-        const char* start = s_.c_str() + pos_;
+        size_t p = pos_;
+        if (p < s_.size() && s_[p] == '-') ++p;
+        if (p >= s_.size()) { err = "invalid number"; return false; }
+        if (s_[p] == '0') {
+            ++p;
+        } else if (s_[p] >= '1' && s_[p] <= '9') {
+            while (p < s_.size() && s_[p] >= '0' && s_[p] <= '9') ++p;
+        } else {
+            err = "invalid number"; return false;
+        }
+        if (p < s_.size() && s_[p] == '.') {
+            ++p;
+            if (p >= s_.size() || s_[p] < '0' || s_[p] > '9') { err = "invalid fraction"; return false; }
+            while (p < s_.size() && s_[p] >= '0' && s_[p] <= '9') ++p;
+        }
+        if (p < s_.size() && (s_[p] == 'e' || s_[p] == 'E')) {
+            ++p;
+            if (p < s_.size() && (s_[p] == '+' || s_[p] == '-')) ++p;
+            if (p >= s_.size() || s_[p] < '0' || s_[p] > '9') { err = "invalid exponent"; return false; }
+            while (p < s_.size() && s_[p] >= '0' && s_[p] <= '9') ++p;
+        }
+        const std::string tok = s_.substr(pos_, p - pos_);
         char* end = nullptr;
-        out = std::strtod(start, &end);
-        if (end == start) { err = "invalid number"; return false; }
-        pos_ = static_cast<size_t>(end - s_.c_str());
+        out = std::strtod(tok.c_str(), &end);
+        if (end != tok.c_str() + tok.size() || !std::isfinite(out)) {
+            err = "non-finite or malformed JSON number";
+            return false;
+        }
+        pos_ = p;
         return true;
     }
 
@@ -186,6 +219,7 @@ bool json_parse(const std::string& text, JsonVal& out, std::string& err) {
 
 std::string json_escape_string(const std::string& s) {
     std::string out;
+    /* Worst-case expansion is 6 bytes/char (\u00xx) + 2 quotes; reserve 2x for common ASCII fast path. */
     out.reserve(s.size() * 2 + 2);
     out.push_back('"');
     for (unsigned char c : s) {

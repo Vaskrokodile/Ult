@@ -3,10 +3,10 @@
 
   <br /><br />
 
-  <a href="docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-22%2F22%20CTest%20%7C%200%20Spills-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
-  <a href="formal/"><img src="https://img.shields.io/badge/Lean%204.34.1-55%20Theorems%20%7C%200%20Sorry-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Lean 4.34.1" /></a>
-  <a href="rust_polyinfer/"><img src="https://img.shields.io/badge/Rust-0--Crate%20AOT%20FFI%20(10%2F10)-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Pure Rust" /></a>
-  <a href="docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md"><img src="https://img.shields.io/badge/Audit-2026--12--19%20Red--Team%20Hardened-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-19" /></a>
+  <a href="docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-23%2F23%20CTest%20%7C%200%20Spills-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
+  <a href="formal/"><img src="https://img.shields.io/badge/Lean%204.34.1-112%20Theorems%20%7C%200%20Sorry-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Lean 4.34.1" /></a>
+  <a href="csrc/tools/ult_bin2h.cpp"><img src="https://img.shields.io/badge/CMake%20Build-Zero--Python%20C%2B%2B20-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Zero-Python CMake" /></a>
+  <a href="docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md"><img src="https://img.shields.io/badge/Audit-2026--12--19%20Red--Team%20Hardened-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-19" /></a>
   <a href="docs/SOTA_KERNEL_COMPARISON.md"><img src="https://img.shields.io/badge/SOTA%20Review-vs%20llama.cpp%20%2F%20vLLM%20%2F%20Strata-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="SOTA Comparison" /></a>
 
   <p>
@@ -37,13 +37,14 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 | **[`FlashFactor v3`](training/)** (Training, synthetic 256-vocab LM, matched LR `1.2e-3`) | **Same-param `122.57M` `FlashFactor-v2`:** `16,612 tok/s` (`1.10×` Dense), `-37.5%` VRAM | **`FF-v3-Monarch-Polar` (`22.53M` actual params):** `23,567 tok/s` *(vs param-matched `22.49M` Dense `53,837 tok/s`)* | — | — | **16-batch held-out `val_loss`:** `FlashFactor-v2` `1.3888` vs Dense `1.5978` · Monarch `1.2860` vs `22.5M` Dense `1.4672` (`21/21` tests pass) |
 
 > [!NOTE]
-> **Pure Native C++20, Raw `sm_86` CUBIN & Lean 4.34.1 Breakthroughs (2026-12-19):** See [docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md) for the live-verified RTX 3060 audit:
-> - **Pure C++20 Zero-Sync GGUF Runner (`ult_run.exe`, zero Python/NVRTC, `12/12 STACK:0, LOCAL:0`):** `LFM2-350M-Q4_K_M` hits **`267.01 tok/s` median (`250.18–294.85`)** vs live `llama-bench.exe` **`202.53 ± 9.22 tok/s`** (**`+31.8%`**, `128/128` exact bit-for-bit parity); `ctx_fill=512` **`158.23 tok/s`** (`128/128` parity); `LFM3-1.7B-Q4_K_M` **`59.12 tok/s`** zero-sync (`64/64` parity).
-> - **Raw `sm_86` CUBIN Machine-Code Engine (`ult_bare_bench.exe`, zero `cudart`):** `31,008 B` embedded ELF SASS, `596.9 us` cold load, **`285.38 GB/s` (`87.5%` STREAM)** W4A16 SwiGLU.
-> - **Persistent Decode Megakernel v2 (`43/43 STACK:0, LOCAL:0` in `ult_kernels.dll`):** `acq_rel` sense-reversing barrier, **`1.77×`** faster on `24L LFM3` (`20.21 → 11.45 ms`, `cos=1.0000000`), **`4.19×`** vs 36-launch unfused.
-> - **Round 4 Moonshots (paired A/B):** `M=4` fused GEMVs **`1.40×–1.64×`**, fused `res_add+rmsnorm+q8_1` **`1.71×`**, AVX2+FMA persistent-pool CPU experts **`8.11×–15.03×`** vs scalar (`14.64 GB/s` `Q4_K 2048×2048`, `cos=1.0`). *(Honest negative: `2 MiB` L2 persisting cache pin was `0.93×` on RTX 3060.)*
-> - **Lean 4.34.1 (`formal/`):** **5 modules, 55 theorems, `0 sorry`, `0 admit`, `0 native_decide`, `0 custom axioms`.**
-> - **Red-Team Audit Pass 3:** **`PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)`**.
+> **Rounds A–E — Pure C++20 Full-Stack, Zero-Python Build & 112 Lean 4.34.1 Theorems (2026-12-19):** See [docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md](docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md) (all live-measured on RTX 3060 under external GPU contention; **`100% STACK:0 & LOCAL:0`** across `ult_kernels.dll` `54/54`, `ult_run.exe` `23/23`, `ult_serve.exe` `23/23`, `ult_hot_sm86.cubin` `4/4`):
+> - **Round B CUDA Fusions (`experiments/round6_cuda_fusions.json`):** Planar 16B-aligned `Q6_K_SoA`, fused `QKV+Gate`, fused `Q4_K SwiGLU -> Q8_1`, fused `[PostNorm]+Res+RMSNorm+Q8_1`, Split-KV FP16 GQA w/ SWA, RoPE LUTs -> **`LFM2-350M-Q4_K_M` `320.00 tok/s` (`ctx=0`, `+49.8%` vs live `llama.cpp 213.56`)**, **`310.22 tok/s` (`ctx=512`, `+46.5%`)**, **`271.38 tok/s` (`ctx=2048`)**; **`LFM3-1.7B-Q4_K_M` `77.60 tok/s` (`ctx=0`, `+16.2%` vs live `llama.cpp 66.79`)**, **`76.22 tok/s` (`ctx=512`)**.
+> - **Round C C++20 BPE, Prefill & Speculative Decode (`experiments/round7_cpp20_prefill_spec.json`):** Zero-regex `BpeTokenizer` (**`7/7 = 100.0% exact`** vs HF `LFM3-1.7B/tokenizer.json`), `Utf8StreamDecoder`, `xoshiro256++` `Sampler`; batched **`M=4` prefill `2.06×–2.52×`** (`LFM2` **`640.77 / 659.87 tok/s`**, `LFM3` **`184.61 / 182.47 tok/s`**, `4/4 EXACT`); lossless `M=4` suffix-trie spec **`6/6 EXACT`** (up to **`495.50 tok/s`** `LFM2` JSON `1.60×`, **`117.22 tok/s`** `LFM3` JSON chat `1.57×`; honest `0.92×` on `LFM2` low-repeat prose).
+> - **Round D Zero-Python `ult_bin2h.exe` & Winsock2 Server `ult_serve.exe` (`experiments/round8_cpp20_server.json`):** Pure C++20 SHA-256 CUBIN embedder (zero Python in `CMakeLists.txt`), `ult_bare_bench.exe` **`285.38 GB/s` (87.5% STREAM)** W4A16 SwiGLU; zero-dep OpenAI HTTP/SSE server passing all auth/400/401/404/413/SSE/prefix-cache tests (`481.85 → 12.67 ms = 38.04×` TTFT on 320-token cold prefill vs 6-token incremental tail, `53.3×` fewer tokens).
+> - **Lean 4.34.1 (`formal/`):** **12 modules, 112 theorems, `0 sorry`, `0 admit`, `0 native_decide`, `0 custom axioms`** (Windows `CreateMutexW`, exact theorem-name set equality, cold `--rebuild-all` `34.12s`, warm `2.05s`).
+
+> [!NOTE]
+> **Prior Breakthroughs (2026-12-19, Rounds 0–5):** See [docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md) (Megakernel v2 `1.77×`, raw `sm_86` CUBIN, AVX2+FMA persistent-pool CPU experts `8.11×–15.03×`, 3-pass Red-Team `PASS`).
 
 ---
 
@@ -54,14 +55,18 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 # Build ult_kernels.dll + ult_run.exe + ult_bare_bench.exe + ult_cpu_bench.exe (C++20 + CUDA 13.3, sm_86, /W4, zero --use_fast_math)
 .\scripts\build_aot.cmd
 
-# Verify all 55 Lean 4.34.1 theorems (strictly serialized 1 lean.exe, 0 sorry/admit/native_decide/custom axioms)
+# Verify all 112 Lean 4.34.1 theorems (Windows CreateMutexW, exact name-set axiom audit)
 python scripts/verify_lean_proofs.py
 
-# Run native C++/CUDA suites (22/22 CTest, raw CUBIN, AVX2+FMA CPU experts, zero-sync GGUF runner)
+# Run native C++/CUDA suites (zero Python required!)
 .\build\bin\ult_tests.exe
+.\build\bin\ult_runtime_tests.exe
+.\build\bin\ult_server_tests.exe
 .\build\bin\ult_bare_bench.exe
 .\build\bin\ult_cpu_bench.exe
 .\build\bin\ult_run.exe E:\lfm-bench\LFM2-350M-Q4_K_M.gguf --n-gen 128 --reps 5 --verify-parity
+.\build\bin\ult_run.exe E:\lfm-bench\LFM3-1.7B-Q4_K_M.gguf --bench-prefill --ctx-fill 512
+.\build\bin\ult_serve.exe E:\lfm-bench\LFM2-350M-Q4_K_M.gguf --host 127.0.0.1 --port 8080
 
 # Python AOT ctypes bindings + Dashboard tests (19/19 PASS) & Rust AOT FFI tests (10/10 PASS)
 python -m pytest -q python/ult/tests/ app/server/test_ult_server.py
@@ -100,8 +105,9 @@ python -u app/server/ult_server.py
 
 | Path | Role |
 |---|---|
-| **[`docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md`](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md)** | **Overnight Breakthrough & Formal Verification Audit (`2026-12-19`)** — Megakernel v2 (`1.77×`), zero-`cudart` raw `sm_86` CUBIN (`285.4 GB/s`), pure C++20 `ult_run.exe` (`LFM2 267.0 tok/s` vs `llama.cpp 202.5`), Round 4 `M=4` & AVX2+FMA pool (`15.0×`), `100% STACK:0 & LOCAL:0`, **55 Lean 4.34.1 theorems**, and 3-pass Red-Team **`PASS (0 CRIT/HIGH/MED)`**. |
-| **[`formal/`](formal/)** | **Lean 4.34.1 Formal Verification Library** — 5 kernel-invariant modules, 55 theorems, `VerifyAll.lean` axiom checker, `scripts/verify_lean_proofs.py` lockfile runner. |
+| **[`docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md`](docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md)** | **Rounds A–E Full-Stack C++20, Zero-Python & Lean 4.34.1 Audit (`2026-12-19`)** — `Q6_K_SoA`, fused `QKV+Gate`/`SwiGLU->Q8_1`/`Norm+Res+RMSNorm`, `LFM2 320.0 tok/s` (`+49.8%` vs `llama.cpp`), `M=4` prefill `2.06×–2.52×`, lossless suffix-trie spec (`6/6 EXACT`), zero-Python `ult_bin2h.exe`, Winsock2 `ult_serve.exe`, `100% STACK:0`, **112 Lean theorems**, Red-Team hardened. |
+| **[`docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md`](docs/OVERNIGHT_BREAKTHROUGH_AUDIT_2026_12_19.md)** | **Overnight Breakthrough & Formal Verification Audit (`2026-12-19`, Rounds 0–5)** — Megakernel v2 (`1.77×`), raw `sm_86` CUBIN (`285.4 GB/s`), AVX2+FMA pool (`15.0×`). |
+| **[`formal/`](formal/)** | **Lean 4.34.1 Formal Verification Library** — 12 kernel/runtime/server-invariant modules, 112 theorems, `VerifyAll.lean` axiom checker, `scripts/verify_lean_proofs.py` mutex runner. |
 | **[`docs/FULL_KERNEL_AUDIT_2026_12_18.md`](docs/FULL_KERNEL_AUDIT_2026_12_18.md)** | **Full Line-by-Line Kernel Audit & SOTA Benchmark** — empirical RTX 3060 STREAM roofline (`336.08 GB/s`), `llama-bench` & cuBLAS/SDPA head-to-head, BEFORE vs AFTER AOT kernel gains (`306.6 GB/s` W4A16 SwiGLU, `31.66 TFLOP/s` INT8 TC Prefill, `4.12 ms` 24L Persistent Megakernel), and `cuobjdump` SASS audit (`30/30` `LOCAL:0`). |
 | **[`docs/AOT_ARCHITECTURE.md`](docs/AOT_ARCHITECTURE.md)** | **Production AOT C++20/CUDA Architecture** — `CMakeLists.txt`, `include/ult/`, `csrc/`, `ult_kernels.dll`, Persistent Megakernel, Direct-Quantized INT8 TC Prefill, `python/ult/`, and Rust `ult_aot.rs`. |
 | **[`experiments/honest_audit_2026_12_18.md`](experiments/honest_audit_2026_12_18.md)** | **2026-12-18 Honesty & Audit Changelog** — every retired claim, every code fix, and before/after verified PPL/KL/speed results. |

@@ -44,6 +44,17 @@ int main() {
         method, path, hdrs, cl, too_large, 4096);
     check(!h_big && too_large, "http_head_413_guard");
 
+    /* 4. HTTP smuggling & JSON hardening tests */
+    check(!HttpServer::parse_request_head(
+        "POST /v1/completions HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10",
+        method, path, hdrs, cl, too_large, 4096), "http_rejects_dup_cl");
+    check(!HttpServer::parse_request_head(
+        "POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked",
+        method, path, hdrs, cl, too_large, 4096), "http_rejects_transfer_encoding");
+    check(!json_parse("1e999", v, err), "json_rejects_inf");
+    check(!json_parse("\"\\uD800\"", v, err), "json_rejects_lone_surrogate");
+    check(!json_parse("0x10", v, err), "json_rejects_hex_number");
+
     std::printf("========================================\n");
     std::printf("ult_server_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

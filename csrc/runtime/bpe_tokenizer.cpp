@@ -177,11 +177,33 @@ std::string Utf8StreamDecoder::push(const std::string& bytes) {
     while (i < n) {
         const uint8_t b0 = static_cast<uint8_t>(pending_[i]);
         size_t need = 1;
-        if ((b0 & 0x80u) == 0) need = 1;
-        else if ((b0 & 0xE0u) == 0xC0u) need = 2;
-        else if ((b0 & 0xF0u) == 0xE0u) need = 3;
-        else if ((b0 & 0xF8u) == 0xF0u) need = 4;
-        else { valid_end = i + 1; ++i; continue; }
+        if (b0 < 0x80u) {
+            need = 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            need = 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            need = 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            need = 4;
+        } else {
+            /* Invalid lead/continuation byte (includes overlong C0/C1, F5..FF): flush immediately. */
+            valid_end = i + 1;
+            ++i;
+            continue;
+        }
+        bool cont_ok = true;
+        for (size_t k = 1; k < need && (i + k) < n; ++k) {
+            if ((static_cast<uint8_t>(pending_[i + k]) & 0xC0u) != 0x80u) {
+                cont_ok = false;
+                break;
+            }
+        }
+        if (!cont_ok) {
+            /* Broken sequence: flush lead byte immediately so following ASCII isn't swallowed. */
+            valid_end = i + 1;
+            ++i;
+            continue;
+        }
         if (i + need > n) break;
         i += need;
         valid_end = i;
@@ -199,7 +221,8 @@ std::string Utf8StreamDecoder::flush() {
 
 void BpeTokenizer::MergeTable::init(size_t n_merges) {
     size_t cap = 1024;
-    while (cap < n_merges * 2) cap <<= 1;
+    const size_t target = (n_merges > (size_t(1) << 30)) ? (size_t(1) << 30) : (n_merges * 2);
+    while (cap < target && cap < (size_t(1) << 31)) cap <<= 1;
     keys.assign(cap, kEmptyKey);
     vals.assign(cap, 0ULL);
     mask = cap - 1;

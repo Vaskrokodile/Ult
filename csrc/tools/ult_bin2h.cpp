@@ -132,6 +132,11 @@ int main(int argc, char** argv) {
     ofs << "};\n\n"
         << "} /* namespace ult::bin */\n\n"
         << "#endif /* ULT_CUBIN_SM86_EMBEDDED_HPP */\n";
+    ofs.flush();
+    if (!ofs) {
+        std::fprintf(stderr, "ERROR: Failed to write %s\n", argv[2]);
+        return 1;
+    }
     std::printf("[ult_bin2h] Embedded %s (%zu B, sha256=%.16s...) -> %s\n",
                 in_path.filename().string().c_str(), data.size(), sha.c_str(),
                 out_path.filename().string().c_str());
