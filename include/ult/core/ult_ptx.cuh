@@ -126,6 +126,17 @@ __device__ __forceinline__ uint32_t atom_add_release_gpu_u32(uint32_t* ptr, uint
     return old;
 }
 
+/* Acquire-Release GPU-scope atomic increment for sense-reversing grid barriers (sm_70+).
+ * Guarantees the last arriver acquires all prior CTA writes before flipping sense. */
+__device__ __forceinline__ uint32_t atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t inc) {
+    uint32_t old;
+    asm volatile("atom.global.acq_rel.gpu.add.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(ptr), "r"(inc)
+                 : "memory");
+    return old;
+}
+
 #endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
 
 } /* namespace ptx */

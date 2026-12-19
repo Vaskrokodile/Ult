@@ -110,8 +110,12 @@ namespace ult {
 namespace quant {
 
 __device__ __forceinline__ uint32_t pack_f32_to_h2(float a, float b) {
-    const uint16_t ha = ult::f32_to_f16(a);
-    const uint16_t hb = ult::f32_to_f16(b);
+    /* Clamp to finite FP16 range so q==8 ((q-8)==0.0) never yields 0.0 * Inf = NaN. */
+    constexpr float kF16Max = 65504.0f;
+    const float ac = fminf(fmaxf(ult::finite_or_zero(a), -kF16Max), kF16Max);
+    const float bc = fminf(fmaxf(ult::finite_or_zero(b), -kF16Max), kF16Max);
+    const uint16_t ha = ult::f32_to_f16(ac);
+    const uint16_t hb = ult::f32_to_f16(bc);
     return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
 }
 

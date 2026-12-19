@@ -24,7 +24,7 @@ bool load_sym(void* dll, const char* name, Fn& out) {
 
 } /* namespace */
 
-DriverEngine::~DriverEngine() {
+void DriverEngine::cleanup() {
     if (mod_ && cuModuleUnload_) {
         cuModuleUnload_(mod_);
         mod_ = nullptr;
@@ -37,9 +37,17 @@ DriverEngine::~DriverEngine() {
         FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
     }
+    ready_ = false;
+    sms_   = 0;
+    dev_name_[0] = '\0';
+}
+
+DriverEngine::~DriverEngine() {
+    cleanup();
 }
 
 bool DriverEngine::init(int device_ordinal) {
+    cleanup();
     dll_ = static_cast<void*>(LoadLibraryA("nvcuda.dll"));
     if (!dll_) {
         std::fprintf(stderr, "[DriverEngine] Failed to load nvcuda.dll\n");
@@ -77,41 +85,70 @@ bool DriverEngine::init(int device_ordinal) {
     ok = ok && load_sym(dll_, "cuGraphLaunch",               cuGraphLaunch_);
     ok = ok && load_sym(dll_, "cuGraphDestroy",              cuGraphDestroy_);
     ok = ok && load_sym(dll_, "cuGraphExecDestroy",          cuGraphExecDestroy_);
-    if (!ok) return false;
+    if (!ok) { cleanup(); return false; }
 
-    if (cuInit_(0) != kCudaSuccess) return false;
-    if (cuDeviceGet_(&dev_, device_ordinal) != kCudaSuccess) return false;
-    if (cuDeviceGetName_(dev_name_, static_cast<int>(sizeof(dev_name_)), dev_) != kCudaSuccess) return false;
+    auto chk = [](CUresult r, const char* what) -> bool {
+        if (r != kCudaSuccess) {
+            std::fprintf(stderr, "[DriverEngine] %s failed (CUresult=%d)\n", what, r);
+            return false;
+        }
+        return true;
+    };
+
+    if (!chk(cuInit_(0), "cuInit")) { cleanup(); return false; }
+    if (!chk(cuDeviceGet_(&dev_, device_ordinal), "cuDeviceGet")) { cleanup(); return false; }
+    if (!chk(cuDeviceGetName_(dev_name_, static_cast<int>(sizeof(dev_name_)), dev_), "cuDeviceGetName")) { cleanup(); return false; }
     /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT == 16 */
-    if (cuDeviceGetAttribute_(&sms_, 16, dev_) != kCudaSuccess) return false;
-    if (cuDevicePrimaryCtxRetain_(&ctx_, dev_) != kCudaSuccess) return false;
-    if (cuCtxSetCurrent_(ctx_) != kCudaSuccess) return false;
+    if (!chk(cuDeviceGetAttribute_(&sms_, 16, dev_), "cuDeviceGetAttribute")) { cleanup(); return false; }
+    if (!chk(cuDevicePrimaryCtxRetain_(&ctx_, dev_), "cuDevicePrimaryCtxRetain")) { cleanup(); return false; }
+    if (!chk(cuCtxSetCurrent_(ctx_), "cuCtxSetCurrent")) { cleanup(); return false; }
+    ready_ = true;
     return true;
 }
 
 bool DriverEngine::load_embedded_cubin(const void* image, size_t image_size, double* out_load_us) {
-    if (!image || image_size < 64) return false;
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
-    const CUresult r = cuModuleLoadDataEx_(&mod_, image, 0, nullptr, nullptr);
-    QueryPerformanceCounter(&t1);
-    if (out_load_us) {
-        *out_load_us = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1.0e6 / static_cast<double>(freq.QuadPart);
+    if (!ready_ || !image || image_size < 64) return false;
+    if (mod_ && cuModuleUnload_) {
+        cuModuleUnload_(mod_);
+        mod_ = nullptr;
     }
-    return r == kCudaSuccess;
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    const bool have_qpc = (QueryPerformanceFrequency(&freq) != 0) && (freq.QuadPart > 0);
+    if (have_qpc) QueryPerformanceCounter(&t0);
+    const CUresult r = cuModuleLoadDataEx_(&mod_, image, 0, nullptr, nullptr);
+    if (have_qpc) QueryPerformanceCounter(&t1);
+    if (out_load_us) {
+        *out_load_us = have_qpc
+            ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1.0e6 / static_cast<double>(freq.QuadPart))
+            : 0.0;
+    }
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuModuleLoadDataEx failed (CUresult=%d)\n", r);
+        mod_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
 CUfunction DriverEngine::get_function(const char* name) const {
     CUfunction fn = nullptr;
-    if (!mod_ || !name) return nullptr;
-    if (cuModuleGetFunction_(&fn, mod_, name) != kCudaSuccess) return nullptr;
+    if (!ready_ || !mod_ || !name) return nullptr;
+    const CUresult r = cuModuleGetFunction_(&fn, mod_, name);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuModuleGetFunction(%s) failed (CUresult=%d)\n", name, r);
+        return nullptr;
+    }
     return fn;
 }
 
 CUdeviceptr DriverEngine::alloc(size_t bytes) const {
+    if (!ready_ || bytes == 0u) return 0;
     CUdeviceptr ptr = 0;
-    if (cuMemAlloc_(&ptr, bytes) != kCudaSuccess) return 0;
+    const CUresult r = cuMemAlloc_(&ptr, bytes);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuMemAlloc(%zu) failed (CUresult=%d)\n", bytes, r);
+        return 0;
+    }
     return ptr;
 }
 
@@ -120,15 +157,33 @@ void DriverEngine::free(CUdeviceptr ptr) const {
 }
 
 bool DriverEngine::memcpy_htod(CUdeviceptr dst, const void* src, size_t bytes) const {
-    return cuMemcpyHtoD_(dst, src, bytes) == kCudaSuccess;
+    if (!ready_ || !dst || !src || bytes == 0u) return false;
+    const CUresult r = cuMemcpyHtoD_(dst, src, bytes);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuMemcpyHtoD failed (CUresult=%d)\n", r);
+        return false;
+    }
+    return true;
 }
 
 bool DriverEngine::memcpy_dtoh(void* dst, CUdeviceptr src, size_t bytes) const {
-    return cuMemcpyDtoH_(dst, src, bytes) == kCudaSuccess;
+    if (!ready_ || !dst || !src || bytes == 0u) return false;
+    const CUresult r = cuMemcpyDtoH_(dst, src, bytes);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuMemcpyDtoH failed (CUresult=%d)\n", r);
+        return false;
+    }
+    return true;
 }
 
 bool DriverEngine::memset_d8(CUdeviceptr dst, uint8_t val, size_t bytes) const {
-    return cuMemsetD8_(dst, val, bytes) == kCudaSuccess;
+    if (!ready_ || !dst || bytes == 0u) return false;
+    const CUresult r = cuMemsetD8_(dst, val, bytes);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuMemsetD8 failed (CUresult=%d)\n", r);
+        return false;
+    }
+    return true;
 }
 
 bool DriverEngine::launch(
@@ -139,12 +194,25 @@ bool DriverEngine::launch(
     CUstream stream,
     void**   params
 ) const {
-    return cuLaunchKernel_(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, params, nullptr) == kCudaSuccess;
+    if (!ready_ || !fn || gx == 0u || gy == 0u || gz == 0u || bx == 0u || by == 0u || bz == 0u) {
+        return false;
+    }
+    const CUresult r = cuLaunchKernel_(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, params, nullptr);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuLaunchKernel failed (CUresult=%d)\n", r);
+        return false;
+    }
+    return true;
 }
 
 CUstream DriverEngine::create_stream() const {
+    if (!ready_) return nullptr;
     CUstream s = nullptr;
-    cuStreamCreate_(&s, 0);
+    const CUresult r = cuStreamCreate_(&s, 0);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuStreamCreate failed (CUresult=%d)\n", r);
+        return nullptr;
+    }
     return s;
 }
 
@@ -153,12 +221,18 @@ void DriverEngine::destroy_stream(CUstream s) const {
 }
 
 bool DriverEngine::stream_sync(CUstream s) const {
+    if (!ready_) return false;
     return cuStreamSynchronize_(s) == kCudaSuccess;
 }
 
 CUevent DriverEngine::create_event() const {
+    if (!ready_) return nullptr;
     CUevent e = nullptr;
-    cuEventCreate_(&e, 0);
+    const CUresult r = cuEventCreate_(&e, 0);
+    if (r != kCudaSuccess) {
+        std::fprintf(stderr, "[DriverEngine] cuEventCreate failed (CUresult=%d)\n", r);
+        return nullptr;
+    }
     return e;
 }
 
@@ -167,37 +241,44 @@ void DriverEngine::destroy_event(CUevent e) const {
 }
 
 bool DriverEngine::event_record(CUevent e, CUstream s) const {
+    if (!ready_ || !e) return false;
     return cuEventRecord_(e, s) == kCudaSuccess;
 }
 
 bool DriverEngine::event_sync(CUevent e) const {
+    if (!ready_ || !e) return false;
     return cuEventSynchronize_(e) == kCudaSuccess;
 }
 
 float DriverEngine::event_elapsed_ms(CUevent start, CUevent stop) const {
-    float ms = 0.0f;
-    cuEventElapsedTime_(&ms, start, stop);
+    if (!ready_ || !start || !stop) return -1.0f;
+    float ms = -1.0f;
+    if (cuEventElapsedTime_(&ms, start, stop) != kCudaSuccess) return -1.0f;
     return ms;
 }
 
 bool DriverEngine::begin_capture(CUstream s) const {
+    if (!ready_) return false;
     /* CU_STREAM_CAPTURE_MODE_GLOBAL == 0 */
     return cuStreamBeginCapture_(s, 0) == kCudaSuccess;
 }
 
 CUgraph DriverEngine::end_capture(CUstream s) const {
+    if (!ready_) return nullptr;
     CUgraph g = nullptr;
     if (cuStreamEndCapture_(s, &g) != kCudaSuccess) return nullptr;
     return g;
 }
 
 CUgraphExec DriverEngine::instantiate_graph(CUgraph g) const {
+    if (!ready_ || !g) return nullptr;
     CUgraphExec ex = nullptr;
     if (cuGraphInstantiateWithFlags_(&ex, g, 0ull) != kCudaSuccess) return nullptr;
     return ex;
 }
 
 bool DriverEngine::launch_graph(CUgraphExec exec, CUstream s) const {
+    if (!ready_ || !exec) return false;
     return cuGraphLaunch_(exec, s) == kCudaSuccess;
 }
 

@@ -13,6 +13,25 @@
 
 namespace {
 
+inline uint16_t f32_to_f16_rne(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127;
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 128) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    if (exp > 15)   return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp >= -14) {
+        const uint32_t m = mant | 0x00800000u;
+        const uint32_t round_bit = 0x00001000u;
+        const uint32_t sticky = (mant & 0x00000FFFu) != 0u;
+        uint32_t h = (static_cast<uint32_t>(exp + 15) << 10) | (mant >> 13);
+        if ((m & round_bit) && (sticky || (h & 1u))) ++h;
+        return static_cast<uint16_t>(sign | h);
+    }
+    return static_cast<uint16_t>(sign);
+}
+
 double cosine_f32(const std::vector<float>& a, const std::vector<float>& b) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -88,8 +107,7 @@ int main(int argc, char** argv) {
                 s += b.qs[i];
             }
             const float sf = ult::cpu::f16_to_f32_host(b.d_f16) * static_cast<float>(s);
-            /* encode rough half s_f16 for parity testing (non-zero finite) */
-            b.s_f16 = (std::fabs(sf) > 1e-4f) ? static_cast<uint16_t>(d_f16(rng)) : 0u;
+            b.s_f16 = f32_to_f16_rne(sf);
         }
         return x;
     };
@@ -121,9 +139,10 @@ int main(int argc, char** argv) {
             const double cos1 = cosine_f32(y_ref, y_1t);
             const double cosm = cosine_f32(y_ref, y_mt);
             const double mad  = max_abs_diff(y_ref, y_1t);
-            if (cos1 < 0.999999 || cosm < 0.999999) {
-                std::fprintf(stderr, "FAIL: W2_G128 AVX2 parity %s cos1=%.9f cosm=%.9f mad=%.6e\n",
-                             shape.c_str(), cos1, cosm, mad);
+            const double madm = max_abs_diff(y_ref, y_mt);
+            if (cos1 < 0.999999 || cosm < 0.999999 || madm > mad + 1e-5) {
+                std::fprintf(stderr, "FAIL: W2_G128 AVX2 parity %s cos1=%.9f cosm=%.9f mad=%.6e madm=%.6e\n",
+                             shape.c_str(), cos1, cosm, mad, madm);
                 return 1;
             }
             if (!verify_only) {
@@ -159,9 +178,10 @@ int main(int argc, char** argv) {
             const double cos1 = cosine_f32(y_ref, y_1t);
             const double cosm = cosine_f32(y_ref, y_mt);
             const double mad  = max_abs_diff(y_ref, y_1t);
-            if (cos1 < 0.999999 || cosm < 0.999999) {
-                std::fprintf(stderr, "FAIL: Q4_K AVX2 parity %s cos1=%.9f cosm=%.9f mad=%.6e\n",
-                             shape.c_str(), cos1, cosm, mad);
+            const double madm = max_abs_diff(y_ref, y_mt);
+            if (cos1 < 0.999999 || cosm < 0.999999 || madm > mad + 1e-5) {
+                std::fprintf(stderr, "FAIL: Q4_K AVX2 parity %s cos1=%.9f cosm=%.9f mad=%.6e madm=%.6e\n",
+                             shape.c_str(), cos1, cosm, mad, madm);
                 return 1;
             }
             if (!verify_only) {
@@ -198,7 +218,8 @@ int main(int argc, char** argv) {
                 << ", \"avx2_1t_gb_s\": " << r.avx2_1t_gb_s
                 << ", \"avx2_mt_gb_s\": " << r.avx2_mt_gb_s
                 << ", \"speedup_1t\": " << (r.scalar_us / r.avx2_1t_us)
-                << ", \"speedup_mt\": " << (r.scalar_us / r.avx2_mt_us) << "}"
+                << ", \"speedup_mt\": " << (r.scalar_us / r.avx2_mt_us)
+                << ", \"speedup_mt_vs_1t\": " << (r.avx2_1t_us / r.avx2_mt_us) << "}"
                 << (i + 1 < recs.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

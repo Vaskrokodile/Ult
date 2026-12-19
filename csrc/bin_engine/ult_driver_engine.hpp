@@ -64,10 +64,13 @@ public:
     void        destroy_graph(CUgraph g) const;
     void        destroy_graph_exec(CUgraphExec exec) const;
 
+    void cleanup();
+    bool ready() const { return ready_; }
     int device_sms() const { return sms_; }
     const char* device_name() const { return dev_name_; }
 
 private:
+    bool        ready_ = false;
     void*       dll_ = nullptr;
     CUdevice    dev_ = 0;
     CUcontext   ctx_ = nullptr;

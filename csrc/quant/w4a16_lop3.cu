@@ -118,9 +118,9 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gemv_bf16_kernel(
                 acc_h2 = ult::quant::dot_word8_lop3_h2(w4.w, x_ptr[3], acc_h2);
 
                 const float dot_centered = ult::quant::h2_sum_to_f32(acc_h2);
-                const float sc = ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx));
+                const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
-                    const float zr = ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx));
+                    const float zr = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx)));
                     acc += sc * fmaf(8.0f - zr, s_xsum[gl], dot_centered);
                 } else {
                     acc = fmaf(sc, dot_centered, acc);
@@ -210,11 +210,11 @@ __global__ __launch_bounds__(kW4Threads, 8) void w4a16_lop3_gate_up_swiglu_bf16_
 
                 const float g_dot = ult::quant::h2_sum_to_f32(g_h2);
                 const float u_dot = ult::quant::h2_sum_to_f32(u_h2);
-                const float g_sc  = ult::bf16_to_f32(__ldg(w_gate_scales_bf16 + row_sc_off + g_idx));
-                const float u_sc  = ult::bf16_to_f32(__ldg(w_up_scales_bf16 + row_sc_off + g_idx));
+                const float g_sc  = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_scales_bf16 + row_sc_off + g_idx)));
+                const float u_sc  = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_scales_bf16 + row_sc_off + g_idx)));
                 if (q4_lane == 0) {
-                    const float g_zr = ult::bf16_to_f32(__ldg(w_gate_zeros_bf16 + row_sc_off + g_idx));
-                    const float u_zr = ult::bf16_to_f32(__ldg(w_up_zeros_bf16 + row_sc_off + g_idx));
+                    const float g_zr = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_gate_zeros_bf16 + row_sc_off + g_idx)));
+                    const float u_zr = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_up_zeros_bf16 + row_sc_off + g_idx)));
                     const float xs   = s_xsum[gl];
                     g_acc += g_sc * fmaf(8.0f - g_zr, xs, g_dot);
                     u_acc += u_sc * fmaf(8.0f - u_zr, xs, u_dot);
@@ -302,9 +302,9 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gemv_m4_bf16_kernel(
 #else
                 const uint4 w4 = *reinterpret_cast<const uint4*>(w_ptr);
 #endif
-                const float sc = ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx));
+                const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_scales_bf16 + row_sc_off + g_idx)));
                 const float z_bias = (q4_lane == 0)
-                    ? (8.0f - ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx)))
+                    ? (8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(w_zeros_bf16 + row_sc_off + g_idx))))
                     : 0.0f;
 
                 auto accum_tok = [&](int m, float& a) {
@@ -410,8 +410,8 @@ __global__ __launch_bounds__(kW4Threads, 6) void w4a16_lop3_gate_up_swiglu_m4_bf
 #else
                     const uint4 w4 = *reinterpret_cast<const uint4*>(wq + w_off);
 #endif
-                    const float sc = ult::bf16_to_f32(__ldg(ws + row_sc_off + g_idx));
-                    const float zb = (q4_lane == 0) ? (8.0f - ult::bf16_to_f32(__ldg(wz + row_sc_off + g_idx))) : 0.0f;
+                    const float sc = ult::finite_or_zero(ult::bf16_to_f32(__ldg(ws + row_sc_off + g_idx)));
+                    const float zb = (q4_lane == 0) ? (8.0f - ult::finite_or_zero(ult::bf16_to_f32(__ldg(wz + row_sc_off + g_idx)))) : 0.0f;
                     auto dot_one = [&](int m, float& a) {
                         const uint4* xp = s_xh2[m] + x_off;
                         uint32_t ah2 = 0u;
@@ -752,7 +752,9 @@ ULT_API ult_status_t ult_w4a16_lop3_gemv_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
-    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     w4a16_lop3_gemv_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -786,7 +788,9 @@ ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
-    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     w4a16_lop3_gate_up_swiglu_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -822,7 +826,9 @@ ULT_API ult_status_t ult_w4a16_lop3_gemv_m4_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
-    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     w4a16_lop3_gemv_m4_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -860,7 +866,9 @@ ULT_API ult_status_t ult_w4a16_lop3_gate_up_swiglu_m4_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
-    const int grid_x = (out_features + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + kW4WarpsPerCta - 1) / kW4WarpsPerCta;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     w4a16_lop3_gate_up_swiglu_m4_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
@@ -892,7 +900,9 @@ ULT_API ult_status_t ult_q4_1_tc_m8_bf16(
         return ULT_ERR_INVALID_ARG;
     }
 
-    const int grid_x = (out_features + 63) / 64;
+    const int64_t grid_x64 = (static_cast<int64_t>(out_features) + 63) / 64;
+    if (grid_x64 <= 0 || grid_x64 > 2147483647LL) return ULT_ERR_INVALID_ARG;
+    const int grid_x = static_cast<int>(grid_x64);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     q4_1_tc_m8_bf16_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),

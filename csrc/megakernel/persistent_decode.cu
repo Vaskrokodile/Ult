@@ -1,5 +1,6 @@
 #include "ult/megakernel/persistent_decode.cuh"
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -27,12 +28,10 @@ namespace {
  * Shared Activation Staging & Marlin LOP3 Inner Product Helpers
  * ========================================================================= */
 
-__device__ __forceinline__ uint4 load_bf16x8_as_xh2(const uint16_t* __restrict__ x_bf16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint4 xv = ult::ptx::ldg_u4(x_bf16);
-#else
+__device__ __forceinline__ uint4 load_bf16x8_as_xh2(const uint16_t* x_bf16) {
+    /* Activations are mutated between ops within the same persistent kernel launch:
+     * MUST use coherent regular global loads (NOT ld.global.nc / __ldg). */
     const uint4 xv = *reinterpret_cast<const uint4*>(x_bf16);
-#endif
     const float x0 = ult::bf16_to_f32(static_cast<uint16_t>(xv.x & 0xFFFFu));
     const float x1 = ult::bf16_to_f32(static_cast<uint16_t>(xv.x >> 16));
     const float x2 = ult::bf16_to_f32(static_cast<uint16_t>(xv.y & 0xFFFFu));
@@ -87,7 +86,9 @@ __device__ __forceinline__ void grid_barrier_sense(
     my_sense ^= 1u;
     if (tid == 0u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        const uint32_t old = ult::ptx::atom_add_release_gpu_u32(d_state + 0, 1u);
+        /* acq_rel ensures the last arriver observes ALL prior CTA writes before resetting
+         * arrived_count and releasing sense, establishing transitive GPU-scope happens-before. */
+        const uint32_t old = ult::ptx::atom_add_acq_rel_gpu_u32(d_state + 0, 1u);
         if (old == (num_blocks - 1u)) {
             d_state[0] = 0u;
             ult::ptx::st_release_gpu_u32(d_state + 1, my_sense);
@@ -105,6 +106,7 @@ __device__ __forceinline__ void grid_barrier_sense(
         } else {
             while (atomicAdd(d_state + 1, 0u) != my_sense) {
             }
+            __threadfence();
         }
 #endif
     }
@@ -132,6 +134,9 @@ __device__ __forceinline__ void exec_rmsnorm_t(
     const uint16_t* const x     = static_cast<const uint16_t*>(op.src_a);
     const uint16_t* const w     = static_cast<const uint16_t*>(op.src_b);
     uint16_t* const       out   = static_cast<uint16_t*>(op.dst);
+    if (dim_k == 0u || x == nullptr || w == nullptr || out == nullptr) {
+        return;
+    }
 
     constexpr uint32_t kWarps = BlockThreads >> 5;
     float local_sq = 0.0f;
@@ -153,7 +158,8 @@ __device__ __forceinline__ void exec_rmsnorm_t(
         float val = (lane_id < kWarps) ? s_reduce[lane_id] : 0.0f;
         val = ult::warp_reduce_sum(val);
         if (lane_id == 0u) {
-            s_reduce[0] = rsqrtf(val / static_cast<float>(dim_k) + eps);
+            const float denom = val / static_cast<float>(dim_k) + eps;
+            s_reduce[0] = (denom > 0.0f) ? rsqrtf(denom) : 0.0f;
         }
     }
     __syncthreads();
@@ -164,6 +170,7 @@ __device__ __forceinline__ void exec_rmsnorm_t(
         const float g = ult::bf16_to_f32(w[i]);
         out[i] = ult::f32_to_bf16(v * inv_rms * g);
     }
+    __syncthreads();
 }
 
 /* Fused h = a + scale*b; out_norm = rmsnorm(h, w); optionally write h -> aux_ptr.
@@ -186,6 +193,9 @@ __device__ __forceinline__ void exec_residual_rmsnorm_t(
     const uint16_t* const w         = static_cast<const uint16_t*>(op.src_c);
     uint16_t* const       out_norm  = static_cast<uint16_t*>(op.dst);
     uint16_t* const       out_resid = static_cast<uint16_t*>(op.aux_ptr);
+    if (dim_k == 0u || a == nullptr || b == nullptr || w == nullptr || out_norm == nullptr) {
+        return;
+    }
 
     constexpr uint32_t kWarps = BlockThreads >> 5;
     float local_sq = 0.0f;
@@ -211,7 +221,8 @@ __device__ __forceinline__ void exec_residual_rmsnorm_t(
         float val = (lane_id < kWarps) ? s_reduce[lane_id] : 0.0f;
         val = ult::warp_reduce_sum(val);
         if (lane_id == 0u) {
-            s_reduce[0] = rsqrtf(val / static_cast<float>(dim_k) + eps);
+            const float denom = val / static_cast<float>(dim_k) + eps;
+            s_reduce[0] = (denom > 0.0f) ? rsqrtf(denom) : 0.0f;
         }
     }
     __syncthreads();
@@ -224,6 +235,7 @@ __device__ __forceinline__ void exec_residual_rmsnorm_t(
         const float g = ult::bf16_to_f32(w[i]);
         out_norm[i] = ult::f32_to_bf16(h_q * inv_rms * g);
     }
+    __syncthreads();
 }
 
 /* Direct LDG.E.128 streaming W4A16 GEMV (optional fused residual epilogue).
@@ -238,6 +250,10 @@ __device__ __forceinline__ void exec_w4a16_gemv_v2(
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % kW4GroupSize) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.src_c == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t row_bytes  = dim_k >> 1;
     const uint32_t num_groups = dim_k / kW4GroupSize;
 
@@ -304,12 +320,16 @@ __device__ __forceinline__ void exec_w4a16_gemv_v2(
         acc = ult::warp_reduce_sum(acc);
         if (lane_id == 0u) {
             if constexpr (FuseResidual) {
-                const float rv = ult::bf16_to_f32(__ldg(resid + global_row));
+                /* Coherent load: residual buffer may be mutated inside this persistent launch. */
+                const float rv = (resid != nullptr) ? ult::bf16_to_f32(resid[global_row]) : 0.0f;
                 dst[global_row] = ult::f32_to_bf16(fmaf(rscale, acc, rv));
             } else {
                 dst[global_row] = ult::f32_to_bf16(acc);
             }
         }
+    }
+    if (use_act_cache) {
+        __syncthreads();
     }
 }
 
@@ -323,6 +343,10 @@ __device__ __forceinline__ void exec_swiglu_mlp_v2(
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % kW4GroupSize) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.src_c == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t row_bytes  = dim_k >> 1;
     const uint32_t pair_bytes = row_bytes << 1;
     const uint32_t num_groups = dim_k / kW4GroupSize;
@@ -386,6 +410,9 @@ __device__ __forceinline__ void exec_swiglu_mlp_v2(
             dst[global_row] = ult::f32_to_bf16(ult::silu_exact(gate_acc) * up_acc);
         }
     }
+    if (use_act_cache) {
+        __syncthreads();
+    }
 }
 
 /* Native GGUF BlockQ4_K GEMV (compiled only into mixed_v2 kernel so W4A16 stays STACK:0 & <=64 regs!). */
@@ -397,6 +424,10 @@ __device__ __forceinline__ void exec_q4k_gemv_v2(
 ) {
     const uint32_t dim_m   = op.dim_m;
     const uint32_t dim_k   = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % 256u) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t n_super = dim_k >> 8; /* 256 weights per BlockQ4_K */
 
     const uint32_t rows_per_block = (dim_m + num_blocks - 1u) / num_blocks;
@@ -439,6 +470,10 @@ __device__ __forceinline__ void exec_q4k_swiglu_v2(
 ) {
     const uint32_t dim_m   = op.dim_m;
     const uint32_t dim_k   = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % 256u) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.src_c == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t n_super = dim_k >> 8;
 
     const uint32_t rows_per_block = (dim_m + num_blocks - 1u) / num_blocks;
@@ -495,6 +530,9 @@ __device__ __forceinline__ void exec_argmax_bf16_t(
     const uint32_t        vocab = op.dim_k;
     const uint16_t* const x     = static_cast<const uint16_t*>(op.src_a);
     int32_t* const        out   = static_cast<int32_t*>(op.dst);
+    if (vocab == 0u || x == nullptr || out == nullptr) {
+        return;
+    }
 
     float   best_v = -FLT_MAX;
     int32_t best_i = 0;
@@ -526,7 +564,7 @@ __device__ __forceinline__ void exec_argmax_bf16_t(
 
     if (warp_id == 0u) {
         float   wv = (lane_id < kWarps) ? s_vals[lane_id] : -FLT_MAX;
-        int32_t wi = (lane_id < kWarps) ? s_idxs[lane_id] : INT32_MAX;
+        int32_t wi = (lane_id < kWarps) ? s_idxs[lane_id] : 0;
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float   ov = __shfl_down_sync(0xffffffffu, wv, offset);
             const int32_t oi = __shfl_down_sync(0xffffffffu, wi, offset);
@@ -539,6 +577,7 @@ __device__ __forceinline__ void exec_argmax_bf16_t(
             *out = wi;
         }
     }
+    __syncthreads();
 }
 
 __device__ __forceinline__ void exec_shortconv_l7(
@@ -552,6 +591,9 @@ __device__ __forceinline__ void exec_shortconv_l7(
     const uint16_t* const w_conv     = static_cast<const uint16_t*>(op.src_b);
     uint16_t* const       dst_bf16   = static_cast<uint16_t*>(op.dst);
     uint16_t* const       state_ring = static_cast<uint16_t*>(op.aux_ptr);
+    if (dim_k == 0u || x_bf16 == nullptr || w_conv == nullptr || dst_bf16 == nullptr || state_ring == nullptr) {
+        return;
+    }
 
     const uint32_t cur_slot    = static_cast<uint32_t>(position % static_cast<int>(kShortConvStateL));
     const bool     update_ring = ((op.flags & ULT_MEGA_FLAG_NO_STATE_UPDATE) == 0u);
@@ -586,6 +628,9 @@ __device__ __forceinline__ void exec_residual_add(
     const uint16_t* const a     = static_cast<const uint16_t*>(op.src_a);
     const uint16_t* const b     = static_cast<const uint16_t*>(op.src_b);
     uint16_t* const       dst   = static_cast<uint16_t*>(op.dst);
+    if (dim_k == 0u || a == nullptr || b == nullptr || dst == nullptr) {
+        return;
+    }
     const float           scale = (op.scalar_f32 == 0.0f) ? 1.0f : op.scalar_f32;
 
     for (uint32_t i = global_tid; i < dim_k; i += global_stride) {
@@ -631,6 +676,10 @@ __device__ __forceinline__ void exec_w4a16_gemv_v1(
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % kW4GroupSize) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.src_c == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t row_bytes  = dim_k >> 1;
     const uint32_t num_groups = dim_k / kW4GroupSize;
 
@@ -680,10 +729,14 @@ __device__ __forceinline__ void exec_w4a16_gemv_v1(
             acc = ult::warp_reduce_sum(acc);
             if (lane_id == 0u) dst[global_row] = ult::f32_to_bf16(acc);
         }
+        if (use_act_cache) {
+            __syncthreads();
+        }
         return;
     }
 
-    uint32_t tile_rows = kPageBytes / row_bytes;
+    uint32_t tile_rows = (row_bytes > 0u) ? (kPageBytes / row_bytes) : 0u;
+    if (tile_rows == 0u) return;
     if (tile_rows > kWarpsPerBlock) tile_rows = kWarpsPerBlock;
     const uint32_t num_tiles = (block_rows + tile_rows - 1u) / tile_rows;
     prefetch_bytes_async_v1(pages->page[0], w_q4 + static_cast<size_t>(row_begin) * row_bytes,
@@ -738,6 +791,10 @@ __device__ __forceinline__ void exec_swiglu_mlp_v1(
 ) {
     const uint32_t dim_m      = op.dim_m;
     const uint32_t dim_k      = op.dim_k;
+    if (dim_m == 0u || dim_k == 0u || (dim_k % kW4GroupSize) != 0u ||
+        op.src_a == nullptr || op.src_b == nullptr || op.src_c == nullptr || op.dst == nullptr) {
+        return;
+    }
     const uint32_t row_bytes  = dim_k >> 1;
     const uint32_t pair_bytes = row_bytes << 1;
     const uint32_t num_groups = dim_k / kW4GroupSize;
@@ -764,7 +821,8 @@ __device__ __forceinline__ void exec_swiglu_mlp_v1(
     const uint32_t warp_id = tid >> 5;
     const uint32_t lane_id = tid & 31u;
 
-    uint32_t tile_pairs = kPageBytes / pair_bytes;
+    uint32_t tile_pairs = (pair_bytes > 0u) ? (kPageBytes / pair_bytes) : 0u;
+    if (tile_pairs == 0u) return;
     if (tile_pairs > kWarpsPerBlock) tile_pairs = kWarpsPerBlock;
     const uint32_t num_tiles = (block_rows + tile_pairs - 1u) / tile_pairs;
     prefetch_bytes_async_v1(pages->page[0], w_gu + static_cast<size_t>(row_begin) * pair_bytes,
@@ -1034,6 +1092,9 @@ ULT_API ult_status_t ult_megakernel_decode_step_v2(
     if (params->d_ops == nullptr || params->num_ops <= 0 || params->hidden_dim <= 0) {
         return ULT_ERR_INVALID_ARG;
     }
+    if (barrier_mode != 0 && barrier_mode != 1) {
+        return ULT_ERR_INVALID_ARG;
+    }
     const bool use_sense = (barrier_mode == 1);
     const bool use_q4k   = ((params->reserved & 1) != 0);
     if (use_sense && d_barrier_counter == nullptr) {
@@ -1055,16 +1116,19 @@ ULT_API ult_status_t ult_megakernel_decode_step_v2(
         default: return ULT_ERR_INVALID_ARG;
     }
 
-    static int cached_grid[4][16] = {{0}};
+    static std::atomic<int> cached_grid[4][16];
     int grid_blocks = 0;
-    if (device_id >= 0 && device_id < 16 && cached_grid[variant][device_id] > 0) {
-        grid_blocks = cached_grid[variant][device_id];
-    } else {
+    if (device_id >= 0 && device_id < 16) {
+        grid_blocks = cached_grid[variant][device_id].load(std::memory_order_acquire);
+    }
+    if (grid_blocks <= 0) {
         int bpsm = 0;
         const ult_status_t qs = query_coop_for_kernel(
             fn, static_cast<int>(kV2BlockThreads), 0u, device_id, &grid_blocks, &bpsm);
         if (qs != ULT_OK) return qs;
-        if (device_id >= 0 && device_id < 16) cached_grid[variant][device_id] = grid_blocks;
+        if (device_id >= 0 && device_id < 16) {
+            cached_grid[variant][device_id].store(grid_blocks, std::memory_order_release);
+        }
     }
 
     const UltMegaOp* d_ops_arg = params->d_ops;
@@ -1107,11 +1171,12 @@ ULT_API ult_status_t ult_megakernel_decode_step_v1_ref(
     int device_id = 0;
     if (cudaGetDevice(&device_id) != cudaSuccess) return ULT_ERR_CUDA;
 
-    static int cached_grid_v1[16] = {0};
+    static std::atomic<int> cached_grid_v1[16];
     int grid_blocks = 0;
-    if (device_id >= 0 && device_id < 16 && cached_grid_v1[device_id] > 0) {
-        grid_blocks = cached_grid_v1[device_id];
-    } else {
+    if (device_id >= 0 && device_id < 16) {
+        grid_blocks = cached_grid_v1[device_id].load(std::memory_order_acquire);
+    }
+    if (grid_blocks <= 0) {
         int bpsm = 0;
         const ult_status_t qs = query_coop_for_kernel(
             reinterpret_cast<const void*>(ult_persistent_decode_megakernel_v1_ref),
@@ -1119,7 +1184,9 @@ ULT_API ult_status_t ult_megakernel_decode_step_v1_ref(
             static_cast<size_t>(kPagedSmemBytes),
             device_id, &grid_blocks, &bpsm);
         if (qs != ULT_OK) return qs;
-        if (device_id >= 0 && device_id < 16) cached_grid_v1[device_id] = grid_blocks;
+        if (device_id >= 0 && device_id < 16) {
+            cached_grid_v1[device_id].store(grid_blocks, std::memory_order_release);
+        }
     }
 
     const UltMegaOp* d_ops_arg = params->d_ops;

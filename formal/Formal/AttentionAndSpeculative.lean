@@ -28,10 +28,52 @@ theorem splitk_merge_comm (a b : SoftmaxPart) :
   cases a; cases b
   simp [SoftmaxPart.merge, Int.add_comm]
 
+/-- Split-KV online-softmax summary with explicit running max `maxExp : Int`.
+    Rescaling by `2^(m_i - m_new)` (or equivalently multiplying the smaller-max term
+    by `scale = 2^(max_hi - max_lo)` in common-exponent space) preserves exact ratios. -/
+structure MaxSoftmaxPart where
+  maxExp : Int
+  num    : Int
+  den    : Int
+  deriving DecidableEq, Repr
+
+/-- Merge two Split-KV partitions by shifting both onto `m = max a.maxExp b.maxExp`.
+    Uses exact non-negative power-of-2 shift `2^(m - x.maxExp)` to preserve exact integer arithmetic. -/
+def pow2Shift (delta : Nat) : Nat := 1 <<< delta
+
+def MaxSoftmaxPart.merge (a b : MaxSoftmaxPart) : MaxSoftmaxPart :=
+  let m  := max a.maxExp b.maxExp
+  let sa : Int := pow2Shift (m - a.maxExp).toNat
+  let sb : Int := pow2Shift (m - b.maxExp).toNat
+  { maxExp := m, num := a.num * sb + b.num * sa, den := a.den * sb + b.den * sa }
+
+theorem pow2Shift_pos (d : Nat) : 0 < pow2Shift d := by
+  simp only [pow2Shift, Nat.shiftLeft_eq, Nat.one_mul]
+  exact Nat.two_pow_pos d
+
+theorem splitk_max_merge_den_pos (a b : MaxSoftmaxPart) (ha : 0 < a.den) (hb : 0 < b.den) :
+    0 < (a.merge b).den := by
+  simp only [MaxSoftmaxPart.merge]
+  have hsa : 0 < (pow2Shift (max a.maxExp b.maxExp - a.maxExp).toNat : Int) :=
+    Int.natCast_pos.mpr (pow2Shift_pos _)
+  have hsb : 0 < (pow2Shift (max a.maxExp b.maxExp - b.maxExp).toNat : Int) :=
+    Int.natCast_pos.mpr (pow2Shift_pos _)
+  have h1 : 0 < a.den * (pow2Shift (max a.maxExp b.maxExp - b.maxExp).toNat : Int) :=
+    Int.mul_pos ha hsb
+  have h2 : 0 < b.den * (pow2Shift (max a.maxExp b.maxExp - a.maxExp).toNat : Int) :=
+    Int.mul_pos hb hsa
+  omega
+
+theorem splitk_max_merge_comm (a b : MaxSoftmaxPart) :
+    a.merge b = b.merge a := by
+  simp only [MaxSoftmaxPart.merge]
+  have hm : max a.maxExp b.maxExp = max b.maxExp a.maxExp := by omega
+  rw [hm]
+  congr 1 <;> rw [Int.add_comm]
+
 /-- Rescaling identity for online softmax safe-exp shifting:
-    if max shifts by Δ, both numerator and denominator scale by common factor s > 0,
-    preserving the exact ratio `num / den`. -/
-theorem online_softmax_rescale_exact (num den s : Int) :
+    multiplying numerator and denominator by `s > 0` preserves exact cross-multiplied ratio `num / den`. -/
+theorem online_softmax_rescale_exact (num den s : Int) (_hs : 0 < s) (_hd : den ≠ 0) :
     (s * num) * den = num * (s * den) := by
   rw [Int.mul_assoc, Int.mul_comm num den, ← Int.mul_assoc]
   rw [Int.mul_comm (s * den) num]

@@ -4,11 +4,11 @@
   "n_embd": 2048,
   "mode": "cuda_graph_sync",
   "vram_mb": 1129.73,
-  "load_ms": 752.526,
+  "load_ms": 716.941,
   "ctx_fill": 0,
   "n_gen": 64,
   "parity_exact": null,
-  "median_tps": 59.497,
-  "min_tps": 58.6778,
-  "max_tps": 65.8664
+  "median_tps": 58.9376,
+  "min_tps": 57.269,
+  "max_tps": 62.0342
 }

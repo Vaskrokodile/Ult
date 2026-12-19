@@ -54,7 +54,10 @@ __global__ void rmsnorm_bf16_kernel(
         block_sum_sq = ult::warp_reduce_sum(block_sum_sq);
         if (lane_id == 0) {
             const float mean_sq = block_sum_sq / static_cast<float>(hidden_dim);
-            smem_warp_sums[0] = 1.0f / sqrtf(mean_sq + eps);
+            const float denom   = mean_sq + eps;
+            /* Zero guard prevents 0*Inf=NaN on all-zero rows when eps==0,
+             * while preserving IEEE NaN propagation when input contains NaN. */
+            smem_warp_sums[0] = (denom == 0.0f) ? 0.0f : (1.0f / sqrtf(denom));
         }
     }
     __syncthreads();
@@ -200,7 +203,8 @@ ult_status_t l2_reset_window(void* stream) {
         static_cast<cudaStream_t>(stream),
         cudaStreamAttributeAccessPolicyWindow,
         &attr);
-    return (err == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
+    const cudaError_t lim_err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0u);
+    return (err == cudaSuccess && lim_err == cudaSuccess) ? ULT_OK : ULT_ERR_CUDA;
 }
 
 } /* namespace ult::detail */

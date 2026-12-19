@@ -168,6 +168,26 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8(
     }
 }
 
+/* Coherent (non-.nc) 8-element BF16 load for buffers mutated within the same kernel launch. */
+__device__ __forceinline__ void load_bf16x8_coherent(const uint16_t* ptr, float (&out)[8]) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        const uint4 v = *reinterpret_cast<const uint4*>(ptr);
+        out[0] = ult::bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
+        out[1] = ult::bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
+        out[2] = ult::bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
+        out[3] = ult::bf16_to_f32(static_cast<uint16_t>(v.y >> 16));
+        out[4] = ult::bf16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu));
+        out[5] = ult::bf16_to_f32(static_cast<uint16_t>(v.z >> 16));
+        out[6] = ult::bf16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu));
+        out[7] = ult::bf16_to_f32(static_cast<uint16_t>(v.w >> 16));
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = ult::bf16_to_f32(ptr[i]);
+        }
+    }
+}
+
 /* Load 8 consecutive BF16 values using 128-bit uint4 when 16B-aligned, else safe scalar loads. */
 __device__ __forceinline__ void load_bf16x8(const uint16_t* ptr, float (&out)[8]) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {

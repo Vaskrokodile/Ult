@@ -26,19 +26,34 @@ int main(int argc, char** argv) {
     bool verify_parity = false;
     std::string json_path;
 
+    auto parse_int = [](const char* s, int min_v, int max_v, const char* flag) -> int {
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (!end || *end != '\0' || v < min_v || v > max_v) {
+            std::fprintf(stderr, "FATAL: Invalid %s value '%s' (must be in [%d, %d])\n", flag, s, min_v, max_v);
+            std::exit(2);
+        }
+        return static_cast<int>(v);
+    };
+
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
-        else if (std::strcmp(argv[i], "--n-gen") == 0 && i + 1 < argc) n_gen = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--ctx-fill") == 0 && i + 1 < argc) ctx_fill = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--n-gen") == 0 && i + 1 < argc) n_gen = parse_int(argv[++i], 1, 16384, "--n-gen");
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = parse_int(argv[++i], 64, 131072, "--max-ctx");
+        else if (std::strcmp(argv[i], "--ctx-fill") == 0 && i + 1 < argc) ctx_fill = parse_int(argv[++i], 0, 131000, "--ctx-fill");
+        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = parse_int(argv[++i], 1, 100, "--reps");
         else if (std::strcmp(argv[i], "--eager") == 0) use_graph = false;
         else if (std::strcmp(argv[i], "--sync-step") == 0) sync_step = true;
         else if (std::strcmp(argv[i], "--verify-parity") == 0) verify_parity = true;
         else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
     }
 
-    if (ctx_fill + n_gen + 64 > max_ctx) max_ctx = ctx_fill + n_gen + 64;
+    const int64_t req_ctx = static_cast<int64_t>(ctx_fill) + static_cast<int64_t>(n_gen) + 64LL;
+    if (req_ctx > 131072LL) {
+        std::fprintf(stderr, "FATAL: Requested ctx_fill+n_gen+64=%lld exceeds 131072\n", static_cast<long long>(req_ctx));
+        return 2;
+    }
+    if (static_cast<int>(req_ctx) > max_ctx) max_ctx = static_cast<int>(req_ctx);
 
     ult::runtime::LfmRunner runner;
     if (!runner.load(model_path, max_ctx)) {
@@ -63,6 +78,9 @@ int main(int argc, char** argv) {
     if (verify_parity) {
         runner.reset_state();
         int32_t tok_s = runner.prefill(prompt_ids);
+        if (ctx_fill > 0) {
+            for (int c = 0; c < ctx_fill; ++c) tok_s = runner.step_token(tok_s, true);
+        }
         std::vector<int32_t> sync_ids;
         for (int i = 0; i < n_gen; ++i) {
             sync_ids.push_back(tok_s);
@@ -72,6 +90,10 @@ int main(int argc, char** argv) {
 
         runner.reset_state();
         int32_t tok_c = runner.prefill(prompt_ids);
+        if (ctx_fill > 0) {
+            std::vector<int32_t> dummy;
+            tok_c = runner.generate_greedy_async(tok_c, ctx_fill, dummy, 0);
+        }
         std::vector<int32_t> chain_ids;
         runner.generate_greedy_async(tok_c, n_gen, chain_ids, 16);
 

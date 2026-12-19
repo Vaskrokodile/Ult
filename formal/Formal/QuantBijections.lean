@@ -53,6 +53,34 @@ theorem q4k_scale_hi_fits_6bits (b_lo b_hi : Nat) (_h1 : b_lo < 256) (h2 : b_hi 
   have hgen : ∀ (a : Fin 16) (b : Fin 4), (a.val ||| (b.val <<< 4)) < 64 := by decide
   exact hgen ⟨b_lo &&& 0x0F, h16⟩ ⟨b_hi >>> 6, h4⟩
 
+/-- Branchless byte-level Q4_K scale/min unpack matching `get_scales_mins_k4_branchless`
+    in `include/ult/quant/ggml_vecdotq.cuh` for all j ∈ [0..7]. -/
+def q4k_branchless_scale (sc : Fin 12 → Nat) (j : Fin 8) : Nat :=
+  if j.val < 4 then sc ⟨j.val, by omega⟩ &&& 0x3F
+  else
+    let lo4 := sc ⟨j.val + 4, by omega⟩ &&& 0x0F
+    let hi2 := ((sc ⟨j.val - 4, by omega⟩ >>> 2) &&& 0x30)
+    lo4 ||| hi2
+
+def q4k_branchless_min (sc : Fin 12 → Nat) (j : Fin 8) : Nat :=
+  if j.val < 4 then sc ⟨j.val + 4, by omega⟩ &&& 0x3F
+  else
+    let lo4 := (sc ⟨j.val + 4, by omega⟩ >>> 4) &&& 0x0F
+    let hi2 := ((sc ⟨j.val, by omega⟩ >>> 2) &&& 0x30)
+    lo4 ||| hi2
+
+/-- For arbitrary bytes `b_lo, b_hi < 256`, the branchless `((b_hi >>> 2) &&& 0x30)` shift-mask
+    is bit-for-bit identical to `((b_hi >>> 6) <<< 4)`. -/
+theorem q4k_branchless_hi2_equiv (b_hi : Nat) (hb : b_hi < 256) :
+    ((b_hi >>> 2) &&& 0x30) = ((b_hi >>> 6) <<< 4) := by
+  have h : ∀ (x : BitVec 8), ((x >>> 2) &&& (0x30 : BitVec 8)) = ((x >>> 6) <<< 4) := by decide
+  have hx := congrArg BitVec.toNat (h (BitVec.ofNat 8 b_hi))
+  simp [BitVec.toNat_and, BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft,
+        Nat.mod_eq_of_lt hb] at hx
+  have hlt : b_hi >>> 6 <<< 4 < 256 := by
+    rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]; omega
+  rwa [Nat.mod_eq_of_lt hlt] at hx
+
 /-- Q5_K 5-bit unsigned weight reconstruction: q4 ∈ [0..15], qh ∈ [0..1] ⇒ q ∈ [0..31]. -/
 theorem q5k_reconstruct_exact (q4 : Fin 16) (qh : Fin 2) :
     let q := q4.val ||| (qh.val <<< 4)
