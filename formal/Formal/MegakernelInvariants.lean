@@ -162,14 +162,14 @@ theorem ticket_barrier_targets_strict_mono (B g1 g2 : Nat) (hB : 0 < B) (h : g1 
     B * (g1 + 1) < B * (g2 + 1) := by
   exact Nat.mul_lt_mul_of_pos_left (Nat.succ_lt_succ h) hB
 
-/-- Sense-reversing acquire/release grid barrier step model:
-    `sense ∈ {0, 1}`. Entry reads `init_sense`; every barrier flips `s' = 1 - s`.
-    (1) Double-flip involution ensures alternating epochs never share a sense value.
-    (2) Only the unique last arriving block (`old = B - 1`) resets `arrived := 0` and flips sense.
-    (3) Reading `d_state[1]` at kernel entry guarantees arbitrary odd/even barrier counts &
-        CUDAGraph replays always start synchronized with the previous launch's final sense. -/
-theorem sense_barrier_last_arriver_unique (B old1 old2 : Nat)
-    (h1 : old1 = B - 1) (h2 : old2 = B - 1) : old1 = old2 := by
-  omega
+/-- Atomic fetch-add ticket uniqueness for the sense-reversing barrier:
+    Given any monotonic ticket base and `B > 0` arriving CTAs, each arrival `t < B`
+    receives a strictly distinct ticket `base + t`, and strictly one arrival `t = B - 1`
+    observes `ticket = base + (B - 1)` to flip `sense` and reset `arrived := 0`. -/
+theorem sense_barrier_last_arriver_unique (B base t1 t2 : Nat)
+    (hB : 0 < B) (_h1 : t1 < B) (_h2 : t2 < B)
+    (heq : base + t1 = base + t2) :
+    t1 = t2 ∧ (base + t1 = base + (B - 1) ↔ t1 = B - 1) ∧ B - 1 < B := by
+  exact ⟨by omega, by omega, by omega⟩
 
 end Ult.Formal.MegakernelInvariants
