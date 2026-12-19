@@ -180,33 +180,47 @@ target_compile_options(ult_bare_bench PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 
 target_link_libraries(ult_bare_bench PRIVATE kernel32)
 
 # =============================================================================
-# Round 3: Pure Native C++20 End-to-End GGUF CUDA-Graph Runner (ult_run.exe)
+# Round 3 / 6: Static Runtime & CPU Libraries + ult_run.exe
 # =============================================================================
-add_executable(ult_run
+add_library(ult_cpu STATIC
+    csrc/cpu/avx2_quant_gemv.cpp
+)
+target_include_directories(ult_cpu PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+if(MSVC)
+    target_compile_options(ult_cpu PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
+else()
+    target_compile_options(ult_cpu PRIVATE -Wall -Wextra -O3 -mavx2 -mfma)
+endif()
+
+add_library(ult_runtime STATIC
     csrc/runtime/gguf_loader.cpp
     csrc/runtime/lfm_ops.cu
     csrc/runtime/lfm_runner.cpp
+)
+target_include_directories(ult_runtime PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(ult_runtime
+    PUBLIC  ult_kernels ult_compile_options
+    PRIVATE CUDA::cudart
+)
+
+add_executable(ult_run
     csrc/runtime/ult_run.cpp
 )
-target_include_directories(ult_run PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime"
-)
 target_link_libraries(ult_run
-    PRIVATE ult_kernels ult_compile_options CUDA::cudart
+    PRIVATE ult_runtime ult_kernels ult_compile_options CUDA::cudart
 )
 
 # =============================================================================
 # Round 4C: Hand-Vectorized x86-64 AVX2+FMA CPU Expert Microkernel
 # =============================================================================
 add_executable(ult_cpu_bench
-    csrc/cpu/avx2_quant_gemv.cpp
     csrc/cpu/ult_cpu_bench.cpp
 )
-target_include_directories(ult_cpu_bench PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu"
-)
+target_link_libraries(ult_cpu_bench PRIVATE ult_cpu)
 if(MSVC)
     target_compile_options(ult_cpu_bench PRIVATE /W4 /O2 /arch:AVX2 /permissive- /Zc:__cplusplus)
 else()

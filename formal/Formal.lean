@@ -4,3 +4,5 @@ import Formal.QuantBijections
 import Formal.MegakernelInvariants
 import Formal.AttentionAndSpeculative
 import Formal.CubinAbiAndBounds
+import Formal.QuantVecdotEquiv
+import Formal.RopeLutAndRotation

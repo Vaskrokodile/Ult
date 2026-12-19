@@ -165,6 +165,9 @@ void GgufFile::close() {
     file_size_ = 0;
     tensors_.clear();
     vocab_.clear();
+    merges_.clear();
+    token_types_.clear();
+    cfg_ = LfmConfig{};
 }
 
 size_t GgufFile::compute_tensor_bytes(GgmlType type, const std::vector<int64_t>& dims, bool* ok) {
@@ -307,6 +310,34 @@ bool GgufFile::open(const std::string& path) {
             for (uint64_t j = 0; j < cnt; ++j) {
                 if (!r.read_str(vocab_[static_cast<size_t>(j)])) { close(); return false; }
             }
+        } else if (key == "tokenizer.ggml.merges" && vt == 9u) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!r.read(et) || !r.read(cnt) || et != 8u || cnt > 4000000ull) { close(); return false; }
+            merges_.resize(static_cast<size_t>(cnt));
+            for (uint64_t j = 0; j < cnt; ++j) {
+                if (!r.read_str(merges_[static_cast<size_t>(j)])) { close(); return false; }
+            }
+        } else if (key == "tokenizer.ggml.token_type" && vt == 9u) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!r.read(et) || !r.read(cnt) || (et != 4u && et != 5u) || cnt > 2000000ull) { close(); return false; }
+            token_types_.resize(static_cast<size_t>(cnt));
+            for (uint64_t j = 0; j < cnt; ++j) {
+                int32_t tv = 0;
+                if (!r.read(tv)) { close(); return false; }
+                token_types_[static_cast<size_t>(j)] = tv;
+            }
+        } else if (key == "tokenizer.ggml.pre" && vt == 8u) {
+            if (!r.read_str(cfg_.tokenizer_pre)) { close(); return false; }
+        } else if (key == "tokenizer.chat_template" && vt == 8u) {
+            if (!r.read_str(cfg_.chat_template)) { close(); return false; }
+        } else if (key == "tokenizer.ggml.add_bos_token" && vt == 7u) {
+            uint8_t b = 0;
+            if (!r.read(b)) { close(); return false; }
+            cfg_.add_bos_token = (b != 0);
+        } else if (key == "tokenizer.ggml.add_eos_token" && vt == 7u) {
+            uint8_t b = 0;
+            if (!r.read(b)) { close(); return false; }
+            cfg_.add_eos_token = (b != 0);
         } else if (key == "tokenizer.ggml.bos_token_id" && vt == 4u) {
             if (!read_u32_checked(cfg_.bos_id)) { close(); return false; }
         } else if (key == "tokenizer.ggml.eos_token_id" && vt == 4u) {
@@ -317,6 +348,17 @@ bool GgufFile::open(const std::string& path) {
             if (!read_u32_checked(cfg_.n_embd)) { close(); return false; }
         } else if (match_arch_suffix(key, ".feed_forward_length") && vt == 4u) {
             if (!read_u32_checked(cfg_.n_ff)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".attention.sliding_window_pattern") && vt == 9u) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!r.read(et) || !r.read(cnt) || et != 7u || cnt > 256ull) { close(); return false; }
+            cfg_.is_swa.resize(static_cast<size_t>(cnt));
+            for (uint64_t j = 0; j < cnt; ++j) {
+                uint8_t b = 0;
+                if (!r.read(b)) { close(); return false; }
+                cfg_.is_swa[static_cast<size_t>(j)] = (b != 0);
+            }
+        } else if (match_arch_suffix(key, ".attention.sliding_window") && vt == 4u) {
+            if (!read_u32_checked(cfg_.sliding_window)) { close(); return false; }
         } else if (match_arch_suffix(key, ".attention.head_count_kv") && vt == 9u) {
             uint32_t et = 0; uint64_t cnt = 0;
             if (!r.read(et) || !r.read(cnt) || (et != 4u && et != 5u) || cnt > 256ull) { close(); return false; }
@@ -340,6 +382,8 @@ bool GgufFile::open(const std::string& path) {
             if (!read_u32_checked(cfg_.n_head)) { close(); return false; }
         } else if (match_arch_suffix(key, ".shortconv.l_cache") && vt == 4u) {
             if (!read_u32_checked(cfg_.conv_l_cache)) { close(); return false; }
+        } else if (match_arch_suffix(key, ".rope.freq_base_swa") && vt == 6u) {
+            if (!r.read(cfg_.rope_freq_base_swa)) { close(); return false; }
         } else if (match_arch_suffix(key, ".rope.freq_base") && vt == 6u) {
             if (!r.read(cfg_.rope_freq_base)) { close(); return false; }
         } else if (match_arch_suffix(key, ".layer_norm_rms_epsilon") && vt == 6u) {

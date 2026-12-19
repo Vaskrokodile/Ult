@@ -1,0 +1,59 @@
+{
+  "round": "Round B (round6_cuda_fusions)",
+  "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12 GiB)",
+  "contention_note": "Live external GPU process running at 100% util, 2242 MiB, 58.67 W; ROOFLINE_STREAM_READ_64MB=327.68 GB/s, ROOFLINE_STREAM_COPY_64MB=133.07 GB/s (40.6% STREAM)",
+  "lean4_status": "8 modules, 93 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms (7.40s incremental, 1.10s warm)",
+  "cuobjdump": {
+    "ult_kernels_dll": "50/50 STACK:0 LOCAL:0",
+    "ult_run_exe": "12/12 STACK:0 LOCAL:0"
+  },
+  "ult_tests": "22/22 PASS",
+  "optimizations": [
+    "LFM3 sliding-window attention (layers 4,8,12,16,20, window=256) + rope_freq_base_swa=10000 + rope_freqs.weight partial RoPE divisor",
+    "Precomputed float2 (cos, sin) RoPE LUTs (zero powf/__sincosf at decode)",
+    "Planar 16B-aligned Q6_K_SoA repack + ldg_u4 + single qh read + __vsubss4 + SMEM Q8_1 + 8-lane K=1024 full-warp path",
+    "Fused Q6_K_SoA LM-head + Stage-1 Argmax (128 CTAs)",
+    "Q4_K ldg_u4 + SMEM Q8_1 + 8-lane K=1024 full-warp path",
+    "Fused Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (separate d_ff_q8_ buffer)",
+    "Fused post_norm + residual + next RMSNorm + Q8_1 with 8 KiB SMEM cache",
+    "Fused multi-matrix Q+K+V(+Gate) GEMV supporting mixed Q4_K/Q6_K_SoA V",
+    "Coalesced [L-1, H] ring-buffer ShortConv + fused BlockQ8_1 epilogue",
+    "Split-KV (S=1..8 dynamic) FP16 GQA Decode Attention with SWA + attn_gate + fused BlockQ8_1 epilogue"
+  ],
+  "benchmarks_sequential_same_session": {
+    "LFM2-350M-Q4_K_M": {
+      "llama_bench_tg64_tps": 213.56,
+      "llama_bench_std_tps": 4.65,
+      "ult_before_ctx0_tps": 282.34,
+      "ult_after_ctx0_median_tps": 320.00,
+      "ult_after_ctx0_min_tps": 319.52,
+      "ult_after_ctx0_max_tps": 323.21,
+      "ult_after_ctx0_parity_exact": "128/128",
+      "ult_before_ctx512_tps": 211.76,
+      "ult_after_ctx512_median_tps": 310.22,
+      "ult_after_ctx512_min_tps": 307.02,
+      "ult_after_ctx512_parity_exact": "128/128",
+      "ult_after_ctx2048_median_tps": 271.38,
+      "ult_after_ctx2048_min_tps": 266.96,
+      "gain_ctx0_vs_before": "+13.3%",
+      "gain_ctx512_vs_before": "+46.5%",
+      "gain_ctx0_vs_llama_cpp": "+49.8%"
+    },
+    "LFM3-1.7B-Q4_K_M": {
+      "llama_bench_tg64_tps": 66.79,
+      "llama_bench_std_tps": 1.94,
+      "ult_before_ctx0_tps": 78.11,
+      "ult_after_ctx0_median_tps": 77.60,
+      "ult_after_ctx0_min_tps": 77.13,
+      "ult_after_ctx0_max_tps": 78.03,
+      "ult_after_ctx0_parity_exact": "64/64",
+      "ult_after_ctx512_median_tps": 76.22,
+      "ult_after_ctx512_min_tps": 76.02,
+      "gain_ctx0_vs_llama_cpp": "+16.2%"
+    }
+  },
+  "honest_notes": [
+    "LFM3-1.7B ctx=0 stayed flat vs Round 4 (77.60 vs 78.11 tok/s) under active external contention because at 1,091 MB/tok it is already reading ~85 GB/s (~64% of contended STREAM_COPY=133 GB/s); kernel-level gains are expected to show more clearly on idle hardware or with multi-token speculative verify (Round C).",
+    "LFM3-1.7B ctx=512 output produced separator tokens '---|---' due to the legacy greedy longest-match prompt tokenizer (not real BPE); Round C replaces it with exact GGUF BPE."
+  ]
+}

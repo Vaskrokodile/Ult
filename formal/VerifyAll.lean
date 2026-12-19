@@ -89,3 +89,18 @@ import Formal
 #print axioms Ult.Formal.CubinAbiAndBounds.avx2_chunk32_covers
 #print axioms Ult.Formal.CubinAbiAndBounds.l2_persist_window_clamped
 #print axioms Ult.Formal.CubinAbiAndBounds.two_stage_argmax_exact
+
+#print axioms Ult.Formal.QuantVecdotEquiv.q4k_swar_scales_mins_bit_exact
+#print axioms Ult.Formal.QuantVecdotEquiv.q6_sub32_i8x4_bit_exact_no_carry
+#print axioms Ult.Formal.QuantVecdotEquiv.q6k_soa_row_layout_aligned_and_disjoint
+#print axioms Ult.Formal.QuantVecdotEquiv.q6k_4lane_mapping_bijection_and_embed_equiv
+#print axioms Ult.Formal.QuantVecdotEquiv.dp4a_q4k_q6k_i32_no_overflow
+#print axioms Ult.Formal.QuantVecdotEquiv.q4k_8lane_subwarp_k1024_covers
+
+#print axioms Ult.Formal.RopeLutAndRotation.rope_lut_index_bounds_and_injective
+#print axioms Ult.Formal.RopeLutAndRotation.rope_neox_pairing_involution
+#print axioms Ult.Formal.RopeLutAndRotation.rope_rotation_norm_preserving
+#print axioms Ult.Formal.RopeLutAndRotation.rope_relative_position_dot_invariance
+#print axioms Ult.Formal.RopeLutAndRotation.rope_rotation_inverse
+#print axioms Ult.Formal.RopeLutAndRotation.swa_window_range_bounds
+#print axioms Ult.Formal.RopeLutAndRotation.shortconv_ring_buffer_layout_bijection
