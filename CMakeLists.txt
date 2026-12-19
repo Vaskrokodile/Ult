@@ -196,7 +196,11 @@ endif()
 
 add_library(ult_runtime STATIC
     csrc/runtime/gguf_loader.cpp
+    csrc/runtime/bpe_tokenizer.cpp
+    csrc/runtime/sampler.cpp
+    csrc/runtime/suffix_trie.cpp
     csrc/runtime/lfm_ops.cu
+    csrc/runtime/lfm_ops_batch.cu
     csrc/runtime/lfm_runner.cpp
 )
 target_include_directories(ult_runtime PUBLIC
@@ -213,6 +217,14 @@ add_executable(ult_run
 target_link_libraries(ult_run
     PRIVATE ult_runtime ult_kernels ult_compile_options CUDA::cudart
 )
+
+add_executable(ult_runtime_tests
+    csrc/tests/test_runtime_bpe.cpp
+)
+target_link_libraries(ult_runtime_tests
+    PRIVATE ult_runtime ult_kernels ult_compile_options CUDA::cudart
+)
+add_test(NAME ult_runtime_bpe_tests COMMAND ult_runtime_tests)
 
 # =============================================================================
 # Round 4C: Hand-Vectorized x86-64 AVX2+FMA CPU Expert Microkernel

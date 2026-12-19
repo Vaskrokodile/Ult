@@ -1,7 +1,9 @@
 #ifndef ULT_RUNTIME_LFM_RUNNER_HPP
 #define ULT_RUNTIME_LFM_RUNNER_HPP
 
+#include "ult/runtime/bpe_tokenizer.hpp"
 #include "ult/runtime/gguf_loader.hpp"
+#include "ult/runtime/sampler.hpp"
 #include "ult/core/ult_types.h"
 
 #include <cstdint>
@@ -9,6 +11,15 @@
 #include <vector>
 
 namespace ult::runtime {
+
+struct SpecStats {
+    int    verify_steps     = 0;
+    int    draft_proposed   = 0;
+    int    draft_accepted   = 0;
+    int    fallback_steps   = 0;
+    int    total_emitted    = 0;
+    double elapsed_ms       = 0.0;
+};
 
 struct LayerWeightsGpu {
     bool is_attn = false;
@@ -25,6 +36,8 @@ struct LayerWeightsGpu {
     void*     conv_out   = nullptr;
     GgmlType  conv_out_t = GgmlType::Q4_K;
     float*    conv_state = nullptr; /* [L-1, H] coalesced ring buffer */
+    float*    conv_snap  = nullptr; /* [L-1, H] snapshot for O(1) spec rollback */
+    float*    conv_bx    = nullptr; /* [4, H]   tentative bx log for replay */
 
     /* Attention weights (when is_attn) */
     void*     wq = nullptr; GgmlType wq_t = GgmlType::Q4_K;
@@ -56,25 +69,46 @@ public:
     void reset_state();
 
     int32_t step_token(int32_t token_id, bool use_graph = true);
+    /* Batched M in [1..4] forward pass starting at current host_pos_.
+     * When compute_logits == false, skips LM head and returns true with valid KV/conv state.
+     * When compute_logits == true, computes [M, vocab_size] logits and writes argmax tokens to out_argmax. */
+    bool    step_batch(const int32_t* tokens, int M, bool compute_logits, int32_t* out_argmax, bool save_conv_snap = false);
+    /* Rolls back KV/conv state from a speculative verify batch of length M at base_pos to accept_k in [0..M]. */
+    void    rollback_after_batch(int base_pos, int accept_k);
+    /* Batched M=4 prefill skipping LM head on intermediate tokens 0..N-2. */
     int32_t prefill(const std::vector<int32_t>& prompt_ids);
+    int32_t prefill_token_by_token(const std::vector<int32_t>& prompt_ids);
     int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0);
+    /* Lossless M=4 suffix-trie speculative greedy decode with O(1) ShortConv rollback and B=1 fallback on miss. */
+    int32_t generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
+                                 std::vector<int32_t>& out_tokens, SpecStats* stats = nullptr);
+
+    /* Sampled generation (uses pure C++20 Sampler when temperature > 0). */
+    int32_t generate_sampled(int32_t first_tok, int n_gen, const SamplerConfig& scfg,
+                             const std::vector<int32_t>& prompt_history, std::vector<int32_t>& out_tokens);
+
+    std::vector<int32_t> encode_text(const std::string& text, bool add_bos = true) const;
+    std::string          decode_token_bytes(int32_t id) const;
 
     bool get_logits_f32(std::vector<float>& out);
 
-    const GgufFile&  gguf() const { return gguf_; }
-    const LfmConfig& config() const { return cfg_; }
-    int              position() const { return host_pos_; }
-    double           vram_mb() const { return static_cast<double>(vram_bytes_) / (1024.0 * 1024.0); }
-    double           load_ms() const { return load_ms_; }
+    const GgufFile&     gguf() const { return gguf_; }
+    const BpeTokenizer& tokenizer() const { return tok_; }
+    const LfmConfig&    config() const { return cfg_; }
+    int                 position() const { return host_pos_; }
+    double              vram_mb() const { return static_cast<double>(vram_bytes_) / (1024.0 * 1024.0); }
+    double              load_ms() const { return load_ms_; }
 
 private:
     bool build_decode_graph();
     bool record_decode_ops(bool chain_gpu);
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
+    bool launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true, bool repack_q6k_soa = true);
 
-    GgufFile  gguf_;
-    LfmConfig cfg_;
+    GgufFile     gguf_;
+    BpeTokenizer tok_;
+    LfmConfig    cfg_;
     int       max_ctx_ = 4096;
     int       host_pos_ = 0;
     size_t    vram_bytes_ = 0;
@@ -111,6 +145,19 @@ private:
     int32_t*   d_argmax_idx_ = nullptr; /* [128] */
     int32_t*   d_gen_ring_   = nullptr; /* [kGenRingCap] */
     int32_t*   d_gen_idx_    = nullptr; /* [1] */
+    /* M=4 batch / speculative verify scratch buffers */
+    uint16_t*  d_x4_          = nullptr;
+    uint16_t*  d_tmp4_        = nullptr;
+    uint16_t*  d_q4_          = nullptr;
+    uint16_t*  d_k4_          = nullptr;
+    uint16_t*  d_v4_          = nullptr;
+    uint16_t*  d_gate4_       = nullptr;
+    uint16_t*  d_logits4_     = nullptr;
+    BlockQ8_1* d_xq8_4_       = nullptr;
+    BlockQ8_1* d_ff_q8_4_     = nullptr;
+    int32_t*   d_toks4_       = nullptr;
+    int32_t*   d_arg4_        = nullptr;
+    static constexpr int kMaxBatch     = 4;
     static constexpr int kGenRingCap   = 1024;
     static constexpr int kLmHeadBlocks = 128;
     static constexpr int kAttnSplits   = 8;

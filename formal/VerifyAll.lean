@@ -104,3 +104,20 @@ import Formal
 #print axioms Ult.Formal.RopeLutAndRotation.rope_rotation_inverse
 #print axioms Ult.Formal.RopeLutAndRotation.swa_window_range_bounds
 #print axioms Ult.Formal.RopeLutAndRotation.shortconv_ring_buffer_layout_bijection
+
+#print axioms Ult.Formal.BpeAndGgufSafety.bufreader_read_str_u64_safe
+#print axioms Ult.Formal.BpeAndGgufSafety.gguf_array_skip_and_recursion_safe
+#print axioms Ult.Formal.BpeAndGgufSafety.gpt2_byte_unicode_utf8_bound
+#print axioms Ult.Formal.BpeAndGgufSafety.bpe_merge_strict_length_decrease
+#print axioms Ult.Formal.BpeAndGgufSafety.bpe_merge_preserves_bytes
+
+#print axioms Ult.Formal.PrefillGemmAndCausal.fused_qkv_slice_disjoint_and_covers
+#print axioms Ult.Formal.PrefillGemmAndCausal.prefill_tc_cta_warp_mma_in_bounds
+#print axioms Ult.Formal.PrefillGemmAndCausal.prefill_tc_cta_warp_mma_injective
+#print axioms Ult.Formal.PrefillGemmAndCausal.causal_tile_skip_sound_and_complete
+#print axioms Ult.Formal.PrefillGemmAndCausal.causal_pair_count_exact
+#print axioms Ult.Formal.PrefillGemmAndCausal.batch_m4_prefill_chunk_covers
+
+#print axioms Ult.Formal.SpeculativeKvRollback.speculative_verify_kv_exact_state
+#print axioms Ult.Formal.SpeculativeKvRollback.paged_kv_rollback_block_table_safe
+#print axioms Ult.Formal.SpeculativeKvRollback.shortconv_rollback_snapshot_exact

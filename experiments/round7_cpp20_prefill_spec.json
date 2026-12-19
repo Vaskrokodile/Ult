@@ -1,0 +1,326 @@
+{
+  "gpu_contention": "RTX 3060 external load: 100% util, 2157 MiB used, 61.79 W, 1920 MHz SM / 7301 MHz mem",
+  "bpe_vs_hf_lfm3": {
+    "exact": 7,
+    "total": 7,
+    "pct": 100.0,
+    "cases": [
+      {
+        "prompt": "Hello, world!",
+        "match": true,
+        "hf_len": 4,
+        "cpp_len": 4,
+        "hf_head": [
+          35808,
+          20,
+          1530,
+          9
+        ],
+        "cpp_head": [
+          35808,
+          20,
+          1530,
+          9
+        ]
+      },
+      {
+        "prompt": "The capital of France is Paris.",
+        "match": true,
+        "hf_len": 7,
+        "cpp_len": 7,
+        "hf_head": [
+          597,
+          5205,
+          302,
+          3980,
+          355,
+          4741,
+          22
+        ],
+        "cpp_head": [
+          597,
+          5205,
+          302,
+          3980,
+          355,
+          4741,
+          22
+        ]
+      },
+      {
+        "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+        "match": true,
+        "hf_len": 30,
+        "cpp_len": 30,
+        "hf_head": [
+          3162,
+          116773,
+          7946,
+          4673,
+          360,
+          787,
+          316,
+          25615
+        ],
+        "cpp_head": [
+          3162,
+          116773,
+          7946,
+          4673,
+          360,
+          787,
+          316,
+          25615
+        ]
+      },
+      {
+        "prompt": "Don't stop believing! I've got it, we're ready, you'll see.",
+        "match": true,
+        "hf_len": 18,
+        "cpp_len": 18,
+        "hf_head": [
+          9626,
+          1400,
+          5409,
+          37272,
+          9,
+          358,
+          5901,
+          4048
+        ],
+        "cpp_head": [
+          9626,
+          1400,
+          5409,
+          37272,
+          9,
+          358,
+          5901,
+          4048
+        ]
+      },
+      {
+        "prompt": "12345 + 67890 = 80235\n{\"key\": \"value\", \"arr\": [1, 2, 3]}",
+        "match": true,
+        "hf_len": 29,
+        "cpp_len": 29,
+        "hf_head": [
+          9792,
+          2136,
+          1510,
+          229,
+          24803,
+          1974,
+          550,
+          229
+        ],
+        "cpp_head": [
+          9792,
+          2136,
+          1510,
+          229,
+          24803,
+          1974,
+          550,
+          229
+        ]
+      },
+      {
+        "prompt": "caf\u00e9 cr\u00e8me br\u00fbl\u00e9e",
+        "match": true,
+        "hf_len": 8,
+        "cpp_len": 8,
+        "hf_head": [
+          75,
+          1804,
+          359,
+          1890,
+          5462,
+          2130,
+          8238,
+          107388
+        ],
+        "cpp_head": [
+          75,
+          1804,
+          359,
+          1890,
+          5462,
+          2130,
+          8238,
+          107388
+        ]
+      },
+      {
+        "prompt": "<|im_start|>user\nSay hi<|im_end|>\n<|im_start|>assistant\n",
+        "match": true,
+        "hf_len": 10,
+        "cpp_len": 10,
+        "hf_head": [
+          124899,
+          5922,
+          207,
+          94866,
+          14511,
+          124900,
+          207,
+          124899
+        ],
+        "cpp_head": [
+          124899,
+          5922,
+          207,
+          94866,
+          14511,
+          124900,
+          207,
+          124899
+        ]
+      }
+    ]
+  },
+  "prefill": [
+    {
+      "bench": "prefill",
+      "model": "lfm2",
+      "pp_len": 128,
+      "seq_ms": 411.981,
+      "seq_tps": 310.694,
+      "m4_ms": 199.76,
+      "m4_tps": 640.768,
+      "speedup": 2.06237,
+      "next_tok_seq": 779,
+      "next_tok_m4": 779,
+      "exact_match": true,
+      "label": "LFM2-350M-Q4_K_M"
+    },
+    {
+      "bench": "prefill",
+      "model": "lfm2",
+      "pp_len": 512,
+      "seq_ms": 1683.72,
+      "seq_tps": 304.089,
+      "m4_ms": 775.906,
+      "m4_tps": 659.874,
+      "speedup": 2.17,
+      "next_tok_seq": 779,
+      "next_tok_m4": 779,
+      "exact_match": true,
+      "label": "LFM2-350M-Q4_K_M"
+    },
+    {
+      "bench": "prefill",
+      "model": "lfm3",
+      "pp_len": 128,
+      "seq_ms": 1748.01,
+      "seq_tps": 73.2262,
+      "m4_ms": 693.356,
+      "m4_tps": 184.609,
+      "speedup": 2.52108,
+      "next_tok_seq": 302,
+      "next_tok_m4": 302,
+      "exact_match": true,
+      "label": "LFM3-1.7B-Q4_K_M"
+    },
+    {
+      "bench": "prefill",
+      "model": "lfm3",
+      "pp_len": 512,
+      "seq_ms": 7037.56,
+      "seq_tps": 72.7525,
+      "m4_ms": 2806.02,
+      "m4_tps": 182.465,
+      "speedup": 2.50803,
+      "next_tok_seq": 10957,
+      "next_tok_m4": 10957,
+      "exact_match": true,
+      "label": "LFM3-1.7B-Q4_K_M"
+    }
+  ],
+  "spec_suffix": [
+    {
+      "label": "LFM2-350M-Q4_K_M",
+      "case": "code_edit",
+      "chat": false,
+      "b1_median_tps": 311.013,
+      "spec_median_tps": 377.128,
+      "speedup": 1.2125795384758837,
+      "draft_proposed": 42,
+      "draft_accepted": 39,
+      "verify_steps": 14,
+      "fallback_steps": 43,
+      "parity_exact": true,
+      "sample_output": "arr):\n    if len(arr) <= 1:\n        return arr\n    mid = len(arr) // 2\n    left = merge_sort(arr[:mid])\n    right = merge_sort(arr[mid:])\n    return merge(left, right)\n\nThis version uses a more concis"
+    },
+    {
+      "label": "LFM2-350M-Q4_K_M",
+      "case": "json_repeat",
+      "chat": false,
+      "b1_median_tps": 310.057,
+      "spec_median_tps": 495.495,
+      "speedup": 1.598077127753929,
+      "draft_proposed": 71,
+      "draft_accepted": 67,
+      "verify_steps": 24,
+      "fallback_steps": 5,
+      "parity_exact": true,
+      "sample_output": "{\"id\": 1, \"name\": \"Alice\", \"role\": \"admin\"}, {\"id\": 2, \"name\": \"Bob\", \"role\": \"editor\"}, {\"id\": 3, \"name\": \"Charlie\", \"role\": \"viewer\"}, {\"id\": 4, \"name\": \"Diana\", \"role\": \"admin\"}, {\"id\": 5, \"name\": "
+    },
+    {
+      "label": "LFM2-350M-Q4_K_M",
+      "case": "open_prose",
+      "chat": false,
+      "b1_median_tps": 306.953,
+      "spec_median_tps": 282.191,
+      "speedup": 0.919329669363062,
+      "draft_proposed": 24,
+      "draft_accepted": 2,
+      "verify_steps": 8,
+      "fallback_steps": 86,
+      "parity_exact": true,
+      "sample_output": "\n\nIn the context of Large Language Models (LLMs), the memory bandwidth limitations of GPU memory are a significant bottleneck for efficient token generation. When generating tokens, the LLM needs to a"
+    },
+    {
+      "label": "LFM3-1.7B-Q4_K_M",
+      "case": "code_edit",
+      "chat": true,
+      "b1_median_tps": 74.4586,
+      "spec_median_tps": 98.182,
+      "speedup": 1.3186119534882472,
+      "draft_proposed": 51,
+      "draft_accepted": 41,
+      "verify_steps": 17,
+      "fallback_steps": 38,
+      "parity_exact": true,
+      "sample_output": "<think>We need to rewrite the exact Python function with type hints. The given function is:\n\n```python\ndef merge_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    mid = len(arr) // 2\n    left = "
+    },
+    {
+      "label": "LFM3-1.7B-Q4_K_M",
+      "case": "json_repeat",
+      "chat": true,
+      "b1_median_tps": 74.7652,
+      "spec_median_tps": 117.22,
+      "speedup": 1.567841723154623,
+      "draft_proposed": 60,
+      "draft_accepted": 56,
+      "verify_steps": 20,
+      "fallback_steps": 20,
+      "parity_exact": true,
+      "sample_output": "<think>We need to understand the user's request. The user gave a schema for users: \n```\n{\"users\": [{\"id\": 1, \"name\": \"Alice\", \"role\": \"admin\"}, {\"id\": 2, \"name\": \"Bob\", \"role\": \"editor\"}, {\"id\": 3, \"n"
+    },
+    {
+      "label": "LFM3-1.7B-Q4_K_M",
+      "case": "open_prose",
+      "chat": true,
+      "b1_median_tps": 75.069,
+      "spec_median_tps": 77.6019,
+      "speedup": 1.033740958318347,
+      "draft_proposed": 33,
+      "draft_accepted": 15,
+      "verify_steps": 11,
+      "fallback_steps": 70,
+      "parity_exact": true,
+      "sample_output": "<think>We need to explain why GPU memory bandwidth bounds small-batch LLM token generation. The user asks for two clear paragraphs. So we need to produce exactly two paragraphs. The content: GPU memor"
+    }
+  ]
+}

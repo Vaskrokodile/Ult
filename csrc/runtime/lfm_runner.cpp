@@ -1,4 +1,6 @@
 #include "ult/runtime/lfm_runner.hpp"
+#include "ult/runtime/lfm_ops_batch.cuh"
+#include "ult/runtime/suffix_trie.hpp"
 
 #include <cuda_runtime.h>
 
@@ -142,6 +144,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     }
     if (!gguf_.open(gguf_path)) return false;
     cfg_ = gguf_.config();
+    if (!tok_.init_from_gguf(gguf_)) {
+        std::fprintf(stderr, "[LfmRunner] Warning: BpeTokenizer init failed; falling back to legacy encode_prompt\n");
+    }
     if (cfg_.n_layers <= 0 || cfg_.n_embd <= 0 || cfg_.n_ff <= 0 || cfg_.vocab_size <= 0 ||
         (cfg_.n_embd % 256) != 0 || (cfg_.n_ff % 256) != 0 ||
         cfg_.n_head <= 0 || cfg_.head_dim <= 0 || cfg_.head_dim > 128) {
@@ -239,7 +244,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
             lw.conv_out = upload_tensor(pfx + "shortconv.out_proj.weight", &lw.conv_out_t, true, true);
             const size_t st_bytes = static_cast<size_t>(std::max(1, L - 1)) * static_cast<size_t>(H) * sizeof(float);
             lw.conv_state = static_cast<float*>(alloc_zero(st_bytes));
-            if (!lw.conv_w || !lw.conv_in || !lw.conv_out || !lw.conv_state) return false;
+            lw.conv_snap  = static_cast<float*>(alloc_zero(st_bytes));
+            lw.conv_bx    = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * sizeof(float)));
+            if (!lw.conv_w || !lw.conv_in || !lw.conv_out || !lw.conv_state || !lw.conv_snap || !lw.conv_bx) return false;
         }
 
         lw.ffn_gate = upload_tensor(pfx + "ffn_gate.weight", &lw.fg_t, true, true);
@@ -269,9 +276,22 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_argmax_idx_ = static_cast<int32_t*>(alloc_zero(kLmHeadBlocks * sizeof(int32_t)));
     d_gen_ring_   = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kGenRingCap) * sizeof(int32_t)));
     d_gen_idx_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
+    d_x4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
+    d_tmp4_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(max_tmp) * 2));
+    d_q4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
+    d_k4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
+    d_v4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
+    d_gate4_      = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(cfg_.n_head) * 2));
+    d_logits4_    = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(cfg_.vocab_size) * 2));
+    d_xq8_4_      = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_ff_q8_4_    = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_toks4_      = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * sizeof(int32_t)));
+    d_arg4_       = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * sizeof(int32_t)));
     if (!d_x_ || !d_tmp_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ || !d_ff_ || !d_logits_ ||
         !d_xq8_ || !d_ff_q8_ || !d_attn_acc_ || !d_attn_m_ || !d_attn_l_ || !d_pos_ || !d_tok_in_ ||
-        !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ || !d_gen_ring_ || !d_gen_idx_) {
+        !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ || !d_gen_ring_ || !d_gen_idx_ ||
+        !d_x4_ || !d_tmp4_ || !d_q4_ || !d_k4_ || !d_v4_ || !d_gate4_ || !d_logits4_ ||
+        !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_) {
         std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
         return false;
     }
@@ -310,6 +330,31 @@ bool LfmRunner::launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, ui
             break;
         case GgmlType::Q6_K:
             rc = ult_quant_gemv_q6k_soa(static_cast<const uint8_t*>(w), x_q8, out, M, K, stream_);
+            break;
+        default:
+            return false;
+    }
+    return rc == ULT_OK;
+}
+
+bool LfmRunner::launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens) {
+    if (num_tokens < 1 || num_tokens > kMaxBatch) return false;
+    ult_status_t rc = ULT_ERR_UNSUPPORTED;
+    switch (t) {
+        case GgmlType::Q4_K:
+            rc = ult_quant_gemv_q4k_m4(static_cast<const BlockQ4_K*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q6_K:
+            rc = ult_quant_gemv_q6k_soa_m4(static_cast<const uint8_t*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q5_K:
+            for (int m = 0; m < num_tokens; ++m) {
+                rc = ult_quant_gemv_q5k(static_cast<const BlockQ5_K*>(w),
+                                        x_q8 + static_cast<size_t>(m) * static_cast<size_t>(K >> 5),
+                                        out + static_cast<size_t>(m) * static_cast<size_t>(out_features),
+                                        out_features, K, stream_);
+                if (rc != ULT_OK) return false;
+            }
             break;
         default:
             return false;
@@ -536,12 +581,308 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
     return cur_tok;
 }
 
-int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
+bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, int32_t* out_argmax, bool save_conv_snap) {
+    if (!tokens || M < 1 || M > kMaxBatch) return false;
+    if (host_pos_ + M > max_ctx_) return false;
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int base_pos = host_pos_;
+    const int H = cfg_.n_embd;
+    const int I = cfg_.n_ff;
+    const int n_q = cfg_.n_head;
+    const int hd = cfg_.head_dim;
+    const float eps = cfg_.rms_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    if (cudaMemcpyAsync(d_toks4_, tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return false;
+    }
+    ops::launch_embed_lookup_q6k_soa_batch(d_embd_soa_, d_toks4_, d_x4_, H, cfg_.vocab_size, embd_stride_, M, st);
+
+    bool pending_add = false;
+    const float* pending_post_norm = nullptr;
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[static_cast<size_t>(l)];
+        if (pending_add) {
+            if (pending_post_norm) {
+                ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, pending_post_norm, lw.attn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+            } else {
+                ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.attn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+            }
+            pending_add = false;
+            pending_post_norm = nullptr;
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, lw.attn_norm, d_xq8_4_, H, eps, M, st);
+        }
+
+        if (lw.is_attn) {
+            const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
+            const bool can_fuse_qkv = (H <= 2048 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
+                                       (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
+                                       (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
+            if (can_fuse_qkv) {
+                ops::launch_fused_qkv_gate_gemv_m4(
+                    static_cast<const BlockQ4_K*>(lw.wq),
+                    static_cast<const BlockQ4_K*>(lw.wk),
+                    lw.wv,
+                    (lw.wv_t == GgmlType::Q6_K) ? 1 : 0,
+                    static_cast<const BlockQ4_K*>(lw.wgate),
+                    d_xq8_4_, d_q4_, d_k4_, d_v4_, lw.wgate ? d_gate4_ : nullptr,
+                    n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, M, st);
+            } else {
+                if (!launch_gemv_m4(lw.wq, lw.wq_t, d_xq8_4_, d_q4_, n_q * hd, H, M)) return false;
+                if (!launch_gemv_m4(lw.wk, lw.wk_t, d_xq8_4_, d_k4_, n_kv * hd, H, M)) return false;
+                if (!launch_gemv_m4(lw.wv, lw.wv_t, d_xq8_4_, d_v4_, n_kv * hd, H, M)) return false;
+                if (lw.wgate && !launch_gemv_m4(lw.wgate, lw.wgate_t, d_xq8_4_, d_gate4_, n_q, H, M)) return false;
+            }
+            const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
+            ops::launch_qk_norm_rope_lut_kv_batch(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
+                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
+            const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
+            ops::launch_gqa_causal_batch_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
+                                                  lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos,
+                                                  n_q, n_kv, hd, swa_win, attn_scale, M, st);
+            if (!launch_gemv_m4(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H, M)) return false;
+        } else {
+            if (!launch_gemv_m4(lw.conv_in, lw.conv_in_t, d_xq8_4_, d_tmp4_, 3 * H, H, M)) return false;
+            ops::launch_shortconv_gated_q8_1_ring_batch(d_tmp4_, lw.conv_w, lw.conv_state,
+                                                        save_conv_snap ? lw.conv_snap : nullptr,
+                                                        save_conv_snap ? lw.conv_bx : nullptr,
+                                                        d_xq8_4_, base_pos, H, cfg_.conv_l_cache, M, st);
+            if (!launch_gemv_m4(lw.conv_out, lw.conv_out_t, d_xq8_4_, d_tmp4_, H, H, M)) return false;
+        }
+
+        if (lw.post_attn_norm) {
+            ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.post_attn_norm, lw.ffn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+        } else {
+            ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.ffn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+        }
+
+        if (H <= 2048 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
+            ops::launch_q4k_swiglu_q8_1_m4(static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                           static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                           d_xq8_4_, d_ff_q8_4_, I, H, M, st);
+        } else {
+            for (int m = 0; m < M; ++m) {
+                const BlockQ8_1* xm = d_xq8_4_ + static_cast<size_t>(m) * (H >> 5);
+                uint16_t* gm = d_tmp4_ + static_cast<size_t>(m) * I;
+                uint16_t* um = d_ff_;
+                if (!launch_gemv(lw.ffn_gate, lw.fg_t, xm, gm, I, H)) return false;
+                if (!launch_gemv(lw.ffn_up,   lw.fu_t, xm, um, I, H)) return false;
+                ops::launch_silu_mul_bf16(um, gm, I, st);
+                if (ult_quantize_bf16_to_q8_1(um, d_ff_q8_4_ + static_cast<size_t>(m) * (I >> 5), 1, I, stream_) != ULT_OK) return false;
+            }
+        }
+        if (!launch_gemv_m4(lw.ffn_down, lw.fd_t, d_ff_q8_4_, d_tmp4_, H, I, M)) return false;
+
+        pending_add = true;
+        pending_post_norm = lw.post_ffw_norm;
+    }
+
+    if (compute_logits) {
+        if (pending_add) {
+            if (pending_post_norm) {
+                ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, pending_post_norm, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+            } else {
+                ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+            }
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, d_out_norm_, d_xq8_4_, H, eps, M, st);
+        }
+        if (!launch_gemv_m4(d_embd_soa_, embd_t_, d_xq8_4_, d_logits4_, cfg_.vocab_size, H, M)) return false;
+        ops::launch_argmax_bf16_batch(d_logits4_, d_arg4_, cfg_.vocab_size, M, st);
+        if (out_argmax) {
+            if (cudaMemcpyAsync(out_argmax, d_arg4_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                return false;
+            }
+        }
+    } else if (pending_add) {
+        /* Skip LM head on intermediate prefill tokens, still commit final residual into d_x4_. */
+        if (pending_post_norm) {
+            ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, pending_post_norm, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+        } else {
+            ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+        }
+    }
+
+    host_pos_ = base_pos + M;
+    const int32_t new_pos = host_pos_;
+    if (cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    return true;
+}
+
+void LfmRunner::rollback_after_batch(int base_pos, int accept_k) {
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int H = cfg_.n_embd;
+    const int L = cfg_.conv_l_cache;
+    for (auto& lw : layers_) {
+        if (!lw.is_attn && lw.conv_state && lw.conv_snap && lw.conv_bx) {
+            ops::launch_shortconv_rollback_replay(lw.conv_snap, lw.conv_bx, lw.conv_state, base_pos, H, L, accept_k, st);
+        }
+    }
+    host_pos_ = base_pos + accept_k;
+    const int32_t new_pos = host_pos_;
+    cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+}
+
+int32_t LfmRunner::prefill_token_by_token(const std::vector<int32_t>& prompt_ids) {
     int32_t last = cfg_.bos_id;
     for (int32_t tid : prompt_ids) {
         last = step_token(tid, true);
     }
     return last;
+}
+
+int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
+    if (prompt_ids.empty()) return cfg_.bos_id;
+    const int n = static_cast<int>(prompt_ids.size());
+    int idx = 0;
+    /* Batched M=4 chunks skipping LM head for all prompt tokens except the final one. */
+    while (idx + kMaxBatch < n && host_pos_ + kMaxBatch < max_ctx_ - 1) {
+        if (!step_batch(prompt_ids.data() + idx, kMaxBatch, false, nullptr, false)) {
+            return prefill_token_by_token(std::vector<int32_t>(prompt_ids.begin() + idx, prompt_ids.end()));
+        }
+        idx += kMaxBatch;
+    }
+    int32_t last = cfg_.bos_id;
+    const int rem = n - idx;
+    if (rem > 1 && host_pos_ + rem <= max_ctx_) {
+        int32_t arg[kMaxBatch] = {};
+        if (step_batch(prompt_ids.data() + idx, rem, true, arg, false)) {
+            return arg[rem - 1];
+        }
+    }
+    for (; idx < n; ++idx) {
+        last = step_token(prompt_ids[static_cast<size_t>(idx)], true);
+    }
+    return last;
+}
+
+int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
+                                        std::vector<int32_t>& out_tokens, SpecStats* stats) {
+    out_tokens.clear();
+    if (stats) *stats = SpecStats{};
+    if (n_gen <= 0) return first_tok;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> history = prompt_ids;
+    history.reserve(prompt_ids.size() + static_cast<size_t>(n_gen) + 8);
+    SuffixTrieMatcher matcher;
+    matcher.index_all(history);
+
+    int32_t cur_tok = first_tok;
+    int produced = 0;
+    int32_t draft[3] = {};
+    int32_t verify_in[kMaxBatch] = {};
+    int32_t arg[kMaxBatch] = {};
+
+    while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
+        /* Temporarily push cur_tok so suffix matcher searches endings at cur_tok. */
+        history.push_back(cur_tok);
+        matcher.index_last(history);
+
+        const int rem_gen = n_gen - produced;
+        const int rem_ctx = max_ctx_ - 1 - host_pos_;
+        const int max_draft = std::min({3, rem_gen - 1, rem_ctx - 1});
+        const int n_draft = (max_draft > 0) ? matcher.propose(history, max_draft, draft) : 0;
+
+        if (n_draft <= 0) {
+            /* Zero-overhead B=1 CUDA-Graph fallback on miss. */
+            out_tokens.push_back(cur_tok);
+            ++produced;
+            if (stats) ++stats->fallback_steps;
+            cur_tok = step_token(cur_tok, true);
+            if (cur_tok == cfg_.eos_id) break;
+            continue;
+        }
+
+        const int base_pos = host_pos_;
+        const int M = 1 + n_draft;
+        verify_in[0] = cur_tok;
+        for (int i = 0; i < n_draft; ++i) verify_in[1 + i] = draft[i];
+
+        if (!step_batch(verify_in, M, true, arg, true)) {
+            /* Safe fallback on unexpected error. */
+            out_tokens.push_back(cur_tok);
+            ++produced;
+            cur_tok = step_token(cur_tok, true);
+            if (cur_tok == cfg_.eos_id) break;
+            continue;
+        }
+
+        int k = 0;
+        while (k < n_draft && arg[k] == draft[k]) ++k;
+        const int accept_k = 1 + k;
+        if (accept_k < M) {
+            rollback_after_batch(base_pos, accept_k);
+        }
+
+        if (stats) {
+            ++stats->verify_steps;
+            stats->draft_proposed += n_draft;
+            stats->draft_accepted += k;
+        }
+
+        bool hit_eos = false;
+        out_tokens.push_back(cur_tok);
+        ++produced;
+        for (int i = 0; i < k; ++i) {
+            const int32_t dt = draft[i];
+            if (dt == cfg_.eos_id) {
+                hit_eos = true;
+                break;
+            }
+            if (produced >= n_gen) break;
+            history.push_back(dt);
+            matcher.index_last(history);
+            out_tokens.push_back(dt);
+            ++produced;
+        }
+        cur_tok = arg[k];
+        if (hit_eos || cur_tok == cfg_.eos_id) break;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (stats) {
+        stats->total_emitted = produced;
+        stats->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return cur_tok;
+}
+
+int32_t LfmRunner::generate_sampled(int32_t first_tok, int n_gen, const SamplerConfig& scfg,
+                                    const std::vector<int32_t>& prompt_history, std::vector<int32_t>& out_tokens) {
+    out_tokens.clear();
+    if (n_gen <= 0) return first_tok;
+    if (scfg.temperature <= 0.0f) {
+        return generate_greedy_async(first_tok, n_gen, out_tokens, 16);
+    }
+    Sampler sampler(scfg);
+    std::vector<int32_t> recent = prompt_history;
+    std::vector<float> logits;
+    int32_t cur = first_tok;
+    for (int i = 0; i < n_gen && host_pos_ < max_ctx_ - 1; ++i) {
+        out_tokens.push_back(cur);
+        recent.push_back(cur);
+        step_token(cur, true);
+        if (!get_logits_f32(logits)) break;
+        cur = sampler.sample(logits, recent);
+        if (cur == cfg_.eos_id) break;
+    }
+    return cur;
+}
+
+std::vector<int32_t> LfmRunner::encode_text(const std::string& text, bool add_bos) const {
+    if (tok_.ready()) return tok_.encode(text, add_bos, true);
+    return gguf_.encode_prompt(text, add_bos);
+}
+
+std::string LfmRunner::decode_token_bytes(int32_t id) const {
+    if (tok_.ready()) return tok_.decode_token_bytes(id);
+    return gguf_.decode_token(id);
 }
 
 bool LfmRunner::get_logits_f32(std::vector<float>& out) {
