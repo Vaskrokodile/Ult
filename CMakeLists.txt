@@ -178,3 +178,20 @@ target_include_directories(ult_bare_bench PRIVATE
 )
 target_compile_options(ult_bare_bench PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /O2 /permissive- /Zc:__cplusplus>)
 target_link_libraries(ult_bare_bench PRIVATE kernel32)
+
+# =============================================================================
+# Round 3: Pure Native C++20 End-to-End GGUF CUDA-Graph Runner (ult_run.exe)
+# =============================================================================
+add_executable(ult_run
+    csrc/runtime/gguf_loader.cpp
+    csrc/runtime/lfm_ops.cu
+    csrc/runtime/lfm_runner.cpp
+    csrc/runtime/ult_run.cpp
+)
+target_include_directories(ult_run PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/runtime"
+)
+target_link_libraries(ult_run
+    PRIVATE ult_kernels ult_compile_options CUDA::cudart
+)

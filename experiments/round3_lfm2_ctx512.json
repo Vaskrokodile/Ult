@@ -1,0 +1,13 @@
+{
+  "model": "lfm2",
+  "n_layers": 16,
+  "n_embd": 1024,
+  "mode": "cuda_graph",
+  "vram_mb": 264.647,
+  "load_ms": 384.354,
+  "ctx_fill": 512,
+  "n_gen": 128,
+  "median_tps": 138.797,
+  "min_tps": 136.178,
+  "max_tps": 143.577
+}
