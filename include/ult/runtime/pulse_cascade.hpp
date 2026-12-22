@@ -46,7 +46,8 @@ public:
      * Strong matches (best_match_n >= 4) override cooldown to prevent permanent lockout. */
     int  peek_best_match_n(const std::vector<int32_t>& history) const;
     int  choose_verify_width(int max_allowed_nodes, int best_match_n) const;
-    bool in_skip_cooldown() const { return skip_budget_ > 0; }
+    bool in_skip_cooldown() const { return skip_budget_m4_ > 0; }
+    int  skip_budget() const { return skip_budget_m4_; }
     void update_telemetry(int M, int accepted_total, double step_ms, int step_count = 1);
 
     /* Builds an optimal valid speculative tree using priority best-first multi-depth expansion.
@@ -127,9 +128,12 @@ private:
     int    seen_b1_      = 0;
     int    seen_m4_      = 0;
     int    seen_m8_      = 0;
-    int    consec_miss_  = 0;
-    int    skip_budget_  = 0;
-    int    reprobe_cd_   = 0;
+    int    consec_miss_m4_ = 0;
+    int    skip_budget_m4_ = 0;
+    int    reprobe_cd_m4_  = 0;
+    int    consec_miss_m8_ = 0;
+    int    skip_budget_m8_ = 0;
+    int    reprobe_cd_m8_  = 0;
 };
 
 } /* namespace ult::runtime */

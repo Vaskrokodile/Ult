@@ -141,7 +141,7 @@ ULT_TEST(abi_block_struct_sizes) {
 ULT_TEST(version_and_status_strings) {
     const char* ver = ult_version();
     ULT_CHECK(ver != nullptr);
-    ULT_CHECK(std::strcmp(ver, "0.2.4") == 0);
+    ULT_CHECK(std::strcmp(ver, "0.2.5") == 0);
     ULT_CHECK(std::strcmp(ult_status_str(ULT_OK), "ULT_OK") == 0);
     ULT_CHECK(std::strcmp(ult_status_str(ULT_ERR_INVALID_ARG), "ULT_ERR_INVALID_ARG") == 0);
     ULT_CHECK(std::strcmp(ult_status_str(ULT_ERR_CUDA), "ULT_ERR_CUDA") == 0);

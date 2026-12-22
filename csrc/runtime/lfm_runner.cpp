@@ -1560,7 +1560,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             /* Zero-sync burst fallback runs on the same stream st, so CUDA stream ordering
              * guarantees any prior pending commit graph completes BEFORE gexec_chain_/gexec_. */
             if (bandit_w == 1 && oracle.in_skip_cooldown() && gexec_chain_ != nullptr && rem_gen > 1 && rem_ctx > 1) {
-                const int burst = std::min({4, rem_gen, rem_ctx});
+                const int burst = std::min({16, std::max(4, oracle.skip_budget()), rem_gen, rem_ctx});
                 std::vector<int32_t> burst_ids;
                 const auto sb0 = std::chrono::steady_clock::now();
                 const int32_t after = generate_greedy_async(cur_tok, burst, burst_ids, burst);

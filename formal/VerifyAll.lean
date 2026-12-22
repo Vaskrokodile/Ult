@@ -45,6 +45,8 @@ import Formal
 #print axioms Ult.Formal.QuantBijections.q6k_reconstruct_exact
 #print axioms Ult.Formal.QuantBijections.q4k_4lane_mapping_bijection
 #print axioms Ult.Formal.QuantBijections.m4_weight_reuse_linearity
+#print axioms Ult.Formal.QuantBijections.q6_sub32_add_xor_equiv
+#print axioms Ult.Formal.QuantBijections.lm_head_sm_aligned_wave_cover
 
 #print axioms Ult.Formal.MegakernelInvariants.row_partition_covers
 #print axioms Ult.Formal.MegakernelInvariants.row_partition_disjoint
@@ -182,3 +184,6 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.spec_draft_breakeven_bound
 #print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_64_bijective_and_bank_free
 #print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_32_bijective_and_bank_free
+#print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_64_int4_bijective_and_bank_free
+#print axioms Ult.Formal.SpeculativeTreeCascade.bandit_per_width_isolation
+#print axioms Ult.Formal.SpeculativeTreeCascade.bf16_rne_branchless_equiv

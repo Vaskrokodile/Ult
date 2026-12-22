@@ -1,0 +1,108 @@
+{
+  "version": "0.2.5",
+  "wave": "Wave 4 — Vectorized SmemQ8Int4Swiz64 (^5), 100 KiB SMEM Carveout, Zero-Carry q6_sub32, SM-Aligned Argmax & Per-Width Bandit Isolation",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "clean_run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 42 C, 42.66 W, 1% util",
+    "clean_run_nvidia_smi_end": "1912 MHz SM, 7301 MHz mem, 68 C, 153.98 W, 100% util",
+    "post_fix_nvidia_smi_start": "1777 MHz SM, 7301 MHz mem, 44 C, 43.32 W, 18% util",
+    "post_fix_nvidia_smi_end": "1905 MHz SM, 7301 MHz mem, 66 C, 145.17 W, 44% util"
+  },
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "85/85 STACK:0 LOCAL:0",
+      "ult_run_exe": "56/56 STACK:0 LOCAL:0",
+      "ult_serve_exe": "56/56 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "201/201 clean (spills=0)",
+      "key_wave4_kernels": {
+        "argmax_batch_stage1_false_8": "REG:114 STACK:0 SHARED:20736 LOCAL:0 (4 CTAs/SM w/ 100K carveout, LDS.128:38 vs 6, LDS32:48 vs 150)",
+        "argmax_batch_stage1_false_4": "REG:96 STACK:0 SHARED:10368 LOCAL:0",
+        "argmax_stage1_mode1_k2048": "REG:85 STACK:0 SHARED:2592 LOCAL:0",
+        "gemv_q4k_m8_smem_false": "REG:68 STACK:0 SHARED:20480 LOCAL:0 (down from REG:88)",
+        "gemv_q6k_soa_m8_smem_false": "REG:108 STACK:0 SHARED:20480 LOCAL:0 (down from REG:115)",
+        "gemv_q4k_m8_ktiled": "REG:104 STACK:0 SHARED:20480 LOCAL:0",
+        "gemv_q6k_soa_m8_ktiled": "REG:115 STACK:0 SHARED:20480 LOCAL:0",
+        "fused_qkv_gate_gemv_m8": "REG:72 STACK:0 SHARED:20480 LOCAL:0 (down from REG:106; LDS.128:224 vs 0, LDS32:316 vs 1272, LOP3:444 vs 1314, insns:5744 vs 7560)",
+        "gemv_q4k_swiglu_q8_1_m8": "REG:96 STACK:0 SHARED:21504 LOCAL:0 (LDS.128:96 vs 0, LDS32:139 vs 523, insns:3160 vs 3488)",
+        "gqa_causal_batch_f16_exact_128": "REG:40 STACK:0 SHARED:19232 LOCAL:0 (4 CTAs/SM w/ 100K carveout)"
+      }
+    },
+    "ult_tests": "27/27 PASS (incl. quant_wave4_q6_sub32_and_int4swiz_exact: all 64 inputs + K=1024/2048 Q4_K/Q6_K_SoA/Argmax + Mode==2 K=4096 regression guard)",
+    "ult_runtime_tests": "40/40 PASS (incl. pulse_v2_bandit_per_width_isolation)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 170 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms; 13.95s build / 1.22s cached)",
+    "pytest": "19/19 PASS (6.04s)",
+    "cargo_test": "10/10 PASS (0.04s)",
+    "red_team_self_audit": "2 bugs caught & fixed prior to ship: (1) enable_max_smem_carveout_once template-type aliasing across identical-signature kernels (fixed with unique <int Tag>); (2) gemv_q6k_soa_argmax_stage1_kernel K in [2304..4096] wraparound inside 64-blk Int4Swiz (fixed with Mode 0/1/2 dispatch + K=4096 unit test)"
+  },
+  "ctypes_microprofile_lfm3_shapes": {
+    "lm_head_ctas": 112,
+    "lm_head_128k_x_2048_m1_ms": {"wave3": 0.9613, "wave4": 0.6763, "speedup_vs_w3": 1.42, "bw_gbs": 318.0},
+    "lm_head_128k_x_2048_m4_ms": {"pre_swiz": 3.4374, "wave3": 1.1008, "wave4": 0.7124, "speedup_vs_w3": 1.55, "speedup_vs_preswiz": 4.83, "bw_gbs": 301.8},
+    "lm_head_128k_x_2048_m8_ms": {"pre_swiz": 8.3450, "wave3": 2.5812, "wave4": 1.2546, "speedup_vs_w3": 2.06, "speedup_vs_preswiz": 6.65, "bw_gbs": 171.4},
+    "ffn_down_2048_x_7680_m4_ms": {"wave3": 0.0986, "wave4": 0.0925, "bw_gbs": 139.6},
+    "ffn_down_2048_x_7680_m8_ms": {"wave3": 0.1663, "wave4_pre_tag_fix": 0.1385, "wave4_post_tag_fix": 0.1334, "speedup_vs_w3": 1.25, "bw_gbs": 96.7},
+    "conv_in_6144_x_2048_m4_ms": {"wave4": 0.0574, "bw_gbs": 123.3},
+    "conv_in_6144_x_2048_m8_ms": {"wave3": 0.1376, "wave4": 0.0725, "speedup_vs_w3": 1.90, "bw_gbs": 97.7},
+    "lfm2_ffn_down_1024_x_4608_m8_ms": {"wave4_post_tag_fix": 0.0463, "bw_gbs": 57.3}
+  },
+  "llama_bench_same_session_clean_task8981": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m_ctx0": {"pp128_tps": 14796.00, "pp128_std": 2328.44, "tg128_tps": 549.21, "tg128_std": 8.87},
+    "lfm2_350m_q4_k_m_ctx2048": {"pp128_tps": 14233.94, "pp128_std": 2279.46, "pp512_tps": 23580.27, "pp512_std": 784.65, "tg128_tps": 536.61, "tg128_std": 5.38},
+    "lfm3_1_7b_q4_k_m_note": "llama-bench 34af94cd9 does not support LFM3 architecture"
+  },
+  "decode_b1_n128_reps3_clean_task8981": {
+    "lfm2_350m_q4_k_m": [
+      {"ctx_fill": 0, "ctx_start": 6, "median_ms": 139.46, "median_tps": 917.80, "min_tps": 911.90, "max_tps": 937.03, "vs_llama_bench": 1.671},
+      {"ctx_fill": 2048, "ctx_start": 2054, "median_ms": 148.28, "median_tps": 863.24, "min_tps": 843.09, "max_tps": 863.75, "vs_llama_bench": 1.609, "delta_vs_ctx0_us": 68.91}
+    ],
+    "lfm3_1_7b_q4_k_m": [
+      {"ctx_fill": 0, "ctx_start": 5, "median_ms": 550.40, "median_tps": 232.56, "min_tps": 229.77, "max_tps": 235.22},
+      {"ctx_fill": 2048, "ctx_start": 2053, "median_ms": 564.52, "median_tps": 226.74, "min_tps": 225.17, "max_tps": 230.71, "delta_vs_ctx0_us": 110.31, "retention_pct": 97.50}
+    ]
+  },
+  "pulse_bench_n96_reps3_clean_task8981": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 903.12, "m4_tps": 1184.23, "pulse_tps": 1149.60, "vs_b1": 1.27, "vs_m4": 0.97, "parity": "EXACT", "stats": "acc=45/83 m4=23 m8=2 fb=26 la=0"},
+      {"case": "json_repeat",       "b1_tps": 909.99, "m4_tps": 1278.12, "pulse_tps": 1276.82, "vs_b1": 1.40, "vs_m4": 1.00, "parity": "EXACT", "stats": "acc=50/77 m4=21 m8=2 fb=23 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 903.01, "m4_tps": 1418.48, "pulse_tps": 1504.62, "vs_b1": 1.67, "vs_m4": 1.06, "parity": "EXACT", "stats": "acc=63/76 m4=9 m8=7 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 907.00, "m4_tps": 1428.38, "pulse_tps": 1558.71, "vs_b1": 1.72, "vs_m4": 1.09, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 915.23, "m4_tps": 883.70,  "pulse_tps": 887.35,  "vs_b1": 0.97, "vs_m4": 1.00, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 232.88, "m4_tps": 389.98, "pulse_tps": 446.64, "vs_b1": 1.92, "vs_m4": 1.15, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 229.87, "m4_tps": 352.00, "pulse_tps": 390.90, "vs_b1": 1.70, "vs_m4": 1.11, "parity": "EXACT", "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 234.29, "m4_tps": 230.48, "pulse_tps": 238.22, "vs_b1": 1.02, "vs_m4": 1.03, "parity": "EXACT", "stats": "acc=10/22 m4=5 m8=1 fb=80 la=0"},
+      {"case": "rag_copy",          "b1_tps": 234.42, "m4_tps": 366.96, "pulse_tps": 428.75, "vs_b1": 1.83, "vs_m4": 1.17, "parity": "EXACT", "stats": "acc=60/68 m4=4 m8=8 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 229.05, "m4_tps": 253.34, "pulse_tps": 258.84, "vs_b1": 1.13, "vs_m4": 1.02, "parity": "M4_DIFF (Pulse EXACT)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "pulse_bench_post_tag_fix_task9011": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 909.78, "m4_tps": 1193.01, "pulse_tps": 1082.44, "vs_b1": 1.19, "vs_m4": 0.91, "parity": "EXACT", "stats": "acc=48/98 m4=14 m8=8 fb=26 la=0"},
+      {"case": "json_repeat",       "b1_tps": 905.06, "m4_tps": 1287.53, "pulse_tps": 1273.95, "vs_b1": 1.41, "vs_m4": 0.99, "parity": "EXACT", "stats": "acc=50/77 m4=21 m8=2 fb=23 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 905.83, "m4_tps": 1433.43, "pulse_tps": 1549.16, "vs_b1": 1.71, "vs_m4": 1.08, "parity": "EXACT", "stats": "acc=62/71 m4=12 m8=5 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 907.65, "m4_tps": 1427.03, "pulse_tps": 1566.88, "vs_b1": 1.73, "vs_m4": 1.10, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 907.94, "m4_tps": 884.10,  "pulse_tps": 890.71,  "vs_b1": 0.98, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 234.63, "m4_tps": 376.03, "pulse_tps": 450.54, "vs_b1": 1.92, "vs_m4": 1.20, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 232.16, "m4_tps": 353.13, "pulse_tps": 386.83, "vs_b1": 1.67, "vs_m4": 1.10, "parity": "EXACT", "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 232.24, "m4_tps": 231.12, "pulse_tps": 243.06, "vs_b1": 1.05, "vs_m4": 1.05, "parity": "EXACT", "stats": "acc=10/22 m4=5 m8=1 fb=80 la=0"},
+      {"case": "rag_copy",          "b1_tps": 229.42, "m4_tps": 366.07, "pulse_tps": 438.60, "vs_b1": 1.91, "vs_m4": 1.20, "parity": "EXACT", "stats": "acc=60/68 m4=4 m8=8 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 232.11, "m4_tps": 256.61, "pulse_tps": 256.40, "vs_b1": 1.10, "vs_m4": 1.00, "parity": "M4_DIFF (Pulse EXACT)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "wave5_open_targets": [
+    "Prefill INT8 TC 2-stage cp.async double-buffering (sm_a + sm_b) + barrier reduction + qkv_gate swizzle_cta_2d",
+    "Raise kPrefillChunk 256 -> 512 (cuts body weight HBM traffic 2x at pp512-pp2048)",
+    "Replace scalar gqa_prefill_flash_f16_q8_1_kernel with FP16 Tensor-Core FlashAttention (eliminates pp1024 cliff)",
+    "LFM2-350M B=1 persistent megakernel integration (cut 128 launch gaps / 33 single-CTA RMSNorms -> >1,000 tok/s B=1)"
+  ]
+}

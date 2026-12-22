@@ -128,4 +128,62 @@ theorem m4_weight_reuse_linearity (s q z x0 x1 x2 x3 : Int) :
     rw [hqz, Int.mul_assoc]
   exact ⟨h x0, h x1, h x2, h x3⟩
 
+/-- Wave 4: Zero-carry 2-instruction `q6_sub32_i8x4` equivalence for bytes in [0..63].
+    Adding `0x60` never overflows byte boundary (`< 256`), and XOR `0x80` maps
+    `[0..31] -> [224..255]` (`-32..-1` as `int8`) and `[32..63] -> [0..31]` (`0..31` as `int8`). -/
+theorem q6_sub32_add_xor_equiv (b : Nat) (hb : b < 64) :
+    b + 96 < 256 ∧
+    (let r := (b + 96) ^^^ 128
+     (if r ≥ 128 then (r : Int) - 256 else (r : Int)) = (b : Int) - 32) := by
+  have hall : ∀ x : Nat, x < 64 →
+      x + 96 < 256 ∧
+      (let r := (x + 96) ^^^ 128
+       (if r ≥ 128 then (r : Int) - 256 else (r : Int)) = (x : Int) - 32) := by
+    decide
+  exact hall b hb
+
+/-- Wave 4: SM-aligned LM-head wave cover & exact zero-tail partition.
+    For `sms ∈ [8, 64]`, `ctas = sms * 4` fits inside `kMaxLmHeadCtas = 256`,
+    gives zero wave tail at 4 CTAs/SM, and grid-stride `bid * 4 + wid + k * (ctas * 4)`
+    covers every row in `[0, vocab)` exactly once. -/
+theorem lm_head_sm_aligned_wave_cover
+    (sms vocab bid1 wid1 k1 bid2 wid2 k2 row : Nat)
+    (hsms_lo : 8 ≤ sms) (hsms_hi : sms ≤ 64)
+    (_hr : row < vocab)
+    (hb1 : bid1 < sms * 4) (hw1 : wid1 < 4)
+    (hb2 : bid2 < sms * 4) (hw2 : wid2 < 4) :
+    let ctas := sms * 4
+    (32 ≤ ctas ∧ ctas ≤ 256 ∧ ctas % (sms * 4) = 0) ∧
+    (∃ bid wid k, bid < ctas ∧ wid < 4 ∧ row = bid * 4 + wid + k * (ctas * 4)) ∧
+    (bid1 * 4 + wid1 + k1 * (ctas * 4) = bid2 * 4 + wid2 + k2 * (ctas * 4) →
+      bid1 = bid2 ∧ wid1 = wid2 ∧ k1 = k2) := by
+  intro ctas
+  have hctas_pos : 0 < ctas := by omega
+  have hstride_pos : 0 < ctas * 4 := by omega
+  refine ⟨⟨by omega, by omega, Nat.mod_self ctas⟩, ?_, ?_⟩
+  · refine ⟨(row / 4) % ctas, row % 4, row / (ctas * 4), ?_, ?_, ?_⟩
+    · exact Nat.mod_lt _ hctas_pos
+    · exact Nat.mod_lt _ (by omega)
+    · have hd1 : row / (ctas * 4) = (row / 4) / ctas := by
+        rw [Nat.div_div_eq_div_mul, Nat.mul_comm]
+      have hdm : row = 4 * (row / 4) + row % 4 := by omega
+      have hdm2 : row / 4 = ctas * ((row / 4) / ctas) + (row / 4) % ctas :=
+        (Nat.div_add_mod (row / 4) ctas).symm
+      rw [hd1]
+      calc row = 4 * (row / 4) + row % 4 := hdm
+        _ = 4 * (ctas * ((row / 4) / ctas) + (row / 4) % ctas) + row % 4 := by rw [← hdm2]
+        _ = (row / 4) % ctas * 4 + row % 4 + (row / 4) / ctas * (ctas * 4) := by
+            simp [Nat.mul_add, Nat.mul_comm, Nat.mul_left_comm, Nat.add_comm, Nat.add_assoc]
+  · intro heq
+    have hlt1 : bid1 * 4 + wid1 < ctas * 4 := by omega
+    have hlt2 : bid2 * 4 + wid2 < ctas * 4 := by omega
+    have hdiv1 : (bid1 * 4 + wid1 + k1 * (ctas * 4)) / (ctas * 4) = k1 := by
+      rw [Nat.add_mul_div_right _ _ hstride_pos, Nat.div_eq_of_lt hlt1, Nat.zero_add]
+    have hdiv2 : (bid2 * 4 + wid2 + k2 * (ctas * 4)) / (ctas * 4) = k2 := by
+      rw [Nat.add_mul_div_right _ _ hstride_pos, Nat.div_eq_of_lt hlt2, Nat.zero_add]
+    have hk : k1 = k2 := by rw [← hdiv1, heq, hdiv2]
+    subst hk
+    have hrem : bid1 * 4 + wid1 = bid2 * 4 + wid2 := by omega
+    exact ⟨by omega, by omega, rfl⟩
+
 end Ult.Formal.QuantBijections
