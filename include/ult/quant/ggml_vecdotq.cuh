@@ -625,6 +625,31 @@ __device__ __forceinline__ void stage_q8_1_int4_swiz_chunks(
     }
 }
 
+/* Wave 7: Batched tile staging into SmemQ8Int4Swiz64[MaxM] (tile_q8 <= 64, alignment-safe 32-bit __ldg + STS.128!). */
+template <int MaxM, int Threads = 128>
+__device__ __forceinline__ void stage_q8_batch_int4_swiz_tile(
+    const BlockQ8_1* __restrict__ src,
+    SmemQ8Int4Swiz64              dst[MaxM],
+    int                           n_q8,
+    int                           q8_off,
+    int                           tile_q8,
+    int                           M,
+    int                           tid
+) {
+    const int total = M * tile_q8;
+    for (int i = tid; i < total; i += Threads) {
+        const int m = i / tile_q8;
+        const int q = i - m * tile_q8;
+        const BlockQ8_1& blk = src[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + q8_off + q];
+        const int idx = swiz_ds_64(q);
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+        dst[m].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+        dst[m].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+        dst[m].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
+        dst[m].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
+    }
+}
+
 } /* namespace quant */
 } /* namespace ult */
 

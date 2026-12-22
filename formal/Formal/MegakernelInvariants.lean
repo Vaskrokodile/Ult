@@ -373,4 +373,44 @@ theorem reg_pinned_q8_1_lane_partition_complete :
       l1 = l2 ∧ p1 = p2) := by
   decide
 
+/-- M=4 SmemQ8Int4Swiz64[4] fits 6 CTAs/SM inside default 64 KiB SMEM
+    (preserving full 64 KiB L1 data cache on Ampere sm_86). -/
+theorem m4_int4_swiz64_smem_fits_6cta_default_l1 :
+    let smem_m4 := 4 * 2560
+    smem_m4 = 10240 ∧ 6 * smem_m4 ≤ 65536 ∧ 4 * smem_m4 ≤ 49152 := by
+  decide
+
+/-- K-tiled M=4 outer loop (k0 = 0, 8, 16, ...) with b_lane < 8 visits every
+    super-block b in [0, nBlocks) strictly once. -/
+theorem m4_ktiled_k_partition_complete (nBlocks b : Nat) (hb : b < nBlocks) :
+    let k0 := (b / 8) * 8
+    let bLane := b % 8
+    k0 < nBlocks ∧ k0 + bLane = b ∧ bLane < min 8 (nBlocks - k0) := by
+  dsimp
+  omega
+
+/-- K-tiled M=4 activation staging offset stays strictly in bounds for every
+    token m < M and local q < tileQ8. -/
+theorem m4_ktiled_q8_offset_in_bounds (nBlocks m q : Nat)
+    (k0 : Nat) (hk0 : k0 < nBlocks) (hq : q < min 8 (nBlocks - k0) * 8) :
+    m * (nBlocks * 8) + k0 * 8 + q < (m + 1) * (nBlocks * 8) := by
+  have hm : (m + 1) * (nBlocks * 8) = m * (nBlocks * 8) + nBlocks * 8 := by
+    rw [Nat.add_mul, Nat.one_mul]
+  have htile : min 8 (nBlocks - k0) ≤ nBlocks - k0 := Nat.min_le_right _ _
+  omega
+
+/-- M=4 fused SwiGLU SMEM budget (10,240 B activations + 512 B s_out) fits
+    4 CTAs/SM inside default 48 KiB dynamic-free SMEM (and 6 in 64 KiB). -/
+theorem m4_swiglu_int4_swiz64_smem_budget :
+    let smem := 4 * 2560 + 4 * 32 * 4
+    smem = 10752 ∧ 4 * smem ≤ 49152 ∧ 6 * smem ≤ 65536 := by
+  decide
+
+/-- M=8 fused SwiGLU SMEM budget (20,480 B activations + 1,024 B s_out) fits
+    4 CTAs/SM inside Ampere 100 KiB SMEM carveout. -/
+theorem m8_swiglu_4cta_carveout_smem_budget :
+    let smem := 8 * 2560 + 8 * 32 * 4
+    smem = 21504 ∧ 4 * smem ≤ 102400 := by
+  decide
+
 end Ult.Formal.MegakernelInvariants
