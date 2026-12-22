@@ -81,6 +81,14 @@ static void* build_rope_lut_gpu(int max_ctx, int head_dim, float freq_base, cons
 } /* namespace */
 
 void LfmRunner::cleanup() {
+    if (ev_step_end_[1])   { cudaEventDestroy(static_cast<cudaEvent_t>(ev_step_end_[1]));   ev_step_end_[1]   = nullptr; }
+    if (ev_step_end_[0])   { cudaEventDestroy(static_cast<cudaEvent_t>(ev_step_end_[0]));   ev_step_end_[0]   = nullptr; }
+    if (ev_step_start_[1]) { cudaEventDestroy(static_cast<cudaEvent_t>(ev_step_start_[1])); ev_step_start_[1] = nullptr; }
+    if (ev_step_start_[0]) { cudaEventDestroy(static_cast<cudaEvent_t>(ev_step_start_[0])); ev_step_start_[0] = nullptr; }
+    if (gexec_commit_conv_kv_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_commit_conv_kv_)); gexec_commit_conv_kv_ = nullptr; }
+    if (graph_commit_conv_kv_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_commit_conv_kv_));         graph_commit_conv_kv_ = nullptr; }
+    if (gexec_commit_conv_)    { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_commit_conv_));    gexec_commit_conv_    = nullptr; }
+    if (graph_commit_conv_)    { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_commit_conv_));            graph_commit_conv_    = nullptr; }
     if (gexec_tree_m8_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m8_)); gexec_tree_m8_ = nullptr; }
     if (graph_tree_m8_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_tree_m8_)); graph_tree_m8_ = nullptr; }
     if (gexec_tree_m4_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m4_)); gexec_tree_m4_ = nullptr; }
@@ -105,12 +113,20 @@ void LfmRunner::cleanup() {
     d_toks4_ = d_arg4_ = nullptr;
     d_lm_pv8_ = nullptr; d_lm_pi8_ = nullptr;
     d_tree_meta_ = nullptr;
+    d_commit_meta_ = nullptr;
+    d_conv_bx_ptrs_ = nullptr; d_conv_state_ptrs_ = nullptr;
+    d_k_cache_ptrs_ = nullptr; d_v_cache_ptrs_ = nullptr;
+    d_n_kv_arr_ = nullptr;
+    n_conv_layers_ = n_attn_layers_ = max_n_kv_ = 0;
     d_x64_ = d_tmp64_ = d_q64_ = d_k64_ = d_v64_ = d_gate64_ = d_ff64_ = nullptr;
     d_xq8_64_ = d_ff_q8_64_ = nullptr;
     d_toks_prefill_ = nullptr;
     d_hot_arena_ = nullptr; hot_arena_bytes_ = 0;
-    if (h_tree_meta_)  { cudaFreeHost(h_tree_meta_);  h_tree_meta_  = nullptr; }
-    if (h_pos_pinned_) { cudaFreeHost(h_pos_pinned_); h_pos_pinned_ = nullptr; }
+    for (int s = 0; s < 2; ++s) {
+        if (h_tree_meta_[s])   { cudaFreeHost(h_tree_meta_[s]);   h_tree_meta_[s]   = nullptr; }
+        if (h_commit_meta_[s]) { cudaFreeHost(h_commit_meta_[s]); h_commit_meta_[s] = nullptr; }
+    }
+    if (h_arg_pinned_) { cudaFreeHost(h_arg_pinned_); h_arg_pinned_ = nullptr; }
     layers_.clear();
     if (stream_) { cudaStreamDestroy(static_cast<cudaStream_t>(stream_)); stream_ = nullptr; }
     host_pos_ = 0;
@@ -356,14 +372,77 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_arg4_       = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * sizeof(int32_t)));
     d_lm_pv8_     = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(float)));
     d_lm_pi8_     = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(int32_t)));
-    d_tree_meta_  = static_cast<ops::DeviceTreeMeta*>(alloc_zero(sizeof(ops::DeviceTreeMeta)));
-    if (cudaHostAlloc(&h_tree_meta_, sizeof(ops::DeviceTreeMeta), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_pos_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-        std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for pinned tree staging\n");
+    d_tree_meta_   = static_cast<ops::DeviceTreeMeta*>(alloc_zero(sizeof(ops::DeviceTreeMeta)));
+    d_commit_meta_ = static_cast<ops::DeviceCommitMeta*>(alloc_zero(sizeof(ops::DeviceCommitMeta)));
+    for (int s = 0; s < 2; ++s) {
+        if (cudaHostAlloc(&h_tree_meta_[s], sizeof(ops::DeviceTreeMeta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_commit_meta_[s], sizeof(ops::DeviceCommitMeta), cudaHostAllocDefault) != cudaSuccess) {
+            std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for pinned tree staging\n");
+            return false;
+        }
+        std::memset(h_tree_meta_[s], 0, sizeof(ops::DeviceTreeMeta));
+        std::memset(h_commit_meta_[s], 0, sizeof(ops::DeviceCommitMeta));
+        cudaEvent_t es = nullptr, ee = nullptr;
+        if (cudaEventCreate(&es) != cudaSuccess || cudaEventCreate(&ee) != cudaSuccess) {
+            if (es) cudaEventDestroy(es);
+            if (ee) cudaEventDestroy(ee);
+            std::fprintf(stderr, "[LfmRunner] cudaEventCreate failed for pulse telemetry\n");
+            return false;
+        }
+        ev_step_start_[s] = es;
+        ev_step_end_[s]   = ee;
+    }
+    if (cudaHostAlloc(&h_arg_pinned_, static_cast<size_t>(kMaxTree) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for h_arg_pinned_\n");
         return false;
     }
-    std::memset(h_tree_meta_, 0, sizeof(ops::DeviceTreeMeta));
-    *h_pos_pinned_ = 0;
+    std::memset(h_arg_pinned_, 0, static_cast<size_t>(kMaxTree) * sizeof(int32_t));
+
+    /* Build compact device pointer tables for 1-launch multi-layer commit graphs. */
+    std::vector<float*>    h_conv_bx, h_conv_state;
+    std::vector<uint16_t*> h_k_ptrs, h_v_ptrs;
+    std::vector<int32_t>   h_n_kv;
+    max_n_kv_ = 0;
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const auto& lw = layers_[l];
+        if (!lw.is_attn) {
+            h_conv_bx.push_back(lw.conv_bx);
+            h_conv_state.push_back(lw.conv_state);
+        } else {
+            h_k_ptrs.push_back(lw.k_cache);
+            h_v_ptrs.push_back(lw.v_cache);
+            const int nkv = cfg_.n_head_kv[l];
+            h_n_kv.push_back(nkv);
+            if (nkv > max_n_kv_) max_n_kv_ = nkv;
+        }
+    }
+    n_conv_layers_ = static_cast<int>(h_conv_bx.size());
+    n_attn_layers_ = static_cast<int>(h_k_ptrs.size());
+    if (n_conv_layers_ > 0) {
+        const size_t cb = static_cast<size_t>(n_conv_layers_) * sizeof(float*);
+        d_conv_bx_ptrs_    = static_cast<float**>(alloc_zero(cb));
+        d_conv_state_ptrs_ = static_cast<float**>(alloc_zero(cb));
+        if (!d_conv_bx_ptrs_ || !d_conv_state_ptrs_ ||
+            cudaMemcpy(d_conv_bx_ptrs_, h_conv_bx.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_conv_state_ptrs_, h_conv_state.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "[LfmRunner] Failed uploading conv commit pointer tables\n");
+            return false;
+        }
+    }
+    if (n_attn_layers_ > 0) {
+        const size_t ab = static_cast<size_t>(n_attn_layers_) * sizeof(uint16_t*);
+        const size_t nb = static_cast<size_t>(n_attn_layers_) * sizeof(int32_t);
+        d_k_cache_ptrs_ = static_cast<uint16_t**>(alloc_zero(ab));
+        d_v_cache_ptrs_ = static_cast<uint16_t**>(alloc_zero(ab));
+        d_n_kv_arr_     = static_cast<int32_t*>(alloc_zero(nb));
+        if (!d_k_cache_ptrs_ || !d_v_cache_ptrs_ || !d_n_kv_arr_ ||
+            cudaMemcpy(d_k_cache_ptrs_, h_k_ptrs.data(), ab, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_v_cache_ptrs_, h_v_ptrs.data(), ab, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_n_kv_arr_, h_n_kv.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "[LfmRunner] Failed uploading attn commit pointer tables\n");
+            return false;
+        }
+    }
 
     d_x64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
     d_tmp64_        = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(max_tmp) * 2));
@@ -381,7 +460,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
         !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ || !d_gen_ring_ || !d_gen_idx_ ||
         !d_x4_ || !d_tmp4_ || !d_q4_ || !d_k4_ || !d_v4_ || !d_gate4_ || !d_logits4_ ||
         !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_ ||
-        !d_lm_pv8_ || !d_lm_pi8_ || !d_tree_meta_ ||
+        !d_lm_pv8_ || !d_lm_pi8_ || !d_tree_meta_ || !d_commit_meta_ ||
         !d_x64_ || !d_tmp64_ || !d_q64_ || !d_k64_ || !d_v64_ || !d_gate64_ || !d_ff64_ ||
         !d_xq8_64_ || !d_ff_q8_64_ || !d_toks_prefill_) {
         std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
@@ -636,24 +715,36 @@ int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     if (host_pos_ >= max_ctx_ - 1) return cfg_.eos_id;
     if (cudaMemcpyAsync(d_tok_in_, &token_id, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        state_dirty_ = true;
         return cfg_.eos_id;
     }
     if (use_graph && gexec_) {
-        if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st) != cudaSuccess) return cfg_.eos_id;
+        if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
     } else {
-        if (!record_decode_ops(false)) return cfg_.eos_id;
+        if (!record_decode_ops(false)) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
     }
     int32_t next_tok = 0;
     if (cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        state_dirty_ = true;
         return cfg_.eos_id;
     }
-    if (cudaStreamSynchronize(st) != cudaSuccess) return cfg_.eos_id;
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        state_dirty_ = true;
+        return cfg_.eos_id;
+    }
     ++host_pos_;
     return next_tok;
 }
 
 int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size) {
     out_tokens.clear();
+    if (state_dirty_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
     if (!gexec_chain_) {
         int32_t tok = first_tok;
@@ -667,6 +758,7 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
 
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     if (cudaMemcpyAsync(d_tok_in_, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        state_dirty_ = true;
         return cfg_.eos_id;
     }
 
@@ -678,17 +770,25 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
     int produced = 0;
     while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
         const int batch = std::min({eff_chunk, n_gen - produced, max_ctx_ - 1 - host_pos_});
-        if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess) return cfg_.eos_id;
+        if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
         for (int i = 0; i < batch; ++i) {
             if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) != cudaSuccess) {
+                state_dirty_ = true;
                 return cfg_.eos_id;
             }
         }
         if (cudaMemcpyAsync(h_ring.data(), d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            state_dirty_ = true;
             return cfg_.eos_id;
         }
-        if (cudaStreamSynchronize(st) != cudaSuccess) return cfg_.eos_id;
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
         host_pos_ += batch;
 
         bool hit_eos = false;
@@ -1170,8 +1270,35 @@ bool LfmRunner::build_tree_verify_graphs() {
         out_ge = ge;
         return true;
     };
+    auto capture_commit = [&](bool with_kv, void*& out_g, void*& out_ge) -> bool {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
+        ops::launch_commit_tree_conv_all(
+            d_conv_bx_ptrs_, d_conv_state_ptrs_, d_commit_meta_, d_pos_,
+            n_conv_layers_, cfg_.n_embd, cfg_.conv_l_cache, st);
+        if (with_kv && n_attn_layers_ > 0) {
+            ops::launch_commit_tree_kv_all(
+                d_k_cache_ptrs_, d_v_cache_ptrs_, d_n_kv_arr_, d_commit_meta_,
+                n_attn_layers_, max_ctx_, max_n_kv_, cfg_.head_dim, st);
+        }
+        const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+        if (end_err != cudaSuccess || !g) {
+            if (g) cudaGraphDestroy(g);
+            return false;
+        }
+        if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess || !ge) {
+            cudaGraphDestroy(g);
+            return false;
+        }
+        out_g  = g;
+        out_ge = ge;
+        return true;
+    };
     if (!capture_tree(4, graph_tree_m4_, gexec_tree_m4_)) return false;
-    return capture_tree(8, graph_tree_m8_, gexec_tree_m8_);
+    if (!capture_tree(8, graph_tree_m8_, gexec_tree_m8_)) return false;
+    if (!capture_commit(false, graph_commit_conv_, gexec_commit_conv_)) return false;
+    return capture_commit(true, graph_commit_conv_kv_, gexec_commit_conv_kv_);
 }
 
 int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
@@ -1351,8 +1478,8 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     if (stats) *stats = PulseStats{};
     if (state_dirty_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
-    if (!gexec_tree_m4_ || !gexec_tree_m8_) {
-        /* Fallback cleanly if tree graphs were unavailable (e.g., H > 2048). */
+    if (!gexec_tree_m4_ || !gexec_tree_m8_ || !gexec_commit_conv_ || !gexec_commit_conv_kv_) {
+        /* Fallback cleanly if tree/commit graphs were unavailable (e.g., H > 2048). */
         SpecStats ss;
         const int32_t last = generate_spec_suffix(prompt_ids, first_tok, n_gen, out_tokens, &ss);
         if (stats) {
@@ -1367,9 +1494,6 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     }
 
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
-    const int H = cfg_.n_embd;
-    const int L = cfg_.conv_l_cache;
-    const int hd = cfg_.head_dim;
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> history = prompt_ids;
@@ -1380,8 +1504,37 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     int32_t cur_tok = first_tok;
     int produced = 0;
     ops::DeviceTreeMeta meta{};
-    int32_t arg_host[kMaxTree] = {};
     int32_t ctx_buf[16] = {};
+
+    /* Single-sync pipelining state: commit graph of verify step t overlaps with
+     * CPU oracle indexing & tree building of step t+1 on the same CUDA stream. */
+    uint32_t verify_seq          = 0u;
+    bool     has_prev_verify     = false;
+    bool     pending_commit_sync = false;
+    int      prev_slot           = 0;
+    int      prev_graph_m        = 4;
+    int      prev_commit_k       = 1;
+
+    auto harvest_ctx_tail = [&](int32_t next_tk) {
+        const int hlen = static_cast<int>(history.size());
+        const int clen = std::min(4, hlen);
+        if (clen <= 0) return;
+        for (int i = 0; i < clen; ++i) ctx_buf[i] = history[static_cast<size_t>(hlen - clen + i)];
+        if (oracle.harvest_transition(ctx_buf, clen, next_tk) && stats) ++stats->lookahead_stored;
+    };
+
+    auto flush_prev_telemetry = [&]() {
+        if (!has_prev_verify) return;
+        float prev_ms = 0.0f;
+        if (cudaEventElapsedTime(&prev_ms,
+                                 static_cast<cudaEvent_t>(ev_step_start_[prev_slot]),
+                                 static_cast<cudaEvent_t>(ev_step_end_[prev_slot])) == cudaSuccess &&
+            prev_ms > 0.0f) {
+            oracle.update_telemetry(prev_graph_m, prev_commit_k, static_cast<double>(prev_ms));
+        }
+        has_prev_verify = false;
+        pending_commit_sync = false;
+    };
 
     while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
         history.push_back(cur_tok);
@@ -1396,30 +1549,40 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         const int bandit_w = (max_depth_allowed > 0) ? oracle.choose_verify_width(allowed_nodes, best_n) : 1;
 
         int n_nodes = 1;
-        bool used_la = false;
+        uint8_t la_mask = 0u;
         if (bandit_w > 1) {
-            n_nodes = oracle.build_tree(history, cur_tok, host_pos_, bandit_w, max_depth_allowed, meta, &used_la);
+            n_nodes = oracle.build_tree(history, cur_tok, host_pos_, bandit_w, max_depth_allowed, meta, nullptr, &la_mask);
         } else if (stats && max_depth_allowed > 0 && best_n > 0) {
             ++stats->bandit_skips;
         }
 
         if (n_nodes <= 1) {
-            /* Zero-sync burst fallback ONLY during cooldown so we never jump over a fresh repeat start! */
+            /* Zero-sync burst fallback runs on the same stream st, so CUDA stream ordering
+             * guarantees any prior pending commit graph completes BEFORE gexec_chain_/gexec_. */
             if (bandit_w == 1 && oracle.in_skip_cooldown() && gexec_chain_ != nullptr && rem_gen > 1 && rem_ctx > 1) {
                 const int burst = std::min({4, rem_gen, rem_ctx});
                 std::vector<int32_t> burst_ids;
                 const auto sb0 = std::chrono::steady_clock::now();
                 const int32_t after = generate_greedy_async(cur_tok, burst, burst_ids, burst);
                 const auto sb1 = std::chrono::steady_clock::now();
+                if (!state_dirty_) {
+                    flush_prev_telemetry();
+                    pending_commit_sync = false;
+                }
                 const int emitted_b = static_cast<int>(burst_ids.size());
                 if (stats) stats->fallback_steps += emitted_b;
                 bool hit_eos = false;
                 for (int i = 0; i < emitted_b; ++i) {
                     const int32_t tk = burst_ids[static_cast<size_t>(i)];
-                    if (i > 0) { history.push_back(tk); oracle.index_last(history); }
+                    if (i > 0) {
+                        harvest_ctx_tail(tk);
+                        history.push_back(tk);
+                        oracle.index_last(history);
+                    }
                     out_tokens.push_back(tk);
                     ++produced;
                 }
+                if (emitted_b > 0 && after != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(after);
                 const double bms = std::chrono::duration<double, std::milli>(sb1 - sb0).count();
                 if (emitted_b > 0) oracle.update_telemetry(1, 1, bms / static_cast<double>(emitted_b), emitted_b);
                 cur_tok = after;
@@ -1433,6 +1596,13 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             if (stats) ++stats->fallback_steps;
             cur_tok = step_token(cur_tok, true);
             const auto sb1 = std::chrono::steady_clock::now();
+            if (!state_dirty_) {
+                flush_prev_telemetry();
+                pending_commit_sync = false;
+            } else {
+                break;
+            }
+            if (cur_tok != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(cur_tok);
             oracle.update_telemetry(1, 1, std::chrono::duration<double, std::milli>(sb1 - sb0).count());
             if (cur_tok == cfg_.eos_id) break;
             continue;
@@ -1440,7 +1610,11 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
 
         const int graph_m = (n_nodes <= 4) ? 4 : 8;
         const int base_pos = host_pos_;
-        /* Pad unused graph slots safely to root_tok (never visible to real nodes 0..n_nodes-1). */
+        /* Zero-cost padding fill: replace unused slots [n_nodes..graph_m-1] with lookahead/bigram probes! */
+        if (n_nodes < graph_m && max_depth_allowed > 0) {
+            n_nodes = oracle.fill_padding_with_lookahead(history, meta, n_nodes, graph_m, max_depth_allowed, &la_mask);
+        }
+        /* Pad any remaining unused graph slots safely to root_tok (never visible to real nodes 0..n_nodes-1). */
         for (int p = n_nodes; p < graph_m; ++p) {
             meta.tokens[p]       = cur_tok;
             meta.parent[p]       = 0;
@@ -1450,28 +1624,33 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             meta.path_slot[p][1] = static_cast<int8_t>(p);
         }
 
-        const auto sv0 = std::chrono::steady_clock::now();
-        *h_tree_meta_ = meta;
-        if (cudaMemcpyAsync(d_tree_meta_, h_tree_meta_, sizeof(meta), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        const int slot = (verify_seq++) & 1;
+        *h_tree_meta_[slot] = meta;
+        if (cudaEventRecord(static_cast<cudaEvent_t>(ev_step_start_[slot]), st) != cudaSuccess ||
+            cudaMemcpyAsync(d_tree_meta_, h_tree_meta_[slot], sizeof(meta), cudaMemcpyHostToDevice, st) != cudaSuccess) {
             state_dirty_ = true;
             return cfg_.eos_id;
         }
         cudaGraphExec_t ge = static_cast<cudaGraphExec_t>((graph_m == 4) ? gexec_tree_m4_ : gexec_tree_m8_);
         if (cudaGraphLaunch(ge, st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
-        if (cudaMemcpyAsync(arg_host, d_arg4_, static_cast<size_t>(graph_m) * sizeof(int32_t),
+        if (cudaMemcpyAsync(h_arg_pinned_, d_arg4_, static_cast<size_t>(graph_m) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             state_dirty_ = true;
             return cfg_.eos_id;
         }
+        /* SYNC #1 — the ONLY host-device sync per verify step! */
         if (cudaStreamSynchronize(st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
 
-        /* Lossless greedy verification walk strictly inside active nodes [0..n_nodes-1]. */
-        int32_t next_tok = UltPulseOracle::walk_winning_path(meta, n_nodes, arg_host);
+        /* Prior step's ev_step_end_[prev_slot] is provably complete now; update bandit telemetry cleanly. */
+        flush_prev_telemetry();
 
-        /* Harvest FREE exact target-model transitions from ALL verified nodes (including rejected branches!). */
+        /* Lossless greedy verification walk strictly inside active nodes [0..n_nodes-1]. */
+        int32_t next_tok = UltPulseOracle::walk_winning_path(meta, n_nodes, h_arg_pinned_);
+
+        /* Harvest FREE exact target-model transitions from ALL verified nodes (including root & rejected branches!). */
         const int hlen = static_cast<int>(history.size());
+        harvest_ctx_tail(h_arg_pinned_[0]);
         for (int m = 1; m < n_nodes; ++m) {
-            /* Reconstruct up to 4-token context ending at node m */
             int rev[kMaxTree];
             int rlen = 0;
             for (int p = m; p >= 0 && rlen < 4; p = meta.parent[p]) rev[rlen++] = p;
@@ -1479,14 +1658,12 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             const int need_hist = std::max(0, 4 - rlen);
             const int h_start = std::max(0, hlen - 1 - need_hist);
             for (int hi = h_start; hi < hlen - 1 && clen < 4; ++hi) {
-                /* Exclude history.back() because node 0 IS cur_tok == history.back(). */
                 ctx_buf[clen++] = history[static_cast<size_t>(hi)];
             }
             for (int i = rlen - 1; i >= 0 && clen < 4; --i) {
                 ctx_buf[clen++] = meta.tokens[rev[i]];
             }
-            oracle.harvest_transition(ctx_buf, clen, arg_host[m]);
-            if (stats) ++stats->lookahead_stored;
+            if (oracle.harvest_transition(ctx_buf, clen, h_arg_pinned_[m]) && stats) ++stats->lookahead_stored;
         }
 
         /* Clamp winning path at exact EOS / n_gen boundary before committing state. */
@@ -1495,12 +1672,14 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         out_tokens.push_back(cur_tok);
         ++produced;
         for (int d = 1; d < meta.accept_k; ++d) {
-            const int32_t dt = meta.tokens[meta.win_path[d]];
+            const int wn = meta.win_path[d];
+            const int32_t dt = meta.tokens[wn];
             if (dt == cfg_.eos_id) {
                 hit_eos = true;
                 break;
             }
             if (produced >= n_gen) break;
+            if (stats && (la_mask & static_cast<uint8_t>(1u << wn)) != 0) ++stats->lookahead_hits;
             history.push_back(dt);
             oracle.index_last(history);
             out_tokens.push_back(dt);
@@ -1508,50 +1687,51 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             ++commit_k;
         }
         meta.accept_k = commit_k;
-        next_tok = hit_eos ? cfg_.eos_id : arg_host[meta.win_path[commit_k - 1]];
+        next_tok = hit_eos ? cfg_.eos_id : h_arg_pinned_[meta.win_path[commit_k - 1]];
 
-        /* Upload win_path + accept_k from pinned memory and commit ShortConv ring + alias-free KV compaction! */
-        *h_tree_meta_ = meta;
-        if (cudaMemcpyAsync(d_tree_meta_, h_tree_meta_, sizeof(meta), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        bool need_kv_compact = false;
+        ops::DeviceCommitMeta& cm = *h_commit_meta_[slot];
+        cm.base_pos = base_pos;
+        cm.accept_k = commit_k;
+        for (int d = 0; d < commit_k; ++d) {
+            cm.win_path[d] = meta.win_path[d];
+            if (meta.win_path[d] != d) need_kv_compact = true;
+        }
+        for (int d = commit_k; d < kMaxTree; ++d) cm.win_path[d] = 0;
+        cm.pad[0] = cm.pad[1] = 0;
+
+        /* ASYNC commit graph (updates ALL conv layers + optional ALL KV layers + GPU *d_pos_) — NO SYNC #2! */
+        cudaGraphExec_t cge = static_cast<cudaGraphExec_t>(need_kv_compact ? gexec_commit_conv_kv_ : gexec_commit_conv_);
+        if (cudaMemcpyAsync(d_commit_meta_, h_commit_meta_[slot], sizeof(ops::DeviceCommitMeta), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaGraphLaunch(cge, st) != cudaSuccess ||
+            cudaEventRecord(static_cast<cudaEvent_t>(ev_step_end_[slot]), st) != cudaSuccess) {
             state_dirty_ = true;
             return cfg_.eos_id;
-        }
-        bool need_kv_compact = false;
-        for (int d = 0; d < commit_k; ++d) {
-            if (meta.win_path[d] != d) { need_kv_compact = true; break; }
-        }
-        for (size_t l = 0; l < layers_.size(); ++l) {
-            auto& lw = layers_[l];
-            if (!lw.is_attn) {
-                ops::launch_commit_tree_conv(lw.conv_bx, lw.conv_state, d_tree_meta_, H, L, st);
-            } else if (need_kv_compact) {
-                const int n_kv = cfg_.n_head_kv[l];
-                ops::launch_commit_tree_kv(lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_kv, hd, st);
-            }
         }
         host_pos_ = base_pos + commit_k;
-        *h_pos_pinned_ = host_pos_;
-        if (cudaMemcpyAsync(d_pos_, h_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            state_dirty_ = true;
-            return cfg_.eos_id;
-        }
-        if (cudaStreamSynchronize(st) != cudaSuccess) {
-            state_dirty_ = true;
-            return cfg_.eos_id;
-        }
-        const auto sv1 = std::chrono::steady_clock::now();
-        oracle.update_telemetry(graph_m, commit_k, std::chrono::duration<double, std::milli>(sv1 - sv0).count());
+        prev_slot = slot;
+        prev_graph_m = graph_m;
+        prev_commit_k = commit_k;
+        has_prev_verify = true;
+        pending_commit_sync = true;
 
         if (stats) {
             if (graph_m == 4) ++stats->verify_m4_steps;
             else ++stats->verify_m8_steps;
             stats->draft_proposed += (n_nodes - 1);
             stats->draft_accepted += (commit_k - 1);
-            if (used_la) ++stats->lookahead_hits;
         }
 
         cur_tok = next_tok;
         if (hit_eos || cur_tok == cfg_.eos_id) break;
+    }
+
+    if (pending_commit_sync) {
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        flush_prev_telemetry();
     }
 
     const auto t1 = std::chrono::steady_clock::now();

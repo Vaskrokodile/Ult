@@ -1,5 +1,6 @@
 #include "ult/core/ult_math.cuh"
 #include "ult/quant/q8_1.cuh"
+#include "ult/runtime/lfm_ops_tree.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -296,4 +297,152 @@ void run_wave2a_runtime_ops_tests(int& pass, int& fail) {
     /* Dual-row interleaved SwiGLU Q4_K -> Q8_1 (n_blocks=4 and n_blocks=8) */
     check_op(run_swiglu_case(64, 1024), "swiglu_q4k_dual_k1024_nb4", pass, fail);
     check_op(run_swiglu_case(64, 2048), "swiglu_q4k_dual_k2048_nb8", pass, fail);
+}
+
+void run_wave3_commit_ops_tests(int& pass, int& fail) {
+    using ult::runtime::ops::DeviceCommitMeta;
+    /* 1. Multi-layer ShortConv commit + GPU *d_pos update (2 conv layers, H=256, L=3 -> hist_len=2) */
+    {
+        constexpr int n_conv = 2, H = 256, L = 3, hist = L - 1, base_pos = 5, accept_k = 3;
+        std::vector<float> bx0(8 * H), bx1(8 * H), st0(hist * H, -1.0f), st1(hist * H, -2.0f);
+        for (int n = 0; n < 8; ++n) {
+            for (int i = 0; i < H; ++i) {
+                bx0[n * H + i] = static_cast<float>(100 * n + i);
+                bx1[n * H + i] = static_cast<float>(1000 + 100 * n + i);
+            }
+        }
+        float *dbx0 = nullptr, *dbx1 = nullptr, *dst0 = nullptr, *dst1 = nullptr;
+        float **dbx_ptrs = nullptr, **dst_ptrs = nullptr;
+        DeviceCommitMeta* d_cm = nullptr;
+        int32_t* d_pos = nullptr;
+        bool cu_ok =
+            cudaMalloc(&dbx0, bx0.size() * 4) == cudaSuccess &&
+            cudaMalloc(&dbx1, bx1.size() * 4) == cudaSuccess &&
+            cudaMalloc(&dst0, st0.size() * 4) == cudaSuccess &&
+            cudaMalloc(&dst1, st1.size() * 4) == cudaSuccess &&
+            cudaMalloc(&dbx_ptrs, 2 * sizeof(float*)) == cudaSuccess &&
+            cudaMalloc(&dst_ptrs, 2 * sizeof(float*)) == cudaSuccess &&
+            cudaMalloc(&d_cm, sizeof(DeviceCommitMeta)) == cudaSuccess &&
+            cudaMalloc(&d_pos, sizeof(int32_t)) == cudaSuccess &&
+            cudaMemcpy(dbx0, bx0.data(), bx0.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(dbx1, bx1.data(), bx1.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(dst0, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(dst1, st1.data(), st1.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        float* h_bx[2] = {dbx0, dbx1};
+        float* h_st[2] = {dst0, dst1};
+        cu_ok = cu_ok &&
+            cudaMemcpy(dbx_ptrs, h_bx, sizeof(h_bx), cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(dst_ptrs, h_st, sizeof(h_st), cudaMemcpyHostToDevice) == cudaSuccess;
+
+        DeviceCommitMeta cm{};
+        cm.base_pos = base_pos; cm.accept_k = accept_k;
+        cm.win_path[0] = 0; cm.win_path[1] = 2; cm.win_path[2] = 5;
+        int32_t zero = 0;
+        cu_ok = cu_ok &&
+            cudaMemcpy(d_cm, &cm, sizeof(cm), cudaMemcpyHostToDevice) == cudaSuccess &&
+            cudaMemcpy(d_pos, &zero, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+
+        if (cu_ok) ult::runtime::ops::launch_commit_tree_conv_all(dbx_ptrs, dst_ptrs, d_cm, d_pos, n_conv, H, L, nullptr);
+        const cudaError_t err = cu_ok ? cudaDeviceSynchronize() : cudaErrorMemoryAllocation;
+        std::vector<float> got0(st0.size()), got1(st1.size());
+        int32_t got_pos = -1;
+        if (cu_ok && err == cudaSuccess) {
+            cu_ok =
+                cudaMemcpy(got0.data(), dst0, got0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(got1.data(), dst1, got1.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(&got_pos, d_pos, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        cudaFree(dbx0); cudaFree(dbx1); cudaFree(dst0); cudaFree(dst1);
+        cudaFree(dbx_ptrs); cudaFree(dst_ptrs); cudaFree(d_cm); cudaFree(d_pos);
+
+        bool ok = (cu_ok && err == cudaSuccess && got_pos == base_pos + accept_k);
+        /* Expected final ring: d=0->slot 1 (node 0), d=1->slot 0 (node 2), d=2->slot 1 (node 5). */
+        for (int i = 0; i < H && ok; ++i) {
+            if (got0[0 * H + i] != bx0[2 * H + i] || got0[1 * H + i] != bx0[5 * H + i]) ok = false;
+            if (got1[0 * H + i] != bx1[2 * H + i] || got1[1 * H + i] != bx1[5 * H + i]) ok = false;
+        }
+        check_op(ok, "wave3_commit_tree_conv_all_and_dpos", pass, fail);
+    }
+
+    /* 2. Multi-layer head-major KV compaction (2 attn layers, heterogeneous n_kv={2, 4}, hd=64) */
+    {
+        constexpr int n_attn = 2, max_ctx = 32, hd = 64, base_pos = 10, accept_k = 4;
+        const int n_kv[2] = {2, 4};
+        std::vector<uint16_t> hk0(n_kv[0] * max_ctx * hd), hv0(n_kv[0] * max_ctx * hd);
+        std::vector<uint16_t> hk1(n_kv[1] * max_ctx * hd), hv1(n_kv[1] * max_ctx * hd);
+        auto fill = [&](std::vector<uint16_t>& k, std::vector<uint16_t>& v, int nk, int salt) {
+            for (int h = 0; h < nk; ++h)
+                for (int p = 0; p < max_ctx; ++p)
+                    for (int d = 0; d < hd; ++d) {
+                        const size_t idx = (static_cast<size_t>(h) * max_ctx + p) * hd + d;
+                        k[idx] = static_cast<uint16_t>((salt + h * 100 + p * 7 + d) & 0xFFFF);
+                        v[idx] = static_cast<uint16_t>((salt + 5000 + h * 100 + p * 11 + d) & 0xFFFF);
+                    }
+        };
+        fill(hk0, hv0, n_kv[0], 1);
+        fill(hk1, hv1, n_kv[1], 10000);
+        auto rk0 = hk0, rv0 = hv0, rk1 = hk1, rv1 = hv1;
+
+        uint16_t *dk0 = nullptr, *dv0 = nullptr, *dk1 = nullptr, *dv1 = nullptr;
+        uint16_t **dkp = nullptr, **dvp = nullptr;
+        int32_t* d_nkv = nullptr;
+        DeviceCommitMeta* d_cm = nullptr;
+        cudaMalloc(&dk0, hk0.size() * 2); cudaMalloc(&dv0, hv0.size() * 2);
+        cudaMalloc(&dk1, hk1.size() * 2); cudaMalloc(&dv1, hv1.size() * 2);
+        cudaMalloc(&dkp, 2 * sizeof(uint16_t*)); cudaMalloc(&dvp, 2 * sizeof(uint16_t*));
+        cudaMalloc(&d_nkv, 2 * sizeof(int32_t)); cudaMalloc(&d_cm, sizeof(DeviceCommitMeta));
+        cudaMemcpy(dk0, hk0.data(), hk0.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv0, hv0.data(), hv0.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk1, hk1.data(), hk1.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv1, hv1.data(), hv1.size() * 2, cudaMemcpyHostToDevice);
+        uint16_t* h_kp[2] = {dk0, dk1};
+        uint16_t* h_vp[2] = {dv0, dv1};
+        cudaMemcpy(dkp, h_kp, sizeof(h_kp), cudaMemcpyHostToDevice);
+        cudaMemcpy(dvp, h_vp, sizeof(h_vp), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_nkv, n_kv, sizeof(n_kv), cudaMemcpyHostToDevice);
+
+        DeviceCommitMeta cm{};
+        cm.base_pos = base_pos; cm.accept_k = accept_k;
+        cm.win_path[0] = 0; cm.win_path[1] = 2; cm.win_path[2] = 4; cm.win_path[3] = 7;
+        cudaMemcpy(d_cm, &cm, sizeof(cm), cudaMemcpyHostToDevice);
+
+        ult::runtime::ops::launch_commit_tree_kv_all(dkp, dvp, d_nkv, d_cm, n_attn, max_ctx, 4, hd, nullptr);
+        const cudaError_t err = cudaDeviceSynchronize();
+        cudaMemcpy(hk0.data(), dk0, hk0.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hv0.data(), dv0, hv0.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hk1.data(), dk1, hk1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hv1.data(), dv1, hv1.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dk0); cudaFree(dv0); cudaFree(dk1); cudaFree(dv1);
+        cudaFree(dkp); cudaFree(dvp); cudaFree(d_nkv); cudaFree(d_cm);
+
+        auto ref_compact = [&](std::vector<uint16_t>& k, std::vector<uint16_t>& v, int nk) {
+            for (int h = 0; h < nk; ++h)
+                for (int d = 0; d < accept_k; ++d)
+                    for (int i = 0; i < hd; ++i) {
+                        const size_t dst = (static_cast<size_t>(h) * max_ctx + base_pos + d) * hd + i;
+                        const size_t src = (static_cast<size_t>(h) * max_ctx + base_pos + cm.win_path[d]) * hd + i;
+                        k[dst] = k[src];
+                        v[dst] = v[src];
+                    }
+        };
+        ref_compact(rk0, rv0, n_kv[0]);
+        ref_compact(rk1, rv1, n_kv[1]);
+        check_op(err == cudaSuccess && hk0 == rk0 && hv0 == rv0 && hk1 == rk1 && hv1 == rv1,
+                 "wave3_commit_tree_kv_all_ascending", pass, fail);
+    }
+
+    /* 3. Zero-conv fallback updates *d_pos safely */
+    {
+        DeviceCommitMeta* d_cm = nullptr;
+        int32_t* d_pos = nullptr;
+        cudaMalloc(&d_cm, sizeof(DeviceCommitMeta)); cudaMalloc(&d_pos, sizeof(int32_t));
+        DeviceCommitMeta cm{}; cm.base_pos = 42; cm.accept_k = 3;
+        cudaMemcpy(d_cm, &cm, sizeof(cm), cudaMemcpyHostToDevice);
+        int32_t z = 0; cudaMemcpy(d_pos, &z, sizeof(int32_t), cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_commit_tree_conv_all(nullptr, nullptr, d_cm, d_pos, 0, 256, 3, nullptr);
+        const cudaError_t err = cudaDeviceSynchronize();
+        int32_t got = -1; cudaMemcpy(&got, d_pos, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaFree(d_cm); cudaFree(d_pos);
+        check_op(err == cudaSuccess && got == 45, "wave3_commit_pos_only_fallback", pass, fail);
+    }
 }

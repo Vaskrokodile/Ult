@@ -39,8 +39,8 @@ public:
     void index_all(const std::vector<int32_t>& history);
 
     /* Harvest exact target-model transition (ctx_tail -> next_tok) from ANY verified tree node
-     * (including rejected sibling branches!). */
-    void harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok);
+     * (including rejected sibling branches!). Returns true if stored/updated. */
+    bool harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok);
 
     /* Online adaptive bandit chooses verify width M in {1, 4, 8} maximizing E[accepted] / E[ms].
      * Strong matches (best_match_n >= 4) override cooldown to prevent permanent lockout. */
@@ -49,7 +49,7 @@ public:
     bool in_skip_cooldown() const { return skip_budget_ > 0; }
     void update_telemetry(int M, int accepted_total, double step_ms, int step_count = 1);
 
-    /* Builds an optimal valid speculative tree of up to `target_nodes` in {4, 8}.
+    /* Builds an optimal valid speculative tree using priority best-first multi-depth expansion.
      * Returns actual number of active nodes in [1..target_nodes] (1 means miss -> B=1 fallback). */
     int build_tree(
         const std::vector<int32_t>& history,
@@ -58,7 +58,19 @@ public:
         int                         target_nodes,
         int                         max_depth_allowed,
         ops::DeviceTreeMeta&        out_meta,
-        bool*                       out_used_lookahead = nullptr
+        bool*                       out_used_lookahead = nullptr,
+        uint8_t*                    out_from_la_mask   = nullptr
+    ) const;
+
+    /* Zero-cost padding slot fill: replaces unused slots [n_nodes..graph_m-1] with lookahead/bigram
+     * probes as children of active tree nodes. Returns updated active node count <= graph_m. */
+    int fill_padding_with_lookahead(
+        const std::vector<int32_t>& history,
+        ops::DeviceTreeMeta&        meta,
+        int                         n_nodes,
+        int                         graph_m,
+        int                         max_depth_allowed,
+        uint8_t*                    out_from_la_mask = nullptr
     ) const;
 
     /* Lossless greedy verification walk along the exact matching child branch starting at node 0.
@@ -77,7 +89,11 @@ public:
         int                         max_k,
         int32_t*                    out_toks,
         int*                        out_best_n,
-        bool*                       out_from_la
+        bool*                       out_from_la,
+        int*                        out_cand_n    = nullptr,
+        bool*                       out_cand_is_la = nullptr,
+        bool                        allow_n1_la    = false,
+        int                         min_n1_hits    = 2
     ) const;
 
 private:
@@ -97,7 +113,7 @@ private:
     static uint64_t hash_tail(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int n);
     void insert_automaton(const int32_t* ptr, int n, uint32_t end_pos);
     bool match_slice(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int n, uint32_t end_pos) const;
-    int32_t lookup_lookahead(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int& out_len) const;
+    int     lookup_lookahead_multi(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int max_k, int32_t* out_toks, int* out_lens, bool allow_n1, int min_n1_hits) const;
 
     std::vector<AutomatonEntry> table_;
     std::vector<LookaheadEntry> la_table_;
@@ -113,6 +129,7 @@ private:
     int    seen_m8_      = 0;
     int    consec_miss_  = 0;
     int    skip_budget_  = 0;
+    int    reprobe_cd_   = 0;
 };
 
 } /* namespace ult::runtime */

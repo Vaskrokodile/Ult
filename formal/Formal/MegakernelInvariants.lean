@@ -254,4 +254,18 @@ theorem lm_head_28sm_grid_balanced (k V row : Nat) (hk : 0 < k) (_hrow : row < V
       exact Nat.add_right_cancel heq
     exact ⟨by omega, by omega, hj_eq⟩
 
+/-! ## Wave 2B: Persistent Cooperative Megakernel Chained-Replay Sense Parity -/
+
+/-- Alternating ping-pong buffer indices never alias across consecutive sub-layers. -/
+theorem ping_pong_read_write_disjoint (step : Nat) :
+    step % 2 ≠ (step + 1) % 2 := by
+  omega
+
+/-- Composing `sense_barrier_iter_parity` across `T` chained CUDA-Graph replays
+    with `K` barriers per token starting from `ld_acquire(sense)` preserves exact
+    barrier epoch parity regardless of whether `K` is odd or even. -/
+theorem megakernel_chained_replay_sense_safe (start : Fin 2) (K T : Nat) :
+    flipN (T * K) start = (if (T * K) % 2 = 0 then start else flipSense start) :=
+  sense_barrier_iter_parity start (T * K)
+
 end Ult.Formal.MegakernelInvariants

@@ -16,7 +16,7 @@ void UltPulseOracle::reset() {
     ewma_acc_m4_ = 2.5;
     ewma_acc_m8_ = 4.0;
     seen_b1_ = seen_m4_ = seen_m8_ = 0;
-    consec_miss_ = skip_budget_ = 0;
+    consec_miss_ = skip_budget_ = reprobe_cd_ = 0;
 }
 
 uint64_t UltPulseOracle::hash_tokens(const int32_t* p, int n) {
@@ -86,22 +86,26 @@ void UltPulseOracle::index_all(const std::vector<int32_t>& history) {
     }
 }
 
-void UltPulseOracle::harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok) {
-    if (!ctx_tail || ctx_len < 2 || next_tok < 0) return;
+bool UltPulseOracle::harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok) {
+    if (!ctx_tail || ctx_len < 1 || next_tok < 0) return false;
     const int n_use = std::min(ctx_len, 4);
-    for (int n = 2; n <= n_use; ++n) {
+    /* Harvest n=1 bigrams through n=4 phrases with hit hysteresis to prevent thrashing. */
+    for (int n = 1; n <= n_use; ++n) {
         const uint64_t h = hash_tokens(ctx_tail + (ctx_len - n), n);
         const size_t idx = static_cast<size_t>(h) & (kLookaheadCap - 1);
         auto& e = la_table_[idx];
         if (e.hash == h && e.len == static_cast<uint8_t>(n) && e.next_tok == next_tok) {
             if (e.hits < 255) ++e.hits;
-        } else {
+        } else if (e.len == 0 || e.hits <= 1) {
             e.hash = h;
             e.len = static_cast<uint8_t>(n);
             e.next_tok = next_tok;
             e.hits = 1;
+        } else {
+            --e.hits;
         }
     }
+    return true;
 }
 
 bool UltPulseOracle::match_slice(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int n, uint32_t end_pos) const {
@@ -118,19 +122,26 @@ bool UltPulseOracle::match_slice(const std::vector<int32_t>& history, const int3
     return true;
 }
 
-int32_t UltPulseOracle::lookup_lookahead(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int& out_len) const {
+int UltPulseOracle::lookup_lookahead_multi(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int max_k, int32_t* out_toks, int* out_lens, bool allow_n1, int min_n1_hits) const {
+    int count = 0;
     const int total = static_cast<int>(history.size()) + extra_len;
     const int max_n = std::min(4, total);
-    for (int n = max_n; n >= 2; --n) {
+    const int min_n = allow_n1 ? 1 : 2;
+    for (int n = max_n; n >= min_n && count < max_k; --n) {
         const uint64_t h = hash_tail(history, extra, extra_len, n);
         const auto& e = la_table_[static_cast<size_t>(h) & (kLookaheadCap - 1)];
         if (e.hash == h && e.len == static_cast<uint8_t>(n) && e.next_tok >= 0) {
-            out_len = n;
-            return e.next_tok;
+            if (n == 1 && static_cast<int>(e.hits) < min_n1_hits) continue;
+            bool dup = false;
+            for (int i = 0; i < count; ++i) if (out_toks[i] == e.next_tok) { dup = true; break; }
+            if (!dup) {
+                out_toks[count] = e.next_tok;
+                if (out_lens) out_lens[count] = n;
+                ++count;
+            }
         }
     }
-    out_len = 0;
-    return -1;
+    return count;
 }
 
 int UltPulseOracle::query_candidates(
@@ -140,7 +151,11 @@ int UltPulseOracle::query_candidates(
     int                         max_k,
     int32_t*                    out_toks,
     int*                        out_best_n,
-    bool*                       out_from_la
+    bool*                       out_from_la,
+    int*                        out_cand_n,
+    bool*                       out_cand_is_la,
+    bool                        allow_n1_la,
+    int                         min_n1_hits
 ) const {
     int count = 0;
     if (out_best_n) *out_best_n = 0;
@@ -157,7 +172,9 @@ int UltPulseOracle::query_candidates(
         }
         if (count < max_k) {
             if (count == 0 && out_best_n) *out_best_n = n_len;
-            if (count == 0 && out_from_la) *out_from_la = is_la;
+            if (is_la && out_from_la) *out_from_la = true;
+            if (out_cand_n) out_cand_n[count] = n_len;
+            if (out_cand_is_la) out_cand_is_la[count] = is_la;
             out_toks[count++] = tok;
         }
     };
@@ -179,15 +196,17 @@ int UltPulseOracle::query_candidates(
             }
             idx = (idx + 1) & (kAutomatonCap - 1);
         }
-        /* Stop widening down to shorter n once we have strong n>=3 candidates. */
-        if (count > 0 && n >= 3) break;
+        /* Relaxed cutoff: keep collecting sibling branches unless we have a long exact match (n>=6)
+         * or already filled max_k candidates. */
+        if ((count > 0 && n >= 6) || (count >= max_k && n >= 3)) break;
     }
 
     if (count < max_k) {
-        int la_n = 0;
-        const int32_t la_tok = lookup_lookahead(history, extra, extra_len, la_n);
-        if (la_tok >= 0) {
-            push_unique(la_tok, la_n, true);
+        int32_t la_toks[4] = {};
+        int la_lens[4] = {};
+        const int n_la = lookup_lookahead_multi(history, extra, extra_len, max_k - count, la_toks, la_lens, allow_n1_la, min_n1_hits);
+        for (int i = 0; i < n_la; ++i) {
+            push_unique(la_toks[i], la_lens[i], true);
         }
     }
     return count;
@@ -205,20 +224,22 @@ int UltPulseOracle::choose_verify_width(int max_allowed_nodes, int best_match_n)
     const double tp_b1 = 1.0 / std::max(0.05, ewma_ms_b1_);
     const double tp_m4 = ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_);
     const double tp_m8 = (max_allowed_nodes >= 8) ? (ewma_acc_m8_ / std::max(0.05, ewma_ms_m8_)) : 0.0;
-    /* Strong match override: never permanently lock out genuine repeating spans (n >= 4),
-     * bounded after 6 consecutive losing probes to respect severe adversarial divergence. */
+    /* Strong repeating match (n >= 4): never permanently lock out genuine verbatim spans. */
     if (best_match_n >= 4 && !(consec_miss_ >= 6 && skip_budget_ > 0)) {
         if (max_allowed_nodes >= 8 && (seen_m8_ < 2 || tp_m8 >= tp_m4 * 1.02)) return 8;
         return 4;
     }
-    /* Short/noisy match (n in {2, 3}): honor cooldown, otherwise explore or re-probe M=4 once. */
     if (skip_budget_ > 0) return 1;
+    /* Medium match (n == 3): allow M=8 only when throughput clearly beats M=4 and B=1. */
+    if (best_match_n == 3) {
+        if (max_allowed_nodes >= 8 && (tp_m8 >= tp_m4 * 1.03 && tp_m8 >= tp_b1 * 0.98)) return 8;
+        if (seen_m4_ < 2 || tp_m4 >= tp_b1 * 0.98) return 4;
+        return (reprobe_cd_ == 0) ? 4 : 1;
+    }
+    /* Weak match (n == 1 or 2): NEVER force expensive M=8 probes! Re-probe M=4 sparingly. */
     if (seen_m4_ < 2) return 4;
-    if (max_allowed_nodes >= 8 && seen_m8_ < 2) return 8;
-    if (max_allowed_nodes >= 8 && tp_m8 >= tp_m4 * 1.02 && tp_m8 >= tp_b1 * 0.96) return 8;
-    if (tp_m4 >= tp_b1 * 0.96) return 4;
-    /* Re-probe M=4 once after cooldown expires so EWMA can adapt to regime changes. */
-    return 4;
+    if (tp_m4 >= tp_b1 * 0.98) return 4;
+    return (reprobe_cd_ == 0) ? 4 : 1;
 }
 
 void UltPulseOracle::update_telemetry(int M, int accepted_total, double step_ms, int step_count) {
@@ -229,33 +250,25 @@ void UltPulseOracle::update_telemetry(int M, int accepted_total, double step_ms,
         ++seen_b1_;
         const int dec = std::max(1, step_count);
         skip_budget_ = std::max(0, skip_budget_ - dec);
-    } else if (M == 4) {
-        ewma_ms_m4_  = (seen_m4_ == 0) ? step_ms : (ewma_ms_m4_ * (1.0 - kAlpha) + step_ms * kAlpha);
-        ewma_acc_m4_ = (seen_m4_ == 0) ? static_cast<double>(accepted_total)
-                                       : (ewma_acc_m4_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
-        ++seen_m4_;
+        reprobe_cd_  = std::max(0, reprobe_cd_ - dec);
+    } else if (M == 4 || M == 8) {
+        double& ems  = (M == 4) ? ewma_ms_m4_  : ewma_ms_m8_;
+        double& eacc = (M == 4) ? ewma_acc_m4_ : ewma_acc_m8_;
+        int&    seen = (M == 4) ? seen_m4_     : seen_m8_;
+        ems  = (seen == 0) ? step_ms : (ems * (1.0 - kAlpha) + step_ms * kAlpha);
+        eacc = (seen == 0) ? static_cast<double>(accepted_total)
+                           : (eacc * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
+        ++seen;
         const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
         const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
-        if (accepted_total <= 1 || inst_tp < tp_b1 * 0.96) {
+        if (accepted_total <= 1 || inst_tp < tp_b1 * 0.98) {
             ++consec_miss_;
-            if (consec_miss_ >= 3) skip_budget_ = 8;
+            if (consec_miss_ >= 2) skip_budget_ = 12;
+            reprobe_cd_ = 24;
         } else {
             consec_miss_ = 0;
             skip_budget_ = 0;
-        }
-    } else if (M == 8) {
-        ewma_ms_m8_  = (seen_m8_ == 0) ? step_ms : (ewma_ms_m8_ * (1.0 - kAlpha) + step_ms * kAlpha);
-        ewma_acc_m8_ = (seen_m8_ == 0) ? static_cast<double>(accepted_total)
-                                       : (ewma_acc_m8_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
-        ++seen_m8_;
-        const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
-        const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
-        if (accepted_total <= 1 || inst_tp < tp_b1 * 0.96) {
-            ++consec_miss_;
-            if (consec_miss_ >= 3) skip_budget_ = 8;
-        } else {
-            consec_miss_ = 0;
-            skip_budget_ = 0;
+            reprobe_cd_  = 0;
         }
     }
 }
@@ -267,7 +280,8 @@ int UltPulseOracle::build_tree(
     int                         target_nodes,
     int                         max_depth_allowed,
     ops::DeviceTreeMeta&        out_meta,
-    bool*                       out_used_lookahead
+    bool*                       out_used_lookahead,
+    uint8_t*                    out_from_la_mask
 ) const {
     std::memset(&out_meta, 0, sizeof(out_meta));
     for (int p = 0; p < ops::kMaxTreeNodes; ++p) out_meta.parent[p] = -1;
@@ -278,23 +292,21 @@ int UltPulseOracle::build_tree(
     out_meta.anc_mask[0] = 1u;
     out_meta.path_slot[0][0] = 0;
     if (out_used_lookahead) *out_used_lookahead = false;
+    if (out_from_la_mask) *out_from_la_mask = 0u;
 
     const int cap = std::min(ops::kMaxTreeNodes, target_nodes);
     if (cap <= 1 || max_depth_allowed <= 0) return 1;
 
-    int32_t root_cands[3] = {};
-    int best_n = 0;
-    bool from_la = false;
-    const int n_rc = query_candidates(history, nullptr, 0, (cap >= 8) ? 3 : 2, root_cands, &best_n, &from_la);
-    if (n_rc == 0) return 1;
-    if (from_la && out_used_lookahead) *out_used_lookahead = true;
-
     int n_nodes = 1;
-    int32_t path_buf[ops::kMaxTreeNodes] = {};
-    auto add_node = [&](int parent_id, int32_t tok) -> int {
+    uint8_t la_mask = 0u;
+    auto add_node = [&](int parent_id, int32_t tok, bool is_la) -> int {
         if (n_nodes >= cap) return -1;
         const int dep = static_cast<int>(out_meta.depth[parent_id]) + 1;
         if (dep > max_depth_allowed) return -1;
+        /* Avoid duplicate sibling tokens under same parent */
+        for (int j = parent_id + 1; j < n_nodes; ++j) {
+            if (out_meta.parent[j] == static_cast<int8_t>(parent_id) && out_meta.tokens[j] == tok) return -1;
+        }
         const int id = n_nodes++;
         out_meta.tokens[id] = tok;
         out_meta.parent[id] = static_cast<int8_t>(parent_id);
@@ -304,55 +316,100 @@ int UltPulseOracle::build_tree(
             out_meta.path_slot[id][d] = out_meta.path_slot[parent_id][d];
         }
         out_meta.path_slot[id][dep] = static_cast<int8_t>(id);
+        if (is_la) la_mask = static_cast<uint8_t>(la_mask | (1u << id));
         return id;
     };
 
-    /* Helper: extend a linear chain from `start_id` using `extra_chain[0..extra_len-1]`. */
-    auto extend_chain = [&](int start_id, int max_steps) {
-        int cur_id = start_id;
-        int len = 0;
-        int rev[ops::kMaxTreeNodes];
-        for (int p = cur_id; p > 0; p = out_meta.parent[p]) rev[len++] = p;
-        int elen = 0;
-        for (int i = len - 1; i >= 0; --i) path_buf[elen++] = out_meta.tokens[rev[i]];
+    /* Priority Best-First Multi-Depth Tree Builder (branches allowed at depths 0, 1, 2!). */
+    struct CandSlot {
+        int     parent_id;
+        int32_t tok;
+        int     score;
+        bool    is_la;
+        bool    used;
+    };
+    CandSlot frontier[32] = {};
+    int nf = 0;
 
-        for (int s = 0; s < max_steps && n_nodes < cap; ++s) {
-            int32_t cands[1] = {};
-            int cn = 0;
-            bool cla = false;
-            if (query_candidates(history, path_buf, elen, 1, cands, &cn, &cla) == 0) break;
-            if (cla && out_used_lookahead) *out_used_lookahead = true;
-            const int nid = add_node(cur_id, cands[0]);
-            if (nid < 0) break;
-            path_buf[elen++] = cands[0];
-            cur_id = nid;
+    auto push_frontier = [&](int node_id) {
+        const int dep = static_cast<int>(out_meta.depth[node_id]);
+        if (dep >= max_depth_allowed) return;
+        int32_t extra_buf[ops::kMaxTreeNodes] = {};
+        int elen = 0;
+        for (int d = 1; d <= dep; ++d) {
+            extra_buf[elen++] = out_meta.tokens[out_meta.path_slot[node_id][d]];
+        }
+        const int max_k = (dep == 0) ? ((cap >= 8) ? 3 : 2) : ((dep <= 2) ? 2 : 1);
+        int32_t cands[4] = {};
+        int     cn_arr[4] = {};
+        bool    cla_arr[4] = {};
+        int best_n = 0;
+        const int nc = query_candidates(history, extra_buf, elen, max_k, cands, &best_n, nullptr, cn_arr, cla_arr, true, 2);
+        for (int r = 0; r < nc && nf < 32; ++r) {
+            const int sc = cn_arr[r] * 16 + ((r == 0) ? 6 : 0) - dep * 2 + (cla_arr[r] ? 0 : 2);
+            frontier[nf++] = CandSlot{node_id, cands[r], sc, cla_arr[r], false};
         }
     };
 
-    /* Multi-branch allocation:
-     * - Single high-confidence root match -> deep linear chain up to cap-1 drafts!
-     * - Multiple root continuations -> balanced tree (primary chain + secondary/tertiary branches). */
-    const int n0 = add_node(0, root_cands[0]);
-    if (n0 < 0) return 1;
-
-    if (n_rc == 1) {
-        extend_chain(n0, cap - 2);
-    } else if (cap >= 8 && n_rc >= 2) {
-        const int primary_steps = (n_rc >= 3) ? 3 : 4;
-        extend_chain(n0, primary_steps);
-        const int n1 = add_node(0, root_cands[1]);
-        if (n1 >= 0 && n_nodes < cap) {
-            extend_chain(n1, (n_rc >= 3) ? 1 : 2);
+    push_frontier(0);
+    while (n_nodes < cap) {
+        int best_i = -1;
+        int best_s = -1000000;
+        for (int i = 0; i < nf; ++i) {
+            if (!frontier[i].used && frontier[i].score > best_s) {
+                best_s = frontier[i].score;
+                best_i = i;
+            }
         }
-        if (n_rc >= 3 && n_nodes < cap) {
-            add_node(0, root_cands[2]);
+        if (best_i < 0) break;
+        frontier[best_i].used = true;
+        const int nid = add_node(frontier[best_i].parent_id, frontier[best_i].tok, frontier[best_i].is_la);
+        if (nid >= 0) {
+            if (frontier[best_i].is_la && out_used_lookahead) *out_used_lookahead = true;
+            push_frontier(nid);
         }
-    } else {
-        /* cap == 4 with 2 root candidates: 0->1->2 + 0->3 */
-        extend_chain(n0, 1);
-        add_node(0, root_cands[1]);
     }
+    if (out_from_la_mask) *out_from_la_mask = la_mask;
+    return n_nodes;
+}
 
+int UltPulseOracle::fill_padding_with_lookahead(
+    const std::vector<int32_t>& history,
+    ops::DeviceTreeMeta&        meta,
+    int                         n_nodes,
+    int                         graph_m,
+    int                         max_depth_allowed,
+    uint8_t*                    out_from_la_mask
+) const {
+    const int cap = std::min(ops::kMaxTreeNodes, graph_m);
+    uint8_t la_mask = out_from_la_mask ? *out_from_la_mask : 0u;
+    for (int parent_id = 0; parent_id < n_nodes && n_nodes < cap; ++parent_id) {
+        const int dep = static_cast<int>(meta.depth[parent_id]);
+        if (dep >= max_depth_allowed) continue;
+        int32_t extra_buf[ops::kMaxTreeNodes] = {};
+        int elen = 0;
+        for (int d = 1; d <= dep; ++d) extra_buf[elen++] = meta.tokens[meta.path_slot[parent_id][d]];
+        int32_t la_toks[4] = {};
+        int la_lens[4] = {};
+        const int n_la = lookup_lookahead_multi(history, extra_buf, elen, 4, la_toks, la_lens, true, 1);
+        for (int i = 0; i < n_la && n_nodes < cap; ++i) {
+            bool dup = false;
+            for (int j = parent_id + 1; j < n_nodes; ++j) {
+                if (meta.parent[j] == static_cast<int8_t>(parent_id) && meta.tokens[j] == la_toks[i]) { dup = true; break; }
+            }
+            if (dup) continue;
+            const int id = n_nodes++;
+            const int ndep = dep + 1;
+            meta.tokens[id] = la_toks[i];
+            meta.parent[id] = static_cast<int8_t>(parent_id);
+            meta.depth[id]  = static_cast<int8_t>(ndep);
+            meta.anc_mask[id] = static_cast<uint8_t>(meta.anc_mask[parent_id] | (1u << id));
+            for (int d = 0; d < ndep; ++d) meta.path_slot[id][d] = meta.path_slot[parent_id][d];
+            meta.path_slot[id][ndep] = static_cast<int8_t>(id);
+            la_mask = static_cast<uint8_t>(la_mask | (1u << id));
+        }
+    }
+    if (out_from_la_mask) *out_from_la_mask = la_mask;
     return n_nodes;
 }
 

@@ -128,4 +128,280 @@ theorem valid_tree_child_chain_is_winning_path
   change ((winPath d : Nat) : Int) < ((winPath (d + 1) : Nat) : Int) at hp
   omega
 
+/-- Wave 3: Ascending ShortConv tree tap indexing matches B=1 ring slot when t < base
+    and stays strictly in [0, depth) for path_slot lookup when t >= base. -/
+theorem shortconv_tree_ascending_tap_in_bounds_and_ring_equiv
+    (base depth histLen k : Nat)
+    (_hh : histLen > 0) (hk : k < histLen) :
+    let pos := base + depth
+    (pos + k >= histLen →
+      (pos + k - histLen < base →
+        (pos + k - histLen) % histLen = (pos % histLen + k) % histLen) ∧
+      (pos + k - histLen ≥ base →
+        pos + k - histLen - base < depth)) := by
+  intro pos hge
+  constructor
+  · intro _hlt
+    have hsplit : pos + k = (pos + k - histLen) + histLen := by omega
+    calc (pos + k - histLen) % histLen
+        = ((pos + k - histLen) + histLen) % histLen := by rw [Nat.add_mod_right]
+      _ = (pos + k) % histLen := by rw [← hsplit]
+      _ = (pos % histLen + k) % histLen := by rw [Nat.add_mod]; rw [Nat.mod_eq_of_lt hk]
+  · intro _hgb
+    omega
+
+/-- Wave 3: Skipping KV compaction when winPath is identity (d -> d) preserves every slot. -/
+theorem commit_kv_skip_identity (base k : Nat) (winPath : Nat → Nat)
+    (hid : ∀ d, d < k → winPath d = d) :
+    ∀ d, d < k → base + winPath d = base + d := by
+  intro d hd
+  rw [hid d hd]
+
+/-- Wave 3: GPU-computed *d_pos = base_pos + accept_k strictly advances within max_ctx. -/
+theorem commit_gpu_pos_bounds (basePos acceptK M maxCtx : Nat)
+    (h1 : 1 ≤ acceptK) (h2 : acceptK ≤ M) (h3 : basePos + M ≤ maxCtx) :
+    basePos < basePos + acceptK ∧ basePos + acceptK ≤ maxCtx := by
+  omega
+
+/-- Wave 3: Double-buffered ping-pong slot indices are disjoint across adjacent steps and wrap at +2. -/
+theorem double_buffer_slot_disjoint (t : Nat) :
+    (t + 1) % 2 ≠ t % 2 ∧ (t + 2) % 2 = t % 2 := by
+  omega
+
+/-- Wave 3: Bijection between K-tiled coordinates (tileIdx, laneB) with laneB < 8 and flat block index b < nBlocks,
+    plus strict monotonicity of block visits within every lane across tiles (matches B=1 strided loop). -/
+theorem ktiled_m8_block_visit_bijection (nBlocks laneB tileIdx : Nat) (hl : laneB < 8) :
+    ((tileIdx * 8 + laneB) / 8 = tileIdx) ∧
+    ((tileIdx * 8 + laneB) % 8 = laneB) ∧
+    (∀ b : Nat, b < nBlocks → (b / 8) * 8 + (b % 8) = b ∧ b % 8 < 8) ∧
+    (∀ t1 t2 : Nat, t1 < t2 → t1 * 8 + laneB < t2 * 8 + laneB) := by
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro b _hb
+    omega
+  · intro t1 t2 hlt
+    omega
+
+/-- Wave 3: Priority best-first tree attachment (node n attached to p < n) preserves ValidTree
+    and keeps depth bounded by node index. -/
+theorem priority_tree_step_preserves_valid
+    (n p maxDepth : Nat) (parent : Nat → Int) (depth : Nat → Nat)
+    (ht : ValidTree n parent) (hp : p < n)
+    (hdp : depth p ≤ p) (hlim : depth p + 1 ≤ maxDepth) :
+    let parent' := fun m => if m = n then Int.ofNat p else parent m
+    let depth'  := fun m => if m = n then depth p + 1 else depth m
+    ValidTree (n + 1) parent' ∧ depth' n ≤ maxDepth ∧ depth' n ≤ n := by
+  intro parent' depth'
+  have hn_pos : 0 < n := by omega
+  have hvalid : ValidTree (n + 1) parent' := by
+    refine ⟨by omega, ?_, ?_⟩
+    · show (if (0 : Nat) = n then Int.ofNat p else parent 0) = -1
+      have h0ne : (0 : Nat) ≠ n := by omega
+      simp [h0ne, ht.2.1]
+    · intro m hm_pos hm_lt
+      by_cases hmn : m = n
+      · subst hmn
+        show (0 : Int) ≤ (if m = m then Int.ofNat p else parent m) ∧
+             (if m = m then Int.ofNat p else parent m) < Int.ofNat m
+        simp only [ite_true]
+        exact ⟨Int.natCast_nonneg p, Int.ofNat_lt.mpr hp⟩
+      · show (0 : Int) ≤ (if m = n then Int.ofNat p else parent m) ∧
+             (if m = n then Int.ofNat p else parent m) < Int.ofNat m
+        simp only [hmn, ite_false]
+        exact ht.2.2 m hm_pos (by omega)
+  refine ⟨hvalid, ?_, ?_⟩
+  · show (if n = n then depth p + 1 else depth n) ≤ maxDepth
+    simp only [ite_true]
+    exact hlim
+  · show (if n = n then depth p + 1 else depth n) ≤ n
+    simp only [ite_true]
+    omega
+
+/-- Wave 3: Integer-scaled speculative drafting break-even bound (all terms in hundredths of a B=1 step).
+    When K drafts cost K * c and verify costs v, net speedup > 1x holds iff E > K * c + v (slack E - (K * c + v) >= 1).
+    Concrete Q2_K-as-draft instance: c=68, v=115, K=2, E=214 -> cycle=251 > 214 (shortfall of 37 hundredths < 1x). -/
+theorem spec_draft_breakeven_bound (K c v E : Nat) :
+    (E > K * c + v ↔ 1 ≤ E - (K * c + v)) ∧
+    (2 * 68 + 115 = 251 ∧ 251 - 214 = 37 ∧ 214 < 2 * 68 + 115) := by
+  omega
+
+/-- Wave 3: Zero-conflict bijective SMEM swizzle for N=64 Q8_1 blocks (512 int32 = 2,048 B/tok).
+    Proves in-bounds (< 512), bijectivity on [0..63]x[0..7], and 32/32 distinct SMEM banks
+    across all 32 warp lanes for BOTH Q4_K (b_lane, c) and Q6_K (b_lane, n, sub). -/
+def xorBit (x b : Nat) : Nat :=
+  if b = 0 then x else if x % 2 = 0 then x + 1 else x - 1
+
+private theorem xorBit_lt (x b n : Nat) (hn : n % 2 = 0) (hx : x < n) : xorBit x b < n := by
+  unfold xorBit
+  split
+  · exact hx
+  · split <;> omega
+
+private theorem xorBit_inj (x1 x2 b : Nat) (h : xorBit x1 b = xorBit x2 b) : x1 = x2 := by
+  unfold xorBit at h
+  split at h
+  · exact h
+  · split at h <;> split at h <;> omega
+
+def swizQ8_64 (q xi : Nat) : Nat :=
+  (xi % 4) * 128 + (q % 2) * 64 + ((xi / 4) % 2) * 32 + xorBit ((q / 2) % 32) ((xi / 4) % 2)
+
+theorem swiz_q8_64_bijective_and_bank_free :
+    (∀ q < 64, ∀ xi < 8, swizQ8_64 q xi < 512) ∧
+    (∀ q1 < 64, ∀ xi1 < 8, ∀ q2 < 64, ∀ xi2 < 8,
+      swizQ8_64 q1 xi1 = swizQ8_64 q2 xi2 → q1 = q2 ∧ xi1 = xi2) ∧
+    (∀ k < 2, ∀ xi < 8, ∀ b1 < 8, ∀ c1 < 4, ∀ b2 < 8, ∀ c2 < 4,
+      swizQ8_64 (8 * b1 + 2 * c1 + k) xi % 32 = swizQ8_64 (8 * b2 + 2 * c2 + k) xi % 32 →
+      b1 = b2 ∧ c1 = c2) ∧
+    (∀ k < 4, ∀ j < 4, ∀ b1 < 8, ∀ n1 < 2, ∀ s1 < 2, ∀ b2 < 8, ∀ n2 < 2, ∀ s2 < 2,
+      swizQ8_64 (8 * b1 + 4 * n1 + k) (4 * s1 + j) % 32 =
+      swizQ8_64 (8 * b2 + 4 * n2 + k) (4 * s2 + j) % 32 →
+      b1 = b2 ∧ n1 = n2 ∧ s1 = s2) := by
+  have hxb_lt : ∀ q xi, xorBit ((q / 2) % 32) ((xi / 4) % 2) < 32 :=
+    fun q xi => xorBit_lt _ _ 32 (by omega) (by omega)
+  have hmod32 : ∀ q xi, swizQ8_64 q xi % 32 = xorBit ((q / 2) % 32) ((xi / 4) % 2) := by
+    intro q xi
+    have hlt := hxb_lt q xi
+    unfold swizQ8_64
+    omega
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro q hq xi hxi
+    have hlt := hxb_lt q xi
+    unfold swizQ8_64; omega
+  · intro q1 hq1 xi1 hxi1 q2 hq2 xi2 hxi2 heq
+    have h1 := hxb_lt q1 xi1
+    have h2 := hxb_lt q2 xi2
+    unfold swizQ8_64 at heq
+    have hb_eq : (xi1 / 4) % 2 = (xi2 / 4) % 2 := by omega
+    have hxor_eq : xorBit ((q1 / 2) % 32) ((xi1 / 4) % 2) = xorBit ((q2 / 2) % 32) ((xi2 / 4) % 2) := by omega
+    rw [hb_eq] at hxor_eq
+    have hqhalf : (q1 / 2) % 32 = (q2 / 2) % 32 := xorBit_inj _ _ _ hxor_eq
+    omega
+  · intro k hk xi hxi b1 hb1 c1 hc1 b2 hb2 c2 hc2 heq
+    rw [hmod32, hmod32] at heq
+    have hqhalf := xorBit_inj _ _ _ heq
+    omega
+  · intro k hk j hj b1 hb1 n1 hn1 s1 hs1 b2 hb2 n2 hn2 s2 hs2 heq
+    rw [hmod32, hmod32] at heq
+    have hs1_eq : ((4 * s1 + j) / 4) % 2 = s1 := by omega
+    have hs2_eq : ((4 * s2 + j) / 4) % 2 = s2 := by omega
+    rw [hs1_eq, hs2_eq] at heq
+    have h1 : ((8 * b1 + 4 * n1 + k) / 2) % 32 = 4 * b1 + 2 * n1 + k / 2 := by omega
+    have h2 : ((8 * b2 + 4 * n2 + k) / 2) % 32 = 4 * b2 + 2 * n2 + k / 2 := by omega
+    rw [h1, h2] at heq
+    unfold xorBit at heq
+    cases hs1' : s1 with
+    | zero =>
+      cases hs2' : s2 with
+      | zero => simp [hs1', hs2'] at heq; omega
+      | succ s2p =>
+        have : s2p = 0 := by omega
+        subst this
+        simp [hs1', hs2'] at heq
+        split at heq <;> omega
+    | succ s1p =>
+      have : s1p = 0 := by omega
+      subst this
+      cases hs2' : s2 with
+      | zero =>
+        simp [hs1', hs2'] at heq
+        split at heq <;> omega
+      | succ s2p =>
+        have : s2p = 0 := by omega
+        subst this
+        simp [hs1', hs2'] at heq
+        split at heq <;> split at heq <;> omega
+
+/-- Wave 3: Zero-conflict bijective SMEM swizzle for N=32 Q8_1 blocks (256 int32 = 1,024 B/tok).
+    Proves in-bounds (< 256), bijectivity on [0..31]x[0..7], and 32/32 distinct SMEM banks
+    across all 32 warp lanes for BOTH Q4_K SmallK and Q6_K SmallK. -/
+def swizQ8_32 (q xi : Nat) : Nat :=
+  (xi % 2) * 128 + (q % 4) * 32 + ((q / 4) % 8) * 4 + ((xi / 4) % 2) * 2 +
+  xorBit ((xi / 2) % 2) ((q / 2) % 2)
+
+theorem swiz_q8_32_bijective_and_bank_free :
+    (∀ q < 32, ∀ xi < 8, swizQ8_32 q xi < 256) ∧
+    (∀ q1 < 32, ∀ xi1 < 8, ∀ q2 < 32, ∀ xi2 < 8,
+      swizQ8_32 q1 xi1 = swizQ8_32 q2 xi2 → q1 = q2 ∧ xi1 = xi2) ∧
+    (∀ k < 2, ∀ j < 4, ∀ b1 < 4, ∀ c1 < 4, ∀ h1 < 2, ∀ b2 < 4, ∀ c2 < 4, ∀ h2 < 2,
+      swizQ8_32 (8 * b1 + 2 * c1 + k) (4 * h1 + j) % 32 =
+      swizQ8_32 (8 * b2 + 2 * c2 + k) (4 * h2 + j) % 32 →
+      b1 = b2 ∧ c1 = c2 ∧ h1 = h2) ∧
+    (∀ k < 4, ∀ j < 2, ∀ b1 < 4, ∀ n1 < 2, ∀ s1 < 2, ∀ hi1 < 2,
+      ∀ b2 < 4, ∀ n2 < 2, ∀ s2 < 2, ∀ hi2 < 2,
+      swizQ8_32 (8 * b1 + 4 * n1 + k) (4 * s1 + 2 * hi1 + j) % 32 =
+      swizQ8_32 (8 * b2 + 4 * n2 + k) (4 * s2 + 2 * hi2 + j) % 32 →
+      b1 = b2 ∧ n1 = n2 ∧ s1 = s2 ∧ hi1 = hi2) := by
+  have hxb_lt : ∀ q xi, xorBit ((xi / 2) % 2) ((q / 2) % 2) < 2 :=
+    fun q xi => xorBit_lt _ _ 2 (by omega) (by omega)
+  have hmod32 : ∀ q xi, swizQ8_32 q xi % 32 =
+      ((q / 4) % 8) * 4 + ((xi / 4) % 2) * 2 + xorBit ((xi / 2) % 2) ((q / 2) % 2) := by
+    intro q xi
+    have hlt := hxb_lt q xi
+    unfold swizQ8_32
+    omega
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro q hq xi hxi
+    have hlt := hxb_lt q xi
+    unfold swizQ8_32; omega
+  · intro q1 hq1 xi1 hxi1 q2 hq2 xi2 hxi2 heq
+    have h1 := hxb_lt q1 xi1
+    have h2 := hxb_lt q2 xi2
+    unfold swizQ8_32 at heq
+    have hlow1 : ((q1 / 4) % 8) * 4 + ((xi1 / 4) % 2) * 2 + xorBit ((xi1 / 2) % 2) ((q1 / 2) % 2) < 32 := by omega
+    have hlow2 : ((q2 / 4) % 8) * 4 + ((xi2 / 4) % 2) * 2 + xorBit ((xi2 / 2) % 2) ((q2 / 2) % 2) < 32 := by omega
+    have hhi1 : (xi1 % 2) * 4 + q1 % 4 = (xi2 % 2) * 4 + q2 % 4 := by omega
+    have hlo_eq : ((q1 / 4) % 8) * 4 + ((xi1 / 4) % 2) * 2 + xorBit ((xi1 / 2) % 2) ((q1 / 2) % 2) =
+                  ((q2 / 4) % 8) * 4 + ((xi2 / 4) % 2) * 2 + xorBit ((xi2 / 2) % 2) ((q2 / 2) % 2) := by omega
+    have hq_mod4 : q1 % 4 = q2 % 4 := by omega
+    have hq_div4 : (q1 / 4) % 8 = (q2 / 4) % 8 := by omega
+    have hq_eq : q1 = q2 := by omega
+    subst hq_eq
+    have hxi_mod2 : xi1 % 2 = xi2 % 2 := by omega
+    have hxi_div4 : (xi1 / 4) % 2 = (xi2 / 4) % 2 := by omega
+    have hxor_eq : xorBit ((xi1 / 2) % 2) ((q1 / 2) % 2) = xorBit ((xi2 / 2) % 2) ((q1 / 2) % 2) := by omega
+    have hxi2_eq : (xi1 / 2) % 2 = (xi2 / 2) % 2 := xorBit_inj _ _ _ hxor_eq
+    omega
+  · intro k hk j hj b1 hb1 c1 hc1 h1 hh1 b2 hb2 c2 hc2 h2 hh2 heq
+    rw [hmod32, hmod32] at heq
+    have x1 := hxb_lt (8 * b1 + 2 * c1 + k) (4 * h1 + j)
+    have x2 := hxb_lt (8 * b2 + 2 * c2 + k) (4 * h2 + j)
+    have h_eq : h1 = h2 := by omega
+    have hbc_div : 2 * b1 + c1 / 2 = 2 * b2 + c2 / 2 := by omega
+    have hb_eq : b1 = b2 := by omega
+    have hc_div : c1 / 2 = c2 / 2 := by omega
+    have hxor : xorBit ((j / 2) % 2) (c1 % 2) = xorBit ((j / 2) % 2) (c2 % 2) := by
+      have p1 : ((4 * h1 + j) / 2) % 2 = (j / 2) % 2 := by omega
+      have p2 : ((4 * h2 + j) / 2) % 2 = (j / 2) % 2 := by omega
+      have q1 : ((8 * b1 + 2 * c1 + k) / 2) % 2 = c1 % 2 := by omega
+      have q2 : ((8 * b2 + 2 * c2 + k) / 2) % 2 = c2 % 2 := by omega
+      have : xorBit ((4 * h1 + j) / 2 % 2) ((8 * b1 + 2 * c1 + k) / 2 % 2) =
+             xorBit ((4 * h2 + j) / 2 % 2) ((8 * b2 + 2 * c2 + k) / 2 % 2) := by omega
+      rw [p1, p2, q1, q2] at this
+      exact this
+    have hc_mod : c1 % 2 = c2 % 2 := by
+      have hm1 := Nat.mod_two_eq_zero_or_one c1
+      have hm2 := Nat.mod_two_eq_zero_or_one c2
+      have hjm := Nat.mod_two_eq_zero_or_one (j / 2)
+      rcases hm1 with hm1 | hm1 <;> rcases hm2 with hm2 | hm2 <;>
+        rcases hjm with hjm | hjm <;> simp [xorBit, hm1, hm2, hjm] at hxor ⊢
+    exact ⟨hb_eq, by omega, h_eq⟩
+  · intro k hk j hj b1 hb1 n1 hn1 s1 hs1 hi1 hhi1 b2 hb2 n2 hn2 s2 hs2 hi2 hhi2 heq
+    rw [hmod32, hmod32] at heq
+    have x1 := hxb_lt (8 * b1 + 4 * n1 + k) (4 * s1 + 2 * hi1 + j)
+    have x2 := hxb_lt (8 * b2 + 4 * n2 + k) (4 * s2 + 2 * hi2 + j)
+    have hb_eq : b1 = b2 := by omega
+    have hn_eq : n1 = n2 := by omega
+    have hs_eq : s1 = s2 := by omega
+    have hxor : xorBit hi1 ((k / 2) % 2) = xorBit hi2 ((k / 2) % 2) := by
+      have p1 : ((4 * s1 + 2 * hi1 + j) / 2) % 2 = hi1 := by omega
+      have p2 : ((4 * s2 + 2 * hi2 + j) / 2) % 2 = hi2 := by omega
+      have q1 : ((8 * b1 + 4 * n1 + k) / 2) % 2 = (k / 2) % 2 := by omega
+      have q2 : ((8 * b2 + 4 * n2 + k) / 2) % 2 = (k / 2) % 2 := by omega
+      have : xorBit ((4 * s1 + 2 * hi1 + j) / 2 % 2) ((8 * b1 + 4 * n1 + k) / 2 % 2) =
+             xorBit ((4 * s2 + 2 * hi2 + j) / 2 % 2) ((8 * b2 + 4 * n2 + k) / 2 % 2) := by omega
+      rw [p1, p2, q1, q2] at this
+      exact this
+    have hhi_eq : hi1 = hi2 := xorBit_inj _ _ _ hxor
+    exact ⟨hb_eq, hn_eq, hs_eq, hhi_eq⟩
+
 end Ult.Formal.SpeculativeTreeCascade

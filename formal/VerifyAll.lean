@@ -65,6 +65,8 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.smem_q8_soa_8192_fits_48k
 #print axioms Ult.Formal.MegakernelInvariants.smem_q8_soa_4608_fits_8cta
 #print axioms Ult.Formal.MegakernelInvariants.lm_head_28sm_grid_balanced
+#print axioms Ult.Formal.MegakernelInvariants.ping_pong_read_write_disjoint
+#print axioms Ult.Formal.MegakernelInvariants.megakernel_chained_replay_sense_safe
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
@@ -171,3 +173,12 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.tree_conv_commit_slot_in_bounds
 #print axioms Ult.Formal.SpeculativeTreeCascade.verifyTree_exact_step_equivalence
 #print axioms Ult.Formal.SpeculativeTreeCascade.valid_tree_child_chain_is_winning_path
+#print axioms Ult.Formal.SpeculativeTreeCascade.shortconv_tree_ascending_tap_in_bounds_and_ring_equiv
+#print axioms Ult.Formal.SpeculativeTreeCascade.commit_kv_skip_identity
+#print axioms Ult.Formal.SpeculativeTreeCascade.commit_gpu_pos_bounds
+#print axioms Ult.Formal.SpeculativeTreeCascade.double_buffer_slot_disjoint
+#print axioms Ult.Formal.SpeculativeTreeCascade.ktiled_m8_block_visit_bijection
+#print axioms Ult.Formal.SpeculativeTreeCascade.priority_tree_step_preserves_valid
+#print axioms Ult.Formal.SpeculativeTreeCascade.spec_draft_breakeven_bound
+#print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_64_bijective_and_bank_free
+#print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_32_bijective_and_bank_free
