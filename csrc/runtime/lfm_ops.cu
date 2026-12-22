@@ -269,10 +269,24 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
     float inv_post = 1.0f;
     if constexpr (FusePostNorm) {
         float sqp = 0.0f;
-        for (int i = tid; i < n_embd; i += 256) {
-            const float bv = ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i]));
-            if (n_embd <= 2048) s_x[i] = bv;
-            sqp = fmaf(bv, bv, sqp);
+        const bool vec_p = ((n_embd & 1) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(b_bf16) & 3u) == 0u);
+        if (vec_p) {
+            const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_bf16);
+            const int n2 = n_embd >> 1;
+            for (int i2 = tid; i2 < n2; i2 += 256) {
+                const uint32_t pk = b2[i2];
+                const float bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk & 0xFFFFu)));
+                const float bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk >> 16)));
+                if (n_embd <= 2048) { s_x[i2 * 2] = bv0; s_x[i2 * 2 + 1] = bv1; }
+                sqp = fmaf(bv0, bv0, fmaf(bv1, bv1, sqp));
+            }
+        } else {
+            for (int i = tid; i < n_embd; i += 256) {
+                const float bv = ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i]));
+                if (n_embd <= 2048) s_x[i] = bv;
+                sqp = fmaf(bv, bv, sqp);
+            }
         }
         sqp = ult::warp_reduce_sum(sqp);
         if (lid == 0) s_red[wid] = sqp;
@@ -290,23 +304,62 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
     }
 
     float sq = 0.0f;
-    for (int i = tid; i < n_embd; i += 256) {
-        float v = ult::finite_or_zero(ult::bf16_to_f32(a_bf16[i]));
-        if constexpr (FuseResidual) {
-            float bv = FusePostNorm
-                ? ((n_embd <= 2048 ? s_x[i] : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i])))
-                   * inv_post * ult::finite_or_zero(w_post_f32[i]))
-                : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i]));
-            if constexpr (FusePostNorm) {
-                bv = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(bv)));
+    const bool vec_a = ((n_embd & 1) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(a_bf16) & 3u) == 0u) &&
+                       (!FuseResidual || (((reinterpret_cast<uintptr_t>(b_bf16) & 3u) == 0u) &&
+                                          ((reinterpret_cast<uintptr_t>(out_resid_bf16) & 3u) == 0u)));
+    if (vec_a) {
+        const uint32_t* a2 = reinterpret_cast<const uint32_t*>(a_bf16);
+        const uint32_t* b2 = FuseResidual ? reinterpret_cast<const uint32_t*>(b_bf16) : nullptr;
+        uint32_t*       o2 = FuseResidual ? reinterpret_cast<uint32_t*>(out_resid_bf16) : nullptr;
+        const int n2 = n_embd >> 1;
+        for (int i2 = tid; i2 < n2; i2 += 256) {
+            const uint32_t ap = a2[i2];
+            float v0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap & 0xFFFFu)));
+            float v1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap >> 16)));
+            if constexpr (FuseResidual) {
+                float bv0, bv1;
+                if constexpr (FusePostNorm) {
+                    const uint32_t bp = (n_embd <= 2048) ? 0u : b2[i2];
+                    const float rb0 = (n_embd <= 2048) ? s_x[i2 * 2] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
+                    const float rb1 = (n_embd <= 2048) ? s_x[i2 * 2 + 1] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2]))));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2 + 1]))));
+                } else {
+                    const uint32_t bp = b2[i2];
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
+                }
+                v0 = ult::finite_or_zero(v0 + bv0);
+                v1 = ult::finite_or_zero(v1 + bv1);
+                const uint16_t vb0 = ult::f32_to_bf16(v0);
+                const uint16_t vb1 = ult::f32_to_bf16(v1);
+                o2[i2] = static_cast<uint32_t>(vb0) | (static_cast<uint32_t>(vb1) << 16);
+                v0 = ult::finite_or_zero(ult::bf16_to_f32(vb0));
+                v1 = ult::finite_or_zero(ult::bf16_to_f32(vb1));
             }
-            v = ult::finite_or_zero(v + bv);
-            const uint16_t vb = ult::f32_to_bf16(v);
-            out_resid_bf16[i] = vb;
-            v = ult::finite_or_zero(ult::bf16_to_f32(vb));
+            if (n_embd <= 2048) { s_x[i2 * 2] = v0; s_x[i2 * 2 + 1] = v1; }
+            sq = fmaf(v0, v0, fmaf(v1, v1, sq));
         }
-        if (n_embd <= 2048) s_x[i] = v;
-        sq = fmaf(v, v, sq);
+    } else {
+        for (int i = tid; i < n_embd; i += 256) {
+            float v = ult::finite_or_zero(ult::bf16_to_f32(a_bf16[i]));
+            if constexpr (FuseResidual) {
+                float bv = FusePostNorm
+                    ? ((n_embd <= 2048 ? s_x[i] : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i])))
+                       * inv_post * ult::finite_or_zero(w_post_f32[i]))
+                    : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i]));
+                if constexpr (FusePostNorm) {
+                    bv = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(bv)));
+                }
+                v = ult::finite_or_zero(v + bv);
+                const uint16_t vb = ult::f32_to_bf16(v);
+                out_resid_bf16[i] = vb;
+                v = ult::finite_or_zero(ult::bf16_to_f32(vb));
+            }
+            if (n_embd <= 2048) s_x[i] = v;
+            sq = fmaf(v, v, sq);
+        }
     }
     sq = ult::warp_reduce_sum(sq);
     if (lid == 0) s_red[wid] = sq;
@@ -529,39 +582,81 @@ void gqa_splitk_f16_stage1_kernel(
     __syncthreads();
 
     const int kvh = qh / (n_q / n_kv);
-    const int d0 = lid, d1 = lid + 32, d2 = lid + 64, d3 = lid + 96;
+    const size_t kv_row_stride = static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim);
     float m_val = -FLT_MAX;
     float l_val = 0.0f;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
-    const size_t kv_row_stride = static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim);
-    for (int t = lo + wid; t < hi; t += 4) {
-        const size_t off = static_cast<size_t>(t) * kv_row_stride + static_cast<size_t>(kvh) * head_dim;
-        const uint16_t* kp = k_cache_f16 + off;
-        const uint16_t* vp = v_cache_f16 + off;
+    if (head_dim == 64 || head_dim == 128) {
+        /* Vectorized coalesced half2/uint2 path (64-bit/32-bit K/V loads, zero scalar stalls). */
+        const int d_base = lid * 2;
+        const float q0 = s_q[d_base + 0];
+        const float q1 = s_q[d_base + 1];
+        const float q2 = (head_dim == 128) ? s_q[64 + d_base + 0] : 0.0f;
+        const float q3 = (head_dim == 128) ? s_q[64 + d_base + 1] : 0.0f;
+        for (int t = lo + wid; t < hi; t += 4) {
+            const size_t off = static_cast<size_t>(t) * kv_row_stride + static_cast<size_t>(kvh) * head_dim;
+            const __half2* kp2 = reinterpret_cast<const __half2*>(k_cache_f16 + off);
+            const __half2* vp2 = reinterpret_cast<const __half2*>(v_cache_f16 + off);
+            const __half2 kh0 = __ldg(kp2 + lid);
+            float dot = fmaf(q0, __low2float(kh0), q1 * __high2float(kh0));
+            __half2 kh1{};
+            if (head_dim == 128) {
+                kh1 = __ldg(kp2 + 32 + lid);
+                dot = fmaf(q2, __low2float(kh1), fmaf(q3, __high2float(kh1), dot));
+            }
+            dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
 
-        float dot = 0.0f;
-        if (d0 < head_dim) dot = fmaf(s_q[d0], ult::f16_to_f32(kp[d0]), dot);
-        if (d1 < head_dim) dot = fmaf(s_q[d1], ult::f16_to_f32(kp[d1]), dot);
-        if (d2 < head_dim) dot = fmaf(s_q[d2], ult::f16_to_f32(kp[d2]), dot);
-        if (d3 < head_dim) dot = fmaf(s_q[d3], ult::f16_to_f32(kp[d3]), dot);
-        dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = __expf(m_val - m_new);
+            const float p     = __expf(dot - m_new);
+            l_val = fmaf(l_val, alpha, p);
+            m_val = m_new;
 
-        const float m_new = fmaxf(m_val, dot);
-        const float alpha = __expf(m_val - m_new);
-        const float p     = __expf(dot - m_new);
-        l_val = fmaf(l_val, alpha, p);
-        m_val = m_new;
-        if (d0 < head_dim) o0 = fmaf(o0, alpha, p * ult::f16_to_f32(vp[d0]));
-        if (d1 < head_dim) o1 = fmaf(o1, alpha, p * ult::f16_to_f32(vp[d1]));
-        if (d2 < head_dim) o2 = fmaf(o2, alpha, p * ult::f16_to_f32(vp[d2]));
-        if (d3 < head_dim) o3 = fmaf(o3, alpha, p * ult::f16_to_f32(vp[d3]));
+            const __half2 vh0 = __ldg(vp2 + lid);
+            o0 = fmaf(o0, alpha, p * __low2float(vh0));
+            o1 = fmaf(o1, alpha, p * __high2float(vh0));
+            if (head_dim == 128) {
+                const __half2 vh1 = __ldg(vp2 + 32 + lid);
+                o2 = fmaf(o2, alpha, p * __low2float(vh1));
+                o3 = fmaf(o3, alpha, p * __high2float(vh1));
+            }
+        }
+        s_acc[wid][d_base + 0] = o0;
+        s_acc[wid][d_base + 1] = o1;
+        if (head_dim == 128) {
+            s_acc[wid][64 + d_base + 0] = o2;
+            s_acc[wid][64 + d_base + 1] = o3;
+        }
+    } else {
+        const int d0 = lid, d1 = lid + 32, d2 = lid + 64, d3 = lid + 96;
+        for (int t = lo + wid; t < hi; t += 4) {
+            const size_t off = static_cast<size_t>(t) * kv_row_stride + static_cast<size_t>(kvh) * head_dim;
+            const uint16_t* kp = k_cache_f16 + off;
+            const uint16_t* vp = v_cache_f16 + off;
+
+            float dot = 0.0f;
+            if (d0 < head_dim) dot = fmaf(s_q[d0], ult::f16_to_f32(__ldg(kp + d0)), dot);
+            if (d1 < head_dim) dot = fmaf(s_q[d1], ult::f16_to_f32(__ldg(kp + d1)), dot);
+            if (d2 < head_dim) dot = fmaf(s_q[d2], ult::f16_to_f32(__ldg(kp + d2)), dot);
+            if (d3 < head_dim) dot = fmaf(s_q[d3], ult::f16_to_f32(__ldg(kp + d3)), dot);
+            dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = __expf(m_val - m_new);
+            const float p     = __expf(dot - m_new);
+            l_val = fmaf(l_val, alpha, p);
+            m_val = m_new;
+            if (d0 < head_dim) o0 = fmaf(o0, alpha, p * ult::f16_to_f32(__ldg(vp + d0)));
+            if (d1 < head_dim) o1 = fmaf(o1, alpha, p * ult::f16_to_f32(__ldg(vp + d1)));
+            if (d2 < head_dim) o2 = fmaf(o2, alpha, p * ult::f16_to_f32(__ldg(vp + d2)));
+            if (d3 < head_dim) o3 = fmaf(o3, alpha, p * ult::f16_to_f32(__ldg(vp + d3)));
+        }
+        if (d0 < head_dim) s_acc[wid][d0] = o0;
+        if (d1 < head_dim) s_acc[wid][d1] = o1;
+        if (d2 < head_dim) s_acc[wid][d2] = o2;
+        if (d3 < head_dim) s_acc[wid][d3] = o3;
     }
-
-    if (d0 < head_dim) s_acc[wid][d0] = o0;
-    if (d1 < head_dim) s_acc[wid][d1] = o1;
-    if (d2 < head_dim) s_acc[wid][d2] = o2;
-    if (d3 < head_dim) s_acc[wid][d3] = o3;
     if (lid == 0) { s_m[wid] = m_val; s_l[wid] = l_val; }
     __syncthreads();
 

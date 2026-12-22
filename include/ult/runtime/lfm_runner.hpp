@@ -3,6 +3,8 @@
 
 #include "ult/runtime/bpe_tokenizer.hpp"
 #include "ult/runtime/gguf_loader.hpp"
+#include "ult/runtime/lfm_ops_tree.cuh"
+#include "ult/runtime/pulse_cascade.hpp"
 #include "ult/runtime/sampler.hpp"
 #include "ult/core/ult_types.h"
 
@@ -75,13 +77,19 @@ public:
     bool    step_batch(const int32_t* tokens, int M, bool compute_logits, int32_t* out_argmax, bool save_conv_snap = false);
     /* Rolls back KV/conv state from a speculative verify batch of length M at base_pos to accept_k in [0..M]. */
     void    rollback_after_batch(int base_pos, int accept_k);
-    /* Batched M=4 prefill skipping LM head on intermediate tokens 0..N-2. */
+    /* Chunked M=256 INT8 Tensor-Core Flash Prefill (v0.2.1). */
     int32_t prefill(const std::vector<int32_t>& prompt_ids);
+    /* Legacy v0.2 M=4 prefill kept for paired A/B comparison in --bench-prefill. */
+    int32_t prefill_m4(const std::vector<int32_t>& prompt_ids);
     int32_t prefill_token_by_token(const std::vector<int32_t>& prompt_ids);
     int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0);
     /* Lossless M=4 suffix-trie speculative greedy decode with O(1) ShortConv rollback and B=1 fallback on miss. */
     int32_t generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
                                  std::vector<int32_t>& out_tokens, SpecStats* stats = nullptr);
+    /* v0.2.1 Ult-Pulse: Lossless CUDA-Graph M=4/M=8 tree speculative greedy decode with
+     * multi-branch automaton + self-harvested lookahead pool + adaptive throughput bandit gate. */
+    int32_t generate_spec_pulse(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
+                                std::vector<int32_t>& out_tokens, PulseStats* stats = nullptr);
 
     /* Sampled generation (uses pure C++20 Sampler when temperature > 0). */
     int32_t generate_sampled(int32_t first_tok, int n_gen, const SamplerConfig& scfg,
@@ -101,10 +109,15 @@ public:
 
 private:
     bool build_decode_graph();
+    bool build_tree_verify_graphs();
+    bool record_tree_verify_ops(int M);
+    bool step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok);
+    bool launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int N, int K);
     void cleanup();
     bool record_decode_ops(bool chain_gpu);
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
     bool launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
+    bool launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true, bool repack_q6k_soa = true);
 
     bool              state_dirty_ = false; /* True after EOS mid-batch; cleared by reset_state() */
@@ -147,7 +160,7 @@ private:
     int32_t*   d_argmax_idx_ = nullptr; /* [128] */
     int32_t*   d_gen_ring_   = nullptr; /* [kGenRingCap] */
     int32_t*   d_gen_idx_    = nullptr; /* [1] */
-    /* M=4 batch / speculative verify scratch buffers */
+    /* M=8 Ult-Pulse tree verify scratch buffers + M=256 TC chunked prefill scratch buffers */
     uint16_t*  d_x4_          = nullptr;
     uint16_t*  d_tmp4_        = nullptr;
     uint16_t*  d_q4_          = nullptr;
@@ -159,16 +172,40 @@ private:
     BlockQ8_1* d_ff_q8_4_     = nullptr;
     int32_t*   d_toks4_       = nullptr;
     int32_t*   d_arg4_        = nullptr;
+    float*     d_lm_pv8_      = nullptr; /* [8 * kLmHeadBlocks] */
+    int32_t*   d_lm_pi8_      = nullptr; /* [8 * kLmHeadBlocks] */
+    ops::DeviceTreeMeta* d_tree_meta_  = nullptr;
+    ops::DeviceTreeMeta* h_tree_meta_  = nullptr; /* Pinned host staging for async tree meta uploads */
+    int32_t*             h_pos_pinned_ = nullptr; /* Pinned host staging for async d_pos_ updates */
+
+    /* M=256 TC chunked prefill scratch */
+    uint16_t*  d_x64_         = nullptr;
+    uint16_t*  d_tmp64_       = nullptr;
+    uint16_t*  d_q64_         = nullptr;
+    uint16_t*  d_k64_         = nullptr;
+    uint16_t*  d_v64_         = nullptr;
+    uint16_t*  d_gate64_      = nullptr;
+    uint16_t*  d_ff64_        = nullptr;
+    BlockQ8_1* d_xq8_64_      = nullptr;
+    BlockQ8_1* d_ff_q8_64_    = nullptr;
+    int32_t*   d_toks_prefill_= nullptr;
+
     static constexpr int kMaxBatch     = 4;
+    static constexpr int kMaxTree      = ops::kMaxTreeNodes; /* 8 */
+    static constexpr int kPrefillChunk = 256;
     static constexpr int kGenRingCap   = 1024;
     static constexpr int kLmHeadBlocks = 128;
     static constexpr int kAttnSplits   = 8;
 
-    void* stream_      = nullptr;
-    void* graph_       = nullptr;
-    void* gexec_       = nullptr;
-    void* graph_chain_ = nullptr;
-    void* gexec_chain_ = nullptr;
+    void* stream_        = nullptr;
+    void* graph_         = nullptr;
+    void* gexec_         = nullptr;
+    void* graph_chain_   = nullptr;
+    void* gexec_chain_   = nullptr;
+    void* graph_tree_m4_ = nullptr;
+    void* gexec_tree_m4_ = nullptr;
+    void* graph_tree_m8_ = nullptr;
+    void* gexec_tree_m8_ = nullptr;
 };
 
 } /* namespace ult::runtime */

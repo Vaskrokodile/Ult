@@ -3,15 +3,16 @@
 
   <br /><br />
 
-  <a href="docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md"><img src="https://img.shields.io/badge/AOT%20C%2B%2B20%2FCUDA-23%2F23%20CTest%20%7C%200%20Spills-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="AOT C++20/CUDA" /></a>
-  <a href="formal/"><img src="https://img.shields.io/badge/Lean%204.34.1-112%20Theorems%20%7C%200%20Sorry-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Lean 4.34.1" /></a>
+  <a href="docs/V0_2_1_RELEASE_AUDIT.md"><img src="https://img.shields.io/badge/Ult%20v0.2.1-150%2F150%200%20Spills%20%7C%20C%2B%2B20%2FCUDA-0a0f1e?style=flat-square&labelColor=050812&color=2563eb" alt="Ult v0.2.1" /></a>
+  <a href="formal/"><img src="https://img.shields.io/badge/Lean%204.34.1-131%20Theorems%20%7C%200%20Sorry-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Lean 4.34.1" /></a>
   <a href="csrc/tools/ult_bin2h.cpp"><img src="https://img.shields.io/badge/CMake%20Build-Zero--Python%20C%2B%2B20-0a0f1e?style=flat-square&labelColor=050812&color=4f46e5" alt="Zero-Python CMake" /></a>
-  <a href="docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md"><img src="https://img.shields.io/badge/Audit-2026--12--19%20Red--Team%20Hardened-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-19" /></a>
+  <a href="docs/V0_2_1_RELEASE_AUDIT.md"><img src="https://img.shields.io/badge/Audit-2026--12--22%20Red--Team%20Hardened-0a0f1e?style=flat-square&labelColor=050812&color=059669" alt="Audited 2026-12-22" /></a>
   <a href="docs/SOTA_KERNEL_COMPARISON.md"><img src="https://img.shields.io/badge/SOTA%20Review-vs%20llama.cpp%20%2F%20vLLM%20%2F%20Strata-0a0f1e?style=flat-square&labelColor=050812&color=7c3aed" alt="SOTA Comparison" /></a>
 
   <p>
     <a href="#quick-launch"><strong>Quick Launch</strong></a> ·
     <a href="#audited-headline-benchmarks"><strong>Benchmarks</strong></a> ·
+    <a href="docs/V0_2_1_RELEASE_AUDIT.md"><strong>v0.2.1 Release Audit</strong></a> ·
     <a href="docs/AOT_ARCHITECTURE.md"><strong>AOT C++/CUDA</strong></a> ·
     <a href="experiments/honest_audit_2026_12_18.md"><strong>Honesty Audit</strong></a> ·
     <a href="docs/REDTEAM_BUG_AUDIT.md"><strong>Red-Team Audit</strong></a> ·
@@ -37,7 +38,13 @@ Every number below is **median-timed, non-collapsed (automated Degeneration Gate
 | **[`FlashFactor v3`](training/)** (Training, synthetic 256-vocab LM, matched LR `1.2e-3`) | **Same-param `122.57M` `FlashFactor-v2`:** `16,612 tok/s` (`1.10×` Dense), `-37.5%` VRAM | **`FF-v3-Monarch-Polar` (`22.53M` actual params):** `23,567 tok/s` *(vs param-matched `22.49M` Dense `53,837 tok/s`)* | — | — | **16-batch held-out `val_loss`:** `FlashFactor-v2` `1.3888` vs Dense `1.5978` · Monarch `1.2860` vs `22.5M` Dense `1.4672` (`21/21` tests pass) |
 
 > [!NOTE]
-> **Rounds A–E — Pure C++20 Full-Stack, Zero-Python Build & 112 Lean 4.34.1 Theorems (2026-12-19):** See [docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md](docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md) (all live-measured on RTX 3060 under external GPU contention; **`100% STACK:0 & LOCAL:0`** across `ult_kernels.dll` `54/54`, `ult_run.exe` `23/23`, `ult_serve.exe` `23/23`, `ult_hot_sm86.cubin` `4/4`):
+> **Ult v0.2.1 — INT8 Tensor-Core Prefill (`TC-Chunk256`), `Ult-Pulse` Tree Cascade & 131 Lean 4.34.1 Theorems (2026-12-22):** Full audit in [docs/V0_2_1_RELEASE_AUDIT.md](docs/V0_2_1_RELEASE_AUDIT.md) · raw data in [experiments/v0_2_1_benchmarks.json](experiments/v0_2_1_benchmarks.json) (**`150/150` kernels `STACK:0, LOCAL:0`**, `ult_tests 24/24`, `ult_runtime_tests 20/20`, `ult_server_tests 13/13`, `pytest 19/19`, `cargo 10/10`, **14 Lean modules / 131 theorems / `0` sorry / `0` warnings / `0` custom axioms**, all Red-Team CRIT/HIGH/MED resolved):
+> - **Prefill (`TC-Chunk256`, warmed median of 3 across all 3 paths):** **`LFM2-350M-Q4_K_M` `14,375.56 tok/s`** (`pp128` prose, **`21.83×` vs seq, `6.78×` vs `M=4`, `+23.4%` vs live `llama-bench 11,647.37`**, `cos=0.999360, EXACT`), `12,522.16` (`pp512`), `13,405.74` (`pp1024`); **`LFM3-1.7B-Q4_K_M` `3,120.31 / 3,252.04 / 3,135.01 tok/s`** (`pp128/512/1024` prose, **`17.85–18.76×` vs seq, `6.79–7.36×` vs `M=4`, all `EXACT`**).
+> - **Zero-Sync CUDA-Graph Decode (`n_gen=128, reps=5`, `6/6 EXACT MATCH`):** **`LFM2-350M` `679.57 tok/s` (`ctx=0`, `+70.0%` vs live `llama-bench 399.79`)**, `703.88` (`ctx=512`), `621.46` (`ctx=2048`); **`LFM3-1.7B` `228.12` (`ctx=0`), `196.46` (`ctx=512`), `166.49` (`ctx=2048`)**.
+> - **`Ult-Pulse` (`M=4/8` CUDA-Graph Tree Cascade, `n_gen=96, reps=3`):** Up to **`1,080.04 tok/s`** on `LFM2-350M` (`rag_copy 1.55×`, `multi_branch_code 1,005.93` `1.31×`, `code_edit 718.50` `1.13×`, `json_repeat 697.37` `1.10×`) and **`266.89 tok/s`** on `LFM3-1.7B --chat` (`code_edit 1.57×`, `rag_copy 253.76` `1.52×`, `json_repeat 251.31` `1.48×`, **5/5 Pulse `EXACT`**; honest 1-ULP tie notes in audit doc).
+
+> [!NOTE]
+> **Rounds A–E (v0.2) — Pure C++20 Full-Stack, Zero-Python Build & 112 Lean 4.34.1 Theorems (2026-12-19):** See [docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md](docs/ROUND6_TO_8_CPP20_LEAN_BREAKTHROUGH_AUDIT.md) (all live-measured on RTX 3060 under external GPU contention; **`100% STACK:0 & LOCAL:0`** across `ult_kernels.dll` `54/54`, `ult_run.exe` `23/23`, `ult_serve.exe` `23/23`, `ult_hot_sm86.cubin` `4/4`):
 > - **Round B CUDA Fusions (`experiments/round6_cuda_fusions.json`):** Planar 16B-aligned `Q6_K_SoA`, fused `QKV+Gate`, fused `Q4_K SwiGLU -> Q8_1`, fused `[PostNorm]+Res+RMSNorm+Q8_1`, Split-KV FP16 GQA w/ SWA, RoPE LUTs -> **`LFM2-350M-Q4_K_M` `320.00 tok/s` (`ctx=0`, `+49.8%` vs live `llama.cpp 213.56`)**, **`310.22 tok/s` (`ctx=512`, `+46.5%`)**, **`271.38 tok/s` (`ctx=2048`)**; **`LFM3-1.7B-Q4_K_M` `77.60 tok/s` (`ctx=0`, `+16.2%` vs live `llama.cpp 66.79`)**, **`76.22 tok/s` (`ctx=512`)**.
 > - **Round C C++20 BPE, Prefill & Speculative Decode (`experiments/round7_cpp20_prefill_spec.json`):** Zero-regex `BpeTokenizer` (**`7/7 = 100.0% exact`** vs HF `LFM3-1.7B/tokenizer.json`), `Utf8StreamDecoder`, `xoshiro256++` `Sampler`; batched **`M=4` prefill `2.06×–2.52×`** (`LFM2` **`640.77 / 659.87 tok/s`**, `LFM3` **`184.61 / 182.47 tok/s`**, `4/4 EXACT`); lossless `M=4` suffix-trie spec **`6/6 EXACT`** (up to **`495.50 tok/s`** `LFM2` JSON `1.60×`, **`117.22 tok/s`** `LFM3` JSON chat `1.57×`; honest `0.92×` on `LFM2` low-repeat prose).
 > - **Round D Zero-Python `ult_bin2h.exe` & Winsock2 Server `ult_serve.exe` (`experiments/round8_cpp20_server.json`):** Pure C++20 SHA-256 CUBIN embedder (zero Python in `CMakeLists.txt`), `ult_bare_bench.exe` **`285.38 GB/s` (87.5% STREAM)** W4A16 SwiGLU; zero-dep OpenAI HTTP/SSE server passing all auth/400/401/404/413/SSE/prefix-cache tests (`481.85 → 12.67 ms = 38.04×` TTFT on 320-token cold prefill vs 6-token incremental tail, `53.3×` fewer tokens).

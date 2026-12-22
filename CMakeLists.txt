@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ult VERSION 1.0.0 LANGUAGES CXX CUDA)
+project(ult VERSION 0.2.1 LANGUAGES CXX CUDA)
 
 # =============================================================================
 # Standards & Target Architectures (NO global --use_fast_math)
@@ -210,8 +210,11 @@ add_library(ult_runtime STATIC
     csrc/runtime/bpe_tokenizer.cpp
     csrc/runtime/sampler.cpp
     csrc/runtime/suffix_trie.cpp
+    csrc/runtime/pulse_cascade.cpp
     csrc/runtime/lfm_ops.cu
     csrc/runtime/lfm_ops_batch.cu
+    csrc/runtime/lfm_ops_prefill.cu
+    csrc/runtime/lfm_ops_tree.cu
     csrc/runtime/lfm_runner.cpp
 )
 target_include_directories(ult_runtime PUBLIC

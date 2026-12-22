@@ -74,6 +74,25 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
     );
 }
 
+__device__ __forceinline__ void mma_m16n8k16_s8(
+    int32_t (&d)[4],
+    const uint32_t (&a)[2],
+    const uint32_t (&b)[1],
+    const int32_t (&c)[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5}, "
+        "{%6}, "
+        "{%7, %8, %9, %10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]),
+          "r"(b[0]),
+          "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3])
+    );
+}
+
 __device__ __forceinline__ uint4 ldg_u4(const void* ptr) {
     uint4 val;
     asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
