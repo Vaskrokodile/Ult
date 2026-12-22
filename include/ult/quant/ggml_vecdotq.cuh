@@ -106,9 +106,13 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m4(
     void*            stream
 );
 
-/* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (128 CTAs -> 128 partial max/idx pairs).
+/* Returns the dynamic SM-aligned CTA count used by LM-head argmax Stage 1 (<= kMaxLmHeadBlocks=256). */
+ULT_API int ult_quant_lm_head_ctas(void);
+
+/* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (dynamic SM-aligned CTAs -> partial max/idx pairs).
  * Writes out_bf16[row] when out_bf16 != nullptr; eliminates separate argmax stage-1 launch
  * and 256 KiB HBM re-read on greedy decode.
+ * IMPORTANT: part_val and part_idx MUST have length >= ult_quant_lm_head_ctas() (up to 256).
  */
 ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_stage1(
     const uint8_t*   weights_soa,

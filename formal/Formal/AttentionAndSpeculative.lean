@@ -288,4 +288,174 @@ theorem verifyDraft_progress_bounds (oracle : List Nat → Nat) (ctx : List Nat)
         omega
       · simp [h]
 
+/-! ## Wave 2A: Head-Major KV Cache, GQA Head-Group Partition & Dynamic Split-K -/
+
+/-- Head-major KV cache linear offset: `((kvh * max_ctx + t) * hd + d)`. -/
+def kvHeadMajorOffset (max_ctx hd kvh t d : Nat) : Nat :=
+  (kvh * max_ctx + t) * hd + d
+
+/-- Head-major KV offset is strictly in bounds `[0, n_kv * max_ctx * hd)`. -/
+theorem kv_head_major_offset_in_bounds (n_kv max_ctx hd kvh t d : Nat)
+    (hk : kvh < n_kv) (ht : t < max_ctx) (hdlt : d < hd) :
+    kvHeadMajorOffset max_ctx hd kvh t d < n_kv * max_ctx * hd := by
+  simp only [kvHeadMajorOffset]
+  have h1 : kvh * max_ctx + t < n_kv * max_ctx := by
+    have hstep : (kvh + 1) * max_ctx ≤ n_kv * max_ctx := Nat.mul_le_mul_right max_ctx hk
+    rw [Nat.add_mul, Nat.one_mul] at hstep
+    omega
+  have h2 : (kvh * max_ctx + t + 1) * hd ≤ n_kv * max_ctx * hd :=
+    Nat.mul_le_mul_right hd h1
+  rw [Nat.add_mul, Nat.one_mul] at h2
+  omega
+
+/-- Head-major KV offset is injective (zero cross-head / cross-token / cross-dim aliasing). -/
+theorem kv_head_major_offset_injective (max_ctx hd k1 t1 d1 k2 t2 d2 : Nat)
+    (ht1 : t1 < max_ctx) (ht2 : t2 < max_ctx) (hd1 : d1 < hd) (hd2 : d2 < hd)
+    (heq : kvHeadMajorOffset max_ctx hd k1 t1 d1 = kvHeadMajorOffset max_ctx hd k2 t2 d2) :
+    k1 = k2 ∧ t1 = t2 ∧ d1 = d2 := by
+  simp only [kvHeadMajorOffset] at heq
+  have hrow_eq : k1 * max_ctx + t1 = k2 * max_ctx + t2 := by
+    rcases Nat.lt_trichotomy (k1 * max_ctx + t1) (k2 * max_ctx + t2) with hlt | heq' | hgt
+    · have hle : (k1 * max_ctx + t1 + 1) * hd ≤ (k2 * max_ctx + t2) * hd :=
+        Nat.mul_le_mul_right hd hlt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+    · exact heq'
+    · have hle : (k2 * max_ctx + t2 + 1) * hd ≤ (k1 * max_ctx + t1) * hd :=
+        Nat.mul_le_mul_right hd hgt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+  have hdeq : d1 = d2 := by rw [hrow_eq] at heq; omega
+  have hk_eq : k1 = k2 := by
+    rcases Nat.lt_trichotomy k1 k2 with hlt | heq' | hgt
+    · have hle : (k1 + 1) * max_ctx ≤ k2 * max_ctx := Nat.mul_le_mul_right max_ctx hlt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+    · exact heq'
+    · have hle : (k2 + 1) * max_ctx ≤ k1 * max_ctx := Nat.mul_le_mul_right max_ctx hgt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+  exact ⟨hk_eq, by rw [hk_eq] at hrow_eq; omega, hdeq⟩
+
+/-- Adjacent tokens for the same KV head are strictly contiguous (stride = `hd`). -/
+theorem kv_head_major_token_contiguous (max_ctx hd kvh t : Nat) :
+    kvHeadMajorOffset max_ctx hd kvh (t + 1) 0 =
+      kvHeadMajorOffset max_ctx hd kvh t 0 + hd := by
+  simp only [kvHeadMajorOffset, Nat.add_zero]
+  have h : kvh * max_ctx + (t + 1) = (kvh * max_ctx + t) + 1 := by omega
+  rw [h, Nat.add_mul, Nat.one_mul]
+
+/-- GQA KV-head group partition: every query head `qh < n_kv * G` decomposes uniquely
+    into `(kvh, g) = (qh / G, qh % G)` with `kvh < n_kv`, `g < G`, and `qh = kvh * G + g`. -/
+theorem gqa_group_partition_bijection (n_kv G qh : Nat) (hG : 0 < G) (hq : qh < n_kv * G) :
+    qh / G < n_kv ∧ qh % G < G ∧ (qh / G) * G + qh % G = qh ∧
+    (∀ k g, k < n_kv → g < G → k * G + g = qh → k = qh / G ∧ g = qh % G) := by
+  have hdiv_lt : qh / G < n_kv := (Nat.div_lt_iff_lt_mul hG).mpr hq
+  have hmod_lt : qh % G < G := Nat.mod_lt qh hG
+  have hrecon : (qh / G) * G + qh % G = qh := by
+    have hd := Nat.div_add_mod qh G
+    rw [Nat.mul_comm G (qh / G)] at hd
+    exact hd
+  refine ⟨hdiv_lt, hmod_lt, hrecon, ?_⟩
+  intro k g _hg1 hg2 heq
+  have hkq : k * G + g = (qh / G) * G + qh % G := heq.trans hrecon.symm
+  have hk_eq : k = qh / G := by
+    rcases Nat.lt_trichotomy k (qh / G) with hlt | heq' | hgt
+    · have hle : (k + 1) * G ≤ (qh / G) * G := Nat.mul_le_mul_right G hlt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+    · exact heq'
+    · have hle : (qh / G + 1) * G ≤ k * G := Nat.mul_le_mul_right G hgt
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      omega
+  exact ⟨hk_eq, by rw [hk_eq] at hkq; omega⟩
+
+/-- Persistent GQA grid bijection: `(bid % n_kv, bid / n_kv)` maps `Fin (n_kv * S)`
+    bijectively onto `Fin n_kv × Fin S`. -/
+theorem gqa_persistent_bid_split_bijection (n_kv S bid : Nat)
+    (hn : 0 < n_kv) (hb : bid < n_kv * S) :
+    bid % n_kv < n_kv ∧ bid / n_kv < S ∧ bid % n_kv + n_kv * (bid / n_kv) = bid ∧
+    (∀ k s, k < n_kv → s < S → k + n_kv * s < n_kv * S ∧
+      (k + n_kv * s) % n_kv = k ∧ (k + n_kv * s) / n_kv = s) := by
+  have hmod_lt : bid % n_kv < n_kv := Nat.mod_lt bid hn
+  have hdiv_lt : bid / n_kv < S := by
+    have hmul : bid < S * n_kv := by rw [Nat.mul_comm S n_kv]; exact hb
+    exact (Nat.div_lt_iff_lt_mul hn).mpr hmul
+  have hrecon : bid % n_kv + n_kv * (bid / n_kv) = bid := by
+    have hd := Nat.div_add_mod bid n_kv
+    omega
+  refine ⟨hmod_lt, hdiv_lt, hrecon, ?_⟩
+  intro k s hk hs
+  have hlt : k + n_kv * s < n_kv * S := by
+    have hle : n_kv * (s + 1) ≤ n_kv * S := Nat.mul_le_mul_left n_kv hs
+    rw [Nat.mul_add, Nat.mul_one] at hle
+    omega
+  have hmod : (k + n_kv * s) % n_kv = k := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hk]
+  have hdiv : (k + n_kv * s) / n_kv = s := by
+    rw [Nat.add_mul_div_left k s hn, Nat.div_eq_of_lt hk, Nat.zero_add]
+  exact ⟨hlt, hmod, hdiv⟩
+
+/-- Dynamic Split-K chunk partition: for `span = seq_len - t_start > 0`, `active > 0`,
+    and `chunk = (span + active - 1) / active`, the active intervals
+    `[t_start + s * chunk, min (t_start + (s + 1) * chunk) seq_len)` partition
+    `[t_start, seq_len)` with zero gaps and zero overlap. -/
+theorem splitk_active_chunks_cover_and_disjoint (t_start seq_len active t : Nat)
+    (hspan : t_start < seq_len) (hact : 0 < active) :
+    let span  := seq_len - t_start
+    let chunk := (span + active - 1) / active
+    (t_start ≤ t ∧ t < seq_len →
+      ∃ s, s < active ∧
+        t_start + s * chunk ≤ t ∧
+        t < min (t_start + (s + 1) * chunk) seq_len) ∧
+    (∀ s1 s2,
+      t_start + s1 * chunk ≤ t → t < min (t_start + (s1 + 1) * chunk) seq_len →
+      t_start + s2 * chunk ≤ t → t < min (t_start + (s2 + 1) * chunk) seq_len →
+      s1 = s2) := by
+  let span  := seq_len - t_start
+  let chunk := (span + active - 1) / active
+  have hchunk_pos : 0 < chunk := by
+    simp only [chunk]
+    exact Nat.div_pos (by omega) hact
+  have hcover : span ≤ active * chunk := by
+    have hd := Nat.div_add_mod (span + active - 1) active
+    have hm := Nat.mod_lt (span + active - 1) hact
+    simp only [chunk]
+    omega
+  constructor
+  · intro ⟨hlo, hhi⟩
+    let rel := t - t_start
+    let s   := rel / chunk
+    have hs_lt : s < active := by
+      have hrel_lt : rel < active * chunk := by omega
+      exact (Nat.div_lt_iff_lt_mul hchunk_pos).mpr hrel_lt
+    have hlo_s : t_start + s * chunk ≤ t := by
+      have hmd : s * chunk ≤ rel := by
+        rw [Nat.mul_comm s chunk]
+        exact Nat.mul_div_le rel chunk
+      omega
+    have hhi_s : t < min (t_start + (s + 1) * chunk) seq_len := by
+      apply Nat.lt_min.mpr
+      refine ⟨?_, hhi⟩
+      have hd := Nat.div_add_mod rel chunk
+      have hm := Nat.mod_lt rel hchunk_pos
+      have hcomm : chunk * s = s * chunk := Nat.mul_comm chunk s
+      rw [hcomm] at hd
+      rw [Nat.add_mul, Nat.one_mul]
+      omega
+    exact ⟨s, hs_lt, hlo_s, hhi_s⟩
+  · intro s1 s2 hl1 hr1 hl2 hr2
+    have hr1' : t < t_start + (s1 + 1) * chunk :=
+      Nat.lt_of_lt_of_le hr1 (Nat.min_le_left _ _)
+    have hr2' : t < t_start + (s2 + 1) * chunk :=
+      Nat.lt_of_lt_of_le hr2 (Nat.min_le_left _ _)
+    rcases Nat.lt_trichotomy s1 s2 with hlt | heq | hgt
+    · have hle : (s1 + 1) * chunk ≤ s2 * chunk := Nat.mul_le_mul_right chunk hlt
+      have h1 : t < t_start + s2 * chunk := Nat.lt_of_lt_of_le hr1' (Nat.add_le_add_left hle t_start)
+      exact False.elim (Nat.not_lt_of_ge hl2 h1)
+    · exact heq
+    · have hle : (s2 + 1) * chunk ≤ s1 * chunk := Nat.mul_le_mul_right chunk hgt
+      have h1 : t < t_start + s1 * chunk := Nat.lt_of_lt_of_le hr2' (Nat.add_le_add_left hle t_start)
+      exact False.elim (Nat.not_lt_of_ge hl1 h1)
+
 end Ult.Formal.AttentionAndSpeculative

@@ -41,6 +41,7 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     const uint16_t* attn_gate_bf16,
     BlockQ8_1*      out_q8,
     int             base_pos,
+    int             max_ctx,
     int             n_q,
     int             n_kv,
     int             hd,

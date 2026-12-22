@@ -172,4 +172,86 @@ theorem sense_barrier_last_arriver_unique (B base t1 t2 : Nat)
     t1 = t2 ∧ (base + t1 = base + (B - 1) ↔ t1 = B - 1) ∧ B - 1 < B := by
   exact ⟨by omega, by omega, by omega⟩
 
+/-! ## Wave 2A: SoA SMEM BlockQ8_1 Footprint & 28-SM LM-Head Grid Balance -/
+
+/-- Zero-padding SoA SMEM (`int32_t qs[N][8]` + `float2 ds[N]`, exact 40 B/block):
+    for any `n_q8 ≤ 256` (`K ≤ 8192`), 4 CTAs/SM fit inside default 48 KiB SMEM. -/
+theorem smem_q8_soa_8192_fits_48k (n_q8 : Nat) (h : n_q8 ≤ 256) :
+    n_q8 * 32 + n_q8 * 8 ≤ 10240 ∧ 4 * (n_q8 * 32 + n_q8 * 8) ≤ 49152 := by
+  omega
+
+/-- For `n_q8 ≤ 144` (`K ≤ 4608`, LFM2 `ffn_down`), 8 CTAs/SM fit inside default 48 KiB SMEM. -/
+theorem smem_q8_soa_4608_fits_8cta (n_q8 : Nat) (h : n_q8 ≤ 144) :
+    8 * (n_q8 * 40) ≤ 49152 := by
+  omega
+
+/-- SM-aligned single-token LM-head grid (`B = 28 * k` for RTX 3060 `28` SMs):
+    zero wave tail (`B % 28 = 0`) and strided warp-row loop `(bid * 4 + wid) + j * (B * 4)`
+    covers every vocab row `row < V` uniquely. -/
+theorem lm_head_28sm_grid_balanced (k V row : Nat) (hk : 0 < k) (_hrow : row < V) :
+    let B      := 28 * k
+    let stride := B * 4
+    B % 28 = 0 ∧
+    (∃ bid wid j, bid < B ∧ wid < 4 ∧ (bid * 4 + wid) + j * stride = row) ∧
+    (∀ b1 w1 j1 b2 w2 j2,
+      b1 < B → w1 < 4 → b2 < B → w2 < 4 →
+      (b1 * 4 + w1) + j1 * stride = (b2 * 4 + w2) + j2 * stride →
+      b1 = b2 ∧ w1 = w2 ∧ j1 = j2) := by
+  let B      := 28 * k
+  let stride := B * 4
+  have hB_pos : 0 < B := Nat.mul_pos (by decide) hk
+  have hs_pos : 0 < stride := Nat.mul_pos hB_pos (by decide)
+  have hmod28 : B % 28 = 0 := by simp [B]
+  refine ⟨hmod28, ?_, ?_⟩
+  · let r0  := row % stride
+    let j   := row / stride
+    let bid := r0 / 4
+    let wid := r0 % 4
+    have hr0_lt : r0 < stride := Nat.mod_lt row hs_pos
+    have hbid_lt : bid < B := (Nat.div_lt_iff_lt_mul (by decide : 0 < 4)).mpr hr0_lt
+    have hwid_lt : wid < 4 := Nat.mod_lt r0 (by decide)
+    have hrec_r0 : bid * 4 + wid = r0 := by
+      have hd := Nat.div_add_mod r0 4
+      rw [Nat.mul_comm 4 bid] at hd
+      exact hd
+    have hrec_row : r0 + j * stride = row := by
+      have hd := Nat.div_add_mod row stride
+      rw [Nat.mul_comm stride j, Nat.add_comm] at hd
+      exact hd
+    exact ⟨bid, wid, j, hbid_lt, hwid_lt, by rw [hrec_r0]; exact hrec_row⟩
+  · intro b1 w1 j1 b2 w2 j2 hb1 hw1 hb2 hw2 heq
+    have hr1 : b1 * 4 + w1 < stride := by
+      have hle : (b1 + 1) * 4 ≤ B * 4 := Nat.mul_le_mul_right 4 hb1
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      exact Nat.lt_of_lt_of_le (by omega) hle
+    have hr2 : b2 * 4 + w2 < stride := by
+      have hle : (b2 + 1) * 4 ≤ B * 4 := Nat.mul_le_mul_right 4 hb2
+      rw [Nat.add_mul, Nat.one_mul] at hle
+      exact Nat.lt_of_lt_of_le (by omega) hle
+    have hj_eq : j1 = j2 := by
+      rcases Nat.lt_trichotomy j1 j2 with hlt | heq' | hgt
+      · have hle : (j1 + 1) * stride ≤ j2 * stride := Nat.mul_le_mul_right stride hlt
+        rw [Nat.add_mul, Nat.one_mul] at hle
+        have hlt1 : (b1 * 4 + w1) + j1 * stride < stride + j1 * stride :=
+          Nat.add_lt_add_right hr1 (j1 * stride)
+        have h1 : (b1 * 4 + w1) + j1 * stride < j2 * stride := by
+          rw [Nat.add_comm stride (j1 * stride)] at hlt1
+          exact Nat.lt_of_lt_of_le hlt1 hle
+        have h2 : j2 * stride ≤ (b2 * 4 + w2) + j2 * stride := Nat.le_add_left _ _
+        exact False.elim (Nat.lt_irrefl _ (heq ▸ Nat.lt_of_lt_of_le h1 h2))
+      · exact heq'
+      · have hle : (j2 + 1) * stride ≤ j1 * stride := Nat.mul_le_mul_right stride hgt
+        rw [Nat.add_mul, Nat.one_mul] at hle
+        have hlt2 : (b2 * 4 + w2) + j2 * stride < stride + j2 * stride :=
+          Nat.add_lt_add_right hr2 (j2 * stride)
+        have h1 : (b2 * 4 + w2) + j2 * stride < j1 * stride := by
+          rw [Nat.add_comm stride (j2 * stride)] at hlt2
+          exact Nat.lt_of_lt_of_le hlt2 hle
+        have h2 : j1 * stride ≤ (b1 * 4 + w1) + j1 * stride := Nat.le_add_left _ _
+        exact False.elim (Nat.lt_irrefl _ (heq.symm ▸ Nat.lt_of_lt_of_le h1 h2))
+    have hbw_eq : b1 * 4 + w1 = b2 * 4 + w2 := by
+      rw [hj_eq] at heq
+      exact Nat.add_right_cancel heq
+    exact ⟨by omega, by omega, hj_eq⟩
+
 end Ult.Formal.MegakernelInvariants

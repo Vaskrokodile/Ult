@@ -1,0 +1,69 @@
+{
+  "version": "0.2.3",
+  "wave": "Wave 2A — Head-Major GQA-Shared Split-KV & 3-Tier SoA Decode GEMV",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 53 C, 54.73 W, 16% external util",
+    "nvidia_smi_end": "1912 MHz SM, 7301 MHz mem, 67 C, 148.60 W, 100% util"
+  },
+  "external_load_note": "Background desktop apps (incl. RobloxPlayerBeta.exe) kept GPU util at ~16% at benchmark start and memory clock dipped 7501 -> 7301 MHz at end. Same-session llama-bench tg128 was 431.38 +/- 6.66 tok/s (vs 529.08 in v0.2.2).",
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "80/80 STACK:0 LOCAL:0",
+      "ult_run_exe": "51/51 STACK:0 LOCAL:0",
+      "ult_serve_exe": "51/51 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "186/186 clean (spills=0)",
+      "key_wave2a_kernels": {
+        "gqa_splitk_f16_shared_stage1_kernel": "REG:64 STACK:0 SHARED:6400",
+        "gqa_splitk_f16_stage2_q8_1_kernel": "REG:36 STACK:0 SHARED:0",
+        "gemv_q4k_swiglu_q8_1_kernel": "REG:72 STACK:0 SHARED:5248"
+      }
+    },
+    "ult_tests": "25/25 PASS (incl. wave2a_gemv_3tier_smem_and_lm_head_ctas K=4608/7680/8448 + dynamic n_ctas)",
+    "ult_runtime_tests": "32/32 PASS (incl. 12 new Wave 2A GQA Fast Path A/B/Generic/SWA/gate/OOB + dual SwiGLU tests)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 154 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms)",
+    "pytest": "19/19 PASS",
+    "cargo_test": "10/10 PASS",
+    "red_team_audit": "0 CRIT, 2 HIGH (test_quant hardcoded 128 vs dynamic lm_head_ctas; batch/tree parity comment), 4 MED (invalid GQA guard, uint2 alignment guard, base_pos bounds guards, sticky CUDA error cache), 6 LOW — all fixed & re-verified"
+  },
+  "llama_bench_lfm2_350m_q4_k_m_same_session": {
+    "build": "34af94cd9 (10470)",
+    "pp128_tps": 11720.15,
+    "pp128_std": 3326.59,
+    "tg128_tps": 431.38,
+    "tg128_std": 6.66
+  },
+  "decode_n128_reps5_post_redteam": {
+    "lfm2_350m_q4_k_m": [
+      {"ctx_fill": 0,    "ctx_start": 6,    "median_ms": 182.05, "median_tps": 703.09, "min_tps": 700.93, "max_tps": 719.84, "vs_llama_bench": 1.630, "parity": "EXACT (128/128)"},
+      {"ctx_fill": 512,  "ctx_start": 518,  "median_ms": 189.43, "median_tps": 675.72, "min_tps": 668.13, "max_tps": 679.62, "delta_vs_ctx0_us": 57.66, "parity": "EXACT (128/128)"},
+      {"ctx_fill": 2048, "ctx_start": 2054, "median_ms": 197.83, "median_tps": 647.03, "min_tps": 639.59, "max_tps": 663.21, "delta_vs_ctx0_us": 123.28, "parity": "EXACT (128/128)"}
+    ],
+    "lfm3_1_7b_q4_k_m": [
+      {"ctx_fill": 0,    "ctx_start": 5,    "median_ms": 718.77, "median_tps": 178.08, "min_tps": 176.45, "max_tps": 179.71, "parity": "EXACT (128/128)"},
+      {"ctx_fill": 512,  "ctx_start": 517,  "median_ms": 722.85, "median_tps": 177.08, "min_tps": 175.50, "max_tps": 179.18, "delta_vs_ctx0_us": 31.88, "parity": "EXACT (128/128)"},
+      {"ctx_fill": 2048, "ctx_start": 2053, "median_ms": 738.90, "median_tps": 173.23, "min_tps": 166.98, "max_tps": 176.68, "delta_vs_ctx0_us": 157.27, "parity": "EXACT (128/128)"}
+    ]
+  },
+  "kv_cliff_reduction_lfm3": {
+    "v0_2_1_ctx0_to_ctx2048_us_per_tok": 1622.0,
+    "v0_2_3_ctx0_to_ctx2048_us_per_tok": 157.27,
+    "reduction_factor": 10.31,
+    "ctx0_to_ctx2048_retention_pct": 97.28
+  },
+  "pulse_parity_ctx512_n64": {
+    "lfm2_350m": {"parity": "EXACT BIT-FOR-BIT MATCH (64/64)", "proposed": 20, "accepted": 3, "m4": 2, "m8": 2, "fb": 57, "rep1_note": "stopped at EOS after 6 tokens (240.25 tok/s)"},
+    "lfm3_1_7b": {"parity": "EXACT BIT-FOR-BIT MATCH (64/64)", "proposed": 40, "accepted": 13, "m4": 4, "m8": 4, "fb": 43, "speed_tps": 172.21}
+  },
+  "prefill_pp512_sanity_task8271": {
+    "lfm2_350m": {"tc_tps": 16527.06, "vs_m4": 11.15, "cos_tc": 0.999512, "match": "HIGH_COS_DIFF"},
+    "lfm3_1_7b": {"tc_tps": 4444.85,  "vs_m4": 11.12, "cos_tc": 0.999737, "match": "EXACT"}
+  },
+  "pre_redteam_run_task8271_note": "Earlier run under 21% external load measured LFM2 ctx=0=669.08 / ctx=512=638.68 / ctx=2048=601.85 and LFM3 ctx=0=164.28 / ctx=512=163.11 / ctx=2048=160.75 (llama-bench tg128=389.90)."
+}

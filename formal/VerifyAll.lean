@@ -62,6 +62,9 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_ne
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_flip_involutive
 #print axioms Ult.Formal.MegakernelInvariants.sense_barrier_last_arriver_unique
+#print axioms Ult.Formal.MegakernelInvariants.smem_q8_soa_8192_fits_48k
+#print axioms Ult.Formal.MegakernelInvariants.smem_q8_soa_4608_fits_8cta
+#print axioms Ult.Formal.MegakernelInvariants.lm_head_28sm_grid_balanced
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
@@ -76,6 +79,12 @@ import Formal
 #print axioms Ult.Formal.AttentionAndSpeculative.qsa_head_tail_disjoint
 #print axioms Ult.Formal.AttentionAndSpeculative.verifyDraft_exact_equivalence
 #print axioms Ult.Formal.AttentionAndSpeculative.verifyDraft_progress_bounds
+#print axioms Ult.Formal.AttentionAndSpeculative.kv_head_major_offset_in_bounds
+#print axioms Ult.Formal.AttentionAndSpeculative.kv_head_major_offset_injective
+#print axioms Ult.Formal.AttentionAndSpeculative.kv_head_major_token_contiguous
+#print axioms Ult.Formal.AttentionAndSpeculative.gqa_group_partition_bijection
+#print axioms Ult.Formal.AttentionAndSpeculative.gqa_persistent_bid_split_bijection
+#print axioms Ult.Formal.AttentionAndSpeculative.splitk_active_chunks_cover_and_disjoint
 
 #print axioms Ult.Formal.CubinAbiAndBounds.ult_mega_op_size_and_alignment
 #print axioms Ult.Formal.CubinAbiAndBounds.grid_ceil_covers

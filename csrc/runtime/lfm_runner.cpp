@@ -93,6 +93,22 @@ void LfmRunner::cleanup() {
         if (p) cudaFree(p);
     }
     owned_allocs_.clear();
+    d_embd_soa_ = nullptr; embd_stride_ = 0; d_out_norm_ = nullptr; d_rope_full_ = nullptr; d_rope_swa_ = nullptr;
+    d_x_ = d_tmp_ = d_q_ = d_k_ = d_v_ = d_gate_ = d_ff_ = d_logits_ = nullptr;
+    d_xq8_ = d_ff_q8_ = nullptr;
+    d_attn_acc_ = d_attn_m_ = d_attn_l_ = nullptr;
+    d_pos_ = d_tok_in_ = d_tok_out_ = nullptr;
+    d_argmax_val_ = nullptr; d_argmax_idx_ = nullptr;
+    d_gen_ring_ = d_gen_idx_ = nullptr;
+    d_x4_ = d_tmp4_ = d_q4_ = d_k4_ = d_v4_ = d_gate4_ = d_logits4_ = nullptr;
+    d_xq8_4_ = d_ff_q8_4_ = nullptr;
+    d_toks4_ = d_arg4_ = nullptr;
+    d_lm_pv8_ = nullptr; d_lm_pi8_ = nullptr;
+    d_tree_meta_ = nullptr;
+    d_x64_ = d_tmp64_ = d_q64_ = d_k64_ = d_v64_ = d_gate64_ = d_ff64_ = nullptr;
+    d_xq8_64_ = d_ff_q8_64_ = nullptr;
+    d_toks_prefill_ = nullptr;
+    d_hot_arena_ = nullptr; hot_arena_bytes_ = 0;
     if (h_tree_meta_)  { cudaFreeHost(h_tree_meta_);  h_tree_meta_  = nullptr; }
     if (h_pos_pinned_) { cudaFreeHost(h_pos_pinned_); h_pos_pinned_ = nullptr; }
     layers_.clear();
@@ -218,7 +234,10 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     auto alloc_zero = [&](size_t bytes) -> void* {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-        cudaMemset(p, 0, bytes);
+        if (cudaMemset(p, 0, bytes) != cudaSuccess) {
+            cudaFree(p);
+            return nullptr;
+        }
         owned_allocs_.push_back(p);
         vram_bytes_ += bytes;
         return p;
@@ -276,24 +295,52 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     }
 
     const int max_tmp = std::max(3 * H, cfg_.n_ff);
-    d_x_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(H) * 2));
-    d_tmp_        = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(max_tmp) * 2));
-    d_q_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(H) * 2));
-    d_k_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(H) * 2));
-    d_v_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(H) * 2));
-    d_gate_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.n_head) * 2));
-    d_ff_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.n_ff) * 2));
+    const int n_q8_tmp = (max_tmp + 31) / 32;
+    auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~static_cast<size_t>(255u); };
+    const size_t sz_x     = align256(static_cast<size_t>(H) * 2);
+    const size_t sz_tmp   = align256(static_cast<size_t>(max_tmp) * 2);
+    const size_t sz_q     = align256(static_cast<size_t>(H) * 2);
+    const size_t sz_k     = align256(static_cast<size_t>(H) * 2);
+    const size_t sz_v     = align256(static_cast<size_t>(H) * 2);
+    const size_t sz_gate  = align256(static_cast<size_t>(cfg_.n_head) * 2);
+    const size_t sz_ff    = align256(static_cast<size_t>(cfg_.n_ff) * 2);
+    const size_t sz_xq8   = align256(static_cast<size_t>(n_q8_tmp) * sizeof(BlockQ8_1));
+    const size_t sz_ffq8  = align256(static_cast<size_t>(n_q8_tmp) * sizeof(BlockQ8_1));
+    const size_t sz_aacc  = align256(static_cast<size_t>(cfg_.n_head) * kAttnSplits * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+    const size_t sz_am    = align256(static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float));
+    const size_t sz_al    = align256(static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float));
+    const size_t sz_scal  = align256(sizeof(int32_t));
+    const size_t sz_arg   = align256(kLmHeadBlocks * sizeof(float));
+    const size_t sz_argi  = align256(kLmHeadBlocks * sizeof(int32_t));
+    hot_arena_bytes_ = sz_x + sz_tmp + sz_q + sz_k + sz_v + sz_gate + sz_ff + sz_xq8 + sz_ffq8 +
+                       sz_aacc + sz_am + sz_al + 3 * sz_scal + sz_arg + sz_argi;
+    d_hot_arena_ = alloc_zero(hot_arena_bytes_);
+    if (!d_hot_arena_) {
+        std::fprintf(stderr, "[LfmRunner] OOM allocating L2 hot decode arena\n");
+        return false;
+    }
+    {
+        uint8_t* cur = static_cast<uint8_t*>(d_hot_arena_);
+        auto carve = [&](size_t bytes) -> void* { void* p = cur; cur += bytes; return p; };
+        d_x_          = static_cast<uint16_t*>(carve(sz_x));
+        d_tmp_        = static_cast<uint16_t*>(carve(sz_tmp));
+        d_q_          = static_cast<uint16_t*>(carve(sz_q));
+        d_k_          = static_cast<uint16_t*>(carve(sz_k));
+        d_v_          = static_cast<uint16_t*>(carve(sz_v));
+        d_gate_       = static_cast<uint16_t*>(carve(sz_gate));
+        d_ff_         = static_cast<uint16_t*>(carve(sz_ff));
+        d_xq8_        = static_cast<BlockQ8_1*>(carve(sz_xq8));
+        d_ff_q8_      = static_cast<BlockQ8_1*>(carve(sz_ffq8));
+        d_attn_acc_   = static_cast<float*>(carve(sz_aacc));
+        d_attn_m_     = static_cast<float*>(carve(sz_am));
+        d_attn_l_     = static_cast<float*>(carve(sz_al));
+        d_pos_        = static_cast<int32_t*>(carve(sz_scal));
+        d_tok_in_     = static_cast<int32_t*>(carve(sz_scal));
+        d_tok_out_    = static_cast<int32_t*>(carve(sz_scal));
+        d_argmax_val_ = static_cast<float*>(carve(sz_arg));
+        d_argmax_idx_ = static_cast<int32_t*>(carve(sz_argi));
+    }
     d_logits_     = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(cfg_.vocab_size) * 2));
-    d_xq8_        = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
-    d_ff_q8_      = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
-    d_attn_acc_   = static_cast<float*>(alloc_zero(static_cast<size_t>(cfg_.n_head) * kAttnSplits * static_cast<size_t>(cfg_.head_dim) * sizeof(float)));
-    d_attn_m_     = static_cast<float*>(alloc_zero(static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float)));
-    d_attn_l_     = static_cast<float*>(alloc_zero(static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float)));
-    d_pos_        = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_tok_in_     = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_tok_out_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_argmax_val_ = static_cast<float*>(alloc_zero(kLmHeadBlocks * sizeof(float)));
-    d_argmax_idx_ = static_cast<int32_t*>(alloc_zero(kLmHeadBlocks * sizeof(int32_t)));
     d_gen_ring_   = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kGenRingCap) * sizeof(int32_t)));
     d_gen_idx_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
     d_x4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * 2));
@@ -511,7 +558,8 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
             ops::launch_res_rmsnorm_f32w_q8_1(d_x_, d_tmp_, lw.ffn_norm, d_x_, d_xq8_, H, eps, st);
         }
 
-        /* SwiGLU FFN: fused 1-launch Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (separate d_ff_q8_!). */
+        /* SwiGLU FFN: fused 1-launch interleaved Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (separate d_ff_q8_!).
+         * ffn_down now hits SmemQ8SoA<256> (K <= 8192) on both LFM2 (K=4608) and LFM3 (K=7680). */
         BlockQ8_1* ffn_down_in = d_ff_q8_;
         if (H <= 4096 && (I & 31) == 0 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
             ops::launch_q4k_swiglu_q8_1(static_cast<const BlockQ4_K*>(lw.ffn_gate),
@@ -539,7 +587,8 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
         ops::launch_rmsnorm_f32w_q8_1(d_x_, d_out_norm_, d_xq8_, H, eps, st);
     }
 
-    /* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (128 CTAs -> skips argmax_stage1 & HBM re-read!). */
+    /* Fused Q6_K_SoA LM-Head + Stage-1 Argmax (dynamic SM-aligned CTAs -> skips argmax_stage1 & HBM re-read!). */
+    const int lm_ctas = ult_quant_lm_head_ctas();
     if (ult_quant_gemv_q6k_soa_argmax_stage1(
             d_embd_soa_, d_xq8_,
             chain_gpu ? nullptr : d_logits_,
@@ -553,7 +602,7 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
         chain_gpu ? d_gen_ring_ : nullptr,
         chain_gpu ? d_gen_idx_ : nullptr,
         kGenRingCap,
-        kLmHeadBlocks,
+        lm_ctas,
         st);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -719,7 +768,7 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
                                                   lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             ops::launch_gqa_causal_batch_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
-                                                  lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos,
+                                                  lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos, max_ctx_,
                                                   n_q, n_kv, hd, swa_win, attn_scale, M, st);
             if (!launch_gemv_m4(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H, M)) return false;
         } else {
@@ -844,7 +893,7 @@ bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8,
 }
 
 bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok) {
-    if (M < 1 || M > kPrefillChunk || base_pos + M > max_ctx_) return false;
+    if (M < 1 || M > kPrefillChunk || base_pos < 0 || base_pos + M > max_ctx_) return false;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
     const int I = cfg_.n_ff;
@@ -903,7 +952,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
                                                   lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
-                                                        lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos,
+                                                        lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
                                                         n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
                 return false;
             }
@@ -958,7 +1007,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
             return false;
         }
         ops::launch_argmax_stage2(d_argmax_val_, d_argmax_idx_, d_tok_out_, nullptr, nullptr, nullptr, nullptr,
-                                  kGenRingCap, kLmHeadBlocks, st);
+                                  kGenRingCap, ult_quant_lm_head_ctas(), st);
         if (out_last_tok) {
             if (cudaMemcpyAsync(out_last_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
                 return false;

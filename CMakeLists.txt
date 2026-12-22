@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ult VERSION 0.2.2 LANGUAGES CXX CUDA)
+project(ult VERSION 0.2.3 LANGUAGES CXX CUDA)
 
 # =============================================================================
 # Standards & Target Architectures (NO global --use_fast_math)
@@ -234,6 +234,7 @@ target_link_libraries(ult_run
 
 add_executable(ult_runtime_tests
     csrc/tests/test_runtime_bpe.cpp
+    csrc/tests/test_runtime_ops.cu
 )
 target_link_libraries(ult_runtime_tests
     PRIVATE ult_runtime ult_kernels ult_compile_options CUDA::cudart
