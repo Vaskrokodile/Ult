@@ -164,8 +164,8 @@ void qk_norm_rope_tree_kv_kernel(
         if (kv >= n_kv) return;
         const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
         const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
-        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(slot_pos) * n_kv + kv) * head_dim;
-        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(slot_pos) * n_kv + kv) * head_dim;
+        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
+        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
 
         float sq = 0.0f;
         for (int i = tid; i < head_dim; i += 32) {
@@ -186,11 +186,11 @@ void qk_norm_rope_tree_kv_kernel(
     }
 }
 
-/* 4. Tree-Masked Causal GQA FP16 Attention mirroring gqa_splitk_f16_stage1/stage2 EXACTLY:
- *    - Exact choose_active_splits(span) partitioning
- *    - Exact half2 lane mapping (d = lid*2, lid*2+1, +64)
+/* 4. Tree-Masked Causal GQA FP16 Attention over head-major KV cache:
+ *    - FP32 online-softmax split-K (<= 8 splits inside 1 CTA) with half2 lane mapping
  *    - Exact path_slot[m][t - base_pos] mapping for tree ancestor tokens
- *    -> Bit-for-bit parity with B=1 decode across ALL contexts & tree shapes! */
+ *    - Numerically close (~1e-6 FP32 rounding) to Wave 2A gqa_splitk_f16_shared_stage1_kernel
+ *      (not warp-reduction bit-identical when span > 64; tree parity verified end-to-end). */
 __device__ __forceinline__ int choose_active_splits_tree(int span) {
     if (span <= 64)  return 1;
     if (span <= 192) return 2;
@@ -255,7 +255,7 @@ void gqa_tree_f16_q8_1_kernel(
 
     const __half2* k_h2 = reinterpret_cast<const __half2*>(k_cache_f16);
     const __half2* v_h2 = reinterpret_cast<const __half2*>(v_cache_f16);
-    const size_t kv_h2_stride = static_cast<size_t>(n_kv) * static_cast<size_t>(kH2);
+    const size_t kv_h2_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(kH2);
 
     for (int sid = 0; sid < active; ++sid) {
         const int lo = t_start + sid * chunk;
@@ -272,7 +272,7 @@ void gqa_tree_f16_q8_1_kernel(
             const int slot_pos = (t < base_pos)
                 ? t
                 : (base_pos + static_cast<int>(d_meta->path_slot[m][t - base_pos]));
-            const size_t off = static_cast<size_t>(slot_pos) * kv_h2_stride + static_cast<size_t>(kvh) * kH2;
+            const size_t off = kv_h2_head_base + static_cast<size_t>(slot_pos) * static_cast<size_t>(kH2);
             const __half2 kh0 = __ldg(k_h2 + off + lid);
             float dot = fmaf(q0x, __low2float(kh0), q0y * __high2float(kh0));
             if constexpr (kVec == 2) {
@@ -398,14 +398,17 @@ void commit_tree_kv_kernel(
     const int row_elems = n_kv * hd;
     const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     if (idx >= row_elems) return;
+    const int kvh  = idx / hd;
+    const int d_in = idx - kvh * hd;
+    const size_t head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
     for (int d = 0; d < accept_k; ++d) {
         const int node = d_meta->win_path[d];
         if (node == d || node < 0 || node >= kMaxTreeNodes) continue;
         const int dst_pos = base_pos + d;
         const int src_pos = base_pos + node;
         if (dst_pos >= 0 && dst_pos < max_ctx && src_pos >= 0 && src_pos < max_ctx) {
-            const size_t dst_off = static_cast<size_t>(dst_pos) * row_elems + idx;
-            const size_t src_off = static_cast<size_t>(src_pos) * row_elems + idx;
+            const size_t dst_off = head_base + static_cast<size_t>(dst_pos) * static_cast<size_t>(hd);
+            const size_t src_off = head_base + static_cast<size_t>(src_pos) * static_cast<size_t>(hd);
             k_cache[dst_off] = k_cache[src_off];
             v_cache[dst_off] = v_cache[src_off];
         }

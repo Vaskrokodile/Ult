@@ -225,6 +225,9 @@ int main(int argc, char** argv) {
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
 
+    extern void run_wave2a_runtime_ops_tests(int& pass, int& fail);
+    run_wave2a_runtime_ops_tests(g_pass, g_fail);
+
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

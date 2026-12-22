@@ -49,7 +49,7 @@ struct LayerWeightsGpu {
     void*     wgate = nullptr; GgmlType wgate_t = GgmlType::Q4_K; /* LFM3 optional */
     float*    q_norm = nullptr;
     float*    k_norm = nullptr;
-    uint16_t* k_cache = nullptr; /* FP16 [max_ctx, n_kv, head_dim] */
+    uint16_t* k_cache = nullptr; /* FP16 head-major [n_kv, max_ctx, head_dim] */
     uint16_t* v_cache = nullptr;
 
     /* FFN SwiGLU weights */
@@ -190,12 +190,15 @@ private:
     BlockQ8_1* d_ff_q8_64_    = nullptr;
     int32_t*   d_toks_prefill_= nullptr;
 
+    void*      d_hot_arena_     = nullptr; /* Contiguous L2-persistent decode hot scratch arena */
+    size_t     hot_arena_bytes_ = 0;
+
     static constexpr int kMaxBatch     = 4;
     static constexpr int kMaxTree      = ops::kMaxTreeNodes; /* 8 */
     static constexpr int kPrefillChunk = 256;
     static constexpr int kGenRingCap   = 1024;
-    static constexpr int kLmHeadBlocks = 128;
-    static constexpr int kAttnSplits   = 8;
+    static constexpr int kLmHeadBlocks = 256; /* Capacity >= ult_quant_lm_head_ctas() */
+    static constexpr int kAttnSplits   = 28;
 
     void* stream_        = nullptr;
     void* graph_         = nullptr;

@@ -734,8 +734,8 @@ void qk_norm_rope_lut_kv_batch_kernel(
             const int kv = h - n_q;
             const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
             const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
-            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
-            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
+            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
 
             float sq = 0.0f;
             const float k0 = ult::bf16_to_f32(__ldg(kh + tid));
@@ -792,8 +792,8 @@ void qk_norm_rope_lut_kv_batch_kernel(
         if (kv >= n_kv) return;
         const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
         const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
-        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
-        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
+        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
 
         float sq = 0.0f;
         for (int i = tid; i < head_dim; i += 32) {
@@ -815,8 +815,9 @@ void qk_norm_rope_lut_kv_batch_kernel(
 }
 
 /* 8. Batched Causal GQA FP16 Attention with SWA + Optional Attn-Gate + Fused Q8_1 Epilogue.
- * grid = (n_q, M), block = 128 (4 warps). Mirrors gqa_splitk_f16's exact split/merge math
- * inside a single CTA (0 extra launches) for bit-for-bit parity with B=1 decode! */
+ * grid = (n_q, M), block = 128 (4 warps). Runs FP32 online-softmax split-K (<= 8 splits inside 1 CTA,
+ * 0 extra launches) over head-major KV cache. Numerically close (~1e-6 FP32 rounding) to Wave 2A
+ * gqa_splitk_f16_shared_stage1_kernel, NOT warp-reduction bit-identical when span > 64. */
 __device__ __forceinline__ int choose_active_splits_batch(int span) {
     if (span <= 64)  return 1;
     if (span <= 192) return 2;
@@ -832,6 +833,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
     const uint16_t* __restrict__ attn_gate_bf16,
     BlockQ8_1*      __restrict__ out_q8,
     int                          base_pos,
+    int                          max_ctx,
     int                          n_q,
     int                          n_kv,
     int                          head_dim,
@@ -848,7 +850,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
 
     const int qh = static_cast<int>(blockIdx.x);
     const int m  = static_cast<int>(blockIdx.y);
-    if (qh >= n_q || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
+    if (qh >= n_q || max_ctx <= 0 || base_pos < 0 || base_pos + m >= max_ctx || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -867,7 +869,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
     const int chunk   = (span + active - 1) / active;
     const int kvh     = qh / (n_q / n_kv);
     const int d0 = lid, d1 = lid + 32, d2 = lid + 64, d3 = lid + 96;
-    const size_t kv_row_stride = static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim);
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(head_dim);
 
     for (int sid = 0; sid < active; ++sid) {
         const int lo = t_start + sid * chunk;
@@ -880,7 +882,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
         float m_val = -FLT_MAX;
         float l_val = 0.0f;
         if (head_dim == 64 || head_dim == 128) {
-            /* Mirror gqa_splitk_f16_stage1_kernel's exact half2 lane mapping for bit-exact parity! */
+            /* Half2 lane mapping over head-major KV (FP32-equivalent, ~1e-6 vs Wave 2A uint2 split-K). */
             const int d_base = lid * 2;
             const float q0 = s_q[d_base + 0];
             const float q1 = s_q[d_base + 1];
@@ -888,7 +890,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
             const float q3 = (head_dim == 128) ? s_q[64 + d_base + 1] : 0.0f;
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             for (int t = lo + wid; t < hi; t += 4) {
-                const size_t off = static_cast<size_t>(t) * kv_row_stride + static_cast<size_t>(kvh) * head_dim;
+                const size_t off = kv_head_base + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
                 const __half2* kp2 = reinterpret_cast<const __half2*>(k_cache_f16 + off);
                 const __half2* vp2 = reinterpret_cast<const __half2*>(v_cache_f16 + off);
                 const __half2 kh0 = __ldg(kp2 + lid);
@@ -923,7 +925,7 @@ void gqa_causal_batch_f16_q8_1_kernel(
         } else {
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             for (int t = lo + wid; t < hi; t += 4) {
-                const size_t off = static_cast<size_t>(t) * kv_row_stride + static_cast<size_t>(kvh) * head_dim;
+                const size_t off = kv_head_base + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
                 const uint16_t* kp = k_cache_f16 + off;
                 const uint16_t* vp = v_cache_f16 + off;
 
@@ -1283,10 +1285,10 @@ void launch_qk_norm_rope_lut_kv_batch(uint16_t* q_bf16, const uint16_t* k_bf16, 
 }
 
 void launch_gqa_causal_batch_f16_q8_1(const uint16_t* q_bf16, const uint16_t* k_cache, const uint16_t* v_cache,
-                                      const uint16_t* attn_gate_bf16, BlockQ8_1* out_q8, int base_pos,
+                                      const uint16_t* attn_gate_bf16, BlockQ8_1* out_q8, int base_pos, int max_ctx,
                                       int n_q, int n_kv, int hd, int swa_window, float scale, int M, cudaStream_t s) {
     gqa_causal_batch_f16_q8_1_kernel<<<dim3(n_q, M), 128, 0, s>>>(
-        q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, base_pos, n_q, n_kv, hd, swa_window, scale);
+        q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, hd, swa_window, scale);
 }
 
 void launch_argmax_bf16_batch(const uint16_t* logits_bf16, int32_t* out_toks, int vocab_size, int M, cudaStream_t s) {
