@@ -404,4 +404,171 @@ theorem swiz_q8_32_bijective_and_bank_free :
     have hhi_eq : hi1 = hi2 := xorBit_inj _ _ _ hxor
     exact ⟨hb_eq, hn_eq, hs_eq, hhi_eq⟩
 
+/-- Wave 4: Vectorized zero-conflict bijective SMEM layout `SmemQ8Int4Swiz64` (`^ 5` involution).
+    Proves `swizDs64` and `swizDs64 ^ 5` are bijections on `[0..63]` and achieve 100% distinct
+    bank-quads (`mod 8`) / bank-pairs (`mod 16`) across all 4 Q4_K & Q6_K warp access patterns. -/
+def swizDs64 (q : Nat) : Nat := (q % 2) * 32 + (q / 2) % 32
+
+def xor5 (x : Nat) : Nat :=
+  (x / 8) * 8 + ((x % 8) ^^^ 5)
+
+theorem swiz_q8_64_int4_bijective_and_bank_free :
+    (∀ q < 64, swizDs64 q < 64 ∧ xor5 (swizDs64 q) < 64) ∧
+    (∀ q1 < 64, ∀ q2 < 64, swizDs64 q1 = swizDs64 q2 → q1 = q2) ∧
+    (∀ q1 < 64, ∀ q2 < 64, xor5 (swizDs64 q1) = xor5 (swizDs64 q2) → q1 = q2) ∧
+    (∀ h < 2, ∀ c1 < 4, ∀ b1 < 2, ∀ c2 < 4, ∀ b2 < 2,
+      (if h = 0 then swizDs64 (8 * b1 + 2 * c1) % 8 else xor5 (swizDs64 (8 * b1 + 2 * c1)) % 8) =
+      (if h = 0 then swizDs64 (8 * b2 + 2 * c2) % 8 else xor5 (swizDs64 (8 * b2 + 2 * c2)) % 8) →
+      b1 = b2 ∧ c1 = c2) ∧
+    (∀ c1 < 4, ∀ h1 < 2, ∀ c2 < 4, ∀ h2 < 2,
+      (if h1 = 0 then swizDs64 (2 * c1) % 8 else xor5 (swizDs64 (2 * c1)) % 8) =
+      (if h2 = 0 then swizDs64 (2 * c2) % 8 else xor5 (swizDs64 (2 * c2)) % 8) →
+      c1 = c2 ∧ h1 = h2) ∧
+    (∀ k < 4, ∀ b1 < 2, ∀ n1 < 2, ∀ s1 < 2, ∀ b2 < 2, ∀ n2 < 2, ∀ s2 < 2,
+      (if s1 = 0 then swizDs64 (8 * b1 + 4 * n1 + k) % 8 else xor5 (swizDs64 (8 * b1 + 4 * n1 + k)) % 8) =
+      (if s2 = 0 then swizDs64 (8 * b2 + 4 * n2 + k) % 8 else xor5 (swizDs64 (8 * b2 + 4 * n2 + k)) % 8) →
+      b1 = b2 ∧ n1 = n2 ∧ s1 = s2) ∧
+    (∀ k < 4, ∀ n1 < 2, ∀ s1 < 2, ∀ hi1 < 2, ∀ n2 < 2, ∀ s2 < 2, ∀ hi2 < 2,
+      ((if s1 = 0 then swizDs64 (4 * n1 + k) % 8 else xor5 (swizDs64 (4 * n1 + k)) % 8) * 2 + hi1) =
+      ((if s2 = 0 then swizDs64 (4 * n2 + k) % 8 else xor5 (swizDs64 (4 * n2 + k)) % 8) * 2 + hi2) →
+      n1 = n2 ∧ s1 = s2 ∧ hi1 = hi2) := by
+  have hxor5_lt : ∀ x < 8, (x ^^^ 5) < 8 := by decide
+  have hxor5_inj : ∀ x < 8, ∀ y < 8, (x ^^^ 5) = (y ^^^ 5) → x = y := by decide
+  have hq4_blk8 : ∀ (h c1 b1 c2 b2 : Nat), h < 2 → c1 < 4 → b1 < 2 → c2 < 4 → b2 < 2 →
+      (if h == 0 then (4 * b1 + c1) % 8 else ((4 * b1 + c1) % 8) ^^^ 5) =
+      (if h == 0 then (4 * b2 + c2) % 8 else ((4 * b2 + c2) % 8) ^^^ 5) →
+      b1 = b2 ∧ c1 = c2 := by
+    intro h c1 b1 c2 b2 hh hc1 hb1 hc2 hb2 heq
+    have f : ∀ (h : Fin 2) (c1 : Fin 4) (b1 : Fin 2) (c2 : Fin 4) (b2 : Fin 2),
+        (if h.val == 0 then (4 * b1.val + c1.val) % 8 else ((4 * b1.val + c1.val) % 8) ^^^ 5) =
+        (if h.val == 0 then (4 * b2.val + c2.val) % 8 else ((4 * b2.val + c2.val) % 8) ^^^ 5) →
+        b1.val = b2.val ∧ c1.val = c2.val := by decide
+    exact f ⟨h, hh⟩ ⟨c1, hc1⟩ ⟨b1, hb1⟩ ⟨c2, hc2⟩ ⟨b2, hb2⟩ heq
+  have hq4_blk4 : ∀ (c1 h1 c2 h2 : Nat), c1 < 4 → h1 < 2 → c2 < 4 → h2 < 2 →
+      (if h1 == 0 then c1 % 8 else (c1 % 8) ^^^ 5) =
+      (if h2 == 0 then c2 % 8 else (c2 % 8) ^^^ 5) →
+      c1 = c2 ∧ h1 = h2 := by
+    intro c1 h1 c2 h2 hc1 hh1 hc2 hh2 heq
+    have f : ∀ (c1 : Fin 4) (h1 : Fin 2) (c2 : Fin 4) (h2 : Fin 2),
+        (if h1.val == 0 then c1.val % 8 else (c1.val % 8) ^^^ 5) =
+        (if h2.val == 0 then c2.val % 8 else (c2.val % 8) ^^^ 5) →
+        c1.val = c2.val ∧ h1.val = h2.val := by decide
+    exact f ⟨c1, hc1⟩ ⟨h1, hh1⟩ ⟨c2, hc2⟩ ⟨h2, hh2⟩ heq
+  have hq6_blk8 : ∀ (k b1 n1 s1 b2 n2 s2 : Nat), k < 4 → b1 < 2 → n1 < 2 → s1 < 2 → b2 < 2 → n2 < 2 → s2 < 2 →
+      (if s1 == 0 then (4 * b1 + 2 * n1 + k / 2) % 8 else ((4 * b1 + 2 * n1 + k / 2) % 8) ^^^ 5) =
+      (if s2 == 0 then (4 * b2 + 2 * n2 + k / 2) % 8 else ((4 * b2 + 2 * n2 + k / 2) % 8) ^^^ 5) →
+      b1 = b2 ∧ n1 = n2 ∧ s1 = s2 := by
+    intro k b1 n1 s1 b2 n2 s2 hk hb1 hn1 hs1 hb2 hn2 hs2 heq
+    have f : ∀ (k : Fin 4) (b1 : Fin 2) (n1 : Fin 2) (s1 : Fin 2) (b2 : Fin 2) (n2 : Fin 2) (s2 : Fin 2),
+        (if s1.val == 0 then (4 * b1.val + 2 * n1.val + k.val / 2) % 8 else ((4 * b1.val + 2 * n1.val + k.val / 2) % 8) ^^^ 5) =
+        (if s2.val == 0 then (4 * b2.val + 2 * n2.val + k.val / 2) % 8 else ((4 * b2.val + 2 * n2.val + k.val / 2) % 8) ^^^ 5) →
+        b1.val = b2.val ∧ n1.val = n2.val ∧ s1.val = s2.val := by decide
+    exact f ⟨k, hk⟩ ⟨b1, hb1⟩ ⟨n1, hn1⟩ ⟨s1, hs1⟩ ⟨b2, hb2⟩ ⟨n2, hn2⟩ ⟨s2, hs2⟩ heq
+  have hq6_blk4 : ∀ (k n1 s1 hi1 n2 s2 hi2 : Nat), k < 4 → n1 < 2 → s1 < 2 → hi1 < 2 → n2 < 2 → s2 < 2 → hi2 < 2 →
+      ((if s1 == 0 then (2 * n1 + k / 2) % 8 else ((2 * n1 + k / 2) % 8) ^^^ 5) * 2 + hi1) =
+      ((if s2 == 0 then (2 * n2 + k / 2) % 8 else ((2 * n2 + k / 2) % 8) ^^^ 5) * 2 + hi2) →
+      n1 = n2 ∧ s1 = s2 ∧ hi1 = hi2 := by
+    intro k n1 s1 hi1 n2 s2 hi2 hk hn1 hs1 hhi1 hn2 hs2 hhi2 heq
+    have f : ∀ (k : Fin 4) (n1 : Fin 2) (s1 : Fin 2) (hi1 : Fin 2) (n2 : Fin 2) (s2 : Fin 2) (hi2 : Fin 2),
+        ((if s1.val == 0 then (2 * n1.val + k.val / 2) % 8 else ((2 * n1.val + k.val / 2) % 8) ^^^ 5) * 2 + hi1.val) =
+        ((if s2.val == 0 then (2 * n2.val + k.val / 2) % 8 else ((2 * n2.val + k.val / 2) % 8) ^^^ 5) * 2 + hi2.val) →
+        n1.val = n2.val ∧ s1.val = s2.val ∧ hi1.val = hi2.val := by decide
+    exact f ⟨k, hk⟩ ⟨n1, hn1⟩ ⟨s1, hs1⟩ ⟨hi1, hhi1⟩ ⟨n2, hn2⟩ ⟨s2, hs2⟩ ⟨hi2, hhi2⟩ heq
+  have hds_mod8 : ∀ q, swizDs64 q % 8 = (q / 2) % 8 := by intro q; unfold swizDs64; omega
+  have hx5_mod8 : ∀ x, xor5 x % 8 = (x % 8) ^^^ 5 := by
+    intro x
+    have hlt := hxor5_lt (x % 8) (by omega)
+    unfold xor5; omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro q hq
+    have hlt := hxor5_lt (swizDs64 q % 8) (by omega)
+    unfold swizDs64 xor5 at *; omega
+  · intro q1 hq1 q2 hq2 heq; unfold swizDs64 at heq; omega
+  · intro q1 hq1 q2 hq2 heq
+    unfold xor5 at heq
+    have h1 := hxor5_lt (swizDs64 q1 % 8) (by omega)
+    have h2 := hxor5_lt (swizDs64 q2 % 8) (by omega)
+    have hdiv : swizDs64 q1 / 8 = swizDs64 q2 / 8 := by omega
+    have hmod_x : (swizDs64 q1 % 8) ^^^ 5 = (swizDs64 q2 % 8) ^^^ 5 := by omega
+    have hmod : swizDs64 q1 % 8 = swizDs64 q2 % 8 := hxor5_inj _ (by omega) _ (by omega) hmod_x
+    have hds_eq : swizDs64 q1 = swizDs64 q2 := by omega
+    unfold swizDs64 at hds_eq; omega
+  · intro h hh c1 hc1 b1 hb1 c2 hc2 b2 hb2 heq
+    simp only [hds_mod8, hx5_mod8] at heq
+    have p1 : (8 * b1 + 2 * c1) / 2 % 8 = (4 * b1 + c1) % 8 := by omega
+    have p2 : (8 * b2 + 2 * c2) / 2 % 8 = (4 * b2 + c2) % 8 := by omega
+    rw [p1, p2] at heq
+    exact hq4_blk8 h c1 b1 c2 b2 hh hc1 hb1 hc2 hb2 (by cases h <;> simpa using heq)
+  · intro c1 hc1 h1 hh1 c2 hc2 h2 hh2 heq
+    simp only [hds_mod8, hx5_mod8] at heq
+    have p1 : (2 * c1) / 2 % 8 = c1 % 8 := by omega
+    have p2 : (2 * c2) / 2 % 8 = c2 % 8 := by omega
+    rw [p1, p2] at heq
+    exact hq4_blk4 c1 h1 c2 h2 hc1 hh1 hc2 hh2 (by cases h1 <;> cases h2 <;> simpa using heq)
+  · intro k hk b1 hb1 n1 hn1 s1 hs1 b2 hb2 n2 hn2 s2 hs2 heq
+    simp only [hds_mod8, hx5_mod8] at heq
+    have p1 : (8 * b1 + 4 * n1 + k) / 2 % 8 = (4 * b1 + 2 * n1 + k / 2) % 8 := by omega
+    have p2 : (8 * b2 + 4 * n2 + k) / 2 % 8 = (4 * b2 + 2 * n2 + k / 2) % 8 := by omega
+    rw [p1, p2] at heq
+    exact hq6_blk8 k b1 n1 s1 b2 n2 s2 hk hb1 hn1 hs1 hb2 hn2 hs2 (by cases s1 <;> cases s2 <;> simpa using heq)
+  · intro k hk n1 hn1 s1 hs1 hi1 hhi1 n2 hn2 s2 hs2 hi2 hhi2 heq
+    simp only [hds_mod8, hx5_mod8] at heq
+    have p1 : (4 * n1 + k) / 2 % 8 = (2 * n1 + k / 2) % 8 := by omega
+    have p2 : (4 * n2 + k) / 2 % 8 = (2 * n2 + k / 2) % 8 := by omega
+    rw [p1, p2] at heq
+    exact hq6_blk4 k n1 s1 hi1 n2 s2 hi2 hk hn1 hs1 hhi1 hn2 hs2 hhi2 (by cases s1 <;> cases s2 <;> simpa using heq)
+
+/-- Wave 4: Per-width bandit state isolation.
+    M=4 telemetry updates leave M=8 backoff state (`miss8`, `skip8`, `reprobe8`) invariant,
+    and while `skip8 > 0`, `chooseWidth` never selects M=8 regardless of match length. -/
+structure BanditState where
+  miss4    : Nat
+  skip4    : Nat
+  reprobe4 : Nat
+  miss8    : Nat
+  skip8    : Nat
+  reprobe8 : Nat
+
+def updateM4 (st : BanditState) (isHit : Bool) : BanditState :=
+  if isHit then { st with miss4 := 0, skip4 := 0, reprobe4 := 0 }
+  else
+    let m := st.miss4 + 1
+    { st with miss4 := m, skip4 := if m ≥ 2 then 12 else st.skip4, reprobe4 := 24 }
+
+def chooseWidthGate (st : BanditState) (maxNodes bestN : Nat) : Nat :=
+  if maxNodes ≥ 8 ∧ st.skip8 = 0 ∧ bestN ≥ 4 then 8
+  else if maxNodes ≥ 4 ∧ bestN ≥ 2 then 4
+  else 1
+
+theorem bandit_per_width_isolation (st : BanditState) (isHit : Bool) (maxNodes bestN : Nat)
+    (hskip : st.skip8 > 0) :
+    (updateM4 st isHit).miss8 = st.miss8 ∧
+    (updateM4 st isHit).skip8 = st.skip8 ∧
+    (updateM4 st isHit).reprobe8 = st.reprobe8 ∧
+    chooseWidthGate (updateM4 st isHit) maxNodes bestN ≠ 8 := by
+  have hm : (updateM4 st isHit).miss8 = st.miss8 := by unfold updateM4; split <;> rfl
+  have hs : (updateM4 st isHit).skip8 = st.skip8 := by unfold updateM4; split <;> rfl
+  have hr : (updateM4 st isHit).reprobe8 = st.reprobe8 := by unfold updateM4; split <;> rfl
+  refine ⟨hm, hs, hr, ?_⟩
+  unfold chooseWidthGate
+  rw [hs]
+  have hne : st.skip8 ≠ 0 := by omega
+  simp [hne]
+  split <;> omega
+
+/-- Wave 4: Branchless IEEE-754 FP32->BF16 RNE bit-formula equivalence for all finite inputs.
+    `(u + 0x7FFF + ((u / 2^16) % 2)) / 2^16` matches explicit branch-guarded RNE identically
+    whenever `(u % 0x80000000) < 0x7F800000` (finite) or `= 0x7F800000` (pos or neg Inf). -/
+theorem bf16_rne_branchless_equiv (u : Nat) (_h32 : u < 4294967296)
+    (_h_not_nan : (u % 2147483648) ≤ 2139095040) :
+    let lsb := (u / 65536) % 2
+    let branchless := (u + 32767 + lsb) / 65536
+    let guarded := if (u % 2147483648) = 2139095040 then u / 65536 else (u + 32767 + lsb) / 65536
+    branchless = guarded := by
+  intro lsb branchless guarded
+  by_cases hinf : u % 2147483648 = 2139095040
+  · simp only [guarded, hinf, ↓reduceIte, branchless, lsb]
+    omega
+  · simp only [guarded, hinf, ↓reduceIte, branchless, lsb]
+
 end Ult.Formal.SpeculativeTreeCascade

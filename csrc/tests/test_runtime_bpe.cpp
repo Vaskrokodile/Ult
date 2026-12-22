@@ -218,6 +218,7 @@ int main(int argc, char** argv) {
         const int w_weak = b.choose_verify_width(8, 2);
         const int w_strong = b.choose_verify_width(8, 5);
         for (int i = 0; i < 3; ++i) b.update_telemetry(8, 1, 3.5);
+        for (int i = 0; i < 3; ++i) b.update_telemetry(4, 1, 2.0);
         const int w_strong_capped = b.choose_verify_width(8, 5);
         check(w_weak == 1 && (w_strong == 4 || w_strong == 8) && w_strong_capped == 1,
               "pulse_bandit_gate_skips_on_miss");
@@ -275,6 +276,20 @@ int main(int argc, char** argv) {
         UltPulseOracle fresh;
         check(fresh.choose_verify_width(8, 2) == 4 && fresh.choose_verify_width(8, 3) == 4,
               "pulse_v2_no_forced_m8_weak_match");
+
+        /* Wave 4: Per-width bandit isolation — M=4 hits MUST NOT clear M=8 cooldown/miss state! */
+        UltPulseOracle bo;
+        bo.update_telemetry(1, 1, 1.0);
+        bo.update_telemetry(4, 3, 1.5);
+        bo.update_telemetry(4, 3, 1.5);
+        bo.update_telemetry(8, 2, 2.5);
+        bo.update_telemetry(8, 2, 2.5);
+        const bool blocked_before = (bo.choose_verify_width(8, 4) == 4 && bo.choose_verify_width(8, 6) == 4);
+        bo.update_telemetry(4, 3, 1.5);
+        bo.update_telemetry(4, 3, 1.5);
+        bo.update_telemetry(4, 3, 1.5);
+        const bool blocked_after = (bo.choose_verify_width(8, 4) == 4 && bo.choose_verify_width(8, 6) == 4);
+        check(blocked_before && blocked_after && !bo.in_skip_cooldown(), "pulse_v2_bandit_per_width_isolation");
     }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");

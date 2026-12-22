@@ -16,7 +16,8 @@ void UltPulseOracle::reset() {
     ewma_acc_m4_ = 2.5;
     ewma_acc_m8_ = 4.0;
     seen_b1_ = seen_m4_ = seen_m8_ = 0;
-    consec_miss_ = skip_budget_ = reprobe_cd_ = 0;
+    consec_miss_m4_ = skip_budget_m4_ = reprobe_cd_m4_ = 0;
+    consec_miss_m8_ = skip_budget_m8_ = reprobe_cd_m8_ = 0;
 }
 
 uint64_t UltPulseOracle::hash_tokens(const int32_t* p, int n) {
@@ -224,22 +225,28 @@ int UltPulseOracle::choose_verify_width(int max_allowed_nodes, int best_match_n)
     const double tp_b1 = 1.0 / std::max(0.05, ewma_ms_b1_);
     const double tp_m4 = ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_);
     const double tp_m8 = (max_allowed_nodes >= 8) ? (ewma_acc_m8_ / std::max(0.05, ewma_ms_m8_)) : 0.0;
-    /* Strong repeating match (n >= 4): never permanently lock out genuine verbatim spans. */
-    if (best_match_n >= 4 && !(consec_miss_ >= 6 && skip_budget_ > 0)) {
-        if (max_allowed_nodes >= 8 && (seen_m8_ < 2 || tp_m8 >= tp_m4 * 1.02)) return 8;
-        return 4;
+    const bool m8_ok = (max_allowed_nodes >= 8) && (skip_budget_m8_ == 0);
+    /* Strong repeating match (n >= 4): isolate M=8 gating so M=4 hits never re-arm failing M=8 probes! */
+    if (best_match_n >= 4) {
+        if (m8_ok) {
+            const bool warmup_m8 = (seen_m8_ < 2) && (best_match_n >= 6 || ewma_acc_m4_ >= 3.2);
+            const bool wins_m8   = (seen_m8_ >= 2) && (tp_m8 >= tp_m4 * 1.05) && (tp_m8 >= tp_b1 * 1.02);
+            const bool reprobe8  = (reprobe_cd_m8_ == 0) && (best_match_n >= 6);
+            if (warmup_m8 || wins_m8 || reprobe8) return 8;
+        }
+        if (!(consec_miss_m4_ >= 6 && skip_budget_m4_ > 0)) return 4;
     }
-    if (skip_budget_ > 0) return 1;
-    /* Medium match (n == 3): allow M=8 only when throughput clearly beats M=4 and B=1. */
+    if (skip_budget_m4_ > 0) return 1;
+    /* Medium match (n == 3): allow M=8 only once proven faster than M=4 and B=1. */
     if (best_match_n == 3) {
-        if (max_allowed_nodes >= 8 && (tp_m8 >= tp_m4 * 1.03 && tp_m8 >= tp_b1 * 0.98)) return 8;
+        if (m8_ok && seen_m8_ >= 2 && tp_m8 >= tp_m4 * 1.05 && tp_m8 >= tp_b1 * 1.02) return 8;
         if (seen_m4_ < 2 || tp_m4 >= tp_b1 * 0.98) return 4;
-        return (reprobe_cd_ == 0) ? 4 : 1;
+        return (reprobe_cd_m4_ == 0) ? 4 : 1;
     }
     /* Weak match (n == 1 or 2): NEVER force expensive M=8 probes! Re-probe M=4 sparingly. */
     if (seen_m4_ < 2) return 4;
     if (tp_m4 >= tp_b1 * 0.98) return 4;
-    return (reprobe_cd_ == 0) ? 4 : 1;
+    return (reprobe_cd_m4_ == 0) ? 4 : 1;
 }
 
 void UltPulseOracle::update_telemetry(int M, int accepted_total, double step_ms, int step_count) {
@@ -249,26 +256,44 @@ void UltPulseOracle::update_telemetry(int M, int accepted_total, double step_ms,
         ewma_ms_b1_ = (seen_b1_ == 0) ? step_ms : (ewma_ms_b1_ * (1.0 - kAlpha) + step_ms * kAlpha);
         ++seen_b1_;
         const int dec = std::max(1, step_count);
-        skip_budget_ = std::max(0, skip_budget_ - dec);
-        reprobe_cd_  = std::max(0, reprobe_cd_ - dec);
-    } else if (M == 4 || M == 8) {
-        double& ems  = (M == 4) ? ewma_ms_m4_  : ewma_ms_m8_;
-        double& eacc = (M == 4) ? ewma_acc_m4_ : ewma_acc_m8_;
-        int&    seen = (M == 4) ? seen_m4_     : seen_m8_;
-        ems  = (seen == 0) ? step_ms : (ems * (1.0 - kAlpha) + step_ms * kAlpha);
-        eacc = (seen == 0) ? static_cast<double>(accepted_total)
-                           : (eacc * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
-        ++seen;
+        skip_budget_m4_ = std::max(0, skip_budget_m4_ - dec);
+        reprobe_cd_m4_  = std::max(0, reprobe_cd_m4_  - dec);
+        skip_budget_m8_ = std::max(0, skip_budget_m8_ - dec);
+        reprobe_cd_m8_  = std::max(0, reprobe_cd_m8_  - dec);
+    } else if (M == 4) {
+        ewma_ms_m4_  = (seen_m4_ == 0) ? step_ms : (ewma_ms_m4_  * (1.0 - kAlpha) + step_ms * kAlpha);
+        ewma_acc_m4_ = (seen_m4_ == 0) ? static_cast<double>(accepted_total)
+                                       : (ewma_acc_m4_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
+        ++seen_m4_;
         const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
         const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
+        /* M=4 telemetry ONLY updates M=4 counters — NEVER clears M=8 miss/cooldown state! */
         if (accepted_total <= 1 || inst_tp < tp_b1 * 0.98) {
-            ++consec_miss_;
-            if (consec_miss_ >= 2) skip_budget_ = 12;
-            reprobe_cd_ = 24;
+            ++consec_miss_m4_;
+            if (consec_miss_m4_ >= 2) skip_budget_m4_ = 12;
+            reprobe_cd_m4_ = 24;
         } else {
-            consec_miss_ = 0;
-            skip_budget_ = 0;
-            reprobe_cd_  = 0;
+            consec_miss_m4_ = 0;
+            skip_budget_m4_ = 0;
+            reprobe_cd_m4_  = 0;
+        }
+    } else if (M == 8) {
+        ewma_ms_m8_  = (seen_m8_ == 0) ? step_ms : (ewma_ms_m8_  * (1.0 - kAlpha) + step_ms * kAlpha);
+        ewma_acc_m8_ = (seen_m8_ == 0) ? static_cast<double>(accepted_total)
+                                       : (ewma_acc_m8_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
+        ++seen_m8_;
+        const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
+        const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
+        const double tp_m4   = (seen_m4_ > 0) ? (ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_)) : 0.0;
+        const double floor_tp = (seen_m4_ > 0) ? std::max(tp_b1 * 0.98, tp_m4 * 1.02) : (tp_b1 * 0.98);
+        if (accepted_total <= 3 || inst_tp < floor_tp) {
+            ++consec_miss_m8_;
+            if (consec_miss_m8_ >= 2) skip_budget_m8_ = 16;
+            reprobe_cd_m8_ = 32;
+        } else {
+            consec_miss_m8_ = 0;
+            skip_budget_m8_ = 0;
+            reprobe_cd_m8_  = 0;
         }
     }
 }

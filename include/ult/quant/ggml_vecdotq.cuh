@@ -371,8 +371,9 @@ __device__ __forceinline__ float vecdot_q5_k_q8_1(
  *    into signed [-32..+31] across 4 lanes in 2 ALU ops + __dp4a.
  * ========================================================================= */
 __device__ __forceinline__ int32_t q6_sub32_i8x4(uint32_t w) {
-    /* 1-instruction signed byte subtract (w in [0..63] -> [-32..+31]) on sm_80+. */
-    return static_cast<int32_t>(__vsubss4(w, 0x20202020u));
+    /* Exact 2-insn (IADD3 + LOP3) zero-carry signed subtract for bytes in [0..63]:
+     * b + 0x60 in [0x60..0x9F] (no cross-lane carry); XOR 0x80 maps [0..31]->[-32..-1], [32..63]->[0..31]. */
+    return static_cast<int32_t>((w + 0x60606060u) ^ 0x80808080u);
 }
 
 __device__ __forceinline__ float vecdot_q6_k_q8_1(
