@@ -564,6 +564,67 @@ __device__ __forceinline__ float vecdot_w2_g128_pre(
            vecdot_w2_g64_pre(v1, dw, mw, s_x4[2], s_x4[3]);
 }
 
+/* =========================================================================
+ * Vectorized zero-conflict bijective SMEM layout for 64-block Q8_1 chunks
+ * (exact 2,560 B/chunk = 40 B/blk, 0 padding bytes, 640 words/chunk = 0 mod 32).
+ * (^ 5) involution on qs_hi gives 1x conflict-free LDS.128 / LDS.64 across:
+ *   Q4_K (K=1024 and K>=2048) and Q6_K_SoA (K=1024 LDS.64 and K>=2048 LDS.128)!
+ * ========================================================================= */
+__device__ __forceinline__ int swiz_ds_64(int q) {
+    return ((q & 1) << 5) | ((q >> 1) & 31);
+}
+
+struct alignas(16) SmemQ8Int4Swiz64 {
+    uint4 qs_lo[64]; /* xi = 0..3 at swiz_ds_64(q)     */
+    uint4 qs_hi[64]; /* xi = 4..7 at swiz_ds_64(q) ^ 5 */
+    float d[64];     /* at swiz_ds_64(q)               */
+    float s[64];     /* at swiz_ds_64(q)               */
+
+    __device__ __forceinline__ uint4 load_q4(int q, int half) const {
+        const int idx = swiz_ds_64(q);
+        const uint4* base = half ? qs_hi : qs_lo;
+        return base[half ? (idx ^ 5) : idx];
+    }
+    __device__ __forceinline__ uint2 load_q2(int q, int half, int hi8) const {
+        const int idx = swiz_ds_64(q);
+        const uint4* base = half ? qs_hi : qs_lo;
+        const uint2* p = reinterpret_cast<const uint2*>(base + (half ? (idx ^ 5) : idx));
+        return p[hi8];
+    }
+    __device__ __forceinline__ float load_d(int q) const { return d[swiz_ds_64(q)]; }
+    __device__ __forceinline__ float load_s(int q) const { return s[swiz_ds_64(q)]; }
+};
+
+/* Alignment-safe 32-bit __ldg loaders for BlockQ8_1::qs (sizeof(BlockQ8_1)=36 -> 4B-aligned only!). */
+__device__ __forceinline__ uint4 ldg_q8_half4(const BlockQ8_1* bq, int half) {
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(bq->qs) + (half << 2);
+    return make_uint4(__ldg(p + 0), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+}
+__device__ __forceinline__ uint2 ldg_q8_qtr2(const BlockQ8_1* bq, int sub, int hi8) {
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(bq->qs) + (sub << 2) + (hi8 << 1);
+    return make_uint2(__ldg(p + 0), __ldg(p + 1));
+}
+
+/* Alignment-safe global loads (BlockQ8_1 is 36 B -> qs is 4B-aligned, NOT 16B-aligned) + STS.128! */
+template <int NumChunks, int Threads = 128>
+__device__ __forceinline__ void stage_q8_1_int4_swiz_chunks(
+    const BlockQ8_1* __restrict__ src,
+    SmemQ8Int4Swiz64              (&dst)[NumChunks],
+    int                           n_q8,
+    int                           tid
+) {
+    for (int i = tid; i < n_q8; i += Threads) {
+        const int ch = i >> 6;
+        const int q  = i & 63;
+        const int idx = swiz_ds_64(q);
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src[i].qs);
+        dst[ch].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+        dst[ch].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+        dst[ch].d[idx] = ult::f16_to_f32(__ldg(&src[i].d_f16));
+        dst[ch].s[idx] = ult::f16_to_f32(__ldg(&src[i].s_f16));
+    }
+}
+
 } /* namespace quant */
 } /* namespace ult */
 

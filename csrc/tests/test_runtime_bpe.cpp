@@ -300,6 +300,8 @@ int main(int argc, char** argv) {
     run_wave3_commit_ops_tests(g_pass, g_fail);
     extern void run_wave5_flash_tc_tests(int& pass, int& fail);
     run_wave5_flash_tc_tests(g_pass, g_fail);
+    extern void run_wave6_decode_fusion_tests(int& pass, int& fail);
+    run_wave6_decode_fusion_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
