@@ -874,10 +874,29 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
-            if (!launch_tc_gemm(lw.wq, lw.wq_t, d_xq8_64_, d_q64_, M, n_q * hd, H)) return false;
-            if (!launch_tc_gemm(lw.wk, lw.wk_t, d_xq8_64_, d_k64_, M, n_kv * hd, H)) return false;
-            if (!launch_tc_gemm(lw.wv, lw.wv_t, d_xq8_64_, d_v64_, M, n_kv * hd, H)) return false;
-            if (lw.wgate && !launch_tc_gemm(lw.wgate, lw.wgate_t, d_xq8_64_, d_gate64_, M, n_q, H)) return false;
+            const bool can_fuse_qkv_tc = (M >= 8 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
+                                          (!lw.wgate || lw.wgate_t == GgmlType::Q4_K) && (H & 255) == 0);
+            if (can_fuse_qkv_tc) {
+                const bool v_is_q4k = (lw.wv_t == GgmlType::Q4_K);
+                if (ult_prefill_tc_q4k_qkv_gate(
+                        d_xq8_64_,
+                        static_cast<const BlockQ4_K*>(lw.wq),
+                        static_cast<const BlockQ4_K*>(lw.wk),
+                        v_is_q4k ? static_cast<const BlockQ4_K*>(lw.wv) : nullptr,
+                        lw.wgate ? static_cast<const BlockQ4_K*>(lw.wgate) : nullptr,
+                        d_q64_, d_k64_,
+                        v_is_q4k ? d_v64_ : nullptr,
+                        lw.wgate ? d_gate64_ : nullptr,
+                        M, n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, stream_) != ULT_OK) {
+                    return false;
+                }
+                if (!v_is_q4k && !launch_tc_gemm(lw.wv, lw.wv_t, d_xq8_64_, d_v64_, M, n_kv * hd, H)) return false;
+            } else {
+                if (!launch_tc_gemm(lw.wq, lw.wq_t, d_xq8_64_, d_q64_, M, n_q * hd, H)) return false;
+                if (!launch_tc_gemm(lw.wk, lw.wk_t, d_xq8_64_, d_k64_, M, n_kv * hd, H)) return false;
+                if (!launch_tc_gemm(lw.wv, lw.wv_t, d_xq8_64_, d_v64_, M, n_kv * hd, H)) return false;
+                if (lw.wgate && !launch_tc_gemm(lw.wgate, lw.wgate_t, d_xq8_64_, d_gate64_, M, n_q, H)) return false;
+            }
 
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             ops::launch_qk_norm_rope_lut_kv_batch(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
@@ -902,9 +921,18 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
             ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x64_, d_tmp64_, lw.ffn_norm, d_x64_, d_xq8_64_, H, eps, M, st);
         }
 
-        if (!launch_tc_gemm(lw.ffn_gate, lw.fg_t, d_xq8_64_, d_tmp64_, M, I, H)) return false;
-        if (!launch_tc_gemm(lw.ffn_up,   lw.fu_t, d_xq8_64_, d_ff64_,  M, I, H)) return false;
-        ops::launch_silu_mul_q8_1_batch(d_tmp64_, d_ff64_, d_ff_q8_64_, M, I, st);
+        if (M >= 8 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K && (I & 31) == 0 && (H & 255) == 0) {
+            if (ult_prefill_tc_q4k_swiglu_q8_1(d_xq8_64_,
+                                               static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                               static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                               d_ff_q8_64_, M, I, H, stream_) != ULT_OK) {
+                return false;
+            }
+        } else {
+            if (!launch_tc_gemm(lw.ffn_gate, lw.fg_t, d_xq8_64_, d_tmp64_, M, I, H)) return false;
+            if (!launch_tc_gemm(lw.ffn_up,   lw.fu_t, d_xq8_64_, d_ff64_,  M, I, H)) return false;
+            ops::launch_silu_mul_q8_1_batch(d_tmp64_, d_ff64_, d_ff_q8_64_, M, I, st);
+        }
         if (!launch_tc_gemm(lw.ffn_down, lw.fd_t, d_ff_q8_64_, d_tmp64_, M, H, I)) return false;
 
         pending_add = true;

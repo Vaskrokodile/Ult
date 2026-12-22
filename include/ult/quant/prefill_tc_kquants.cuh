@@ -39,6 +39,41 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
     void*            stream
 );
 
+/* Fused Direct-Quantized INT8 Tensor-Core Q4_K Gate + Up -> SiLU(Gate)*Up -> BlockQ8_1.
+ * Shares sm_a across gate & up and stages the epilogue via a zero-extra-SMEM union.
+ * Requirements: M > 0, I > 0, (I % 32) == 0, K > 0, (K % 256) == 0. */
+ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* w_gate,
+    const BlockQ4_K* w_up,
+    BlockQ8_1*       out_q8,
+    int              M,
+    int              I,
+    int              K,
+    void*            stream
+);
+
+/* Block-partitioned Fused INT8 Tensor-Core Q4_K QKV (+ optional Gate) projection.
+ * wv_opt may be nullptr (e.g., when W_v is Q6_K_SoA); wgate_opt may be nullptr.
+ * Requirements: M > 0, dim_q > 0, dim_kv > 0, K > 0, (K % 256) == 0. */
+ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* wq,
+    const BlockQ4_K* wk,
+    const BlockQ4_K* wv_opt,
+    const BlockQ4_K* wgate_opt,
+    uint16_t*        out_q,
+    uint16_t*        out_k,
+    uint16_t*        out_v_opt,
+    uint16_t*        out_gate_opt,
+    int              M,
+    int              dim_q,
+    int              dim_kv,
+    int              dim_gate,
+    int              K,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -104,4 +104,234 @@ theorem prefill_tc_smem_fits_48k :
     (64 * 8 * 36 + 64 * 128 + 64 * 64 + 64 * 16 + 64 * 4 ≤ 49152) := by
   decide
 
+/-! === Wave 1 (v0.2.2) Prefill Breakthrough Theorems === -/
+
+/-- Exact integer ring identity: pre-multiplying wsc = d * sc and wmn = -(dmin * mn)
+    equals the factored Q4_K dequantized dot product expression. -/
+theorem q4k_prescaled_pair_equiv (d dmin scLo scHi mnLo mnHi daLo daHi saLo saHi dLo dHi : Int) :
+    ((d * scLo) * daLo * dLo + (-(dmin * mnLo)) * saLo) +
+    ((d * scHi) * daHi * dHi + (-(dmin * mnHi)) * saHi) =
+    d * (scLo * daLo * dLo + scHi * daHi * dHi) -
+    dmin * (mnLo * saLo + mnHi * saHi) := by
+  simp [Int.mul_add, Int.mul_assoc, Int.sub_eq_add_neg, Int.neg_mul, Int.neg_add,
+        Int.add_assoc, Int.add_left_comm]
+
+/-- Exact integer ring identity for pre-scaled Q6_K weights (wsc = d * sc). -/
+theorem q6k_prescaled_equiv (d sc da di : Int) :
+    da * (d * sc) * di = (d * sc) * (da * di) := by
+  simp [Int.mul_left_comm, Int.mul_comm]
+
+/-- SmemARow padded stride (304 B = 76 words) is 16B aligned, covers 8 * 36 B, and hits
+    all 32 distinct SMEM banks with zero conflicts across group_id in 0..7 and tid_in_grp in 0..3. -/
+theorem smem_a_stride304_bank_free :
+    (304 % 16 = 0) ∧ (304 ≥ 8 * 36) ∧
+    (∀ g1 : Fin 8, ∀ t1 : Fin 4, ∀ g2 : Fin 8, ∀ t2 : Fin 4,
+      (g1.val * 76 + t1.val) % 32 = (g2.val * 76 + t2.val) % 32 → g1 = g2 ∧ t1 = t2) := by
+  decide
+
+/-- Q6_K sm_ql XOR swizzle (ch ^ (r & 7)) is involutive and bank-conflict-free across 32 lanes. -/
+theorem q6k_ql_xor_swizzle_bank_free :
+    (∀ ch : Fin 8, ∀ g : Fin 8, ((ch.val ^^^ g.val) ^^^ g.val) = ch.val) ∧
+    (∀ ch : Fin 8, ∀ g1 : Fin 8, ∀ t1 : Fin 4, ∀ g2 : Fin 8, ∀ t2 : Fin 4,
+      ((ch.val ^^^ g1.val) * 4 + t1.val) % 32 = ((ch.val ^^^ g2.val) * 4 + t2.val) % 32 →
+      g1 = g2 ∧ t1 = t2) := by
+  decide
+
+/-- Q6_K packed-pair sm_qh XOR swizzle maps (r < 64, ch < 4) bijectively onto (p < 32, c8 < 8). -/
+theorem q6k_qh_pair_xor_swizzle_bijective :
+    ∀ r1 : Fin 64, ∀ c1 : Fin 4, ∀ r2 : Fin 64, ∀ c2 : Fin 4,
+      let p1 := r1.val / 2; let p2 := r2.val / 2
+      let s1 := (((r1.val % 2) * 4) ||| c1.val) ^^^ (p1 % 4)
+      let s2 := (((r2.val % 2) * 4) ||| c2.val) ^^^ (p2 % 4)
+      (p1 = p2 ∧ s1 = s2) → (r1 = r2 ∧ c1 = c2) := by
+  decide
+
+/-- SwiGLU tile BN = 64 aligns identically with 2 BlockQ8_1 blocks of 32 elements for any 32 | I. -/
+theorem swiglu_bn64_q8_block_alignment (I : Nat) (hI : I % 32 = 0) :
+    (64 = 2 * 32) ∧ (∀ q : Nat, q < I / 32 → q * 32 + 32 ≤ I) := by
+  constructor
+  · rfl
+  · intro q hq
+    omega
+
+/-- SwiGLU epilogue staging float[64][65] fits strictly inside the dead SmemARow[64] union. -/
+theorem swiglu_epilogue_smem_alias_safe :
+    64 * 65 * 4 ≤ 64 * 304 ∧ 32 * 65 * 4 ≤ 32 * 304 := by
+  decide
+
+/-- Exact Wave 1 SMEM footprints fit both static 48 KiB AND 2 blocks/SM (<= 100 KiB on sm_86). -/
+theorem wave1_tc_smem_2blocks_per_sm :
+    let q4k64 := 64 * 304 + 2 * 64 * 144 + 2 * 8 * 64 * 4
+    let q4k32 := 32 * 304 + 2 * 64 * 144 + 2 * 8 * 64 * 4
+    let q6k64 := 64 * 304 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 * 4
+    let q6k32 := 32 * 304 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 * 4
+    q4k64 = 41984 ∧ q4k64 ≤ 49152 ∧ 2 * q4k64 ≤ 102400 ∧
+    q4k32 = 32256 ∧ q4k32 ≤ 49152 ∧ 3 * q4k32 ≤ 102400 ∧
+    q6k64 = 48128 ∧ q6k64 ≤ 49152 ∧ 2 * q6k64 ≤ 102400 ∧
+    q6k32 = 38400 ∧ q6k32 ≤ 49152 ∧ 2 * q6k32 ≤ 102400 := by
+  decide
+
+/-- 2D L2 strip-swizzle CTA mapping (with arbitrary tail strip) is strictly in bounds and injective. -/
+theorem l2_cta_swizzle_bijective (gx gy lin1 lin2 : Nat)
+    (_hgx : gx > 0) (hgy : gy > 0) (h1 : lin1 < gx * gy) (h2 : lin2 < gx * gy) :
+    let map := fun lin =>
+      let gs := 8 * gy
+      let gid := lin / gs
+      let n0 := gid * 8
+      let gw := min 8 (gx - n0)
+      let ig := lin - gid * gs
+      let by_ := ig / gw
+      let bx_ := n0 + (ig - by_ * gw)
+      (bx_, by_)
+    (map lin1).1 < gx ∧ (map lin1).2 < gy ∧ (map lin1 = map lin2 → lin1 = lin2) := by
+  dsimp only
+  have sub_div_eq_mod : ∀ a b : Nat, a - (a / b) * b = a % b := by
+    intro a b
+    have hdiv := Nat.div_add_mod a b
+    rw [Nat.mul_comm]
+    omega
+  have bounds : ∀ lin, lin < gx * gy →
+      let gs := 8 * gy
+      let gid := lin / gs
+      let n0 := gid * 8
+      let gw := min 8 (gx - n0)
+      let ig := lin - gid * gs
+      ig < gw * gy ∧ gw > 0 ∧ n0 + (ig - (ig / gw) * gw) < gx ∧ ig / gw < gy := by
+    intro lin hlin
+    dsimp only
+    have hgs_pos : 0 < 8 * gy := by omega
+    have hlt_gs : lin - (lin / (8 * gy)) * (8 * gy) < 8 * gy := by
+      rw [sub_div_eq_mod]
+      exact Nat.mod_lt lin hgs_pos
+    have hn0_lt : (lin / (8 * gy)) * 8 < gx := by
+      apply Nat.lt_of_not_ge
+      intro hge
+      have h2' : gx * gy ≤ (lin / (8 * gy)) * 8 * gy := Nat.mul_le_mul_right gy hge
+      rw [Nat.mul_assoc] at h2'
+      have hle : (lin / (8 * gy)) * (8 * gy) ≤ lin := by
+        rw [Nat.mul_comm]; exact Nat.mul_div_le lin (8 * gy)
+      omega
+    have hgw_pos : 0 < min 8 (gx - (lin / (8 * gy)) * 8) := by omega
+    have hig_lt : lin - (lin / (8 * gy)) * (8 * gy) < min 8 (gx - (lin / (8 * gy)) * 8) * gy := by
+      by_cases hfull : 8 ≤ gx - (lin / (8 * gy)) * 8
+      · have : min 8 (gx - (lin / (8 * gy)) * 8) = 8 := by omega
+        rw [this]; exact hlt_gs
+      · have hmin : min 8 (gx - (lin / (8 * gy)) * 8) = gx - (lin / (8 * gy)) * 8 := by omega
+        rw [hmin]
+        have hsub : (gx - (lin / (8 * gy)) * 8) * gy = gx * gy - (lin / (8 * gy)) * 8 * gy :=
+          Nat.sub_mul gx ((lin / (8 * gy)) * 8) gy
+        rw [hsub, Nat.mul_assoc (lin / (8 * gy)) 8 gy]
+        have hle : (lin / (8 * gy)) * (8 * gy) ≤ lin := by
+          rw [Nat.mul_comm]; exact Nat.mul_div_le lin (8 * gy)
+        omega
+    have hby_lt : (lin - (lin / (8 * gy)) * (8 * gy)) / min 8 (gx - (lin / (8 * gy)) * 8) < gy := by
+      exact Nat.div_lt_of_lt_mul hig_lt
+    have hrem_lt : (lin - (lin / (8 * gy)) * (8 * gy)) -
+        ((lin - (lin / (8 * gy)) * (8 * gy)) / min 8 (gx - (lin / (8 * gy)) * 8)) *
+        min 8 (gx - (lin / (8 * gy)) * 8) < min 8 (gx - (lin / (8 * gy)) * 8) := by
+      rw [sub_div_eq_mod]
+      exact Nat.mod_lt _ hgw_pos
+    exact ⟨hig_lt, hgw_pos, by omega, hby_lt⟩
+  have hb1 := bounds lin1 h1
+  refine ⟨hb1.2.2.1, hb1.2.2.2, ?_⟩
+  intro heq
+  have hbx := congrArg Prod.fst heq
+  have hby := congrArg Prod.snd heq
+  dsimp only at hbx hby
+  have hb2 := bounds lin2 h2
+  have hgid_eq : lin1 / (8 * gy) = lin2 / (8 * gy) := by
+    have h1r : lin1 - (lin1 / (8 * gy)) * (8 * gy) -
+        ((lin1 - (lin1 / (8 * gy)) * (8 * gy)) / min 8 (gx - (lin1 / (8 * gy)) * 8)) *
+        min 8 (gx - (lin1 / (8 * gy)) * 8) < 8 := by
+      rw [sub_div_eq_mod]
+      have := Nat.mod_lt (lin1 - (lin1 / (8 * gy)) * (8 * gy)) hb1.2.1
+      omega
+    have h2r : lin2 - (lin2 / (8 * gy)) * (8 * gy) -
+        ((lin2 - (lin2 / (8 * gy)) * (8 * gy)) / min 8 (gx - (lin2 / (8 * gy)) * 8)) *
+        min 8 (gx - (lin2 / (8 * gy)) * 8) < 8 := by
+      rw [sub_div_eq_mod]
+      have := Nat.mod_lt (lin2 - (lin2 / (8 * gy)) * (8 * gy)) hb2.2.1
+      omega
+    omega
+  rw [hgid_eq] at hbx hby
+  let gw := min 8 (gx - (lin2 / (8 * gy)) * 8)
+  let ig1 := lin1 - (lin2 / (8 * gy)) * (8 * gy)
+  let ig2 := lin2 - (lin2 / (8 * gy)) * (8 * gy)
+  have hr_eq : ig1 % gw = ig2 % gw := by
+    have hr1 := sub_div_eq_mod ig1 gw
+    have hr2 := sub_div_eq_mod ig2 gw
+    change ig1 % gw = ig2 % gw
+    have hbx' : (lin2 / (8 * gy)) * 8 + (ig1 - (ig1 / gw) * gw) =
+                (lin2 / (8 * gy)) * 8 + (ig2 - (ig2 / gw) * gw) := hbx
+    omega
+  have hig_eq : ig1 = ig2 := by
+    have hd1 := Nat.div_add_mod ig1 gw
+    have hd2 := Nat.div_add_mod ig2 gw
+    have hby' : ig1 / gw = ig2 / gw := hby
+    rw [← hd1, ← hd2, hby', hr_eq]
+  have hle1 : (lin1 / (8 * gy)) * (8 * gy) ≤ lin1 := by rw [Nat.mul_comm]; exact Nat.mul_div_le _ _
+  have hle2 : (lin2 / (8 * gy)) * (8 * gy) ≤ lin2 := by rw [Nat.mul_comm]; exact Nat.mul_div_le _ _
+  rw [hgid_eq] at hle1
+  have h1' : lin1 = (lin2 / (8 * gy)) * (8 * gy) + ig1 := by dsimp [ig1]; omega
+  have h2' : lin2 = (lin2 / (8 * gy)) * (8 * gy) + ig2 := by dsimp [ig2]; omega
+  exact h1'.trans ((congrArg ((lin2 / (8 * gy)) * (8 * gy) + ·) hig_eq).trans h2'.symm)
+
+/-- 4-way (Q, K, V, Gate) tile partition covers [0, tq+tk+tv+tg) with disjoint intervals. -/
+theorem qkv_gate_tile_partition_bijective (tq tk tv tg bx : Nat) (hbx : bx < tq + tk + tv + tg) :
+    (bx < tq) ∨
+    (tq ≤ bx ∧ bx - tq < tk) ∨
+    (tq + tk ≤ bx ∧ bx - (tq + tk) < tv) ∨
+    (tq + tk + tv ≤ bx ∧ bx - (tq + tk + tv) < tg) := by
+  omega
+
+/-- FIR ShortConv sub-chunk overlap taps for by > 0 (m0 = by * 64 >= HistLen) stay strictly
+    in [0, m0) and equal the sequential position offset. When gy > 1 (M > 64), state[] is committed
+    in a separate follow-up kernel reading bcx[M - HistLen + k] (eliminating the WAR race). -/
+theorem shortconv_subchunk_overlap_exact (by_ HistLen k : Nat)
+    (hby : by_ > 0) (hL : HistLen ≤ 7) (hk : k < HistLen) :
+    let m0 := by_ * 64
+    HistLen ≤ m0 ∧ m0 - HistLen + k < m0 := by
+  dsimp only
+  omega
+
+/-- Post-chunk ShortConv state commit reads bcx[M - HistLen + k] in [0, M) and writes
+    distinct ring slots ((basePos + M) % HistLen + k) % HistLen < HistLen when gy > 1. -/
+theorem shortconv_commit_from_bcx_safe (basePos M HistLen k : Nat)
+    (hM : M > 64) (hL_pos : HistLen > 0) (hL_le : HistLen ≤ 7) (hk : k < HistLen) :
+    M - HistLen + k < M ∧ ((basePos + M) % HistLen + k) % HistLen < HistLen := by
+  constructor
+  · omega
+  · exact Nat.mod_lt _ hL_pos
+
+/-- SwiGLU epilogue tail guard: when I % 32 == 0 and bn_base % 64 == 0,
+    has_sb0/has_sb1 keep every BlockQ8_1 write strictly within [0, I / 32). -/
+theorem swiglu_bn64_tail_guard (I bn_base : Nat) (hI : I % 32 = 0) (hbn : bn_base % 64 = 0) :
+    (bn_base + 32 ≤ I → bn_base / 32 < I / 32) ∧
+    (bn_base + 64 ≤ I → bn_base / 32 + 1 < I / 32) := by
+  constructor <;> intro h <;> omega
+
+/-- When 2 | G (with n_q = G * n_kv), paired heads (2*p, 2*p+1) share the exact same KV head. -/
+theorem gqa_head_pair_same_kv (n_kv halfG p : Nat) (hG : halfG > 0) (hp : p < n_kv * halfG) :
+    let G := 2 * halfG
+    (2 * p) / G = (2 * p + 1) / G ∧ (2 * p) / G < n_kv ∧ 2 * p + 1 < n_kv * G := by
+  dsimp only
+  have h0 : 2 * p < n_kv * (2 * halfG) := by
+    have : n_kv * (2 * halfG) = 2 * (n_kv * halfG) := by rw [Nat.mul_left_comm]
+    omega
+  have h1 : 2 * p + 1 < n_kv * (2 * halfG) := by
+    have : n_kv * (2 * halfG) = 2 * (n_kv * halfG) := by rw [Nat.mul_left_comm]
+    omega
+  have hdiv_lt : (2 * p) / (2 * halfG) < n_kv :=
+    Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm (2 * halfG) n_kv]; exact h0)
+  have hq0 : (2 * p) / (2 * halfG) = p / halfG := Nat.mul_div_mul_left p halfG (by omega)
+  have hq1 : (2 * p + 1) / (2 * halfG) = p / halfG := by
+    have hdiv_p := Nat.div_add_mod p halfG
+    have hmod_p := Nat.mod_lt p hG
+    have hnum : 2 * p + 1 = (2 * halfG) * (p / halfG) + (2 * (p % halfG) + 1) := by
+      have : 2 * (halfG * (p / halfG)) = (2 * halfG) * (p / halfG) := by rw [Nat.mul_assoc]
+      omega
+    have hrem : 2 * (p % halfG) + 1 < 2 * halfG := by omega
+    rw [hnum, Nat.add_comm, Nat.add_mul_div_left _ _ (by omega), Nat.div_eq_of_lt hrem, Nat.zero_add]
+  exact ⟨by rw [hq0, hq1], hdiv_lt, h1⟩
+
 end Ult.Formal.PrefillTcQuants

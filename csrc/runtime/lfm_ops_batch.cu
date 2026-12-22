@@ -670,8 +670,9 @@ void shortconv_rollback_replay_kernel(
     }
 }
 
-/* 7. Batched QK RMSNorm + Precomputed NEOX RoPE LUT + FP16 KV write (grid.y = m in [0..M-1]). */
-__global__ __launch_bounds__(32, 16)
+/* 7. Batched QK RMSNorm + Precomputed NEOX RoPE LUT + FP16 KV write V2.
+ *    256 threads (8 warps/CTA = 8 heads/CTA), single-pass register-resident path for HD in {64, 128}. */
+__global__ __launch_bounds__(256, 4)
 void qk_norm_rope_lut_kv_batch_kernel(
     uint16_t*       __restrict__ q_bf16,
     const uint16_t* __restrict__ k_bf16,
@@ -693,10 +694,82 @@ void qk_norm_rope_lut_kv_batch_kernel(
     const int pos = base_pos + m;
     if (pos < 0 || pos >= max_ctx) return;
 
-    const int h    = static_cast<int>(blockIdx.x);
-    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = static_cast<int>(threadIdx.x) >> 5;
+    const int tid  = static_cast<int>(threadIdx.x) & 31;
+    const int h    = static_cast<int>(blockIdx.x) * 8 + wid;
+    if (h >= n_q + n_kv) return;
+
     const int half = head_dim >> 1;
     const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(half);
+
+    if (head_dim == 64 || head_dim == 128) {
+        if (h < n_q) {
+            uint16_t* qh = q_bf16 + (static_cast<size_t>(m) * n_q + h) * head_dim;
+            const float q0 = ult::bf16_to_f32(qh[tid]);
+            const float q1 = ult::bf16_to_f32(qh[tid + half]);
+            float sq = fmaf(q0, q0, q1 * q1);
+            float q2 = 0.0f, q3 = 0.0f;
+            if (head_dim == 128) {
+                q2 = ult::bf16_to_f32(qh[tid + 32]);
+                q3 = ult::bf16_to_f32(qh[tid + 96]);
+                sq = fmaf(q2, q2, fmaf(q3, q3, sq));
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            {
+                const float x0 = q0 * inv * __ldg(q_norm_w + tid);
+                const float x1 = q1 * inv * __ldg(q_norm_w + tid + half);
+                const float2 cs = __ldg(cs_row + tid);
+                qh[tid]        = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                qh[tid + half] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+            }
+            if (head_dim == 128) {
+                const float x0 = q2 * inv * __ldg(q_norm_w + tid + 32);
+                const float x1 = q3 * inv * __ldg(q_norm_w + tid + 96);
+                const float2 cs = __ldg(cs_row + tid + 32);
+                qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                qh[tid + 96] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+            }
+        } else {
+            const int kv = h - n_q;
+            const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
+            const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
+            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
+            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(pos) * n_kv + kv) * head_dim;
+
+            float sq = 0.0f;
+            const float k0 = ult::bf16_to_f32(__ldg(kh + tid));
+            const float k1 = ult::bf16_to_f32(__ldg(kh + tid + half));
+            sq = fmaf(k0, k0, k1 * k1);
+            float k2 = 0.0f, k3 = 0.0f;
+            if (head_dim == 128) {
+                k2 = ult::bf16_to_f32(__ldg(kh + tid + 32));
+                k3 = ult::bf16_to_f32(__ldg(kh + tid + 96));
+                sq = fmaf(k2, k2, fmaf(k3, k3, sq));
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            {
+                const float x0 = k0 * inv * __ldg(k_norm_w + tid);
+                const float x1 = k1 * inv * __ldg(k_norm_w + tid + half);
+                const float2 cs = __ldg(cs_row + tid);
+                kd[tid]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                kd[tid + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                vd[tid]        = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
+                vd[tid + half] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + half)));
+            }
+            if (head_dim == 128) {
+                const float x0 = k2 * inv * __ldg(k_norm_w + tid + 32);
+                const float x1 = k3 * inv * __ldg(k_norm_w + tid + 96);
+                const float2 cs = __ldg(cs_row + tid + 32);
+                kd[tid + 32] = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                kd[tid + 96] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
+                vd[tid + 96] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 96)));
+            }
+        }
+        return;
+    }
 
     if (h < n_q) {
         uint16_t* qh = q_bf16 + (static_cast<size_t>(m) * n_q + h) * head_dim;
@@ -1204,7 +1277,8 @@ void launch_qk_norm_rope_lut_kv_batch(uint16_t* q_bf16, const uint16_t* k_bf16, 
                                       const float* q_norm, const float* k_norm, const float2* rope_lut,
                                       uint16_t* k_cache, uint16_t* v_cache, int base_pos, int max_ctx,
                                       int n_q, int n_kv, int hd, float eps, int M, cudaStream_t s) {
-    qk_norm_rope_lut_kv_batch_kernel<<<dim3(n_q + n_kv, M), 32, 0, s>>>(
+    const int gx = (n_q + n_kv + 7) / 8;
+    qk_norm_rope_lut_kv_batch_kernel<<<dim3(gx, M), 256, 0, s>>>(
         q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache, base_pos, max_ctx, n_q, n_kv, hd, eps);
 }
 
