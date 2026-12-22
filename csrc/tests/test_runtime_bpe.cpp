@@ -1,5 +1,6 @@
 #include "ult/runtime/bpe_tokenizer.hpp"
 #include "ult/runtime/gguf_loader.hpp"
+#include "ult/runtime/pulse_cascade.hpp"
 #include "ult/runtime/sampler.hpp"
 #include "ult/runtime/suffix_trie.hpp"
 
@@ -158,6 +159,69 @@ int main(int argc, char** argv) {
     test_utf8_stream_decoder();
     test_sampler_determinism();
     test_suffix_trie();
+    {
+        /* Ult-Pulse multi-branch tree oracle, alias-free walk, lookahead harvest, and bandit gate tests. */
+        UltPulseOracle oracle;
+        std::vector<int32_t> hist = {
+            10, 20, 30, 40, 50,
+            10, 20, 99, 88, 77,
+            10, 20, 30, 40, 50,
+            10, 20
+        };
+        oracle.index_all(hist);
+        ops::DeviceTreeMeta meta{};
+        bool used_la = false;
+        const int n_nodes = oracle.build_tree(hist, 20, 100, 8, 7, meta, &used_la);
+        check(n_nodes >= 4 && n_nodes <= 8, "pulse_build_tree_size");
+        bool valid_topo = (meta.parent[0] == -1 && meta.depth[0] == 0 && meta.anc_mask[0] == 1u);
+        for (int m = 1; m < n_nodes; ++m) {
+            if (meta.parent[m] < 0 || meta.parent[m] >= m) valid_topo = false;
+            if (meta.depth[m] != meta.depth[meta.parent[m]] + 1) valid_topo = false;
+            const uint8_t exp_mask = static_cast<uint8_t>(meta.anc_mask[meta.parent[m]] | (1u << m));
+            if (meta.anc_mask[m] != exp_mask) valid_topo = false;
+        }
+        check(valid_topo, "pulse_valid_tree_topology_and_anc_mask");
+
+        /* Test winning path walk chooses matching child branch and guarantees win_path[d] >= d. */
+        int32_t fake_arg[ops::kMaxTreeNodes] = {};
+        for (int m = 0; m < n_nodes; ++m) fake_arg[m] = 777;
+        /* Pick the second child of root if present, else first child */
+        int target_child = 1;
+        for (int m = 1; m < n_nodes; ++m) {
+            if (meta.parent[m] == 0 && m > 1) { target_child = m; break; }
+        }
+        fake_arg[0] = meta.tokens[target_child];
+        const int32_t bonus = UltPulseOracle::walk_winning_path(meta, n_nodes, fake_arg);
+        check(meta.accept_k >= 2 && meta.win_path[0] == 0 && meta.win_path[1] == target_child, "pulse_walk_branch_exact");
+        check(bonus == 777, "pulse_walk_bonus_exact");
+        bool alias_free = true;
+        for (int d = 0; d < meta.accept_k; ++d) {
+            if (meta.win_path[d] < d) alias_free = false;
+        }
+        check(alias_free, "pulse_kv_compact_alias_free");
+
+        /* Test self-harvested lookahead transition hit. */
+        const int32_t ctx_tail[3] = {501, 502, 503};
+        oracle.harvest_transition(ctx_tail, 3, 504);
+        std::vector<int32_t> h2 = {501, 502, 503};
+        ops::DeviceTreeMeta meta2{};
+        bool used_la2 = false;
+        const int n2 = oracle.build_tree(h2, 503, 10, 4, 3, meta2, &used_la2);
+        check(n2 >= 2 && used_la2 && meta2.tokens[1] == 504, "pulse_lookahead_harvest_hit");
+
+        /* Test adaptive bandit gate:
+         * - After 3 misses: short matches (n=2) skip (M=1), strong matches (n=5) override (M=4/8).
+         * - After 6+ sustained misses: strong-match override is bounded and also skips (M=1). */
+        UltPulseOracle b;
+        b.update_telemetry(1, 1, 1.0);
+        for (int i = 0; i < 3; ++i) b.update_telemetry(4, 1, 2.0);
+        const int w_weak = b.choose_verify_width(8, 2);
+        const int w_strong = b.choose_verify_width(8, 5);
+        for (int i = 0; i < 3; ++i) b.update_telemetry(8, 1, 3.5);
+        const int w_strong_capped = b.choose_verify_width(8, 5);
+        check(w_weak == 1 && (w_strong == 4 || w_strong == 8) && w_strong_capped == 1,
+              "pulse_bandit_gate_skips_on_miss");
+    }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
 

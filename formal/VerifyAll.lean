@@ -127,3 +127,24 @@ import Formal
 #print axioms Ult.Formal.ServerAndPrefixCache.prefix_cache_lcp_exact_match
 #print axioms Ult.Formal.ServerAndPrefixCache.json_escape_reserve_bound
 #print axioms Ult.Formal.ServerAndPrefixCache.sha256_padded_len_valid
+
+#print axioms Ult.Formal.PrefillTcQuants.q4k_tc_subblock_in_bounds
+#print axioms Ult.Formal.PrefillTcQuants.q4k_tc_subblock_injective
+#print axioms Ult.Formal.PrefillTcQuants.q4k_nibble_s8_nonneg_exact
+#print axioms Ult.Formal.PrefillTcQuants.q6k_tc_scale_and_elem_in_bounds
+#print axioms Ult.Formal.PrefillTcQuants.q6k_tc_scale_and_elem_injective
+#print axioms Ult.Formal.PrefillTcQuants.q6k_centered_fits_s8
+#print axioms Ult.Formal.PrefillTcQuants.prefill_chunk256_covers
+#print axioms Ult.Formal.PrefillTcQuants.prefill_tc_cp_async_16b_aligned
+#print axioms Ult.Formal.PrefillTcQuants.shortconv_chunk_ring_slot_congruence
+#print axioms Ult.Formal.PrefillTcQuants.shortconv_chunk_ring_last_slot_eq
+#print axioms Ult.Formal.PrefillTcQuants.flash_prefill_bq8_covers
+#print axioms Ult.Formal.PrefillTcQuants.prefill_tc_smem_fits_48k
+
+#print axioms Ult.Formal.SpeculativeTreeCascade.win_path_ge_index
+#print axioms Ult.Formal.SpeculativeTreeCascade.kv_compact_ascending_alias_free
+#print axioms Ult.Formal.SpeculativeTreeCascade.tree_anc_mask_fits_u8
+#print axioms Ult.Formal.SpeculativeTreeCascade.tree_depth_le_index
+#print axioms Ult.Formal.SpeculativeTreeCascade.tree_conv_commit_slot_in_bounds
+#print axioms Ult.Formal.SpeculativeTreeCascade.verifyTree_exact_step_equivalence
+#print axioms Ult.Formal.SpeculativeTreeCascade.valid_tree_child_chain_is_winning_path

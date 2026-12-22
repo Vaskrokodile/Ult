@@ -121,6 +121,42 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_stage1(
     void*            stream
 );
 
+/* Multi-token (M in [1..8]) Q4_K / Q6_K_SoA GEMV reading each weight row once (2-tile register-safe). */
+ULT_API ult_status_t ult_quant_gemv_q4k_m8(
+    const BlockQ4_K* weights,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_m8(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
+/* Fused Multi-Token (M in [1..8]) Q6_K_SoA LM-Head + Argmax (ZERO HBM logits write!).
+ * Reads the entire LM-head weight table ONCE across all M tokens and writes out_toks[0..M-1].
+ * Requires part_val / part_idx workspace of size >= M * 128. */
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    float*           part_val,
+    int32_t*         part_idx,
+    int32_t*         out_toks,
+    int              vocab_size,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

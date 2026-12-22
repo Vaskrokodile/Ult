@@ -1,0 +1,91 @@
+{
+  "version": "0.2.1",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1"
+  },
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "66/66 STACK:0 LOCAL:0",
+      "ult_run_exe": "40/40 STACK:0 LOCAL:0",
+      "ult_serve_exe": "40/40 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "150/150 clean (spills=0)",
+      "prefill_tc_q4k_bm64": "REG:255 STACK:0 SHARED:38400 LOCAL:0",
+      "prefill_tc_q4k_bm32": "REG:255 STACK:0 SHARED:29184 LOCAL:0"
+    },
+    "ult_tests": "24/24 PASS",
+    "ult_runtime_tests": "20/20 PASS",
+    "ult_server_tests": "13/13 PASS",
+    "ult_bare_bench": "PASS (STREAM 312.08 GB/s, cuGraph W4A16 SwiGLU 276.32 GB/s 88.5%)",
+    "ult_cpu_bench": "PASS (Q4_K 2048x2048 16.57x AVX2-8t 9.88 GB/s)",
+    "lean_4_34_1": "PASS (14 modules, 131 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms)",
+    "pytest": "19/19 PASS",
+    "cargo_test": "10/10 PASS"
+  },
+  "llama_bench_lfm2_350m_q4_k_m": {
+    "build": "34af94cd9 (10470)",
+    "pp128_tps": 11647.37,
+    "pp128_std": 3134.82,
+    "pp512_tps": 19628.97,
+    "pp512_std": 2744.37,
+    "pp1024_tps": 19835.52,
+    "pp1024_std": 310.32,
+    "tg128_tps": 399.79,
+    "tg128_std": 17.48
+  },
+  "prefill_warmed_median_reps3": {
+    "lfm2_350m_prose": [
+      {"pp": 128, "seq_ms": 194.33, "seq_tps": 658.67, "m4_ms": 60.36, "m4_tps": 2120.56, "cos_m4": 1.000000, "tc_ms": 8.90, "tc_tps": 14375.56, "vs_seq": 21.83, "vs_m4": 6.78, "cos_tc": 0.999360, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 788.44, "seq_tps": 649.39, "m4_ms": 315.53, "m4_tps": 1622.69, "cos_m4": 1.000000, "tc_ms": 40.89, "tc_tps": 12522.16, "vs_seq": 19.28, "vs_m4": 7.72, "cos_tc": 0.999121, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 1650.50, "seq_tps": 620.42, "m4_ms": 645.69, "m4_tps": 1585.91, "cos_m4": 1.000000, "tc_ms": 76.39, "tc_tps": 13405.74, "vs_seq": 21.61, "vs_m4": 8.45, "cos_tc": 0.999781, "match": "EXACT"}
+    ],
+    "lfm2_350m_default": [
+      {"pp": 128, "seq_ms": 195.04, "seq_tps": 656.26, "m4_ms": 63.14, "m4_tps": 2027.28, "cos_m4": 1.000000, "tc_ms": 11.54, "tc_tps": 11087.34, "vs_seq": 16.89, "vs_m4": 5.47, "cos_tc": 0.999602, "match": "HIGH_COS_DIFF"},
+      {"pp": 512, "seq_ms": 698.18, "seq_tps": 733.33, "m4_ms": 311.22, "m4_tps": 1645.15, "cos_m4": 1.000000, "tc_ms": 41.39, "tc_tps": 12369.75, "vs_seq": 16.87, "vs_m4": 7.52, "cos_tc": 0.999510, "match": "HIGH_COS_DIFF"},
+      {"pp": 1024, "seq_ms": 1540.97, "seq_tps": 664.52, "m4_ms": 692.16, "m4_tps": 1479.43, "cos_m4": 1.000000, "tc_ms": 91.01, "tc_tps": 11251.73, "vs_seq": 16.93, "vs_m4": 7.61, "cos_tc": 0.999753, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_prose": [
+      {"pp": 128, "seq_ms": 732.13, "seq_tps": 174.83, "m4_ms": 278.55, "m4_tps": 459.52, "cos_m4": 1.000000, "tc_ms": 41.02, "tc_tps": 3120.31, "vs_seq": 17.85, "vs_m4": 6.79, "cos_tc": 0.999832, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 2954.30, "seq_tps": 173.31, "m4_ms": 1158.95, "m4_tps": 441.78, "cos_m4": 1.000000, "tc_ms": 157.44, "tc_tps": 3252.04, "vs_seq": 18.76, "vs_m4": 7.36, "cos_tc": 0.999750, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 5879.46, "seq_tps": 174.17, "m4_ms": 2363.60, "m4_tps": 433.24, "cos_m4": 1.000000, "tc_ms": 326.63, "tc_tps": 3135.01, "vs_seq": 18.00, "vs_m4": 7.24, "cos_tc": 0.999674, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_default": [
+      {"pp": 128, "seq_ms": 724.38, "seq_tps": 176.70, "m4_ms": 278.05, "m4_tps": 460.35, "cos_m4": 1.000000, "tc_ms": 39.89, "tc_tps": 3208.82, "vs_seq": 18.16, "vs_m4": 6.97, "cos_tc": 0.999738, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 2891.28, "seq_tps": 177.08, "m4_ms": 1151.75, "m4_tps": 444.54, "cos_m4": 1.000000, "tc_ms": 156.89, "tc_tps": 3263.35, "vs_seq": 18.43, "vs_m4": 7.34, "cos_tc": 0.999702, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 5937.81, "seq_tps": 172.45, "m4_ms": 2415.71, "m4_tps": 423.89, "cos_m4": 1.000000, "tc_ms": 331.11, "tc_tps": 3092.62, "vs_seq": 17.93, "vs_m4": 7.30, "cos_tc": 0.999852, "match": "EXACT"}
+    ]
+  },
+  "decode_zero_sync_n128_reps5": {
+    "lfm2_350m": [
+      {"ctx_fill": 0, "ctx_start": 6, "parity": "EXACT (128/128)", "median_tps": 679.57, "min_tps": 655.97, "max_tps": 732.38},
+      {"ctx_fill": 512, "ctx_start": 518, "parity": "EXACT (128/128)", "median_tps": 703.88, "min_tps": 697.76, "max_tps": 714.42},
+      {"ctx_fill": 2048, "ctx_start": 2054, "parity": "EXACT (125/125)", "median_tps": 621.46, "min_tps": 610.92, "max_tps": 636.88}
+    ],
+    "lfm3_1_7b": [
+      {"ctx_fill": 0, "ctx_start": 5, "parity": "EXACT (128/128)", "median_tps": 228.12, "min_tps": 220.06, "max_tps": 233.62},
+      {"ctx_fill": 512, "ctx_start": 517, "parity": "EXACT (128/128)", "median_tps": 196.46, "min_tps": 171.57, "max_tps": 209.10},
+      {"ctx_fill": 2048, "ctx_start": 2053, "parity": "EXACT (128/128)", "median_tps": 166.49, "min_tps": 153.98, "max_tps": 173.60}
+    ]
+  },
+  "ult_pulse_n96_reps3": {
+    "lfm2_350m": [
+      {"case": "code_edit", "b1_tps": 637.52, "m4_tps": 737.09, "pulse_tps": 718.50, "vs_b1": 1.13, "vs_m4": 0.97, "parity": "EXACT", "acc": "53/105", "m4": 21, "m8": 6, "fb": 16, "la": 0},
+      {"case": "json_repeat", "b1_tps": 631.23, "m4_tps": 689.99, "pulse_tps": 697.37, "vs_b1": 1.10, "vs_m4": 1.01, "parity": "EXACT", "acc": "35/71", "m4": 19, "m8": 2, "fb": 40, "la": 0},
+      {"case": "multi_branch_code", "b1_tps": 766.08, "m4_tps": 992.93, "pulse_tps": 1005.93, "vs_b1": 1.31, "vs_m4": 1.01, "parity": "EXACT", "acc": "66/86", "m4": 3, "m8": 11, "fb": 16, "la": 0},
+      {"case": "rag_copy", "b1_tps": 698.34, "m4_tps": 1049.74, "pulse_tps": 1080.04, "vs_b1": 1.55, "vs_m4": 1.03, "parity": "TIE_STEP79_M4_EQ_PULSE", "note": "Both M4 and Ult-Pulse emit 730 vs B=1 13860 at step 79 (79/96 exact prefix match)", "acc": "59/69", "m4": 9, "m8": 6, "fb": 22, "la": 0},
+      {"case": "open_prose", "b1_tps": 753.08, "m4_tps": 771.06, "pulse_tps": 748.31, "vs_b1": 0.99, "vs_m4": 0.97, "parity": "EXACT", "acc": "5/13", "m4": 2, "m8": 1, "fb": 88, "la": 0}
+    ],
+    "lfm3_1_7b_chat": [
+      {"case": "code_edit", "b1_tps": 169.93, "m4_tps": 266.86, "pulse_tps": 266.89, "vs_b1": 1.57, "vs_m4": 1.00, "parity": "EXACT", "acc": "62/76", "m4": 2, "m8": 10, "fb": 22, "la": 0},
+      {"case": "json_repeat", "b1_tps": 169.41, "m4_tps": 264.06, "pulse_tps": 251.31, "vs_b1": 1.48, "vs_m4": 0.95, "parity": "M4_DIFF (Pulse EXACT)", "acc": "53/62", "m4": 2, "m8": 8, "fb": 33, "la": 0},
+      {"case": "multi_branch_code", "b1_tps": 170.03, "m4_tps": 164.80, "pulse_tps": 166.90, "vs_b1": 0.98, "vs_m4": 1.01, "parity": "EXACT", "acc": "14/44", "m4": 10, "m8": 2, "fb": 70, "la": 0},
+      {"case": "rag_copy", "b1_tps": 166.43, "m4_tps": 252.09, "pulse_tps": 253.76, "vs_b1": 1.52, "vs_m4": 1.01, "parity": "EXACT", "acc": "60/76", "m4": 2, "m8": 10, "fb": 24, "la": 0},
+      {"case": "open_prose", "b1_tps": 170.35, "m4_tps": 182.91, "pulse_tps": 175.23, "vs_b1": 1.03, "vs_m4": 0.96, "parity": "EXACT", "acc": "15/20", "m4": 2, "m8": 2, "fb": 77, "la": 0}
+    ]
+  },
+  "note_earlier_uncontended_peak_lfm2_tg128": "In task-7791, LFM2-350M ctx=0 hit median=729.64 tok/s (max=843.92) vs llama-bench 387.74 tok/s; final table above reports the latest single sequential sweep (task-7869)."
+}

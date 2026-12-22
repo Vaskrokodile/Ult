@@ -1,5 +1,8 @@
 #include "ult/runtime/lfm_runner.hpp"
 #include "ult/runtime/lfm_ops_batch.cuh"
+#include "ult/runtime/lfm_ops_prefill.cuh"
+#include "ult/runtime/lfm_ops_tree.cuh"
+#include "ult/runtime/pulse_cascade.hpp"
 #include "ult/runtime/suffix_trie.hpp"
 
 #include <cuda_runtime.h>
@@ -13,6 +16,7 @@
 
 #include "ult/core/ult_math.cuh"
 #include "ult/quant/ggml_vecdotq.cuh"
+#include "ult/quant/prefill_tc_kquants.cuh"
 #include "ult/quant/q8_1.cuh"
 #include "ult/ult_c_api.h"
 
@@ -77,6 +81,10 @@ static void* build_rope_lut_gpu(int max_ctx, int head_dim, float freq_base, cons
 } /* namespace */
 
 void LfmRunner::cleanup() {
+    if (gexec_tree_m8_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m8_)); gexec_tree_m8_ = nullptr; }
+    if (graph_tree_m8_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_tree_m8_)); graph_tree_m8_ = nullptr; }
+    if (gexec_tree_m4_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m4_)); gexec_tree_m4_ = nullptr; }
+    if (graph_tree_m4_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_tree_m4_)); graph_tree_m4_ = nullptr; }
     if (gexec_chain_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_chain_)); gexec_chain_ = nullptr; }
     if (graph_chain_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_chain_)); graph_chain_ = nullptr; }
     if (gexec_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_)); gexec_ = nullptr; }
@@ -85,6 +93,8 @@ void LfmRunner::cleanup() {
         if (p) cudaFree(p);
     }
     owned_allocs_.clear();
+    if (h_tree_meta_)  { cudaFreeHost(h_tree_meta_);  h_tree_meta_  = nullptr; }
+    if (h_pos_pinned_) { cudaFreeHost(h_pos_pinned_); h_pos_pinned_ = nullptr; }
     layers_.clear();
     if (stream_) { cudaStreamDestroy(static_cast<cudaStream_t>(stream_)); stream_ = nullptr; }
     host_pos_ = 0;
@@ -255,7 +265,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
             const size_t st_bytes = static_cast<size_t>(std::max(1, L - 1)) * static_cast<size_t>(H) * sizeof(float);
             lw.conv_state = static_cast<float*>(alloc_zero(st_bytes));
             lw.conv_snap  = static_cast<float*>(alloc_zero(st_bytes));
-            lw.conv_bx    = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * sizeof(float)));
+            lw.conv_bx    = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * sizeof(float)));
             if (!lw.conv_w || !lw.conv_in || !lw.conv_out || !lw.conv_state || !lw.conv_snap || !lw.conv_bx) return false;
         }
 
@@ -286,28 +296,56 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_argmax_idx_ = static_cast<int32_t*>(alloc_zero(kLmHeadBlocks * sizeof(int32_t)));
     d_gen_ring_   = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kGenRingCap) * sizeof(int32_t)));
     d_gen_idx_    = static_cast<int32_t*>(alloc_zero(sizeof(int32_t)));
-    d_x4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
-    d_tmp4_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(max_tmp) * 2));
-    d_q4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
-    d_k4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
-    d_v4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(H) * 2));
-    d_gate4_      = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(cfg_.n_head) * 2));
+    d_x4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * 2));
+    d_tmp4_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(max_tmp) * 2));
+    d_q4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * 2));
+    d_k4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * 2));
+    d_v4_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(H) * 2));
+    d_gate4_      = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(cfg_.n_head) * 2));
     d_logits4_    = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>(cfg_.vocab_size) * 2));
-    d_xq8_4_      = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
-    d_ff_q8_4_    = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxBatch) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
-    d_toks4_      = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * sizeof(int32_t)));
-    d_arg4_       = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxBatch) * sizeof(int32_t)));
+    d_xq8_4_      = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_ff_q8_4_    = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_toks4_      = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * sizeof(int32_t)));
+    d_arg4_       = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * sizeof(int32_t)));
+    d_lm_pv8_     = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(float)));
+    d_lm_pi8_     = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(int32_t)));
+    d_tree_meta_  = static_cast<ops::DeviceTreeMeta*>(alloc_zero(sizeof(ops::DeviceTreeMeta)));
+    if (cudaHostAlloc(&h_tree_meta_, sizeof(ops::DeviceTreeMeta), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_pos_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for pinned tree staging\n");
+        return false;
+    }
+    std::memset(h_tree_meta_, 0, sizeof(ops::DeviceTreeMeta));
+    *h_pos_pinned_ = 0;
+
+    d_x64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
+    d_tmp64_        = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(max_tmp) * 2));
+    d_q64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
+    d_k64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
+    d_v64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
+    d_gate64_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(cfg_.n_head) * 2));
+    d_ff64_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(cfg_.n_ff) * 2));
+    d_xq8_64_       = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_ff_q8_64_     = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    d_toks_prefill_ = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(max_ctx_) * sizeof(int32_t)));
+
     if (!d_x_ || !d_tmp_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ || !d_ff_ || !d_logits_ ||
         !d_xq8_ || !d_ff_q8_ || !d_attn_acc_ || !d_attn_m_ || !d_attn_l_ || !d_pos_ || !d_tok_in_ ||
         !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ || !d_gen_ring_ || !d_gen_idx_ ||
         !d_x4_ || !d_tmp4_ || !d_q4_ || !d_k4_ || !d_v4_ || !d_gate4_ || !d_logits4_ ||
-        !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_) {
+        !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_ ||
+        !d_lm_pv8_ || !d_lm_pi8_ || !d_tree_meta_ ||
+        !d_x64_ || !d_tmp64_ || !d_q64_ || !d_k64_ || !d_v64_ || !d_gate64_ || !d_ff64_ ||
+        !d_xq8_64_ || !d_ff_q8_64_ || !d_toks_prefill_) {
         std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
         return false;
     }
 
     if (!build_decode_graph()) {
         std::fprintf(stderr, "[LfmRunner] Warning: CUDA Graph capture failed; falling back to eager\n");
+    }
+    if (!build_tree_verify_graphs()) {
+        std::fprintf(stderr, "[LfmRunner] Warning: Ult-Pulse tree graph capture failed\n");
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -357,6 +395,32 @@ bool LfmRunner::launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8,
             break;
         case GgmlType::Q6_K:
             rc = ult_quant_gemv_q6k_soa_m4(static_cast<const uint8_t*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q5_K:
+            for (int m = 0; m < num_tokens; ++m) {
+                rc = ult_quant_gemv_q5k(static_cast<const BlockQ5_K*>(w),
+                                        x_q8 + static_cast<size_t>(m) * static_cast<size_t>(K >> 5),
+                                        out + static_cast<size_t>(m) * static_cast<size_t>(out_features),
+                                        out_features, K, stream_);
+                if (rc != ULT_OK) return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    return rc == ULT_OK;
+}
+
+bool LfmRunner::launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens) {
+    if (num_tokens < 1 || num_tokens > kMaxTree) return false;
+    if (num_tokens <= kMaxBatch) return launch_gemv_m4(w, t, x_q8, out, out_features, K, num_tokens);
+    ult_status_t rc = ULT_ERR_UNSUPPORTED;
+    switch (t) {
+        case GgmlType::Q4_K:
+            rc = ult_quant_gemv_q4k_m8(static_cast<const BlockQ4_K*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q6_K:
+            rc = ult_quant_gemv_q6k_soa_m8(static_cast<const uint8_t*>(w), x_q8, out, out_features, K, num_tokens, stream_);
             break;
         case GgmlType::Q5_K:
             for (int m = 0; m < num_tokens; ++m) {
@@ -704,8 +768,15 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
         } else {
             ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, d_out_norm_, d_xq8_4_, H, eps, M, st);
         }
-        if (!launch_gemv_m4(d_embd_soa_, embd_t_, d_xq8_4_, d_logits4_, cfg_.vocab_size, H, M)) return false;
-        ops::launch_argmax_bf16_batch(d_logits4_, d_arg4_, cfg_.vocab_size, M, st);
+        if (embd_t_ == GgmlType::Q6_K && H <= 2048) {
+            if (ult_quant_gemv_q6k_soa_argmax_batch(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
+                                                    cfg_.vocab_size, H, M, stream_) != ULT_OK) {
+                return false;
+            }
+        } else {
+            if (!launch_gemv_m4(d_embd_soa_, embd_t_, d_xq8_4_, d_logits4_, cfg_.vocab_size, H, M)) return false;
+            ops::launch_argmax_bf16_batch(d_logits4_, d_arg4_, cfg_.vocab_size, M, st);
+        }
         if (out_argmax) {
             if (cudaMemcpyAsync(out_argmax, d_arg4_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
                 return false;
@@ -750,14 +821,333 @@ int32_t LfmRunner::prefill_token_by_token(const std::vector<int32_t>& prompt_ids
     return last;
 }
 
+bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int N, int K) {
+    if (M >= 8) {
+        if (t == GgmlType::Q4_K) {
+            return ult_prefill_tc_q4k(x_q8, static_cast<const BlockQ4_K*>(w), out, M, N, K, stream_) == ULT_OK;
+        }
+        if (t == GgmlType::Q6_K) {
+            return ult_prefill_tc_q6k_soa(x_q8, static_cast<const uint8_t*>(w), out, M, N, K, stream_) == ULT_OK;
+        }
+    }
+    const int n_q8 = K >> 5;
+    for (int off = 0; off < M; off += kMaxBatch) {
+        const int chunk = std::min(kMaxBatch, M - off);
+        if (!launch_gemv_m4(w, t,
+                            x_q8 + static_cast<size_t>(off) * n_q8,
+                            out + static_cast<size_t>(off) * N,
+                            N, K, chunk)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok) {
+    if (M < 1 || M > kPrefillChunk || base_pos + M > max_ctx_) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int H = cfg_.n_embd;
+    const int I = cfg_.n_ff;
+    const int n_q = cfg_.n_head;
+    const int hd = cfg_.head_dim;
+    const float eps = cfg_.rms_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    ops::launch_embed_lookup_q6k_soa_batch(d_embd_soa_, d_toks, d_x64_, H, cfg_.vocab_size, embd_stride_, M, st);
+
+    bool pending_add = false;
+    const float* pending_post_norm = nullptr;
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[static_cast<size_t>(l)];
+        if (pending_add) {
+            if (pending_post_norm) {
+                ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x64_, d_tmp64_, pending_post_norm, lw.attn_norm, d_x64_, d_xq8_64_, H, eps, M, st);
+            } else {
+                ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x64_, d_tmp64_, lw.attn_norm, d_x64_, d_xq8_64_, H, eps, M, st);
+            }
+            pending_add = false;
+            pending_post_norm = nullptr;
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1_batch(d_x64_, lw.attn_norm, d_xq8_64_, H, eps, M, st);
+        }
+
+        if (lw.is_attn) {
+            const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
+            if (!launch_tc_gemm(lw.wq, lw.wq_t, d_xq8_64_, d_q64_, M, n_q * hd, H)) return false;
+            if (!launch_tc_gemm(lw.wk, lw.wk_t, d_xq8_64_, d_k64_, M, n_kv * hd, H)) return false;
+            if (!launch_tc_gemm(lw.wv, lw.wv_t, d_xq8_64_, d_v64_, M, n_kv * hd, H)) return false;
+            if (lw.wgate && !launch_tc_gemm(lw.wgate, lw.wgate_t, d_xq8_64_, d_gate64_, M, n_q, H)) return false;
+
+            const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
+            ops::launch_qk_norm_rope_lut_kv_batch(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
+                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
+            const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
+            if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
+                                                        lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos,
+                                                        n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
+                return false;
+            }
+            if (!launch_tc_gemm(lw.wo, lw.wo_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;
+        } else {
+            if (!launch_tc_gemm(lw.conv_in, lw.conv_in_t, d_xq8_64_, d_tmp64_, M, 3 * H, H)) return false;
+            ops::launch_shortconv_gated_q8_1_ring_chunk(d_tmp64_, lw.conv_w, lw.conv_state, d_xq8_64_,
+                                                        base_pos, H, cfg_.conv_l_cache, M, st);
+            if (!launch_tc_gemm(lw.conv_out, lw.conv_out_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;
+        }
+
+        if (lw.post_attn_norm) {
+            ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x64_, d_tmp64_, lw.post_attn_norm, lw.ffn_norm, d_x64_, d_xq8_64_, H, eps, M, st);
+        } else {
+            ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x64_, d_tmp64_, lw.ffn_norm, d_x64_, d_xq8_64_, H, eps, M, st);
+        }
+
+        if (!launch_tc_gemm(lw.ffn_gate, lw.fg_t, d_xq8_64_, d_tmp64_, M, I, H)) return false;
+        if (!launch_tc_gemm(lw.ffn_up,   lw.fu_t, d_xq8_64_, d_ff64_,  M, I, H)) return false;
+        ops::launch_silu_mul_q8_1_batch(d_tmp64_, d_ff64_, d_ff_q8_64_, M, I, st);
+        if (!launch_tc_gemm(lw.ffn_down, lw.fd_t, d_ff_q8_64_, d_tmp64_, M, H, I)) return false;
+
+        pending_add = true;
+        pending_post_norm = lw.post_ffw_norm;
+    }
+
+    if (compute_last_logit) {
+        /* Compute final norm + fused LM-Head Argmax on ONLY token M - 1 (saves 63/64 of LM-head!). */
+        const size_t last_off = static_cast<size_t>(M - 1) * static_cast<size_t>(H);
+        const uint16_t* xa = d_x64_ + last_off;
+        const uint16_t* xb = d_tmp64_ + last_off;
+        if (pending_add) {
+            if (pending_post_norm) {
+                ops::launch_postnorm_res_rmsnorm_f32w_q8_1(xa, xb, pending_post_norm, d_out_norm_, d_x_, d_xq8_, H, eps, st);
+            } else {
+                ops::launch_res_rmsnorm_f32w_q8_1(xa, xb, d_out_norm_, d_x_, d_xq8_, H, eps, st);
+            }
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1(xa, d_out_norm_, d_xq8_, H, eps, st);
+        }
+        if (ult_quant_gemv_q6k_soa_argmax_stage1(d_embd_soa_, d_xq8_, d_logits_, d_argmax_val_, d_argmax_idx_,
+                                                 cfg_.vocab_size, H, stream_) != ULT_OK) {
+            return false;
+        }
+        ops::launch_argmax_stage2(d_argmax_val_, d_argmax_idx_, d_tok_out_, nullptr, nullptr, nullptr, nullptr,
+                                  kGenRingCap, kLmHeadBlocks, st);
+        if (out_last_tok) {
+            if (cudaMemcpyAsync(out_last_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                return false;
+            }
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool LfmRunner::record_tree_verify_ops(int M) {
+    if (M != 4 && M != 8) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int H = cfg_.n_embd;
+    const int I = cfg_.n_ff;
+    const int n_q = cfg_.n_head;
+    const int hd = cfg_.head_dim;
+    const float eps = cfg_.rms_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    ops::launch_embed_lookup_q6k_soa_tree(d_embd_soa_, d_tree_meta_, d_x4_, H, cfg_.vocab_size, embd_stride_, M, st);
+
+    bool pending_add = false;
+    const float* pending_post_norm = nullptr;
+
+    auto run_gemv_tree = [&](const void* w, GgmlType t, const BlockQ8_1* xq, uint16_t* out, int N, int K) -> bool {
+        return launch_gemv_m8(w, t, xq, out, N, K, M);
+    };
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[static_cast<size_t>(l)];
+        if (pending_add) {
+            if (pending_post_norm) {
+                ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, pending_post_norm, lw.attn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+            } else {
+                ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.attn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+            }
+            pending_add = false;
+            pending_post_norm = nullptr;
+        } else {
+            ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, lw.attn_norm, d_xq8_4_, H, eps, M, st);
+        }
+
+        if (lw.is_attn) {
+            const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
+            const bool can_fuse_qkv = (H <= 2048 && lw.wq_t == GgmlType::Q4_K && lw.wk_t == GgmlType::Q4_K &&
+                                       (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
+                                       (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
+            if (can_fuse_qkv) {
+                if (M > kMaxBatch) {
+                    ops::launch_fused_qkv_gate_gemv_m8(
+                        static_cast<const BlockQ4_K*>(lw.wq),
+                        static_cast<const BlockQ4_K*>(lw.wk),
+                        lw.wv,
+                        (lw.wv_t == GgmlType::Q6_K) ? 1 : 0,
+                        static_cast<const BlockQ4_K*>(lw.wgate),
+                        d_xq8_4_, d_q4_, d_k4_, d_v4_, lw.wgate ? d_gate4_ : nullptr,
+                        n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, M, st);
+                } else {
+                    ops::launch_fused_qkv_gate_gemv_m4(
+                        static_cast<const BlockQ4_K*>(lw.wq),
+                        static_cast<const BlockQ4_K*>(lw.wk),
+                        lw.wv,
+                        (lw.wv_t == GgmlType::Q6_K) ? 1 : 0,
+                        static_cast<const BlockQ4_K*>(lw.wgate),
+                        d_xq8_4_, d_q4_, d_k4_, d_v4_, lw.wgate ? d_gate4_ : nullptr,
+                        n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, M, st);
+                }
+            } else {
+                if (!run_gemv_tree(lw.wq, lw.wq_t, d_xq8_4_, d_q4_, n_q * hd, H)) return false;
+                if (!run_gemv_tree(lw.wk, lw.wk_t, d_xq8_4_, d_k4_, n_kv * hd, H)) return false;
+                if (!run_gemv_tree(lw.wv, lw.wv_t, d_xq8_4_, d_v4_, n_kv * hd, H)) return false;
+                if (lw.wgate && !run_gemv_tree(lw.wgate, lw.wgate_t, d_xq8_4_, d_gate4_, n_q, H)) return false;
+            }
+            const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
+            ops::launch_qk_norm_rope_tree_kv(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
+                                             lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_q, n_kv, hd, eps, M, st);
+            const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
+            if (!ops::launch_gqa_tree_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
+                                               lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, d_tree_meta_,
+                                               max_ctx_, n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
+                return false;
+            }
+            if (!run_gemv_tree(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H)) return false;
+        } else {
+            if (!run_gemv_tree(lw.conv_in, lw.conv_in_t, d_xq8_4_, d_tmp4_, 3 * H, H)) return false;
+            ops::launch_shortconv_tree_q8_1(d_tmp4_, lw.conv_w, lw.conv_state, lw.conv_bx, d_xq8_4_,
+                                            d_tree_meta_, H, cfg_.conv_l_cache, M, st);
+            if (!run_gemv_tree(lw.conv_out, lw.conv_out_t, d_xq8_4_, d_tmp4_, H, H)) return false;
+        }
+
+        if (lw.post_attn_norm) {
+            ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.post_attn_norm, lw.ffn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+        } else {
+            ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, lw.ffn_norm, d_x4_, d_xq8_4_, H, eps, M, st);
+        }
+
+        if (H <= 2048 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
+            if (M > kMaxBatch) {
+                ops::launch_q4k_swiglu_q8_1_m8(static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                               static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                               d_xq8_4_, d_ff_q8_4_, I, H, M, st);
+            } else {
+                ops::launch_q4k_swiglu_q8_1_m4(static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                               static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                               d_xq8_4_, d_ff_q8_4_, I, H, M, st);
+            }
+        } else {
+            for (int m = 0; m < M; ++m) {
+                const BlockQ8_1* xm = d_xq8_4_ + static_cast<size_t>(m) * (H >> 5);
+                uint16_t* gm = d_tmp4_ + static_cast<size_t>(m) * I;
+                uint16_t* um = d_ff_;
+                if (!launch_gemv(lw.ffn_gate, lw.fg_t, xm, gm, I, H)) return false;
+                if (!launch_gemv(lw.ffn_up,   lw.fu_t, xm, um, I, H)) return false;
+                ops::launch_silu_mul_bf16(um, gm, I, st);
+                if (ult_quantize_bf16_to_q8_1(um, d_ff_q8_4_ + static_cast<size_t>(m) * (I >> 5), 1, I, stream_) != ULT_OK) return false;
+            }
+        }
+        if (!run_gemv_tree(lw.ffn_down, lw.fd_t, d_ff_q8_4_, d_tmp4_, H, I)) return false;
+
+        pending_add = true;
+        pending_post_norm = lw.post_ffw_norm;
+    }
+
+    if (pending_add) {
+        if (pending_post_norm) {
+            ops::launch_postnorm_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, pending_post_norm, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+        } else {
+            ops::launch_res_rmsnorm_f32w_q8_1_batch(d_x4_, d_tmp4_, d_out_norm_, d_x4_, d_xq8_4_, H, eps, M, st);
+        }
+    } else {
+        ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, d_out_norm_, d_xq8_4_, H, eps, M, st);
+    }
+
+    /* Fused LM-Head + Argmax across all M tree nodes in ONE weight read (ZERO HBM logits write!). */
+    if (ult_quant_gemv_q6k_soa_argmax_batch(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
+                                            cfg_.vocab_size, H, M, stream_) != ULT_OK) {
+        return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool LfmRunner::build_tree_verify_graphs() {
+    if (cfg_.n_embd > 2048 || (cfg_.head_dim != 64 && cfg_.head_dim != 128)) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    auto capture_tree = [&](int M, void*& out_g, void*& out_ge) -> bool {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
+        const bool ok_ops = record_tree_verify_ops(M);
+        const cudaError_t end_err = cudaStreamEndCapture(st, &g);
+        if (!ok_ops || end_err != cudaSuccess || !g) {
+            if (g) cudaGraphDestroy(g);
+            return false;
+        }
+        if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) != cudaSuccess || !ge) {
+            cudaGraphDestroy(g);
+            return false;
+        }
+        out_g  = g;
+        out_ge = ge;
+        return true;
+    };
+    if (!capture_tree(4, graph_tree_m4_, gexec_tree_m4_)) return false;
+    return capture_tree(8, graph_tree_m8_, gexec_tree_m8_);
+}
+
 int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
     if (prompt_ids.empty()) return cfg_.bos_id;
+    if (state_dirty_) return cfg_.eos_id;
+    const int n = static_cast<int>(prompt_ids.size());
+    if (n <= 4 || host_pos_ + n > max_ctx_ || (cfg_.head_dim != 64 && cfg_.head_dim != 128)) {
+        return prefill_m4(prompt_ids);
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int base0 = host_pos_;
+    if (cudaMemcpyAsync(d_toks_prefill_, prompt_ids.data(), static_cast<size_t>(n) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return prefill_m4(prompt_ids);
+    }
+
+    int32_t last_tok = cfg_.bos_id;
+    for (int idx = 0; idx < n; idx += kPrefillChunk) {
+        const int chunk = std::min(kPrefillChunk, n - idx);
+        const bool is_last = (idx + chunk == n);
+        if (!step_prefill_chunk(d_toks_prefill_ + idx, chunk, base0 + idx, is_last, is_last ? &last_tok : nullptr)) {
+            if (idx == 0) {
+                return prefill_m4(prompt_ids);
+            }
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+    }
+    host_pos_ = base0 + n;
+    const int32_t new_pos = host_pos_;
+    if (cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        state_dirty_ = true;
+        return cfg_.eos_id;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        state_dirty_ = true;
+        return cfg_.eos_id;
+    }
+    return last_tok;
+}
+
+int32_t LfmRunner::prefill_m4(const std::vector<int32_t>& prompt_ids) {
+    if (prompt_ids.empty()) return cfg_.bos_id;
+    if (state_dirty_) return cfg_.eos_id;
     const int n = static_cast<int>(prompt_ids.size());
     int idx = 0;
-    /* Batched M=4 chunks skipping LM head for all prompt tokens except the final one. */
     while (idx + kMaxBatch < n && host_pos_ + kMaxBatch < max_ctx_ - 1) {
         if (!step_batch(prompt_ids.data() + idx, kMaxBatch, false, nullptr, false)) {
-            return prefill_token_by_token(std::vector<int32_t>(prompt_ids.begin() + idx, prompt_ids.end()));
+            if (idx == 0) {
+                return prefill_token_by_token(prompt_ids);
+            }
+            state_dirty_ = true;
+            return cfg_.eos_id;
         }
         idx += kMaxBatch;
     }
@@ -767,6 +1157,10 @@ int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
         int32_t arg[kMaxBatch] = {};
         if (step_batch(prompt_ids.data() + idx, rem, true, arg, false)) {
             return arg[rem - 1];
+        }
+        if (idx > 0) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
         }
     }
     for (; idx < n; ++idx) {
@@ -779,6 +1173,7 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
                                         std::vector<int32_t>& out_tokens, SpecStats* stats) {
     out_tokens.clear();
     if (stats) *stats = SpecStats{};
+    if (state_dirty_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -862,6 +1257,223 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
             ++produced;
         }
         cur_tok = arg[k];
+        if (hit_eos || cur_tok == cfg_.eos_id) break;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (stats) {
+        stats->total_emitted = produced;
+        stats->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return cur_tok;
+}
+
+int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
+                                       std::vector<int32_t>& out_tokens, PulseStats* stats) {
+    out_tokens.clear();
+    if (stats) *stats = PulseStats{};
+    if (state_dirty_) return cfg_.eos_id;
+    if (n_gen <= 0) return first_tok;
+    if (!gexec_tree_m4_ || !gexec_tree_m8_) {
+        /* Fallback cleanly if tree graphs were unavailable (e.g., H > 2048). */
+        SpecStats ss;
+        const int32_t last = generate_spec_suffix(prompt_ids, first_tok, n_gen, out_tokens, &ss);
+        if (stats) {
+            stats->verify_m4_steps = ss.verify_steps;
+            stats->fallback_steps  = ss.fallback_steps;
+            stats->draft_proposed  = ss.draft_proposed;
+            stats->draft_accepted  = ss.draft_accepted;
+            stats->total_emitted   = ss.total_emitted;
+            stats->elapsed_ms      = ss.elapsed_ms;
+        }
+        return last;
+    }
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const int H = cfg_.n_embd;
+    const int L = cfg_.conv_l_cache;
+    const int hd = cfg_.head_dim;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> history = prompt_ids;
+    history.reserve(prompt_ids.size() + static_cast<size_t>(n_gen) + 16);
+    UltPulseOracle oracle;
+    oracle.index_all(history);
+
+    int32_t cur_tok = first_tok;
+    int produced = 0;
+    ops::DeviceTreeMeta meta{};
+    int32_t arg_host[kMaxTree] = {};
+    int32_t ctx_buf[16] = {};
+
+    while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
+        history.push_back(cur_tok);
+        oracle.index_last(history);
+
+        const int rem_gen = n_gen - produced;
+        const int rem_ctx = max_ctx_ - 1 - host_pos_;
+        const int max_depth_allowed = std::min({kMaxTree - 1, rem_gen - 1, rem_ctx - 1});
+
+        const int best_n = (max_depth_allowed > 0) ? oracle.peek_best_match_n(history) : 0;
+        const int allowed_nodes = std::min(kMaxTree, 1 + std::max(0, max_depth_allowed));
+        const int bandit_w = (max_depth_allowed > 0) ? oracle.choose_verify_width(allowed_nodes, best_n) : 1;
+
+        int n_nodes = 1;
+        bool used_la = false;
+        if (bandit_w > 1) {
+            n_nodes = oracle.build_tree(history, cur_tok, host_pos_, bandit_w, max_depth_allowed, meta, &used_la);
+        } else if (stats && max_depth_allowed > 0 && best_n > 0) {
+            ++stats->bandit_skips;
+        }
+
+        if (n_nodes <= 1) {
+            /* Zero-sync burst fallback ONLY during cooldown so we never jump over a fresh repeat start! */
+            if (bandit_w == 1 && oracle.in_skip_cooldown() && gexec_chain_ != nullptr && rem_gen > 1 && rem_ctx > 1) {
+                const int burst = std::min({4, rem_gen, rem_ctx});
+                std::vector<int32_t> burst_ids;
+                const auto sb0 = std::chrono::steady_clock::now();
+                const int32_t after = generate_greedy_async(cur_tok, burst, burst_ids, burst);
+                const auto sb1 = std::chrono::steady_clock::now();
+                const int emitted_b = static_cast<int>(burst_ids.size());
+                if (stats) stats->fallback_steps += emitted_b;
+                bool hit_eos = false;
+                for (int i = 0; i < emitted_b; ++i) {
+                    const int32_t tk = burst_ids[static_cast<size_t>(i)];
+                    if (i > 0) { history.push_back(tk); oracle.index_last(history); }
+                    out_tokens.push_back(tk);
+                    ++produced;
+                }
+                const double bms = std::chrono::duration<double, std::milli>(sb1 - sb0).count();
+                if (emitted_b > 0) oracle.update_telemetry(1, 1, bms / static_cast<double>(emitted_b), emitted_b);
+                cur_tok = after;
+                if (cur_tok == cfg_.eos_id || state_dirty_) hit_eos = true;
+                if (hit_eos) break;
+                continue;
+            }
+            const auto sb0 = std::chrono::steady_clock::now();
+            out_tokens.push_back(cur_tok);
+            ++produced;
+            if (stats) ++stats->fallback_steps;
+            cur_tok = step_token(cur_tok, true);
+            const auto sb1 = std::chrono::steady_clock::now();
+            oracle.update_telemetry(1, 1, std::chrono::duration<double, std::milli>(sb1 - sb0).count());
+            if (cur_tok == cfg_.eos_id) break;
+            continue;
+        }
+
+        const int graph_m = (n_nodes <= 4) ? 4 : 8;
+        const int base_pos = host_pos_;
+        /* Pad unused graph slots safely to root_tok (never visible to real nodes 0..n_nodes-1). */
+        for (int p = n_nodes; p < graph_m; ++p) {
+            meta.tokens[p]       = cur_tok;
+            meta.parent[p]       = 0;
+            meta.depth[p]        = 1;
+            meta.anc_mask[p]     = static_cast<uint8_t>(1u | (1u << p));
+            meta.path_slot[p][0] = 0;
+            meta.path_slot[p][1] = static_cast<int8_t>(p);
+        }
+
+        const auto sv0 = std::chrono::steady_clock::now();
+        *h_tree_meta_ = meta;
+        if (cudaMemcpyAsync(d_tree_meta_, h_tree_meta_, sizeof(meta), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        cudaGraphExec_t ge = static_cast<cudaGraphExec_t>((graph_m == 4) ? gexec_tree_m4_ : gexec_tree_m8_);
+        if (cudaGraphLaunch(ge, st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
+        if (cudaMemcpyAsync(arg_host, d_arg4_, static_cast<size_t>(graph_m) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
+
+        /* Lossless greedy verification walk strictly inside active nodes [0..n_nodes-1]. */
+        int32_t next_tok = UltPulseOracle::walk_winning_path(meta, n_nodes, arg_host);
+
+        /* Harvest FREE exact target-model transitions from ALL verified nodes (including rejected branches!). */
+        const int hlen = static_cast<int>(history.size());
+        for (int m = 1; m < n_nodes; ++m) {
+            /* Reconstruct up to 4-token context ending at node m */
+            int rev[kMaxTree];
+            int rlen = 0;
+            for (int p = m; p >= 0 && rlen < 4; p = meta.parent[p]) rev[rlen++] = p;
+            int clen = 0;
+            const int need_hist = std::max(0, 4 - rlen);
+            const int h_start = std::max(0, hlen - 1 - need_hist);
+            for (int hi = h_start; hi < hlen - 1 && clen < 4; ++hi) {
+                /* Exclude history.back() because node 0 IS cur_tok == history.back(). */
+                ctx_buf[clen++] = history[static_cast<size_t>(hi)];
+            }
+            for (int i = rlen - 1; i >= 0 && clen < 4; --i) {
+                ctx_buf[clen++] = meta.tokens[rev[i]];
+            }
+            oracle.harvest_transition(ctx_buf, clen, arg_host[m]);
+            if (stats) ++stats->lookahead_stored;
+        }
+
+        /* Clamp winning path at exact EOS / n_gen boundary before committing state. */
+        bool hit_eos = false;
+        int commit_k = 1;
+        out_tokens.push_back(cur_tok);
+        ++produced;
+        for (int d = 1; d < meta.accept_k; ++d) {
+            const int32_t dt = meta.tokens[meta.win_path[d]];
+            if (dt == cfg_.eos_id) {
+                hit_eos = true;
+                break;
+            }
+            if (produced >= n_gen) break;
+            history.push_back(dt);
+            oracle.index_last(history);
+            out_tokens.push_back(dt);
+            ++produced;
+            ++commit_k;
+        }
+        meta.accept_k = commit_k;
+        next_tok = hit_eos ? cfg_.eos_id : arg_host[meta.win_path[commit_k - 1]];
+
+        /* Upload win_path + accept_k from pinned memory and commit ShortConv ring + alias-free KV compaction! */
+        *h_tree_meta_ = meta;
+        if (cudaMemcpyAsync(d_tree_meta_, h_tree_meta_, sizeof(meta), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        bool need_kv_compact = false;
+        for (int d = 0; d < commit_k; ++d) {
+            if (meta.win_path[d] != d) { need_kv_compact = true; break; }
+        }
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            auto& lw = layers_[l];
+            if (!lw.is_attn) {
+                ops::launch_commit_tree_conv(lw.conv_bx, lw.conv_state, d_tree_meta_, H, L, st);
+            } else if (need_kv_compact) {
+                const int n_kv = cfg_.n_head_kv[l];
+                ops::launch_commit_tree_kv(lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_kv, hd, st);
+            }
+        }
+        host_pos_ = base_pos + commit_k;
+        *h_pos_pinned_ = host_pos_;
+        if (cudaMemcpyAsync(d_pos_, h_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            state_dirty_ = true;
+            return cfg_.eos_id;
+        }
+        const auto sv1 = std::chrono::steady_clock::now();
+        oracle.update_telemetry(graph_m, commit_k, std::chrono::duration<double, std::milli>(sv1 - sv0).count());
+
+        if (stats) {
+            if (graph_m == 4) ++stats->verify_m4_steps;
+            else ++stats->verify_m8_steps;
+            stats->draft_proposed += (n_nodes - 1);
+            stats->draft_accepted += (commit_k - 1);
+            if (used_la) ++stats->lookahead_hits;
+        }
+
+        cur_tok = next_tok;
         if (hit_eos || cur_tok == cfg_.eos_id) break;
     }
 
