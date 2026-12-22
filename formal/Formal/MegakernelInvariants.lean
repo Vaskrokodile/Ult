@@ -413,4 +413,60 @@ theorem m8_swiglu_4cta_carveout_smem_budget :
     smem = 21504 ∧ 4 * smem ≤ 102400 := by
   decide
 
+/-- Compact SmemQ8Int4Swiz32 (^5) achieves 1x conflict-free LDS.128 across every
+    quarter-warp (8 threads x 4 words = 32 distinct banks) for Q4_K Small-K (K=1024). -/
+theorem int4_swiz32_q4k_lds128_bank_free :
+    let swiz := fun (q : Nat) => ((q % 2) * 16) + (q / 2) % 16
+    ∀ iOff : Fin 2, ∀ qw : Fin 4, ∀ t1 : Fin 8, ∀ k1 : Fin 4, ∀ t2 : Fin 8, ∀ k2 : Fin 4,
+      let l1 := qw.val * 8 + t1.val; let l2 := qw.val * 8 + t2.val
+      let q1 := (l1 / 8) * 8 + 2 * ((l1 % 8) / 2) + iOff.val
+      let q2 := (l2 / 8) * 8 + 2 * ((l2 % 8) / 2) + iOff.val
+      let h1 := if (l1 % 2) = 1 then 5 else 0
+      let h2 := if (l2 % 2) = 1 then 5 else 0
+      ((swiz q1 ^^^ h1) * 4 + k1.val) % 32 =
+      ((swiz q2 ^^^ h2) * 4 + k2.val) % 32 →
+      t1 = t2 ∧ k1 = k2 := by
+  decide
+
+/-- Compact SmemQ8Int4Swiz32 (^5) achieves 1x conflict-free LDS.64 across every
+    half-warp (16 threads x 2 words = 32 distinct banks) for Q6_K Small-K (K=1024). -/
+theorem int4_swiz32_q6k_lds64_bank_free :
+    let swiz := fun (q : Nat) => ((q % 2) * 16) + (q / 2) % 16
+    ∀ qOff : Fin 4, ∀ hw : Fin 2, ∀ t1 : Fin 16, ∀ k1 : Fin 2, ∀ t2 : Fin 16, ∀ k2 : Fin 2,
+      let l1 := hw.val * 16 + t1.val; let l2 := hw.val * 16 + t2.val
+      let q1 := (l1 / 8) * 8 + ((l1 / 4) % 2) * 4 + qOff.val
+      let q2 := (l2 / 8) * 8 + ((l2 / 4) % 2) * 4 + qOff.val
+      let h1 := if ((l1 / 2) % 2) = 1 then 5 else 0
+      let h2 := if ((l2 / 2) % 2) = 1 then 5 else 0
+      ((swiz q1 ^^^ h1) * 4 + (l1 % 2) * 2 + k1.val) % 32 =
+      ((swiz q2 ^^^ h2) * 4 + (l2 % 2) * 2 + k2.val) % 32 →
+      t1 = t2 ∧ k1 = k2 := by
+  decide
+
+/-- M=8 compact SmemQ8Int4Swiz32[8] fits 6 CTAs/SM inside default 64 KiB SMEM
+    (preserving full 64 KiB L1 cache), and fused SwiGLU (11,264 B) fits 4 in 48 KiB. -/
+theorem m8_int4_swiz32_fits_6cta_default_l1 :
+    let smem_m8 := 8 * 1280
+    let smem_sw := 8 * 1280 + 8 * 32 * 4
+    smem_m8 = 10240 ∧ 6 * smem_m8 ≤ 65536 ∧ 4 * smem_m8 ≤ 49152 ∧
+    smem_sw = 11264 ∧ 4 * smem_sw ≤ 49152 ∧ 5 * smem_sw ≤ 65536 := by
+  decide
+
+/-- K-tiled 2-rows/warp (8 rows/CTA) index mapping is strictly injective. -/
+theorem m8_ktiled_2rows_per_warp_bijection
+    (b1 w1 r1 b2 w2 r2 : Nat)
+    (hw1 : w1 < 4) (hr1 : r1 < 2) (hw2 : w2 < 4) (hr2 : r2 < 2)
+    (heq : b1 * 8 + w1 * 2 + r1 = b2 * 8 + w2 * 2 + r2) :
+    b1 = b2 ∧ w1 = w2 ∧ r1 = r2 := by
+  omega
+
+/-- M=8 fused LM-head argmax SMEM fits 6 CTAs/SM in default 64 KiB SMEM (SmallK)
+    and 4 CTAs/SM inside Ampere 100 KiB SMEM carveout (K=2048). -/
+theorem m8_argmax_batch_smem_carveout_bounds :
+    let smem_small := 8 * 1280 + 8 * 4 * 8
+    let smem_large := 8 * 2560 + 8 * 4 * 8
+    smem_small = 10496 ∧ 6 * smem_small ≤ 65536 ∧
+    smem_large = 20736 ∧ 4 * smem_large ≤ 102400 := by
+  decide
+
 end Ult.Formal.MegakernelInvariants

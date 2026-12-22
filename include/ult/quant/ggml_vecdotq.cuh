@@ -650,6 +650,63 @@ __device__ __forceinline__ void stage_q8_batch_int4_swiz_tile(
     }
 }
 
+/* =========================================================================
+ * Wave 8: Compact vectorized zero-conflict bijective SMEM layout for 32-block
+ * Q8_1 chunks (K <= 1024; exact 1,280 B/chunk = 320 words = 0 mod 32).
+ * (^ 5) involution on qs_hi gives 1x conflict-free LDS.128 (Q4_K quarter-warp)
+ * and LDS.64 (Q6_K_SoA half-warp), fitting 6-8 CTAs/SM in default 64 KiB SMEM
+ * WITH FULL 64 KiB Ampere L1 data cache preserved!
+ * ========================================================================= */
+__device__ __forceinline__ int swiz_ds_32(int q) {
+    return ((q & 1) << 4) | ((q >> 1) & 15);
+}
+
+struct alignas(16) SmemQ8Int4Swiz32 {
+    uint4 qs_lo[32]; /* xi = 0..3 at swiz_ds_32(q)     */
+    uint4 qs_hi[32]; /* xi = 4..7 at swiz_ds_32(q) ^ 5 */
+    float d[32];     /* at swiz_ds_32(q)               */
+    float s[32];     /* at swiz_ds_32(q)               */
+
+    __device__ __forceinline__ uint4 load_q4(int q, int half) const {
+        const int idx = swiz_ds_32(q);
+        const uint4* base = half ? qs_hi : qs_lo;
+        return base[half ? (idx ^ 5) : idx];
+    }
+    __device__ __forceinline__ uint2 load_q2(int q, int half, int hi8) const {
+        const int idx = swiz_ds_32(q);
+        const uint4* base = half ? qs_hi : qs_lo;
+        const uint2* p = reinterpret_cast<const uint2*>(base + (half ? (idx ^ 5) : idx));
+        return p[hi8];
+    }
+    __device__ __forceinline__ float load_d(int q) const { return d[swiz_ds_32(q)]; }
+    __device__ __forceinline__ float load_s(int q) const { return s[swiz_ds_32(q)]; }
+};
+
+/* Wave 8: Batched tile staging into SmemQ8Int4Swiz32[MaxM] (tile_q8 <= 32, alignment-safe 32-bit __ldg + STS.128!). */
+template <int MaxM, int Threads = 128>
+__device__ __forceinline__ void stage_q8_batch_int4_swiz32_tile(
+    const BlockQ8_1* __restrict__ src,
+    SmemQ8Int4Swiz32              dst[MaxM],
+    int                           n_q8,
+    int                           q8_off,
+    int                           tile_q8,
+    int                           M,
+    int                           tid
+) {
+    const int total = M * tile_q8;
+    for (int i = tid; i < total; i += Threads) {
+        const int m = i / tile_q8;
+        const int q = i - m * tile_q8;
+        const BlockQ8_1& blk = src[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + q8_off + q];
+        const int idx = swiz_ds_32(q);
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+        dst[m].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+        dst[m].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+        dst[m].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
+        dst[m].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
+    }
+}
+
 } /* namespace quant */
 } /* namespace ult */
 

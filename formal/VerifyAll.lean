@@ -203,3 +203,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.swiz_q8_64_int4_bijective_and_bank_free
 #print axioms Ult.Formal.SpeculativeTreeCascade.bandit_per_width_isolation
 #print axioms Ult.Formal.SpeculativeTreeCascade.bf16_rne_branchless_equiv
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz32_q4k_lds128_bank_free
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz32_q6k_lds64_bank_free
+#print axioms Ult.Formal.MegakernelInvariants.m8_int4_swiz32_fits_6cta_default_l1
+#print axioms Ult.Formal.MegakernelInvariants.m8_ktiled_2rows_per_warp_bijection
+#print axioms Ult.Formal.MegakernelInvariants.m8_argmax_batch_smem_carveout_bounds
