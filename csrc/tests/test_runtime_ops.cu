@@ -1213,3 +1213,178 @@ void run_wave8_m8_overhaul_tests(int& pass, int& fail) {
              run_wave8_qkv_and_swiglu_m8_case(2048, 512, 16, 7680),
              "wave8_qkv_gate_and_swiglu_m8_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 9: BIT-EXACT Transposed Reduce + 256t Argmax + 2-Rows/Warp Odd Tails
+ * ========================================================================= */
+static bool run_wave9_q4k_m4_case(int M_out, int K, int num_tok) {
+    const int nb = K >> 8;
+    const int nq8 = K >> 5;
+    std::mt19937 rng(static_cast<uint32_t>(91000 + M_out + K * 3 + num_tok * 17));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    std::vector<BlockQ4_K> hw(static_cast<size_t>(M_out) * nb);
+    fill_rand_q4k(hw, rng, 0.25f);
+    std::vector<float> h_x(static_cast<size_t>(num_tok) * K);
+    for (float& v : h_x) v = fd(rng);
+    std::vector<BlockQ8_1> hxq;
+    cpu_quantize_q8_1_local(h_x, hxq);
+    BlockQ4_K* dw = nullptr; BlockQ8_1* dxq = nullptr; uint16_t* dy0 = nullptr; uint16_t* dy1 = nullptr;
+    cudaMalloc(&dw, hw.size() * sizeof(BlockQ4_K));
+    cudaMalloc(&dxq, hxq.size() * sizeof(BlockQ8_1));
+    cudaMalloc(&dy0, static_cast<size_t>(num_tok) * M_out * 2);
+    cudaMalloc(&dy1, static_cast<size_t>(num_tok) * M_out * 2);
+    cudaMemcpy(dw, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+    const ult_status_t s0 = ult_quant_gemv_q4k_m4(dw, dxq, dy0, M_out, K, num_tok, nullptr);
+    ult_status_t s1 = ULT_OK;
+    for (int m = 0; m < num_tok && s1 == ULT_OK; ++m)
+        s1 = ult_quant_gemv_q4k(dw, dxq + m * nq8, dy1 + static_cast<size_t>(m) * M_out, M_out, K, nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<uint16_t> h0(static_cast<size_t>(num_tok) * M_out), h1(static_cast<size_t>(num_tok) * M_out);
+    cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost);
+    cudaFree(dw); cudaFree(dxq); cudaFree(dy0); cudaFree(dy1);
+    int diff = 0; for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++diff;
+    std::printf("  [wave9 q4k_m%d %dx%d] diff=%d/%zu\n", num_tok, M_out, K, diff, h0.size());
+    return s0 == ULT_OK && s1 == ULT_OK && err == cudaSuccess && diff == 0;
+}
+
+static bool run_wave9_q6k_m4_case(int M_out, int K, int num_tok) {
+    const int nb = K >> 8;
+    const size_t rstride = ult_quant_q6k_soa_row_stride(K);
+    const int nq8 = K >> 5;
+    std::mt19937 rng(static_cast<uint32_t>(93000 + M_out + K * 5 + num_tok * 13));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    std::vector<uint8_t> hw;
+    fill_rand_q6k_soa(hw, M_out, nb, rstride, rng);
+    std::vector<float> h_x(static_cast<size_t>(num_tok) * K);
+    for (float& v : h_x) v = fd(rng);
+    std::vector<BlockQ8_1> hxq;
+    cpu_quantize_q8_1_local(h_x, hxq);
+    uint8_t* dw = nullptr; BlockQ8_1* dxq = nullptr; uint16_t* dy0 = nullptr; uint16_t* dy1 = nullptr;
+    cudaMalloc(&dw, hw.size());
+    cudaMalloc(&dxq, hxq.size() * sizeof(BlockQ8_1));
+    cudaMalloc(&dy0, static_cast<size_t>(num_tok) * M_out * 2);
+    cudaMalloc(&dy1, static_cast<size_t>(num_tok) * M_out * 2);
+    cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+    const ult_status_t s0 = ult_quant_gemv_q6k_soa_m4(dw, dxq, dy0, M_out, K, num_tok, nullptr);
+    ult_status_t s1 = ULT_OK;
+    for (int m = 0; m < num_tok && s1 == ULT_OK; ++m)
+        s1 = ult_quant_gemv_q6k_soa(dw, dxq + m * nq8, dy1 + static_cast<size_t>(m) * M_out, M_out, K, nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<uint16_t> h0(static_cast<size_t>(num_tok) * M_out), h1(static_cast<size_t>(num_tok) * M_out);
+    cudaMemcpy(h0.data(), dy0, h0.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h1.data(), dy1, h1.size() * 2, cudaMemcpyDeviceToHost);
+    cudaFree(dw); cudaFree(dxq); cudaFree(dy0); cudaFree(dy1);
+    int diff = 0; for (size_t i = 0; i < h0.size(); ++i) if (h0[i] != h1[i]) ++diff;
+    std::printf("  [wave9 q6k_m%d %dx%d] diff=%d/%zu\n", num_tok, M_out, K, diff, h0.size());
+    return s0 == ULT_OK && s1 == ULT_OK && err == cudaSuccess && diff == 0;
+}
+
+static bool run_wave9_qkv_and_swiglu_case(int H, int dim_kv, int dim_gate, int I_dim, int M) {
+    const int nb = H >> 8;
+    const int nq8 = H >> 5;
+    std::mt19937 rng(static_cast<uint32_t>(97000 + H + dim_kv + dim_gate + I_dim + M * 19));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    std::vector<BlockQ4_K> hwq(static_cast<size_t>(H) * nb);
+    std::vector<BlockQ4_K> hwk(static_cast<size_t>(dim_kv) * nb);
+    std::vector<BlockQ4_K> hwv(static_cast<size_t>(dim_kv) * nb);
+    std::vector<BlockQ4_K> hwg(static_cast<size_t>(std::max(1, dim_gate)) * nb);
+    std::vector<BlockQ4_K> hwfg(static_cast<size_t>(I_dim) * nb);
+    std::vector<BlockQ4_K> hwfu(static_cast<size_t>(I_dim) * nb);
+    fill_rand_q4k(hwq, rng, 0.25f); fill_rand_q4k(hwk, rng, 0.25f);
+    fill_rand_q4k(hwv, rng, 0.25f); fill_rand_q4k(hwg, rng, 0.25f);
+    fill_rand_q4k(hwfg, rng, 0.25f); fill_rand_q4k(hwfu, rng, 0.25f);
+    std::vector<float> h_x(static_cast<size_t>(M) * H);
+    for (float& v : h_x) v = fd(rng);
+    std::vector<BlockQ8_1> hxq;
+    cpu_quantize_q8_1_local(h_x, hxq);
+    BlockQ4_K *dwq = nullptr, *dwk = nullptr, *dwv = nullptr, *dwg = nullptr, *dwfg = nullptr, *dwfu = nullptr;
+    BlockQ8_1 *dxq = nullptr, *sw0 = nullptr, *sw1 = nullptr;
+    uint16_t *oq0 = nullptr, *ok0 = nullptr, *ov0 = nullptr, *og0 = nullptr;
+    uint16_t *oq1 = nullptr, *ok1 = nullptr, *ov1 = nullptr, *og1 = nullptr;
+    cudaMalloc(&dwq, hwq.size() * sizeof(BlockQ4_K)); cudaMalloc(&dwk, hwk.size() * sizeof(BlockQ4_K));
+    cudaMalloc(&dwv, hwv.size() * sizeof(BlockQ4_K)); cudaMalloc(&dwg, hwg.size() * sizeof(BlockQ4_K));
+    cudaMalloc(&dwfg, hwfg.size() * sizeof(BlockQ4_K)); cudaMalloc(&dwfu, hwfu.size() * sizeof(BlockQ4_K));
+    cudaMalloc(&dxq, hxq.size() * sizeof(BlockQ8_1));
+    const size_t sw_n = static_cast<size_t>(M) * (I_dim >> 5);
+    cudaMalloc(&sw0, sw_n * sizeof(BlockQ8_1)); cudaMalloc(&sw1, sw_n * sizeof(BlockQ8_1));
+    cudaMalloc(&oq0, static_cast<size_t>(M) * H * 2); cudaMalloc(&oq1, static_cast<size_t>(M) * H * 2);
+    cudaMalloc(&ok0, static_cast<size_t>(M) * dim_kv * 2); cudaMalloc(&ok1, static_cast<size_t>(M) * dim_kv * 2);
+    cudaMalloc(&ov0, static_cast<size_t>(M) * dim_kv * 2); cudaMalloc(&ov1, static_cast<size_t>(M) * dim_kv * 2);
+    cudaMalloc(&og0, static_cast<size_t>(M) * std::max(1, dim_gate) * 2); cudaMalloc(&og1, static_cast<size_t>(M) * std::max(1, dim_gate) * 2);
+    cudaMemcpy(dwq, hwq.data(), hwq.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwk, hwk.data(), hwk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwv, hwv.data(), hwv.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwg, hwg.data(), hwg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwfg, hwfg.data(), hwfg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwfu, hwfu.data(), hwfu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, hxq.data(), hxq.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+    if (M <= 4) {
+        ult::runtime::ops::launch_fused_qkv_gate_gemv_m4(dwq, dwk, dwv, 0, dim_gate ? dwg : nullptr, dxq,
+            oq0, ok0, ov0, dim_gate ? og0 : nullptr, H, dim_kv, dim_gate, H, M, nullptr);
+        ult::runtime::ops::launch_q4k_swiglu_q8_1_m4(dwfg, dwfu, dxq, sw0, I_dim, H, M, nullptr);
+    } else {
+        ult::runtime::ops::launch_fused_qkv_gate_gemv_m8(dwq, dwk, dwv, 0, dim_gate ? dwg : nullptr, dxq,
+            oq0, ok0, ov0, dim_gate ? og0 : nullptr, H, dim_kv, dim_gate, H, M, nullptr);
+        ult::runtime::ops::launch_q4k_swiglu_q8_1_m8(dwfg, dwfu, dxq, sw0, I_dim, H, M, nullptr);
+    }
+    for (int m = 0; m < M; ++m) {
+        ult::runtime::ops::launch_fused_qkv_gate_gemv(dwq, dwk, dwv, 0, dim_gate ? dwg : nullptr, dxq + m * nq8,
+            oq1 + m * H, ok1 + m * dim_kv, ov1 + m * dim_kv, dim_gate ? (og1 + m * dim_gate) : nullptr,
+            H, dim_kv, dim_gate, H, nullptr);
+        ult::runtime::ops::launch_q4k_swiglu_q8_1(dwfg, dwfu, dxq + m * nq8,
+            sw1 + static_cast<size_t>(m) * (I_dim >> 5), I_dim, H, nullptr);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    auto eq16 = [](uint16_t* a, uint16_t* b, size_t n) -> bool {
+        std::vector<uint16_t> ha(n), hb(n);
+        cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost);
+        return ha == hb;
+    };
+    std::vector<BlockQ8_1> hsw0(sw_n), hsw1(sw_n);
+    cudaMemcpy(hsw0.data(), sw0, sw_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hsw1.data(), sw1, sw_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int sw_diff = 0;
+    for (size_t i = 0; i < sw_n; ++i) if (std::memcmp(&hsw0[i], &hsw1[i], sizeof(BlockQ8_1)) != 0) ++sw_diff;
+    const bool ok = (err == cudaSuccess) && eq16(oq0, oq1, static_cast<size_t>(M) * H) &&
+                    eq16(ok0, ok1, static_cast<size_t>(M) * dim_kv) &&
+                    eq16(ov0, ov1, static_cast<size_t>(M) * dim_kv) &&
+                    (dim_gate == 0 || eq16(og0, og1, static_cast<size_t>(M) * dim_gate)) && (sw_diff == 0);
+    cudaFree(dwq); cudaFree(dwk); cudaFree(dwv); cudaFree(dwg); cudaFree(dwfg); cudaFree(dwfu);
+    cudaFree(dxq); cudaFree(sw0); cudaFree(sw1);
+    cudaFree(oq0); cudaFree(ok0); cudaFree(ov0); cudaFree(og0);
+    cudaFree(oq1); cudaFree(ok1); cudaFree(ov1); cudaFree(og1);
+    std::printf("  [wave9 qkv+swiglu M=%d H=%d I=%d gate=%d] exact=%s\n", M, H, I_dim, dim_gate, ok ? "YES" : "NO");
+    return ok;
+}
+
+void run_wave9_transposed_reduce_tests(int& pass, int& fail) {
+    check_op(run_wave8_argmax_batch_case(4099, 1024, 1) &&
+             run_wave8_argmax_batch_case(4099, 1024, 3) &&
+             run_wave8_argmax_batch_case(4099, 1024, 4) &&
+             run_wave8_argmax_batch_case(4099, 1024, 5) &&
+             run_wave8_argmax_batch_case(4099, 1024, 7) &&
+             run_wave8_argmax_batch_case(4099, 1024, 8) &&
+             run_wave8_argmax_batch_case(8192, 2048, 4) &&
+             run_wave8_argmax_batch_case(8192, 2048, 8),
+             "wave9_argmax_batch_256t_m1_to_m8_exact", pass, fail);
+    check_op(run_wave9_q4k_m4_case(1025, 4608, 4) &&
+             run_wave9_q4k_m4_case(1025, 7680, 3) &&
+             run_wave9_q6k_m4_case(1025, 4608, 4) &&
+             run_wave9_q6k_m4_case(1025, 7680, 3),
+             "wave9_m4_ktiled_2rows_odd_exact", pass, fail);
+    check_op(run_wave8_q4k_m8_case(1025, 4608, 8) &&
+             run_wave8_q4k_m8_case(1025, 7680, 5) &&
+             run_wave8_q6k_m8_case(1025, 4608, 8) &&
+             run_wave8_q6k_m8_case(1025, 7680, 5),
+             "wave9_m8_ktiled_odd_exact", pass, fail);
+    check_op(run_wave9_qkv_and_swiglu_case(1024, 512, 0, 4608, 3) &&
+             run_wave9_qkv_and_swiglu_case(1024, 512, 0, 4608, 4) &&
+             run_wave9_qkv_and_swiglu_case(1024, 512, 0, 4608, 6) &&
+             run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 4) &&
+             run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 8),
+             "wave9_qkv_swiglu_transposed_exact", pass, fail);
+}

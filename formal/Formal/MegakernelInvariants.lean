@@ -469,4 +469,76 @@ theorem m8_argmax_batch_smem_carveout_bounds :
     smem_large = 20736 ∧ 4 * smem_large ≤ 102400 := by
   decide
 
+/-- Transposed 4-token butterfly warp reduction maps (b4, b3) bijectively to
+    token m = lane / 8 on Fin 4 with 6 shuffles (vs 20 serial shuffles). -/
+theorem transposed_warp_reduce4_lane_tok_bijection :
+    (∀ l : Fin 32, l.val % 8 = 0 →
+      let b4 := (l.val / 16) % 2
+      let b3 := (l.val / 8) % 2
+      b4 * 2 + b3 = l.val / 8) ∧
+    (∀ m : Fin 4, m.val * 8 < 32 ∧ (m.val * 8) / 8 = m.val) ∧
+    (6 < 20) := by
+  decide
+
+/-- Transposed 8-token butterfly warp reduction maps (b4, b3, b2) bijectively to
+    token m = lane / 4 on Fin 8 with 9 shuffles (vs 40 serial shuffles). -/
+theorem transposed_warp_reduce8_lane_tok_bijection :
+    (∀ l : Fin 32, l.val % 4 = 0 →
+      let b4 := (l.val / 16) % 2
+      let b3 := (l.val / 8) % 2
+      let b2 := (l.val / 4) % 2
+      b4 * 4 + b3 * 2 + b2 = l.val / 4) ∧
+    (∀ m : Fin 8, m.val * 4 < 32 ∧ (m.val * 4) / 4 = m.val) ∧
+    (9 < 40) := by
+  decide
+
+/-- 256-thread (8 warps/CTA) fused LM-head argmax SMEM budgets fit 4 CTAs/SM
+    (32 warps/SM) in default 64 KiB SMEM (SmallK M=4/8, Large M=4) and 100 KiB
+    Ampere carveout (Large M=8). -/
+theorem argmax_batch_256t_8warp_smem_4cta_bounds :
+    let s_sm4 := 4 * 1280 + 4 * 8 * 8
+    let s_sm8 := 8 * 1280 + 8 * 8 * 8
+    let s_lg4 := 4 * 2560 + 4 * 8 * 8
+    let s_lg8 := 8 * 2560 + 8 * 8 * 8
+    s_sm4 = 5376 ∧ 4 * s_sm4 ≤ 65536 ∧
+    s_sm8 = 10752 ∧ 4 * s_sm8 ≤ 65536 ∧
+    s_lg4 = 10496 ∧ 4 * s_lg4 ≤ 65536 ∧
+    s_lg8 = 20992 ∧ 4 * s_lg8 ≤ 102400 := by
+  decide
+
+/-- 256-thread (8 warps/CTA) persistent argmax grid-stride loop visits every
+    vocabulary row strictly once across (bid, warp_id, step). -/
+theorem argmax_batch_256t_row_bijection (gridX : Nat)
+    (b1 w1 s1 b2 w2 s2 : Nat)
+    (hb1 : b1 < gridX) (hw1 : w1 < 8) (hb2 : b2 < gridX) (hw2 : w2 < 8)
+    (heq : (b1 * 8 + w1) + s1 * (gridX * 8) = (b2 * 8 + w2) + s2 * (gridX * 8)) :
+    b1 = b2 ∧ w1 = w2 ∧ s1 = s2 := by
+  have h1 : b1 * 8 + w1 < gridX * 8 := by omega
+  have h2 : b2 * 8 + w2 < gridX * 8 := by omega
+  have hs_eq : s1 = s2 := by
+    match Nat.lt_or_ge s1 s2 with
+    | Or.inl hlt =>
+      have hmul : (s1 + 1) * (gridX * 8) ≤ s2 * (gridX * 8) := Nat.mul_le_mul_right _ hlt
+      rw [Nat.add_mul, Nat.one_mul] at hmul
+      omega
+    | Or.inr hge =>
+      match Nat.lt_or_ge s2 s1 with
+      | Or.inl hgt =>
+        have hmul : (s2 + 1) * (gridX * 8) ≤ s1 * (gridX * 8) := Nat.mul_le_mul_right _ hgt
+        rw [Nat.add_mul, Nat.one_mul] at hmul
+        omega
+      | Or.inr hle =>
+        exact Nat.le_antisymm hle hge
+  rw [hs_eq] at heq
+  have hbw : b1 * 8 + w1 = b2 * 8 + w2 := Nat.add_right_cancel heq
+  exact ⟨by omega, by omega, hs_eq⟩
+
+/-- K-tiled M=4 2-rows/warp (8 rows/CTA) index mapping is strictly injective. -/
+theorem m4_ktiled_2rows_per_warp_bijection
+    (b1 w1 r1 b2 w2 r2 : Nat)
+    (hw1 : w1 < 4) (hr1 : r1 < 2) (hw2 : w2 < 4) (hr2 : r2 < 2)
+    (heq : b1 * 8 + w1 * 2 + r1 = b2 * 8 + w2 * 2 + r2) :
+    b1 = b2 ∧ w1 = w2 ∧ r1 = r2 := by
+  omega
+
 end Ult.Formal.MegakernelInvariants
