@@ -1,0 +1,101 @@
+{
+  "version": "0.2.7",
+  "wave": "Wave 6 — Zero-SMEM Register-Pinned Q8_1 (K<=2048), Full-L1 Bank-Free SmemQ8Int4Swiz64, Fused Embed+RMSNorm & 181 Lean 4.34.1 Theorems",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 51 C, 43.61 W, 1% util",
+    "run_nvidia_smi_end": "1905 MHz SM, 7301 MHz mem, 67 C, 144.82 W, 98% util"
+  },
+  "changes": [
+    "Added shared alignment-safe 32-bit __ldg loaders ldg_q8_half4/ldg_q8_qtr2 and SmemQ8Int4Swiz64 (2,560 B/chunk, 1x bank-free LDS.128/LDS.64) in include/ult/quant/ggml_vecdotq.cuh.",
+    "Upgraded B=1 GEMVs for K<=2048 (n_blocks<=8) to Zero-SMEM Register-Pinned Q8_1 in csrc/quant/ggml_gemv.cu: gemv_q4k_smallk_kernel (REG:33, SHARED:0), gemv_q4k_k2048_reg_kernel (REG:45, SHARED:0), gemv_q6k_soa_k1024_reg_kernel (REG:40, SHARED:0), gemv_q6k_soa_k2048_reg_kernel (REG:63, SHARED:0), and gemv_q6k_soa_argmax_stage1_kernel<0/1> (REG:45/69, SHARED:32 B).",
+    "Added Zero-SMEM Register-Pinned SwiGLU kernels gemv_q4k_swiglu_q8_1_k1024_reg_kernel (REG:54, SHARED:128 B) and gemv_q4k_swiglu_q8_1_k2048_reg_kernel (REG:64, SHARED:128 B), upgraded fused_qkv_gate_gemv_kernel to SmemQ8Int4Swiz64[2] (REG:64, 8 CTAs/SM, cap=sms*8), and kept Fusion A embed_lookup_q6k_soa_rmsnorm_q8_1_kernel (REG:40, pairwise i2 accumulation matching batch RMSNorm bit-for-bit) in csrc/runtime/lfm_ops.cu & lfm_runner.cpp.",
+    "Restored default 64 KiB Ampere L1 data cache on K>2048 Q4_K (SmemQ8SoA, REG:48) and Q6_K_SoA (SmemQ8Int4Swiz64) GEMVs by removing max-SMEM carveout shrink and capping K<=2048 persistent grid at sms*8 (224 CTAs on RTX 3060, single resident wave).",
+    "Fixed stale stdout label 'TC-Chunk256=' -> 'TC-Chunk512=' in csrc/runtime/ult_run.cpp:205 and bumped version to 0.2.7.",
+    "Added 4 Wave 6 BIT-EXACT unit test groups in csrc/tests/test_runtime_ops.cu and 6 new Lean 4.34.1 theorems (175 -> 181) in formal/Formal/MegakernelInvariants.lean."
+  ],
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "87/87 STACK:0 LOCAL:0",
+      "ult_run_exe": "61/61 STACK:0 LOCAL:0",
+      "ult_serve_exe": "61/61 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "213/213 clean (spills=0)",
+      "key_wave6_kernels": {
+        "gemv_q4k_smallk_kernel": "REG:33 STACK:0 SHARED:0 LOCAL:0",
+        "gemv_q4k_k2048_reg_kernel": "REG:45 STACK:0 SHARED:0 LOCAL:0",
+        "gemv_q4k_kernel_128_256_0": "REG:48 STACK:0 SHARED:5120/10240/0 LOCAL:0",
+        "gemv_q6k_soa_k1024_reg_kernel": "REG:40 STACK:0 SHARED:0 LOCAL:0",
+        "gemv_q6k_soa_k2048_reg_kernel": "REG:63 STACK:0 SHARED:0 LOCAL:0",
+        "gemv_q6k_soa_kernel_128_256": "REG:70 STACK:0 SHARED:5120/10240 LOCAL:0",
+        "gemv_q6k_soa_argmax_stage1_0_1_2": "REG:45/69/71 STACK:0 SHARED:32/32/5152 LOCAL:0",
+        "gemv_q4k_swiglu_q8_1_k1024_reg_kernel": "REG:54 STACK:0 SHARED:128 LOCAL:0",
+        "gemv_q4k_swiglu_q8_1_k2048_reg_kernel": "REG:64 STACK:0 SHARED:128 LOCAL:0",
+        "fused_qkv_gate_gemv_kernel": "REG:64 STACK:0 SHARED:5120 LOCAL:0",
+        "embed_lookup_q6k_soa_rmsnorm_q8_1_kernel": "REG:40 STACK:0 SHARED:8224 LOCAL:0"
+      }
+    },
+    "ult_tests": "27/27 PASS",
+    "ult_runtime_tests": "48/48 PASS (all 4 wave6_* tests BIT-EXACT diff=0)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 181 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms; 0.94s cached / 9.72s rebuild)",
+    "pytest": "19/19 PASS (6.01s)",
+    "cargo_test": "10/10 PASS (0.04s)",
+    "red_team_self_audit": "PASS (carveout tags <1>..<5> strictly unique in ggml_gemv.cu; 0 unsafe uint2*/uint4* casts on BlockQ8_1::qs; b < n_blocks bounds guards verified; 0 spills; 0 new warnings)"
+  },
+  "microprofile_b1_gemv_vs_w5": [
+    {"shape": "LFM2 conv_in Q4K 3072x1024",    "w5_us": 10.96, "w6_us": 11.09, "delta_pct": -1.2,  "w6_gbs": 160.3},
+    {"shape": "LFM2 conv_out Q4K 1024x1024",   "w5_us": 8.62,  "w6_us": 7.97,  "delta_pct": +7.5,  "w6_gbs": 74.4},
+    {"shape": "LFM2 qkv Q4K 2048x1024",        "w5_us": 9.24,  "w6_us": 8.87,  "delta_pct": +4.0,  "w6_gbs": 133.6},
+    {"shape": "LFM2 ffn_down Q4K 1024x4608",   "w5_us": 10.29, "w6_us": 10.90, "delta_pct": -5.9,  "w6_gbs": 244.3},
+    {"shape": "LFM3 conv_in Q4K 6144x2048",    "w5_us": 26.69, "w6_us": 26.13, "delta_pct": +2.1,  "w6_gbs": 271.4},
+    {"shape": "LFM3 conv_out Q4K 2048x2048",   "w5_us": 11.22, "w6_us": 9.82,  "delta_pct": +12.4, "w6_gbs": 240.8},
+    {"shape": "LFM3 ffn_down Q4K 2048x7680",   "w5_us": 32.09, "w6_us": 31.90, "delta_pct": +0.6,  "w6_gbs": 277.8},
+    {"shape": "LFM2 ffn_down Q6K 1024x4608",   "w5_us": 16.81, "w6_us": 17.49, "delta_pct": -4.0,  "w6_gbs": 222.4},
+    {"shape": "LFM3 ffn_down Q6K 2048x7680",   "w5_us": 44.10, "w6_us": 43.79, "delta_pct": +0.7,  "w6_gbs": 295.1},
+    {"shape": "LFM2 lm_head 65536x1024",       "w5_us": 175.34,"w6_us": 178.41,"delta_pct": -1.8,  "w6_gbs": 312.2},
+    {"shape": "LFM3 lm_head 128000x2048",      "w5_us": 656.70,"w6_us": 661.89,"delta_pct": -0.8,  "w6_gbs": 325.3}
+  ],
+  "llama_bench_same_session_task9446": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m": {
+      "pp128_tps": 16148.24, "pp128_std": 3270.94,
+      "pp512_tps": 25395.80, "pp512_std": 1022.30,
+      "tg128_tps": 555.17, "tg128_std": 3.53
+    }
+  },
+  "decode_b1_task9446": {
+    "lfm2_350m_q4_k_m": {
+      "ctx0": {"median_tps": 914.21, "min_tps": 914.12, "max_tps": 921.11, "vs_llama_bench": 1.647, "parity": "EXACT 128/128", "note": "Pulse B=1 baseline column ranged 912.90-933.26 (median 929.60, 1.674x llama-bench)"},
+      "ctx2048": {"median_tps": 847.37, "min_tps": 847.00, "max_tps": 847.89, "parity": "EXACT 128/128"}
+    },
+    "lfm3_1_7b_q4_k_m": {
+      "ctx0": {"median_tps": 238.86, "min_tps": 236.06, "max_tps": 238.91, "vs_w5_pct": +3.5, "parity": "EXACT 128/128"},
+      "ctx2048": {"median_tps": 231.99, "min_tps": 229.80, "max_tps": 234.39, "retention_pct": 97.1, "vs_w5_pct": +2.2, "parity": "EXACT 128/128"}
+    }
+  },
+  "pulse_v2_n96_reps3_task9446": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 929.60, "m4_tps": 1195.80, "pulse_tps": 1106.86, "vs_b1": 1.19, "vs_m4": 0.93, "parity": "EXACT", "stats": "acc=46/96 m4=18 m8=6 fb=26 la=0"},
+      {"case": "json_repeat",       "b1_tps": 933.26, "m4_tps": 1331.39, "pulse_tps": 1287.67, "vs_b1": 1.38, "vs_m4": 0.97, "parity": "EXACT", "stats": "acc=50/77 m4=21 m8=2 fb=23 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 912.90, "m4_tps": 1427.88, "pulse_tps": 1538.66, "vs_b1": 1.69, "vs_m4": 1.08, "parity": "EXACT", "stats": "acc=66/75 m4=4 m8=9 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 932.29, "m4_tps": 1465.93, "pulse_tps": 1571.59, "vs_b1": 1.69, "vs_m4": 1.07, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 914.31, "m4_tps": 896.72,  "pulse_tps": 913.43,  "vs_b1": 1.00, "vs_m4": 1.02, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 238.08, "m4_tps": 387.93, "pulse_tps": 449.86, "vs_b1": 1.89, "vs_m4": 1.16, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 237.49, "m4_tps": 352.32, "pulse_tps": 389.83, "vs_b1": 1.64, "vs_m4": 1.11, "parity": "EXACT", "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 237.80, "m4_tps": 238.43, "pulse_tps": 241.44, "vs_b1": 1.02, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=10/22 m4=5 m8=1 fb=80 la=0"},
+      {"case": "rag_copy",          "b1_tps": 237.68, "m4_tps": 378.11, "pulse_tps": 432.87, "vs_b1": 1.82, "vs_m4": 1.14, "parity": "EXACT", "stats": "acc=60/68 m4=4 m8=8 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 233.01, "m4_tps": 256.18, "pulse_tps": 258.78, "vs_b1": 1.11, "vs_m4": 1.01, "parity": "M4_DIFF (Pulse EXACT vs B=1)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "abandoned_hypotheses": [
+    "Fusion B (fused conv_in + shortconv) and Fusion C (last-CTA-finishes residual+RMSNorm): regressed LFM2 -9.8% / LFM3 -7.3% due to 32-CTA under-occupancy and global atomic serialization; reverted.",
+    "enable_max_smem_carveout_once on K>2048 10 KiB SMEM GEMVs + persist_cap=sms*6: shrank Ampere L1 cache 64->28 KiB and throttled 8-CTA/SM kernels to 6 CTAs/SM (-25.1% on LFM2 ffn_down Q4K); reverted."
+  ]
+}

@@ -22,6 +22,7 @@
 
 namespace ult::runtime::ops {
 void launch_embed_lookup_q6k_soa(const uint8_t* embd_soa, const int32_t* d_tok, uint16_t* out, int n_embd, int vocab_size, size_t row_stride, cudaStream_t s);
+void launch_embed_lookup_q6k_soa_rmsnorm_q8_1(const uint8_t* embd_soa, const int32_t* d_tok, const float* w_next, uint16_t* out_bf16, BlockQ8_1* out_q8, int n_embd, int vocab_size, size_t row_stride, float eps, cudaStream_t s);
 void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w_post, const float* w_next, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
@@ -572,8 +573,15 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
     const float eps = cfg_.rms_eps;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    /* 1. Embedding lookup straight from Q6_K_SoA table. */
-    ops::launch_embed_lookup_q6k_soa(d_embd_soa_, d_tok_in_, d_x_, H, cfg_.vocab_size, embd_stride_, st);
+    /* 1. Wave 6 Fusion A: Q6_K_SoA embedding lookup + Layer-0 attn RMSNorm -> BlockQ8_1. */
+    bool norm0_ready = false;
+    if (cfg_.n_layers > 0 && H <= 2048 && (H & 31) == 0) {
+        ops::launch_embed_lookup_q6k_soa_rmsnorm_q8_1(
+            d_embd_soa_, d_tok_in_, layers_[0].attn_norm, d_x_, d_xq8_, H, cfg_.vocab_size, embd_stride_, eps, st);
+        norm0_ready = true;
+    } else {
+        ops::launch_embed_lookup_q6k_soa(d_embd_soa_, d_tok_in_, d_x_, H, cfg_.vocab_size, embd_stride_, st);
+    }
 
     bool pending_add = false;
     const float* pending_post_norm = nullptr;
@@ -590,9 +598,10 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
             }
             pending_add = false;
             pending_post_norm = nullptr;
-        } else {
+        } else if (!norm0_ready) {
             ops::launch_rmsnorm_f32w_q8_1(d_x_, lw.attn_norm, d_xq8_, H, eps, st);
         }
+        norm0_ready = false;
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
@@ -638,7 +647,7 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
         }
 
         /* SwiGLU FFN: fused 1-launch interleaved Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (separate d_ff_q8_!).
-         * ffn_down now hits SmemQ8SoA<256> (K <= 8192) on both LFM2 (K=4608) and LFM3 (K=7680). */
+         * ffn_down now hits SmemQ8Int4Swiz64<256> (K <= 8192) on both LFM2 (K=4608) and LFM3 (K=7680). */
         BlockQ8_1* ffn_down_in = d_ff_q8_;
         if (H <= 4096 && (I & 31) == 0 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
             ops::launch_q4k_swiglu_q8_1(static_cast<const BlockQ4_K*>(lw.ffn_gate),

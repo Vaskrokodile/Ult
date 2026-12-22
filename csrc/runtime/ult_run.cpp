@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
         const bool tok_exact = (tok_seq == tok_m4) && (tok_seq == tok_tc);
         const bool cos_ok    = (cos_tc_vs_seq >= 0.999) && (cos_m4_vs_seq >= 0.999);
         const char* label    = tok_exact ? "EXACT" : ((cos_tc_vs_seq >= 0.999) ? "HIGH_COS_DIFF" : "DIFF");
-        std::printf("PREFILL pp%d: seq=%.2f ms (%.2f tok/s, next=%d) | M=4=%.2f ms (%.2f tok/s, next=%d, %.2fx, cos_m4=%.6f) | TC-Chunk256=%.2f ms (%.2f tok/s, next=%d, %.2fx vs seq, %.2fx vs M=4, cos_tc=%.6f) | match=%s\n",
+        std::printf("PREFILL pp%d: seq=%.2f ms (%.2f tok/s, next=%d) | M=4=%.2f ms (%.2f tok/s, next=%d, %.2fx, cos_m4=%.6f) | TC-Chunk512=%.2f ms (%.2f tok/s, next=%d, %.2fx vs seq, %.2fx vs M=4, cos_tc=%.6f) | match=%s\n",
                     target_pp, ms_seq, tps_seq, tok_seq,
                     ms_m4, tps_m4, tok_m4, tps_m4 / tps_seq, cos_m4_vs_seq,
                     ms_tc, tps_tc, tok_tc, tps_tc / tps_seq, tps_tc / tps_m4, cos_tc_vs_seq, label);

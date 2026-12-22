@@ -69,6 +69,12 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.lm_head_28sm_grid_balanced
 #print axioms Ult.Formal.MegakernelInvariants.ping_pong_read_write_disjoint
 #print axioms Ult.Formal.MegakernelInvariants.megakernel_chained_replay_sense_safe
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz64_chunk_stride_bank_aligned
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz64_b1_q4k_q6k_lds128_bank_free
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz64_b1_q6k_smallk_lds64_bank_free
+#print axioms Ult.Formal.MegakernelInvariants.sm_aligned_persistent_gemv_row_bijection
+#print axioms Ult.Formal.MegakernelInvariants.embed_rmsnorm_fusion_smem_and_launch_bound
+#print axioms Ult.Formal.MegakernelInvariants.reg_pinned_q8_1_lane_partition_complete
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
