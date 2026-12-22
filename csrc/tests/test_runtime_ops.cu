@@ -20,6 +20,10 @@ void launch_gqa_splitk_f16_q8_1(
 void launch_q4k_swiglu_q8_1(
     const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq,
     BlockQ8_1* out_q8, int M, int K, cudaStream_t s);
+bool launch_gqa_prefill_flash_f16_q8_1(
+    const uint16_t* q_bf16, const uint16_t* k_cache_f16, const uint16_t* v_cache_f16,
+    const uint16_t* attn_gate_bf16, BlockQ8_1* out_q8,
+    int base_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, int M, cudaStream_t s);
 }
 
 namespace {
@@ -445,4 +449,122 @@ void run_wave3_commit_ops_tests(int& pass, int& fail) {
         cudaFree(d_cm); cudaFree(d_pos);
         check_op(err == cudaSuccess && got == 45, "wave3_commit_pos_only_fallback", pass, fail);
     }
+}
+
+static bool run_flash_tc_case(int n_q, int n_kv, int hd, int max_ctx, int base_pos, int M, int swa, bool use_gate) {
+    std::mt19937 rng(static_cast<uint32_t>(50000 + n_q * 131 + n_kv * 43 + hd * 11 + base_pos * 5 + M * 3 + swa));
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    std::vector<uint16_t> q_bf16(static_cast<size_t>(M) * n_q * hd);
+    std::vector<float> q_f32(q_bf16.size());
+    for (size_t i = 0; i < q_bf16.size(); ++i) {
+        q_bf16[i] = ult::f32_to_bf16(dist(rng));
+        q_f32[i] = ult::bf16_to_f32(q_bf16[i]);
+    }
+    const size_t kv_n = static_cast<size_t>(n_kv) * max_ctx * hd;
+    std::vector<uint16_t> k_f16(kv_n, 0), v_f16(kv_n, 0);
+    std::vector<float> k_f32(kv_n, 0.0f), v_f32(kv_n, 0.0f);
+    for (int h = 0; h < n_kv; ++h) {
+        for (int t = 0; t < base_pos + M; ++t) {
+            for (int d = 0; d < hd; ++d) {
+                const size_t idx = (static_cast<size_t>(h) * max_ctx + t) * hd + d;
+                k_f16[idx] = ult::f32_to_f16(dist(rng));
+                v_f16[idx] = ult::f32_to_f16(dist(rng));
+                k_f32[idx] = ult::f16_to_f32(k_f16[idx]);
+                v_f32[idx] = ult::f16_to_f32(v_f16[idx]);
+            }
+        }
+    }
+    std::vector<uint16_t> gate_bf16(static_cast<size_t>(M) * n_q, 0);
+    std::vector<float> gate_f32(gate_bf16.size(), 1.0f);
+    if (use_gate) {
+        for (size_t i = 0; i < gate_bf16.size(); ++i) {
+            gate_bf16[i] = ult::f32_to_bf16(dist(rng) * 2.0f);
+            const float gv = ult::bf16_to_f32(gate_bf16[i]);
+            gate_f32[i] = 1.0f / (1.0f + std::exp(-gv));
+        }
+    }
+
+    /* Exact FP32 CPU reference matching causal + SWA + optional sigmoid gate */
+    std::vector<float> ref(static_cast<size_t>(M) * n_q * hd, 0.0f);
+    const int g_ratio = n_q / n_kv;
+    for (int m = 0; m < M; ++m) {
+        const int seq_len = base_pos + m + 1;
+        const int t_lo = (swa > 0 && seq_len > swa) ? (seq_len - swa) : 0;
+        for (int qh = 0; qh < n_q; ++qh) {
+            const int kvh = qh / g_ratio;
+            const float* qp = q_f32.data() + (static_cast<size_t>(m) * n_q + qh) * hd;
+            std::vector<double> scores(static_cast<size_t>(seq_len - t_lo));
+            double mx = -1e300;
+            for (int t = t_lo; t < seq_len; ++t) {
+                const float* kp = k_f32.data() + (static_cast<size_t>(kvh) * max_ctx + t) * hd;
+                double s = 0.0;
+                for (int d = 0; d < hd; ++d) s += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                s *= static_cast<double>(scale);
+                scores[static_cast<size_t>(t - t_lo)] = s;
+                if (s > mx) mx = s;
+            }
+            double denom = 0.0;
+            for (double& s : scores) {
+                s = std::exp(s - mx);
+                denom += s;
+            }
+            const double mult = (denom > 0.0 ? (1.0 / denom) : 0.0) * static_cast<double>(gate_f32[static_cast<size_t>(m) * n_q + qh]);
+            float* op = ref.data() + (static_cast<size_t>(m) * n_q + qh) * hd;
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (int t = t_lo; t < seq_len; ++t) {
+                    const float* vp = v_f32.data() + (static_cast<size_t>(kvh) * max_ctx + t) * hd;
+                    acc += scores[static_cast<size_t>(t - t_lo)] * static_cast<double>(vp[d]);
+                }
+                op[d] = static_cast<float>(acc * mult);
+            }
+        }
+    }
+
+    const size_t n_q8 = static_cast<size_t>(M) * n_q * (hd / 32);
+    uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+    BlockQ8_1* dout = nullptr;
+    bool cu_ok =
+        cudaMalloc(&dq, q_bf16.size() * 2) == cudaSuccess &&
+        cudaMalloc(&dk, k_f16.size() * 2) == cudaSuccess &&
+        cudaMalloc(&dv, v_f16.size() * 2) == cudaSuccess &&
+        cudaMalloc(&dout, n_q8 * sizeof(BlockQ8_1)) == cudaSuccess &&
+        cudaMemcpy(dq, q_bf16.data(), q_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dk, k_f16.data(), k_f16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(dv, v_f16.data(), v_f16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (cu_ok && use_gate) {
+        cu_ok = cudaMalloc(&dg, gate_bf16.size() * 2) == cudaSuccess &&
+                cudaMemcpy(dg, gate_bf16.data(), gate_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    bool launched = false;
+    if (cu_ok) {
+        launched = ult::runtime::ops::launch_gqa_prefill_flash_f16_q8_1(
+            dq, dk, dv, dg, dout, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr);
+    }
+    const cudaError_t err = (cu_ok && launched) ? cudaDeviceSynchronize() : cudaErrorUnknown;
+    std::vector<BlockQ8_1> h_out(n_q8);
+    if (cu_ok && launched && err == cudaSuccess) {
+        cu_ok = cudaMemcpy(h_out.data(), dout, n_q8 * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg); cudaFree(dout);
+    if (!cu_ok || !launched || err != cudaSuccess) {
+        std::fprintf(stderr, "  flash_tc CUDA failure hd=%d M=%d base=%d swa=%d gate=%d err=%d\n",
+                     hd, M, base_pos, swa, use_gate ? 1 : 0, static_cast<int>(err));
+        return false;
+    }
+    std::vector<float> got;
+    dequant_q8_1(h_out, got);
+    const double cos = cosine_f32(got, ref);
+    std::printf("  [flash_tc hd=%d M=%d base=%d swa=%d gate=%d] cos=%.6f\n",
+                hd, M, base_pos, swa, use_gate ? 1 : 0, cos);
+    return cos >= 0.9999;
+}
+
+void run_wave5_flash_tc_tests(int& pass, int& fail) {
+    check_op(run_flash_tc_case(8, 4, 64, 128, 0, 64, 0, false),      "wave5_flash_tc_hd64_m64_b0_nogate", pass, fail);
+    check_op(run_flash_tc_case(8, 4, 64, 256, 64, 129, 0, false),    "wave5_flash_tc_hd64_m129_b64_nogate", pass, fail);
+    check_op(run_flash_tc_case(8, 4, 128, 128, 0, 64, 0, true),      "wave5_flash_tc_hd128_m64_b0_gate", pass, fail);
+    check_op(run_flash_tc_case(8, 4, 128, 512, 200, 137, 256, true), "wave5_flash_tc_hd128_m137_b200_swa256_gate", pass, fail);
 }
