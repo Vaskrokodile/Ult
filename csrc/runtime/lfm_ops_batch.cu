@@ -815,9 +815,259 @@ void qk_norm_rope_lut_kv_batch_kernel(
 }
 
 /* 8. Batched Causal GQA FP16 Attention with SWA + Optional Attn-Gate + Fused Q8_1 Epilogue.
- * grid = (n_q, M), block = 128 (4 warps). Runs FP32 online-softmax split-K (<= 8 splits inside 1 CTA,
- * 0 extra launches) over head-major KV cache. Numerically close (~1e-6 FP32 rounding) to Wave 2A
- * gqa_splitk_f16_shared_stage1_kernel, NOT warp-reduction bit-identical when span > 64. */
+ * Fast path (<HD=64/128>, 256 threads, uint2 4-FP16 lane mapping, choose_active_splits_exact)
+ * matches Wave 2A B=1 gqa_splitk_f16_shared_stage1/stage2 BIT-FOR-BIT! */
+static constexpr int kBatchMaxAttnSplits = 28;
+
+__device__ __forceinline__ int choose_active_splits_exact_batch(int span, int n_kv) {
+    if (n_kv == 4) {
+        if (span <= 64)  return 1;
+        if (span <= 128) return 2;
+        if (span <= 192) return 4;
+        if (span <= 384) return 14;
+        return 28;
+    }
+    if (n_kv == 8) {
+        if (span <= 64)  return 1;
+        if (span <= 128) return 2;
+        if (span <= 256) return 4;
+        if (span <= 512) return 7;
+        return 14;
+    }
+    if (span <= 64)  return 1;
+    if (span <= 192) return 2;
+    if (span <= 384) return 4;
+    if (span <= 768) return 8;
+    return kBatchMaxAttnSplits;
+}
+
+__device__ __forceinline__ float subwarp16_reduce_sum_batch(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+template <int HD>
+__global__ __launch_bounds__(256, (HD == 128) ? 2 : 4)
+void gqa_causal_batch_f16_exact_q8_1_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ k_cache_f16,
+    const uint16_t* __restrict__ v_cache_f16,
+    const uint16_t* __restrict__ attn_gate_bf16,
+    BlockQ8_1*      __restrict__ out_q8,
+    int                          base_pos,
+    int                          max_ctx,
+    int                          n_q,
+    int                          n_kv,
+    int                          swa_window,
+    float                        scale
+) {
+    static_assert(HD == 64 || HD == 128, "Exact batch GQA supports HD in {64, 128}");
+    constexpr int kParts = (HD == 64) ? 16 : 8;
+    constexpr int kU2Row = HD / 4;
+
+    __shared__ alignas(16) float s_q[HD];
+    __shared__ alignas(16) float s_acc[kParts][HD];
+    __shared__ float s_m[kParts];
+    __shared__ float s_l[kParts];
+    __shared__ float s_sacc[kBatchMaxAttnSplits][HD];
+    __shared__ float s_sm[kBatchMaxAttnSplits];
+    __shared__ float s_sl[kBatchMaxAttnSplits];
+
+    const int qh = static_cast<int>(blockIdx.x);
+    const int m  = static_cast<int>(blockIdx.y);
+    if (qh >= n_q || max_ctx <= 0 || base_pos < 0 || base_pos + m >= max_ctx || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lid = tid & 31;
+
+    if (tid < HD) {
+        s_q[tid] = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(m) * n_q + qh) * HD + tid)) * scale;
+    }
+    __syncthreads();
+
+    const int seq_len = base_pos + m + 1;
+    const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    const int span    = seq_len - t_start;
+    const int active  = choose_active_splits_exact_batch(span, n_kv);
+    const int chunk   = (span + active - 1) / active;
+    const int kvh     = qh / (n_q / n_kv);
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(HD);
+    const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
+    const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+
+    for (int sid = 0; sid < active; ++sid) {
+        const int lo = t_start + sid * chunk;
+        const int hi = min(lo + chunk, seq_len);
+        if (lo >= hi) {
+            if (tid == 0) { s_sm[sid] = -FLT_MAX; s_sl[sid] = 0.0f; }
+            __syncthreads();
+            continue;
+        }
+        if constexpr (HD == 128) {
+            const float4 qv = *reinterpret_cast<const float4*>(&s_q[lid * 4]);
+            float m_val = -FLT_MAX, l_val = 0.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            for (int t = lo + wid; t < hi; t += 8) {
+                const size_t u2_off = static_cast<size_t>(t) * kU2Row + lid;
+                const uint2 ku = __ldg(k_u2 + u2_off);
+                const uint2 vu = __ldg(v_u2 + u2_off);
+                const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+
+                float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+                if (dot > m_val) {
+                    const float a = __expf(m_val - dot);
+                    l_val = fmaf(l_val, a, 1.0f);
+                    m_val = dot;
+                    o0 = fmaf(o0, a, vx0);
+                    o1 = fmaf(o1, a, vy0);
+                    o2 = fmaf(o2, a, vx1);
+                    o3 = fmaf(o3, a, vy1);
+                } else {
+                    const float p = __expf(dot - m_val);
+                    l_val += p;
+                    o0 = fmaf(p, vx0, o0);
+                    o1 = fmaf(p, vy0, o1);
+                    o2 = fmaf(p, vx1, o2);
+                    o3 = fmaf(p, vy1, o3);
+                }
+            }
+            reinterpret_cast<float4*>(s_acc[wid])[lid] = make_float4(o0, o1, o2, o3);
+            if (lid == 0) { s_m[wid] = m_val; s_l[wid] = l_val; }
+            __syncthreads();
+            if (wid == 0) {
+                float gm = -FLT_MAX;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) gm = fmaxf(gm, s_m[w]);
+                float gl = 0.0f, sc[8];
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    sc[w] = (s_l[w] > 0.0f) ? __expf(s_m[w] - gm) : 0.0f;
+                    gl += s_l[w] * sc[w];
+                }
+                if (lid == 0) { s_sm[sid] = gm; s_sl[sid] = gl; }
+                for (int d = lid; d < 128; d += 32) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) v = fmaf(s_acc[w][d], sc[w], v);
+                    s_sacc[sid][d] = v;
+                }
+            }
+            __syncthreads();
+        } else {
+            const int sub   = lid >> 4;
+            const int sl    = lid & 15;
+            const int sw_id = wid * 2 + sub;
+            const float4 qv = *reinterpret_cast<const float4*>(&s_q[sl * 4]);
+            float m_val = -FLT_MAX, l_val = 0.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
+                const int t = t_base + sub;
+                const bool valid = (t < hi);
+                float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
+                float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
+                if (valid) {
+                    const size_t u2_off = static_cast<size_t>(t) * kU2Row + sl;
+                    const uint2 ku = __ldg(k_u2 + u2_off);
+                    const uint2 vu = __ldg(v_u2 + u2_off);
+                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                    kx0 = __low2float(kh0); ky0 = __high2float(kh0);
+                    kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                    vx0 = __low2float(vh0); vy0 = __high2float(vh0);
+                    vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+                }
+                float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                dot = ult::finite_or_zero(subwarp16_reduce_sum_batch(dot));
+                if (valid) {
+                    if (dot > m_val) {
+                        const float a = __expf(m_val - dot);
+                        l_val = fmaf(l_val, a, 1.0f);
+                        m_val = dot;
+                        o0 = fmaf(o0, a, vx0);
+                        o1 = fmaf(o1, a, vy0);
+                        o2 = fmaf(o2, a, vx1);
+                        o3 = fmaf(o3, a, vy1);
+                    } else {
+                        const float p = __expf(dot - m_val);
+                        l_val += p;
+                        o0 = fmaf(p, vx0, o0);
+                        o1 = fmaf(p, vy0, o1);
+                        o2 = fmaf(p, vx1, o2);
+                        o3 = fmaf(p, vy1, o3);
+                    }
+                }
+            }
+            if (sl == 0) { s_m[sw_id] = m_val; s_l[sw_id] = l_val; }
+            reinterpret_cast<float4*>(s_acc[sw_id])[sl] = make_float4(o0, o1, o2, o3);
+            __syncthreads();
+            if (wid == 0) {
+                float gm = -FLT_MAX;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) if (s_l[w] > 0.0f) gm = fmaxf(gm, s_m[w]);
+                float gl = 0.0f, sc[16];
+#pragma unroll
+                for (int w = 0; w < 16; ++w) {
+                    sc[w] = (s_l[w] > 0.0f) ? __expf(s_m[w] - gm) : 0.0f;
+                    gl += s_l[w] * sc[w];
+                }
+                if (lid == 0) { s_sm[sid] = gm; s_sl[sid] = gl; }
+                for (int d = lid; d < 64; d += 32) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 16; ++w) v = fmaf(s_acc[w][d], sc[w], v);
+                    s_sacc[sid][d] = v;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    constexpr int n_q8_head = HD >> 5;
+    if (wid < n_q8_head) {
+        float gm = -FLT_MAX;
+        for (int s = 0; s < active; ++s) {
+            if (s_sl[s] > 0.0f) gm = fmaxf(gm, s_sm[s]);
+        }
+        float gl = 0.0f;
+        for (int s = 0; s < active; ++s) {
+            const float ls = s_sl[s];
+            if (ls > 0.0f) gl += ls * __expf(s_sm[s] - gm);
+        }
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        float gate = 1.0f;
+        if (attn_gate_bf16 != nullptr) {
+            const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+            gate = 1.0f / (1.0f + __expf(-gv));
+        }
+        const float mult = inv_l * gate;
+        const int d = (wid << 5) + lid;
+        float v = 0.0f;
+        for (int s = 0; s < active; ++s) {
+            const float ls = s_sl[s];
+            if (ls > 0.0f) {
+                const float sc = __expf(s_sm[s] - gm);
+                v = fmaf(s_sacc[s][d], sc, v);
+            }
+        }
+        const int q8_base = (m * n_q + qh) * n_q8_head + wid;
+        ult::quant::warp_quantize_q8_1(v * mult, lid, out_q8 + q8_base);
+    }
+}
+
 __device__ __forceinline__ int choose_active_splits_batch(int span) {
     if (span <= 64)  return 1;
     if (span <= 192) return 2;
@@ -1090,8 +1340,265 @@ void launch_fused_qkv_gate_gemv_m4(const BlockQ4_K* wq, const BlockQ4_K* wk, con
         wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, K >> 8, M);
 }
 
-/* 4b. Single-weight-read M in [1..8] Fused QKV+Gate GEMV (2-tile 4+4 register accumulators -> STACK:0!). */
-__global__ __launch_bounds__(kGemvThreads, 4)
+/* Zero-conflict bijective swizzled SoA SMEM BlockQ8_1 layout for M=8 single-weight-read kernels
+ * (exact 40 B/blk, 0 padding, 32/32 distinct banks for BOTH Q4_K and Q6_K at K=2048!). */
+__device__ __forceinline__ int swiz_q8_64_b(int q, int xi) {
+    return ((xi & 3) << 7) | ((q & 1) << 6) | ((xi & 4) << 3) | (((q >> 1) & 31) ^ ((xi >> 2) & 1));
+}
+__device__ __forceinline__ int swiz_ds_64_b(int q) {
+    return ((q & 1) << 5) | ((q >> 1) & 31);
+}
+
+struct alignas(16) SmemQ8SoAB64 {
+    int32_t qs[512];
+    float   d[64];
+    float   s[64];
+    __device__ __forceinline__ int32_t load_q(int q, int xi) const { return qs[swiz_q8_64_b(q, xi)]; }
+    __device__ __forceinline__ float   load_d(int q)         const { return d[swiz_ds_64_b(q)]; }
+    __device__ __forceinline__ float   load_s(int q)         const { return s[swiz_ds_64_b(q)]; }
+};
+
+__device__ __forceinline__ void stage_q8_batch_soa64(
+    const BlockQ8_1* __restrict__ src,
+    SmemQ8SoAB64                  dst[8],
+    int                           n_q8,
+    int                           M,
+    int                           tid
+) {
+    const int total = M * n_q8;
+    for (int i = tid; i < total; i += kGemvThreads) {
+        const int m = i / n_q8;
+        const int q = i - m * n_q8;
+        const int32_t* s32 = reinterpret_cast<const int32_t*>(src[i].qs);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[m].qs[swiz_q8_64_b(q, k)] = __ldg(s32 + k);
+        const int dsi = swiz_ds_64_b(q);
+        dst[m].d[dsi] = ult::f16_to_f32(__ldg(&src[i].d_f16));
+        dst[m].s[dsi] = ult::f16_to_f32(__ldg(&src[i].s_f16));
+    }
+}
+
+__device__ __forceinline__ void q4k_row_dot_m8_soa(
+    const BlockQ4_K* __restrict__ row_w,
+    const SmemQ8SoAB64            s_q8[8],
+    int                           n_blocks,
+    int                           lane,
+    int                           M,
+    float& a0, float& a1, float& a2, float& a3,
+    float& b0, float& b1, float& b2, float& b3
+) {
+    a0 = a1 = a2 = a3 = 0.0f;
+    b0 = b1 = b2 = b3 = 0.0f;
+    const int m0 = (M > 4) ? 4 : M;
+    const int m1 = (M > 4) ? (M - 4) : 0;
+    if (n_blocks <= 4) {
+        const int b = lane >> 3, sub = lane & 7, c = sub >> 1, half = sub & 1;
+        if (b < n_blocks) {
+            const BlockQ4_K* blk = row_w + b;
+            const float d = ult::f16_to_f32(__ldg(&blk->d));
+            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            const int sh0 = (c & 1) * 16;
+            const uint32_t dp = (c < 2) ? d03 : d47;
+            const uint32_t mp = (c < 2) ? m03 : m47;
+            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
+            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
+            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
+            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
+            const int i0 = (b << 3) + (2 * c + 0);
+            const int i1 = (b << 3) + (2 * c + 1);
+            const int xo = half * 4;
+            auto eval_m = [&](int m, float& a) {
+                int32_t dt0 = 0, dt1 = 0;
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v.x & 0x0F0F0F0Fu), s_q8[m].load_q(i0, xo + 0), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v.x >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, xo + 0), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v.y & 0x0F0F0F0Fu), s_q8[m].load_q(i0, xo + 1), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v.y >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, xo + 1), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v.z & 0x0F0F0F0Fu), s_q8[m].load_q(i0, xo + 2), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v.z >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, xo + 2), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), s_q8[m].load_q(i0, xo + 3), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, xo + 3), dt1);
+                const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
+                float r = d * fmaf(sc0 * dx0, static_cast<float>(dt0), sc1 * dx1 * static_cast<float>(dt1));
+                if (half == 0) r = fmaf(-dmin, fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1)), r);
+                a = r;
+            };
+            eval_m(0, a0);
+            if (m0 > 1) eval_m(1, a1);
+            if (m0 > 2) eval_m(2, a2);
+            if (m0 > 3) eval_m(3, a3);
+            if (m1 > 0) eval_m(4, b0);
+            if (m1 > 1) eval_m(5, b1);
+            if (m1 > 2) eval_m(6, b2);
+            if (m1 > 3) eval_m(7, b3);
+        }
+    } else {
+        const int b_lane = lane >> 2, c = lane & 3, sh0 = (c & 1) * 16;
+        for (int b = b_lane; b < n_blocks; b += 8) {
+            const BlockQ4_K* blk = row_w + b;
+            const float d = ult::f16_to_f32(__ldg(&blk->d));
+            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            const uint32_t dp = (c < 2) ? d03 : d47;
+            const uint32_t mp = (c < 2) ? m03 : m47;
+            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
+            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
+            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
+            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
+            const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+            const int i0 = (b << 3) + (2 * c + 0);
+            const int i1 = (b << 3) + (2 * c + 1);
+            auto eval_m = [&](int m, float& a) {
+                int32_t dt0 = 0, dt1 = 0;
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 0), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 0), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 1), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 1), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 2), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 2), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.w & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 3), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 3), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.x & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 4), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 4), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.y & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 5), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 5), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.z & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 6), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 6), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), s_q8[m].load_q(i0, 7), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), s_q8[m].load_q(i1, 7), dt1);
+                const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
+                const float sx0 = s_q8[m].load_s(i0), sx1 = s_q8[m].load_s(i1);
+                const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dt0), sc1 * dx1 * static_cast<float>(dt1));
+                const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
+                a = fmaf(d, sum_d, fmaf(-dmin, sum_m, a));
+            };
+            eval_m(0, a0);
+            if (m0 > 1) eval_m(1, a1);
+            if (m0 > 2) eval_m(2, a2);
+            if (m0 > 3) eval_m(3, a3);
+            if (m1 > 0) eval_m(4, b0);
+            if (m1 > 1) eval_m(5, b1);
+            if (m1 > 2) eval_m(6, b2);
+            if (m1 > 3) eval_m(7, b3);
+        }
+    }
+    a0 = ult::warp_reduce_sum(a0);
+    if (m0 > 1) a1 = ult::warp_reduce_sum(a1);
+    if (m0 > 2) a2 = ult::warp_reduce_sum(a2);
+    if (m0 > 3) a3 = ult::warp_reduce_sum(a3);
+    if (m1 > 0) b0 = ult::warp_reduce_sum(b0);
+    if (m1 > 1) b1 = ult::warp_reduce_sum(b1);
+    if (m1 > 2) b2 = ult::warp_reduce_sum(b2);
+    if (m1 > 3) b3 = ult::warp_reduce_sum(b3);
+}
+
+__device__ __forceinline__ void q6k_soa_row_dot_m8_soa(
+    const uint8_t* __restrict__ row_ptr,
+    const SmemQ8SoAB64          s_q8[8],
+    int                         n_blocks,
+    int                         lane,
+    int                         M,
+    float& a0, float& a1, float& a2, float& a3,
+    float& b0, float& b1, float& b2, float& b3
+) {
+    a0 = a1 = a2 = a3 = 0.0f;
+    b0 = b1 = b2 = b3 = 0.0f;
+    const int m0 = (M > 4) ? 4 : M;
+    const int m1 = (M > 4) ? (M - 4) : 0;
+    const uint8_t*  ql_row = row_ptr;
+    const uint8_t*  qh_row = row_ptr + n_blocks * 128;
+    const int8_t*   sc_row = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
+    const uint16_t* d_row  = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
+
+    if (n_blocks <= 4) {
+        const int b = lane >> 3, n = (lane >> 2) & 1, sub = (lane >> 1) & 1, hi8 = lane & 1;
+        if (b < n_blocks) {
+            const int bo = sub * 16 + hi8 * 8, xo = sub * 4 + hi8 * 2, qb = (b << 3) + n * 4;
+            const uint2 ql0 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + bo));
+            const uint2 ql1 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + 32 + bo));
+            const uint2 qh  = __ldg(reinterpret_cast<const uint2*>(qh_row + b * 64 + n * 32 + bo));
+            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
+            const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+            const float db = ult::f16_to_f32(__ldg(d_row + b));
+            auto eval_m = [&](int m, float& a) {
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                auto aw = [&](uint32_t l0, uint32_t l1, uint32_t h0, int xi) {
+                    d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), s_q8[m].load_q(qb + 0, xi), d0);
+                    d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 1, xi), d1);
+                    d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 2, xi), d2);
+                    d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 3, xi), d3);
+                };
+                aw(ql0.x, ql1.x, qh.x, xo + 0);
+                aw(ql0.y, ql1.y, qh.y, xo + 1);
+                float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc0 * d0);
+                ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc1 * d1), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc2 * d2), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc3 * d3), ss);
+                a = db * ss;
+            };
+            eval_m(0, a0);
+            if (m0 > 1) eval_m(1, a1);
+            if (m0 > 2) eval_m(2, a2);
+            if (m0 > 3) eval_m(3, a3);
+            if (m1 > 0) eval_m(4, b0);
+            if (m1 > 1) eval_m(5, b1);
+            if (m1 > 2) eval_m(6, b2);
+            if (m1 > 3) eval_m(7, b3);
+        }
+    } else {
+        const int b = lane >> 2, n = (lane >> 1) & 1, sub = lane & 1;
+        if (b < n_blocks) {
+            const int bo = sub * 16, xo = sub * 4, qb = (b << 3) + n * 4;
+            const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
+            const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
+            const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n * 32 + bo);
+            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
+            const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+            const float db = ult::f16_to_f32(__ldg(d_row + b));
+            auto eval_m = [&](int m, float& a) {
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                auto aw = [&](uint32_t l0, uint32_t l1, uint32_t h0, int xi) {
+                    d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), s_q8[m].load_q(qb + 0, xi), d0);
+                    d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 1, xi), d1);
+                    d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 2, xi), d2);
+                    d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), s_q8[m].load_q(qb + 3, xi), d3);
+                };
+                aw(ql0.x, ql1.x, qh.x, xo + 0);
+                aw(ql0.y, ql1.y, qh.y, xo + 1);
+                aw(ql0.z, ql1.z, qh.z, xo + 2);
+                aw(ql0.w, ql1.w, qh.w, xo + 3);
+                float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc0 * d0);
+                ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc1 * d1), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc2 * d2), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc3 * d3), ss);
+                a = db * ss;
+            };
+            eval_m(0, a0);
+            if (m0 > 1) eval_m(1, a1);
+            if (m0 > 2) eval_m(2, a2);
+            if (m0 > 3) eval_m(3, a3);
+            if (m1 > 0) eval_m(4, b0);
+            if (m1 > 1) eval_m(5, b1);
+            if (m1 > 2) eval_m(6, b2);
+            if (m1 > 3) eval_m(7, b3);
+        }
+    }
+    a0 = ult::warp_reduce_sum(a0);
+    if (m0 > 1) a1 = ult::warp_reduce_sum(a1);
+    if (m0 > 2) a2 = ult::warp_reduce_sum(a2);
+    if (m0 > 3) a3 = ult::warp_reduce_sum(a3);
+    if (m1 > 0) b0 = ult::warp_reduce_sum(b0);
+    if (m1 > 1) b1 = ult::warp_reduce_sum(b1);
+    if (m1 > 2) b2 = ult::warp_reduce_sum(b2);
+    if (m1 > 3) b3 = ult::warp_reduce_sum(b3);
+}
+
+/* 4b. True Single-Weight-Read M in [1..8] Fused QKV+Gate GEMV (20 KiB SoA SMEM -> 2 CTAs/SM, STACK:0!). */
+__global__ __launch_bounds__(kGemvThreads, 2)
 void fused_qkv_gate_gemv_m8_kernel(
     const BlockQ4_K* __restrict__ wq,
     const BlockQ4_K* __restrict__ wk,
@@ -1109,15 +1616,14 @@ void fused_qkv_gate_gemv_m8_kernel(
     int                           n_blocks,
     int                           M
 ) {
-    /* K <= 2048 -> 8 * 64 * 48 B = 24,576 B SMEM (fits 2 CTAs/SM comfortably). */
-    __shared__ SmemQ8B s_q8[8 * 64];
+    __shared__ SmemQ8SoAB64 s_q8[8];
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
     const int g_row   = static_cast<int>(blockIdx.x) * 4 + warp_id;
     const int n_q8    = n_blocks << 3;
 
-    stage_q8_batch_smem(activations, s_q8, n_q8, M, tid);
+    stage_q8_batch_soa64(activations, s_q8, n_q8, M, tid);
     __syncthreads();
 
     const int k_end = dim_q + dim_kv;
@@ -1125,59 +1631,48 @@ void fused_qkv_gate_gemv_m8_kernel(
     const int t_end = v_end + dim_gate;
     if (g_row >= t_end) return;
 
-    const int m0 = (M > 4) ? 4 : M;
-    const int m1 = (M > 4) ? (M - 4) : 0;
+    float a0, a1, a2, a3, b0, b1, b2, b3;
     uint16_t* dst = nullptr;
     int stride = 0;
-
-    auto eval_slice = [&](const SmemQ8B* base_q8, int count, float& a0, float& a1, float& a2, float& a3) {
-        if (g_row < dim_q) {
-            q4k_row_dot_m4_smem(wq + static_cast<size_t>(g_row) * n_blocks, base_q8, n_blocks, n_q8, lane, count, a0, a1, a2, a3);
-            dst = out_q + g_row; stride = dim_q;
-        } else if (g_row < k_end) {
-            const int r = g_row - dim_q;
-            q4k_row_dot_m4_smem(wk + static_cast<size_t>(r) * n_blocks, base_q8, n_blocks, n_q8, lane, count, a0, a1, a2, a3);
-            dst = out_k + r; stride = dim_kv;
-        } else if (g_row < v_end) {
-            const int r = g_row - k_end;
-            if (wv_is_q6k_soa) {
-                const size_t rstride = (static_cast<size_t>(n_blocks) * 210u + 15u) & ~static_cast<size_t>(15u);
-                q6k_soa_row_dot_m4_smem(static_cast<const uint8_t*>(wv) + static_cast<size_t>(r) * rstride,
-                                        base_q8, n_blocks, n_q8, lane, count, a0, a1, a2, a3);
-            } else {
-                q4k_row_dot_m4_smem(static_cast<const BlockQ4_K*>(wv) + static_cast<size_t>(r) * n_blocks,
-                                    base_q8, n_blocks, n_q8, lane, count, a0, a1, a2, a3);
-            }
-            dst = out_v + r; stride = dim_kv;
+    if (g_row < dim_q) {
+        q4k_row_dot_m8_soa(wq + static_cast<size_t>(g_row) * n_blocks, s_q8, n_blocks, lane, M, a0, a1, a2, a3, b0, b1, b2, b3);
+        dst = out_q + g_row; stride = dim_q;
+    } else if (g_row < k_end) {
+        const int r = g_row - dim_q;
+        q4k_row_dot_m8_soa(wk + static_cast<size_t>(r) * n_blocks, s_q8, n_blocks, lane, M, a0, a1, a2, a3, b0, b1, b2, b3);
+        dst = out_k + r; stride = dim_kv;
+    } else if (g_row < v_end) {
+        const int r = g_row - k_end;
+        if (wv_is_q6k_soa) {
+            const size_t rstride = (static_cast<size_t>(n_blocks) * 210u + 15u) & ~static_cast<size_t>(15u);
+            q6k_soa_row_dot_m8_soa(static_cast<const uint8_t*>(wv) + static_cast<size_t>(r) * rstride,
+                                   s_q8, n_blocks, lane, M, a0, a1, a2, a3, b0, b1, b2, b3);
         } else {
-            const int r = g_row - v_end;
-            q4k_row_dot_m4_smem(wgate + static_cast<size_t>(r) * n_blocks, base_q8, n_blocks, n_q8, lane, count, a0, a1, a2, a3);
-            dst = out_gate + r; stride = dim_gate;
+            q4k_row_dot_m8_soa(static_cast<const BlockQ4_K*>(wv) + static_cast<size_t>(r) * n_blocks,
+                               s_q8, n_blocks, lane, M, a0, a1, a2, a3, b0, b1, b2, b3);
         }
-    };
-
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-    eval_slice(s_q8, m0, a0, a1, a2, a3);
+        dst = out_v + r; stride = dim_kv;
+    } else {
+        const int r = g_row - v_end;
+        q4k_row_dot_m8_soa(wgate + static_cast<size_t>(r) * n_blocks, s_q8, n_blocks, lane, M, a0, a1, a2, a3, b0, b1, b2, b3);
+        dst = out_gate + r; stride = dim_gate;
+    }
     if (lane == 0) {
         dst[0] = ult::f32_to_bf16(a0);
-        if (m0 > 1) dst[stride] = ult::f32_to_bf16(a1);
-        if (m0 > 2) dst[2 * stride] = ult::f32_to_bf16(a2);
-        if (m0 > 3) dst[3 * stride] = ult::f32_to_bf16(a3);
-    }
-    if (m1 > 0) {
-        float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
-        eval_slice(s_q8 + 4 * n_q8, m1, b0, b1, b2, b3);
-        if (lane == 0) {
-            dst[4 * stride] = ult::f32_to_bf16(b0);
-            if (m1 > 1) dst[5 * stride] = ult::f32_to_bf16(b1);
-            if (m1 > 2) dst[6 * stride] = ult::f32_to_bf16(b2);
-            if (m1 > 3) dst[7 * stride] = ult::f32_to_bf16(b3);
-        }
+        if (M > 1) dst[stride] = ult::f32_to_bf16(a1);
+        if (M > 2) dst[2 * stride] = ult::f32_to_bf16(a2);
+        if (M > 3) dst[3 * stride] = ult::f32_to_bf16(a3);
+        if (M > 4) dst[4 * stride] = ult::f32_to_bf16(b0);
+        if (M > 5) dst[5 * stride] = ult::f32_to_bf16(b1);
+        if (M > 6) dst[6 * stride] = ult::f32_to_bf16(b2);
+        if (M > 7) dst[7 * stride] = ult::f32_to_bf16(b3);
     }
 }
 
-/* 4c. Single-CTA M in [1..8] Fused Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1 (L1-reused weights, STACK:0!). */
-__global__ __launch_bounds__(kGemvThreads, 4)
+/* 4c. True Single-Weight-Read M in [1..8] Fused Q4_K Gate+Up+SwiGLU -> Direct BlockQ8_1.
+ * Evaluates w_gate ONCE into s_out[8][32] (1 KiB SMEM), then w_up ONCE fusing silu_exact(g)*u!
+ * Zero-padding SoA SMEM: 20,480 + 1,024 = 21,504 B -> 2 CTAs/SM in 48 KiB default SMEM, STACK:0! */
+__global__ __launch_bounds__(kGemvThreads, 2)
 void gemv_q4k_swiglu_q8_1_m8_kernel(
     const BlockQ4_K* __restrict__ w_gate,
     const BlockQ4_K* __restrict__ w_up,
@@ -1187,8 +1682,8 @@ void gemv_q4k_swiglu_q8_1_m8_kernel(
     int                           n_blocks,
     int                           M
 ) {
-    __shared__ SmemQ8B s_q8[8 * 64];
-    __shared__ float   s_out[4][32];
+    __shared__ SmemQ8SoAB64 s_q8[8];
+    __shared__ float        s_out[8][32];
 
     const int tid      = static_cast<int>(threadIdx.x);
     const int wid      = tid >> 5;
@@ -1198,40 +1693,47 @@ void gemv_q4k_swiglu_q8_1_m8_kernel(
     const int n_q8     = n_blocks << 3;
     const int out_q8_stride = out_features >> 5;
 
-    stage_q8_batch_smem(activations, s_q8, n_q8, M, tid);
+    stage_q8_batch_soa64(activations, s_q8, n_q8, M, tid);
     __syncthreads();
 
-    for (int off = 0; off < M; off += 4) {
-        const int chunk = ((M - off) > 4) ? 4 : (M - off);
-        const SmemQ8B* q_slice = s_q8 + off * n_q8;
 #pragma unroll 1
-        for (int iter = 0; iter < 8; ++iter) {
-            const int local_r = wid * 8 + iter;
-            const int row     = base_row + local_r;
-            if (row < out_features) {
-                const size_t woff = static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
-                float g0, g1, g2, g3, u0, u1, u2, u3;
-                q4k_row_dot_m4_smem(w_gate + woff, q_slice, n_blocks, n_q8, lane, chunk, g0, g1, g2, g3);
-                q4k_row_dot_m4_smem(w_up + woff,   q_slice, n_blocks, n_q8, lane, chunk, u0, u1, u2, u3);
-                if (lane == 0) {
-                    s_out[0][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g0) * u0));
-                    if (chunk > 1) s_out[1][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g1) * u1));
-                    if (chunk > 2) s_out[2][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g2) * u2));
-                    if (chunk > 3) s_out[3][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g3) * u3));
-                }
-            } else if (lane == 0) {
-                s_out[0][local_r] = 0.0f;
-                if (chunk > 1) s_out[1][local_r] = 0.0f;
-                if (chunk > 2) s_out[2][local_r] = 0.0f;
-                if (chunk > 3) s_out[3][local_r] = 0.0f;
+    for (int iter = 0; iter < 8; ++iter) {
+        const int local_r = wid * 8 + iter;
+        const int row     = base_row + local_r;
+        if (row < out_features) {
+            const size_t woff = static_cast<size_t>(row) * static_cast<size_t>(n_blocks);
+            float g0, g1, g2, g3, g4, g5, g6, g7;
+            q4k_row_dot_m8_soa(w_gate + woff, s_q8, n_blocks, lane, M, g0, g1, g2, g3, g4, g5, g6, g7);
+            if (lane == 0) {
+                s_out[0][local_r] = g0;
+                if (M > 1) s_out[1][local_r] = g1;
+                if (M > 2) s_out[2][local_r] = g2;
+                if (M > 3) s_out[3][local_r] = g3;
+                if (M > 4) s_out[4][local_r] = g4;
+                if (M > 5) s_out[5][local_r] = g5;
+                if (M > 6) s_out[6][local_r] = g6;
+                if (M > 7) s_out[7][local_r] = g7;
             }
+            float u0, u1, u2, u3, u4, u5, u6, u7;
+            q4k_row_dot_m8_soa(w_up + woff, s_q8, n_blocks, lane, M, u0, u1, u2, u3, u4, u5, u6, u7);
+            if (lane == 0) {
+                s_out[0][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[0][local_r]) * u0));
+                if (M > 1) s_out[1][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[1][local_r]) * u1));
+                if (M > 2) s_out[2][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[2][local_r]) * u2));
+                if (M > 3) s_out[3][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[3][local_r]) * u3));
+                if (M > 4) s_out[4][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[4][local_r]) * u4));
+                if (M > 5) s_out[5][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[5][local_r]) * u5));
+                if (M > 6) s_out[6][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[6][local_r]) * u6));
+                if (M > 7) s_out[7][local_r] = ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_out[7][local_r]) * u7));
+            }
+        } else if (lane == 0) {
+            for (int m = 0; m < M; ++m) s_out[m][local_r] = 0.0f;
         }
-        __syncthreads();
-        if (wid < chunk) {
-            ult::quant::warp_quantize_q8_1(s_out[wid][lane], lane,
-                out_q8 + static_cast<size_t>(off + wid) * out_q8_stride + blk);
-        }
-        __syncthreads();
+    }
+    __syncthreads();
+    for (int m = wid; m < M; m += 4) {
+        ult::quant::warp_quantize_q8_1(s_out[m][lane], lane,
+            out_q8 + static_cast<size_t>(m) * out_q8_stride + blk);
     }
 }
 
@@ -1247,6 +1749,10 @@ void launch_fused_qkv_gate_gemv_m8(const BlockQ4_K* wq, const BlockQ4_K* wk, con
                                    uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate,
                                    int K, int M, cudaStream_t s) {
     if (M < 1 || M > 8 || K <= 0 || K > 2048 || (K & 255) != 0) return;
+    if (dim_q < 0 || dim_kv < 0 || dim_gate < 0) return;
+    if (!xq || (dim_q > 0 && (!wq || !out_q)) ||
+        (dim_kv > 0 && (!wk || !wv || !out_k || !out_v)) ||
+        (dim_gate > 0 && (!wgate || !out_gate))) return;
     if (wv_is_q6k_soa && (reinterpret_cast<uintptr_t>(wv) & 15u) != 0u) return;
     const int total = dim_q + 2 * dim_kv + dim_gate;
     if (total <= 0) return;
@@ -1287,6 +1793,17 @@ void launch_qk_norm_rope_lut_kv_batch(uint16_t* q_bf16, const uint16_t* k_bf16, 
 void launch_gqa_causal_batch_f16_q8_1(const uint16_t* q_bf16, const uint16_t* k_cache, const uint16_t* v_cache,
                                       const uint16_t* attn_gate_bf16, BlockQ8_1* out_q8, int base_pos, int max_ctx,
                                       int n_q, int n_kv, int hd, int swa_window, float scale, int M, cudaStream_t s) {
+    const bool u2_ok = (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) == 0u);
+    if (u2_ok && hd == 64) {
+        gqa_causal_batch_f16_exact_q8_1_kernel<64><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale);
+        return;
+    }
+    if (u2_ok && hd == 128) {
+        gqa_causal_batch_f16_exact_q8_1_kernel<128><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale);
+        return;
+    }
     gqa_causal_batch_f16_q8_1_kernel<<<dim3(n_q, M), 128, 0, s>>>(
         q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, hd, swa_window, scale);
 }

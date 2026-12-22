@@ -221,12 +221,68 @@ int main(int argc, char** argv) {
         const int w_strong_capped = b.choose_verify_width(8, 5);
         check(w_weak == 1 && (w_strong == 4 || w_strong == 8) && w_strong_capped == 1,
               "pulse_bandit_gate_skips_on_miss");
+
+        /* Wave 3: Multi-depth priority branching + full ValidTree invariants + real nv2 < 8 padding fill. */
+        UltPulseOracle v2;
+        std::vector<int32_t> mh = {
+            10, 20, 30, 40, 50,
+            10, 20, 30, 41, 51,
+            10, 20, 30, 42, 52,
+            10, 20, 30
+        };
+        v2.index_all(mh);
+        ops::DeviceTreeMeta mv2{};
+        uint8_t la_mask = 0u;
+        int nv2 = v2.build_tree(mh, 30, 100, 8, 7, mv2, nullptr, &la_mask);
+        bool has_depth2_or_more = false;
+        bool valid_v2 = (nv2 >= 5 && mv2.parent[0] == -1 && mv2.depth[0] == 0 && mv2.anc_mask[0] == 1u && mv2.path_slot[0][0] == 0);
+        for (int m = 1; m < nv2 && valid_v2; ++m) {
+            const int p = static_cast<int>(mv2.parent[m]);
+            if (p < 0 || p >= m) valid_v2 = false;
+            else if (mv2.depth[m] != mv2.depth[p] + 1) valid_v2 = false;
+            else if (mv2.anc_mask[m] != static_cast<uint8_t>(mv2.anc_mask[p] | (1u << m))) valid_v2 = false;
+            else if (mv2.path_slot[m][mv2.depth[m]] != m) valid_v2 = false;
+            for (int j = p + 1; j < m && valid_v2; ++j) {
+                if (mv2.parent[j] == p && mv2.tokens[j] == mv2.tokens[m]) valid_v2 = false;
+            }
+            if (mv2.depth[m] >= 2) has_depth2_or_more = true;
+        }
+        check(valid_v2 && has_depth2_or_more, "pulse_v2_priority_multidepth_tree");
+
+        /* Real padding fill test: cap build_tree at target_nodes=4 (np0 <= 4 < 8), then harvest a
+         * fresh transition so fill_padding_with_lookahead MUST expand the tree and set la_mask_p. */
+        UltPulseOracle v2_pad;
+        std::vector<int32_t> mh_pad = {10, 20, 30, 40, 10, 20};
+        v2_pad.index_all(mh_pad);
+        ops::DeviceTreeMeta mp{};
+        uint8_t la_mask_p = 0u;
+        int np0 = v2_pad.build_tree(mh_pad, 20, 50, 4, 7, mp, nullptr, &la_mask_p);
+        const int32_t pad_ctx2[2] = {20, 30};
+        v2_pad.harvest_transition(pad_ctx2, 2, 777);
+        const int32_t pad_ctx1[1] = {777};
+        v2_pad.harvest_transition(pad_ctx1, 1, 888);
+        int np1 = v2_pad.fill_padding_with_lookahead(mh_pad, mp, np0, 8, 7, &la_mask_p);
+        check(np0 >= 2 && np0 < 8 && np1 > np0 && la_mask_p != 0u, "pulse_v2_padding_fill_la_mask");
+
+        /* One-shot n=1 bigram MUST NOT trigger a verify launch from peek_best_match_n(). */
+        UltPulseOracle n1_only;
+        const int32_t one_bg[1] = {901};
+        n1_only.harvest_transition(one_bg, 1, 902);
+        std::vector<int32_t> h_n1 = {900, 901};
+        check(n1_only.peek_best_match_n(h_n1) == 0, "pulse_v2_no_n1_false_trigger");
+
+        /* Confirm weak n=2 match never forces M=8 exploration on a fresh oracle. */
+        UltPulseOracle fresh;
+        check(fresh.choose_verify_width(8, 2) == 4 && fresh.choose_verify_width(8, 3) == 4,
+              "pulse_v2_no_forced_m8_weak_match");
     }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
 
     extern void run_wave2a_runtime_ops_tests(int& pass, int& fail);
     run_wave2a_runtime_ops_tests(g_pass, g_fail);
+    extern void run_wave3_commit_ops_tests(int& pass, int& fail);
+    run_wave3_commit_ops_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

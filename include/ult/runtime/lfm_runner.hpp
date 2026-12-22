@@ -174,9 +174,21 @@ private:
     int32_t*   d_arg4_        = nullptr;
     float*     d_lm_pv8_      = nullptr; /* [8 * kLmHeadBlocks] */
     int32_t*   d_lm_pi8_      = nullptr; /* [8 * kLmHeadBlocks] */
-    ops::DeviceTreeMeta* d_tree_meta_  = nullptr;
-    ops::DeviceTreeMeta* h_tree_meta_  = nullptr; /* Pinned host staging for async tree meta uploads */
-    int32_t*             h_pos_pinned_ = nullptr; /* Pinned host staging for async d_pos_ updates */
+    ops::DeviceTreeMeta*   d_tree_meta_      = nullptr;
+    ops::DeviceCommitMeta* d_commit_meta_    = nullptr;
+    ops::DeviceTreeMeta*   h_tree_meta_[2]   = {nullptr, nullptr}; /* Double-buffered pinned verify staging */
+    ops::DeviceCommitMeta* h_commit_meta_[2] = {nullptr, nullptr}; /* Double-buffered pinned commit staging */
+    int32_t*               h_arg_pinned_     = nullptr;            /* Pinned argmax readback (eliminates WDDM staging) */
+
+    /* Device pointer arrays for fused 1-launch multi-layer commit graphs */
+    float**    d_conv_bx_ptrs_    = nullptr;
+    float**    d_conv_state_ptrs_ = nullptr;
+    uint16_t** d_k_cache_ptrs_    = nullptr;
+    uint16_t** d_v_cache_ptrs_    = nullptr;
+    int32_t*   d_n_kv_arr_        = nullptr;
+    int        n_conv_layers_     = 0;
+    int        n_attn_layers_     = 0;
+    int        max_n_kv_          = 0;
 
     /* M=256 TC chunked prefill scratch */
     uint16_t*  d_x64_         = nullptr;
@@ -205,10 +217,16 @@ private:
     void* gexec_         = nullptr;
     void* graph_chain_   = nullptr;
     void* gexec_chain_   = nullptr;
-    void* graph_tree_m4_ = nullptr;
-    void* gexec_tree_m4_ = nullptr;
-    void* graph_tree_m8_ = nullptr;
-    void* gexec_tree_m8_ = nullptr;
+    void* graph_tree_m4_        = nullptr;
+    void* gexec_tree_m4_        = nullptr;
+    void* graph_tree_m8_        = nullptr;
+    void* gexec_tree_m8_        = nullptr;
+    void* graph_commit_conv_    = nullptr;
+    void* gexec_commit_conv_    = nullptr;
+    void* graph_commit_conv_kv_ = nullptr;
+    void* gexec_commit_conv_kv_ = nullptr;
+    void* ev_step_start_[2]     = {nullptr, nullptr};
+    void* ev_step_end_[2]       = {nullptr, nullptr};
 };
 
 } /* namespace ult::runtime */

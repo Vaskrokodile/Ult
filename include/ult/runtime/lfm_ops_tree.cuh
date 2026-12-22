@@ -100,6 +100,13 @@ void launch_commit_tree_conv(
     cudaStream_t          s
 );
 
+struct alignas(16) DeviceCommitMeta {
+    int32_t base_pos;
+    int32_t accept_k;
+    int32_t win_path[kMaxTreeNodes];
+    int32_t pad[2];
+};
+
 /* Alias-free ascending KV compaction: k/v[base_pos + win_path[d]] -> k/v[base_pos + d]. */
 void launch_commit_tree_kv(
     uint16_t*             k_cache,
@@ -109,6 +116,31 @@ void launch_commit_tree_kv(
     int                   n_kv,
     int                   hd,
     cudaStream_t          s
+);
+
+/* Fused multi-layer ShortConv commit + GPU *d_pos update (1 CUDA-Graph node for ALL conv layers). */
+void launch_commit_tree_conv_all(
+    float* const*           d_bx_ptrs,
+    float* const*           d_state_ptrs,
+    const DeviceCommitMeta* d_cmeta,
+    int32_t*                d_pos,
+    int                     n_conv,
+    int                     H,
+    int                     L,
+    cudaStream_t            s
+);
+
+/* Fused multi-layer head-major KV compaction (1 CUDA-Graph node for ALL attention layers). */
+void launch_commit_tree_kv_all(
+    uint16_t* const*        d_k_ptrs,
+    uint16_t* const*        d_v_ptrs,
+    const int32_t*          d_n_kv_arr,
+    const DeviceCommitMeta* d_cmeta,
+    int                     n_attn,
+    int                     max_ctx,
+    int                     max_n_kv,
+    int                     hd,
+    cudaStream_t            s
 );
 
 } /* namespace ult::runtime::ops */

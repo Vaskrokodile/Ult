@@ -1,0 +1,104 @@
+{
+  "version": "0.2.4",
+  "wave": "Wave 3 — Ult-Pulse v2, Bit-Exact GQA Alignment, Double-Buffered Single-Sync Pipeline & Zero-Conflict SmemQ8Swiz",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "clean_run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 50 C, 45.06 W, 4% util",
+    "clean_run_nvidia_smi_end": "1905 MHz SM, 7301 MHz mem, 66 C, 106.09 W, 89% util",
+    "baseline_pair_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 50 C, 45.08 W, 5% util",
+    "baseline_pair_nvidia_smi_end": "1920 MHz SM, 7301 MHz mem, 61 C, 149.38 W, 100% util"
+  },
+  "external_load_note": "Clean uncontended session (4-5% starting GPU util) for headline numbers. Earlier contended run task-8796 (18% starting GPU util, llama-bench tg128=325.58 +/- 69.32) and pre-swizzle task-8742 (16% starting util, llama-bench tg128=381.42 +/- 0.09) are recorded separately below for full provenance.",
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "84/84 STACK:0 LOCAL:0",
+      "ult_run_exe": "56/56 STACK:0 LOCAL:0",
+      "ult_serve_exe": "56/56 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "200/200 clean (spills=0)",
+      "key_wave3_kernels": {
+        "argmax_batch_stage1_false_8": "REG:90 STACK:0 SHARED:20736 LOCAL:0 (2 CTAs/SM)",
+        "argmax_batch_stage1_false_4": "REG:66 STACK:0 SHARED:10368 LOCAL:0 (4 CTAs/SM)",
+        "argmax_batch_stage1_true_8": "REG:48 STACK:0 SHARED:10496 LOCAL:0 (4 CTAs/SM)",
+        "argmax_batch_stage1_true_4": "REG:48 STACK:0 SHARED:5248 LOCAL:0 (6 CTAs/SM)",
+        "gemv_q6k_soa_m8_ktiled": "REG:71 STACK:0 SHARED:20480 LOCAL:0",
+        "gemv_q4k_m8_ktiled": "REG:82 STACK:0 SHARED:20480 LOCAL:0",
+        "fused_qkv_gate_gemv_m8": "REG:106 STACK:0 SHARED:20480 LOCAL:0",
+        "gemv_q4k_swiglu_q8_1_m8": "REG:88 STACK:0 SHARED:21504 LOCAL:0",
+        "gqa_tree_f16_q8_1_128": "REG:40 STACK:0 SHARED:19232 LOCAL:0",
+        "gqa_tree_f16_q8_1_64": "REG:48 STACK:0 SHARED:11872 LOCAL:0"
+      }
+    },
+    "ult_tests": "26/26 PASS (incl. quant_wave3_ktiled_m8_exact_vs_b1 Q4_K + Q6_K_SoA K=4608/7680 nt={5,8})",
+    "ult_runtime_tests": "39/39 PASS (incl. run_wave3_commit_ops_tests, pulse_v2_priority_multidepth_tree, pulse_v2_padding_fill_la_mask, pulse_v2_no_n1_false_trigger, pulse_v2_no_forced_m8_weak_match)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 165 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms, 13.43s)",
+    "pytest": "19/19 PASS (9.43s)",
+    "cargo_test": "10/10 PASS (0.06s)",
+    "red_team_audit": "0 CRIT, 0 HIGH, 6 MED (commit_tree accept_k clamp, n=1 bigram filter, la_table hysteresis, spec_draft_breakeven_bound units, ktiled_m8_block_visit_bijection actual bijection, pulse_v2_padding_fill_la_mask non-vacuous), 11 LOW (LOW #1/#3/#4/#5/#6/#8/#10/#11 fixed & re-verified)"
+  },
+  "smem_q8_swiz_microprofile_lfm3": {
+    "lm_head_128k_x_2048_m4_ms": {"before": 3.4374, "after": 1.1008, "speedup": 3.12, "bw_gbs_after": 195.3},
+    "lm_head_128k_x_2048_m8_ms": {"before": 8.3450, "after": 2.5812, "speedup": 3.23, "bw_gbs_after": 83.3},
+    "ffn_down_2048_x_7680_m4_ms": {"before": 0.1226, "after": 0.0986, "speedup": 1.24},
+    "ffn_down_2048_x_7680_m8_ms": {"before": 0.1959, "after": 0.1663, "speedup": 1.18},
+    "conv_in_6144_x_2048_m8_ms": {"before": 0.1566, "after": 0.1376, "speedup": 1.14}
+  },
+  "llama_bench_same_session_clean": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m_ctx0": {"pp128_tps": 13939.38, "pp128_std": 2990.46, "tg128_tps": 498.84, "tg128_std": 4.63},
+    "lfm2_350m_q4_k_m_ctx2048": {"pp128_tps": 12989.94, "pp128_std": 2482.75, "pp512_tps": 23174.23, "pp512_std": 1371.83, "tg128_tps": 525.76, "tg128_std": 5.15},
+    "lfm3_1_7b_q4_k_m_note": "llama-bench 34af94cd9 failed to load LFM3-1.7B-Q4_K_M.gguf (unsupported architecture)"
+  },
+  "decode_b1_n128_reps3_clean": {
+    "lfm2_350m_q4_k_m": [
+      {"ctx_fill": 0, "ctx_start": 6, "median_ms": 146.62, "median_tps": 872.99, "min_tps": 860.30, "max_tps": 874.76, "vs_llama_bench": 1.750},
+      {"ctx_fill": 2048, "ctx_start": 2054, "median_ms": 159.47, "median_tps": 802.64, "min_tps": 802.55, "max_tps": 803.18, "vs_llama_bench": 1.527, "delta_vs_ctx0_us": 100.39}
+    ],
+    "lfm3_1_7b_q4_k_m": [
+      {"ctx_fill": 0, "ctx_start": 5, "median_ms": 581.01, "median_tps": 220.30, "min_tps": 219.85, "max_tps": 220.38},
+      {"ctx_fill": 2048, "ctx_start": 2053, "median_ms": 592.89, "median_tps": 215.89, "min_tps": 215.61, "max_tps": 223.86, "delta_vs_ctx0_us": 92.81, "retention_pct": 98.00}
+    ]
+  },
+  "pulse_bench_n96_reps3_clean_task8814": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 867.21, "m4_tps": 1130.60, "pulse_tps": 1015.04, "vs_b1": 1.17, "vs_m4": 0.90, "parity": "EXACT", "stats": "acc=48/99 m4=19 m8=6 fb=23 la=0"},
+      {"case": "json_repeat",       "b1_tps": 861.53, "m4_tps": 1204.83, "pulse_tps": 1121.97, "vs_b1": 1.30, "vs_m4": 0.93, "parity": "EXACT", "stats": "acc=50/88 m4=20 m8=4 fb=22 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 861.39, "m4_tps": 1307.09, "pulse_tps": 1433.43, "vs_b1": 1.66, "vs_m4": 1.10, "parity": "EXACT", "stats": "acc=67/80 m4=1 m8=11 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 860.21, "m4_tps": 1329.01, "pulse_tps": 1422.02, "vs_b1": 1.65, "vs_m4": 1.07, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 857.60, "m4_tps": 827.11,  "pulse_tps": 827.34,  "vs_b1": 0.96, "vs_m4": 1.00, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 219.36, "m4_tps": 359.20, "pulse_tps": 402.25, "vs_b1": 1.83, "vs_m4": 1.12, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 219.57, "m4_tps": 327.54, "pulse_tps": 349.46, "vs_b1": 1.59, "vs_m4": 1.07, "parity": "EXACT", "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 219.45, "m4_tps": 220.34, "pulse_tps": 219.72, "vs_b1": 1.00, "vs_m4": 1.00, "parity": "EXACT", "stats": "acc=10/32 m4=6 m8=2 fb=78 la=0"},
+      {"case": "rag_copy",          "b1_tps": 219.50, "m4_tps": 347.28, "pulse_tps": 382.06, "vs_b1": 1.74, "vs_m4": 1.10, "parity": "EXACT", "stats": "acc=60/72 m4=3 m8=9 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 222.25, "m4_tps": 238.17, "pulse_tps": 237.31, "vs_b1": 1.07, "vs_m4": 1.00, "parity": "M4_DIFF (Pulse EXACT)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "provenance_earlier_runs": {
+    "task_8796_swizzled_18pct_start": {
+      "lfm2_b1_median_tps": 875.66,
+      "lfm3_b1_median_tps": 219.76,
+      "lfm2_pulse_peak_tps": {"rag_copy": 1424.83, "multi_branch_code": 1374.76, "json_repeat": 1171.88, "code_edit": 943.48, "open_prose": 843.06},
+      "lfm3_pulse_peak_tps": {"code_edit": 401.27, "rag_copy": 373.74, "json_repeat": 343.69, "open_prose": 238.38, "multi_branch_code": 218.70}
+    },
+    "task_8742_pre_swizzle_16pct_start": {
+      "llama_bench_tg128": 381.42,
+      "lfm2_b1_median_tps": 723.90,
+      "lfm3_b1_median_tps": 181.32,
+      "lfm3_pulse_peak_tps": {"code_edit": 239.93, "json_repeat": 228.06, "rag_copy": 225.27, "open_prose": 188.45, "multi_branch_code": 169.91},
+      "note": "All 10/10 Pulse EXACT achieved after GQA alignment; SmemQ8Swiz lifted LFM3 code_edit 239.93 -> 402.25 tok/s (+67.7%) and LFM3 vs M4 from 0.89-1.02x to 1.00-1.12x."
+    }
+  },
+  "wave4_open_targets": [
+    "LFM3 lm_head M=8 (2.58 ms vs M=4 1.10 ms): split-M4x2 or lower REG:90 pressure for 2x occupancy",
+    "LFM2 M=8 bandit break-even on moderate-accept cases (code_edit 0.90x M4, json_repeat 0.93x M4)",
+    "Dual-model --draft-model lossless speculative decoding (<=350M same-vocab)",
+    "Jacobi lookahead fill inside free zero-conflict M=8 slots for open-prose speedup"
+  ]
+}
