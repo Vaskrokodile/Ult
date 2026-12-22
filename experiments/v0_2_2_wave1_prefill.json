@@ -1,0 +1,69 @@
+{
+  "version": "0.2.2",
+  "wave": "Wave 1 — Prefill & Ampere INT8 TC V2",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1"
+  },
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "78/78 STACK:0 LOCAL:0",
+      "ult_run_exe": "51/51 STACK:0 LOCAL:0",
+      "ult_serve_exe": "51/51 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "184/184 clean (spills=0)"
+    },
+    "ult_tests": "24/24 PASS (incl. BM=64, Aligned16=false, mixed wv=null/wgate!=null)",
+    "ult_runtime_tests": "20/20 PASS",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 145 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms)",
+    "pytest": "19/19 PASS",
+    "cargo_test": "10/10 PASS",
+    "red_team_audit": "1 CRIT (ShortConv V2 >64 WAR race), 1 HIGH (__ldg on mutable q_bf16), 3 MED, 5 LOW — all fixed & re-verified"
+  },
+  "llama_bench_lfm2_350m_q4_k_m_same_session": {
+    "build": "34af94cd9 (10470)",
+    "pp128_tps": 14545.63,
+    "pp128_std": 2628.63,
+    "pp512_tps": 24143.19,
+    "pp512_std": 988.28,
+    "pp1024_tps": 25483.31,
+    "pp1024_std": 190.09,
+    "tg128_tps": 529.08,
+    "tg128_std": 6.68
+  },
+  "prefill_warmed_median_reps3_post_redteam": {
+    "lfm2_350m_prose": [
+      {"pp": 128, "seq_ms": 154.69, "seq_tps": 827.44, "m4_ms": 60.73, "m4_tps": 2107.65, "cos_m4": 1.000000, "tc_ms": 6.15, "tc_tps": 20827.91, "vs_seq": 25.17, "vs_m4": 9.88, "cos_tc": 0.999644, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 630.93, "seq_tps": 811.50, "m4_ms": 261.74, "m4_tps": 1956.11, "cos_m4": 1.000000, "tc_ms": 22.80, "tc_tps": 22454.17, "vs_seq": 27.67, "vs_m4": 11.48, "cos_tc": 0.999849, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 1287.58, "seq_tps": 795.29, "m4_ms": 634.98, "m4_tps": 1612.66, "cos_m4": 1.000000, "tc_ms": 54.05, "tc_tps": 18944.58, "vs_seq": 23.82, "vs_m4": 11.75, "cos_tc": 0.999134, "match": "EXACT"}
+    ],
+    "lfm2_350m_default": [
+      {"pp": 128, "seq_ms": 154.45, "seq_tps": 828.75, "m4_ms": 62.22, "m4_tps": 2057.30, "cos_m4": 1.000000, "tc_ms": 6.31, "tc_tps": 20285.58, "vs_seq": 24.48, "vs_m4": 9.86, "cos_tc": 0.999595, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 640.57, "seq_tps": 799.29, "m4_ms": 266.07, "m4_tps": 1924.30, "cos_m4": 1.000000, "tc_ms": 23.52, "tc_tps": 21765.38, "vs_seq": 27.23, "vs_m4": 11.31, "cos_tc": 0.999484, "match": "HIGH_COS_DIFF", "note": "seq=2154, M4=1529 (cos_m4=1.000000), TC=5219 (cos_tc=0.999484) — near-tie argmax on repeated default prompt"},
+      {"pp": 1024, "seq_ms": 1294.79, "seq_tps": 790.86, "m4_ms": 586.02, "m4_tps": 1747.37, "cos_m4": 1.000000, "tc_ms": 53.90, "tc_tps": 18999.38, "vs_seq": 24.02, "vs_m4": 10.87, "cos_tc": 0.999751, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_prose": [
+      {"pp": 128, "seq_ms": 612.44, "seq_tps": 209.00, "m4_ms": 235.51, "m4_tps": 543.51, "cos_m4": 1.000000, "tc_ms": 23.60, "tc_tps": 5423.71, "vs_seq": 25.95, "vs_m4": 9.98, "cos_tc": 0.999671, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 2465.64, "seq_tps": 207.65, "m4_ms": 971.43, "m4_tps": 527.06, "cos_m4": 1.000000, "tc_ms": 87.21, "tc_tps": 5870.66, "vs_seq": 28.27, "vs_m4": 11.14, "cos_tc": 0.999360, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 5281.08, "seq_tps": 193.90, "m4_ms": 2014.94, "m4_tps": 508.20, "cos_m4": 1.000000, "tc_ms": 185.08, "tc_tps": 5532.87, "vs_seq": 28.53, "vs_m4": 10.89, "cos_tc": 0.999787, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_default": [
+      {"pp": 128, "seq_ms": 609.87, "seq_tps": 209.88, "m4_ms": 235.61, "m4_tps": 543.28, "cos_m4": 1.000000, "tc_ms": 22.96, "tc_tps": 5576.10, "vs_seq": 26.57, "vs_m4": 10.26, "cos_tc": 0.999814, "match": "EXACT"},
+      {"pp": 512, "seq_ms": 2426.59, "seq_tps": 211.00, "m4_ms": 950.87, "m4_tps": 538.45, "cos_m4": 1.000000, "tc_ms": 85.11, "tc_tps": 6015.80, "vs_seq": 28.51, "vs_m4": 11.17, "cos_tc": 0.999704, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 5145.01, "seq_tps": 199.03, "m4_ms": 2119.39, "m4_tps": 483.16, "cos_m4": 1.000000, "tc_ms": 184.30, "tc_tps": 5556.03, "vs_seq": 27.92, "vs_m4": 11.50, "cos_tc": 0.999871, "match": "EXACT"}
+    ]
+  },
+  "decode_sanity_ctx0_n128_reps3": {
+    "lfm2_350m": {"parity": "EXACT (128/128)", "median_tps": 868.43, "min_tps": 868.43, "max_tps": 872.47, "vs_llama_bench": 1.641},
+    "lfm3_1_7b": {"parity": "EXACT (128/128)", "median_tps": 200.56, "min_tps": 200.47, "max_tps": 211.07}
+  },
+  "clock_normalized_gain_vs_v0_2_1": {
+    "note": "GPU clocks boosted higher than in v0.2.1 (llama-bench tg128 399.79 -> 529.08, pp128 11.6k -> 14.5k). Pure algorithmic prefill speedup is shown by the clock-invariant TC / M=4 ratio:",
+    "lfm2_prose_tc_over_m4": "6.78x/7.72x/8.45x -> 9.88x/11.48x/11.75x (+39% to +49%)",
+    "lfm3_prose_tc_over_m4": "6.79x/7.36x/7.24x -> 9.98x/11.14x/10.89x (+47% to +51%)"
+  }
+}

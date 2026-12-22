@@ -1577,7 +1577,198 @@ ULT_TEST(prefill_tc_kquants_and_m8_argmax) {
         }
         cudaFree(d_soa);
     }
-    std::printf("    [TC Q4_K / Q6_K_SoA + M8 Argmax] ALL PASS\n");
+
+    /* 3. Fused TC Q4_K SwiGLU -> BlockQ8_1 parity vs separate TC Q4_K + CPU SiLU*Mul */
+    {
+        const int K = 512;
+        const int NB = K / 256;
+        auto make_q4k = [&](int rows) {
+            std::vector<BlockQ4_K> hw(static_cast<size_t>(rows) * NB);
+            for (auto& b : hw) {
+                b.d = ult::f32_to_f16(dist_d(rng));
+                b.dmin = ult::f32_to_f16(dist_d(rng) * 0.5f);
+                for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(dist_u8(rng));
+                for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(dist_u8(rng));
+            }
+            return hw;
+        };
+        for (int I : {64, 160}) {
+            auto hg = make_q4k(I), hu = make_q4k(I);
+            BlockQ4_K *dg = nullptr, *du = nullptr;
+            ULT_CHECK(cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            for (int M : {1, 7, 16, 64, 133}) {
+                std::vector<float> hx(static_cast<size_t>(M) * K);
+                for (auto& v : hx) v = dist_x(rng);
+                std::vector<BlockQ8_1> hx_q8;
+                cpu_quantize_q8_1(hx, hx_q8, M, K);
+                BlockQ8_1 *dx = nullptr, *dout = nullptr;
+                uint16_t *og = nullptr, *ou = nullptr;
+                ULT_CHECK(cudaMalloc(&dx, hx_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+                ULT_CHECK(cudaMalloc(&dout, static_cast<size_t>(M) * (I / 32) * sizeof(BlockQ8_1)) == cudaSuccess);
+                ULT_CHECK(cudaMalloc(&og, static_cast<size_t>(M) * I * 2) == cudaSuccess);
+                ULT_CHECK(cudaMalloc(&ou, static_cast<size_t>(M) * I * 2) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(dx, hx_q8.data(), hx_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+
+                ULT_CHECK_STATUS(ult_prefill_tc_q4k_swiglu_q8_1(dx, dg, du, dout, M, I, K, nullptr));
+                ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, dg, og, M, I, K, nullptr));
+                ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, du, ou, M, I, K, nullptr));
+                ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+                std::vector<BlockQ8_1> h_out(static_cast<size_t>(M) * (I / 32));
+                std::vector<uint16_t> h_og(static_cast<size_t>(M) * I), h_ou(static_cast<size_t>(M) * I);
+                ULT_CHECK(cudaMemcpy(h_out.data(), dout, h_out.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(h_og.data(), og, h_og.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(h_ou.data(), ou, h_ou.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+
+                std::vector<float> f_fused(static_cast<size_t>(M) * I), f_ref(static_cast<size_t>(M) * I);
+                for (int m = 0; m < M; ++m) {
+                    for (int blk = 0; blk < I / 32; ++blk) {
+                        const BlockQ8_1& q = h_out[static_cast<size_t>(m) * (I / 32) + blk];
+                        const float d = ult::f16_to_f32(q.d_f16);
+                        for (int l = 0; l < 32; ++l) {
+                            const size_t idx = static_cast<size_t>(m) * I + blk * 32 + l;
+                            f_fused[idx] = d * static_cast<float>(q.qs[l]);
+                            const float g = ult::bf16_to_f32(h_og[idx]);
+                            const float u = ult::bf16_to_f32(h_ou[idx]);
+                            f_ref[idx] = ult::bf16_to_f32(ult::f32_to_bf16((g / (1.0f + std::exp(-g))) * u));
+                        }
+                    }
+                }
+                const double cos_sim = ult::test::compute_cosine_f32(f_fused.data(), f_ref.data(), static_cast<int>(f_ref.size()));
+                ULT_CHECK(cos_sim >= 0.9999);
+                cudaFree(dx); cudaFree(dout); cudaFree(og); cudaFree(ou);
+            }
+            cudaFree(dg); cudaFree(du);
+        }
+
+        /* 4. Fused TC Q4_K QKV+Gate exact parity vs separate ult_prefill_tc_q4k (incl. null wv/wgate). */
+        const int M = 71, dq = 128, dk = 64, dgt = 16;
+        auto hq = make_q4k(dq), hk = make_q4k(dk), hv = make_q4k(dk), hgt = make_q4k(dgt);
+        std::vector<float> hx(static_cast<size_t>(M) * K);
+        for (auto& v : hx) v = dist_x(rng);
+        std::vector<BlockQ8_1> hx_q8;
+        cpu_quantize_q8_1(hx, hx_q8, M, K);
+        BlockQ4_K *dwq = nullptr, *dwk = nullptr, *dwv = nullptr, *dwgt = nullptr;
+        BlockQ8_1* dx = nullptr;
+        uint16_t *oq = nullptr, *ok = nullptr, *ov = nullptr, *ogt = nullptr;
+        uint16_t *rq = nullptr, *rk = nullptr, *rv = nullptr, *rgt = nullptr;
+        ULT_CHECK(cudaMalloc(&dwq, hq.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dwk, hk.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dwv, hv.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dwgt, hgt.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dx, hx_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&oq, M * dq * 2) == cudaSuccess); ULT_CHECK(cudaMalloc(&rq, M * dq * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ok, M * dk * 2) == cudaSuccess); ULT_CHECK(cudaMalloc(&rk, M * dk * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ov, M * dk * 2) == cudaSuccess); ULT_CHECK(cudaMalloc(&rv, M * dk * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ogt, M * dgt * 2) == cudaSuccess); ULT_CHECK(cudaMalloc(&rgt, M * dgt * 2) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwq, hq.data(), hq.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwk, hk.data(), hk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwv, hv.data(), hv.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dwgt, hgt.data(), hgt.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dx, hx_q8.data(), hx_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(dx, dwq, dwk, dwv, dwgt, oq, ok, ov, ogt, M, dq, dk, dgt, K, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, dwq, rq, M, dq, K, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, dwk, rk, M, dk, K, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, dwv, rv, M, dk, K, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx, dwgt, rgt, M, dgt, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        auto check_exact = [&](uint16_t* a, uint16_t* b, int cnt) {
+            std::vector<uint16_t> ha(cnt), hb(cnt);
+            ULT_CHECK(cudaMemcpy(ha.data(), a, cnt * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(hb.data(), b, cnt * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            ULT_CHECK(ha == hb);
+        };
+        check_exact(oq, rq, M * dq);
+        check_exact(ok, rk, M * dk);
+        check_exact(ov, rv, M * dk);
+        check_exact(ogt, rgt, M * dgt);
+        /* Also check null wv_opt and null wgate_opt */
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(dx, dwq, dwk, nullptr, nullptr, oq, ok, nullptr, nullptr, M, dq, dk, 0, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        check_exact(oq, rq, M * dq);
+        check_exact(ok, rk, M * dk);
+        /* Also check LFM3 mixed path: wv_opt == nullptr && wgate_opt != nullptr */
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(dx, dwq, dwk, nullptr, dwgt, oq, ok, nullptr, ogt, M, dq, dk, dgt, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        check_exact(oq, rq, M * dq);
+        check_exact(ok, rk, M * dk);
+        check_exact(ogt, rgt, M * dgt);
+        cudaFree(dwq); cudaFree(dwk); cudaFree(dwv); cudaFree(dwgt); cudaFree(dx);
+        cudaFree(oq); cudaFree(ok); cudaFree(ov); cudaFree(ogt);
+        cudaFree(rq); cudaFree(rk); cudaFree(rv); cudaFree(rgt);
+
+        /* 5. Wave 1 Red-Team coverage: BM=64 path (tiles64 >= 56) + Aligned16 == false fallback. */
+        const int M64 = 256, K64 = 256, I64 = 1024; /* tiles64 = 4 * 16 = 64 >= 56 -> BM=64 */
+        auto hg64 = make_q4k(I64), hu64 = make_q4k(I64);
+        std::vector<float> hx64(static_cast<size_t>(M64) * K64);
+        for (auto& v : hx64) v = dist_x(rng);
+        std::vector<BlockQ8_1> hx64_q8;
+        cpu_quantize_q8_1(hx64, hx64_q8, M64, K64);
+        /* Shift activations by +1 BlockQ8_1 (36 B -> NOT 16B aligned) to exercise Aligned16 == false. */
+        BlockQ8_1* dx64_pad = nullptr;
+        BlockQ4_K *dg64 = nullptr, *du64 = nullptr;
+        BlockQ8_1* ds64 = nullptr;
+        uint16_t *og64 = nullptr, *ou64 = nullptr, *ok64 = nullptr, *ogt64 = nullptr;
+        uint16_t *rg64 = nullptr, *ru64 = nullptr;
+        ULT_CHECK(cudaMalloc(&dx64_pad, (hx64_q8.size() + 1) * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&dg64, hg64.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&du64, hu64.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ds64, static_cast<size_t>(M64) * (I64 / 32) * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&og64, static_cast<size_t>(M64) * I64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ou64, static_cast<size_t>(M64) * I64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ok64, static_cast<size_t>(M64) * 64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ogt64, static_cast<size_t>(M64) * 64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&rg64, static_cast<size_t>(M64) * I64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMalloc(&ru64, static_cast<size_t>(M64) * I64 * 2) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dx64_pad + 1, hx64_q8.data(), hx64_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dg64, hg64.data(), hg64.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(du64, hu64.data(), hu64.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+        BlockQ8_1* dx64_unaligned = dx64_pad + 1;
+        ULT_CHECK((reinterpret_cast<uintptr_t>(dx64_unaligned) & 15u) != 0u);
+        /* Aligned16 == true BM=64 reference */
+        BlockQ8_1* dx64_aligned = nullptr;
+        ULT_CHECK(cudaMalloc(&dx64_aligned, hx64_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(dx64_aligned, hx64_q8.data(), hx64_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx64_aligned, dg64, rg64, M64, I64, K64, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx64_unaligned, dg64, og64, M64, I64, K64, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_swiglu_q8_1(dx64_unaligned, dg64, du64, ds64, M64, I64, K64, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(dx64_aligned, du64, ru64, M64, I64, K64, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(dx64_unaligned, dg64, du64, nullptr, du64, og64, ok64, nullptr, ogt64, M64, I64, 64, 64, K64, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        {
+            std::vector<uint16_t> h_a(static_cast<size_t>(M64) * I64), h_u(static_cast<size_t>(M64) * I64);
+            ULT_CHECK(cudaMemcpy(h_a.data(), rg64, h_a.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(h_u.data(), og64, h_u.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            ULT_CHECK(h_a == h_u); /* QKV+Gate unaligned BM=64 Q matches aligned BM=64 Q4_K */
+            std::vector<BlockQ8_1> h_sw(static_cast<size_t>(M64) * (I64 / 32));
+            std::vector<uint16_t> h_ru(static_cast<size_t>(M64) * I64);
+            ULT_CHECK(cudaMemcpy(h_sw.data(), ds64, h_sw.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(h_ru.data(), ru64, h_ru.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            std::vector<float> f_sw(static_cast<size_t>(M64) * I64), f_rf(static_cast<size_t>(M64) * I64);
+            for (int m = 0; m < M64; ++m) {
+                for (int blk = 0; blk < I64 / 32; ++blk) {
+                    const BlockQ8_1& q = h_sw[static_cast<size_t>(m) * (I64 / 32) + blk];
+                    const float d = ult::f16_to_f32(q.d_f16);
+                    for (int l = 0; l < 32; ++l) {
+                        const size_t idx = static_cast<size_t>(m) * I64 + blk * 32 + l;
+                        f_sw[idx] = d * static_cast<float>(q.qs[l]);
+                        const float g = ult::bf16_to_f32(h_a[idx]);
+                        const float u = ult::bf16_to_f32(h_ru[idx]);
+                        f_rf[idx] = ult::bf16_to_f32(ult::f32_to_bf16((g / (1.0f + std::exp(-g))) * u));
+                    }
+                }
+            }
+            ULT_CHECK(ult::test::compute_cosine_f32(f_sw.data(), f_rf.data(), static_cast<int>(f_rf.size())) >= 0.9999);
+        }
+        cudaFree(dx64_pad); cudaFree(dx64_aligned); cudaFree(dg64); cudaFree(du64);
+        cudaFree(ds64); cudaFree(og64); cudaFree(ou64); cudaFree(ok64); cudaFree(ogt64);
+        cudaFree(rg64); cudaFree(ru64);
+    }
+    std::printf("    [TC Q4_K / Q6_K_SoA / SwiGLU / QKV+Gate + M8 Argmax] ALL PASS\n");
 }
 
 #ifdef ULT_TEST_QUANT_MAIN

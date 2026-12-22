@@ -140,6 +140,20 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.shortconv_chunk_ring_last_slot_eq
 #print axioms Ult.Formal.PrefillTcQuants.flash_prefill_bq8_covers
 #print axioms Ult.Formal.PrefillTcQuants.prefill_tc_smem_fits_48k
+#print axioms Ult.Formal.PrefillTcQuants.q4k_prescaled_pair_equiv
+#print axioms Ult.Formal.PrefillTcQuants.q6k_prescaled_equiv
+#print axioms Ult.Formal.PrefillTcQuants.smem_a_stride304_bank_free
+#print axioms Ult.Formal.PrefillTcQuants.q6k_ql_xor_swizzle_bank_free
+#print axioms Ult.Formal.PrefillTcQuants.q6k_qh_pair_xor_swizzle_bijective
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_bn64_q8_block_alignment
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_epilogue_smem_alias_safe
+#print axioms Ult.Formal.PrefillTcQuants.wave1_tc_smem_2blocks_per_sm
+#print axioms Ult.Formal.PrefillTcQuants.l2_cta_swizzle_bijective
+#print axioms Ult.Formal.PrefillTcQuants.qkv_gate_tile_partition_bijective
+#print axioms Ult.Formal.PrefillTcQuants.shortconv_subchunk_overlap_exact
+#print axioms Ult.Formal.PrefillTcQuants.shortconv_commit_from_bcx_safe
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_bn64_tail_guard
+#print axioms Ult.Formal.PrefillTcQuants.gqa_head_pair_same_kv
 
 #print axioms Ult.Formal.SpeculativeTreeCascade.win_path_ge_index
 #print axioms Ult.Formal.SpeculativeTreeCascade.kv_compact_ascending_alias_free
