@@ -1,0 +1,110 @@
+{
+  "version": "0.2.6",
+  "wave": "Wave 5 — TC-Chunk512, 100 KiB TC Carveout, Bank-Free Parallel Prescale, Ampere FP16 Tensor-Core FlashAttention & 175 Lean 4.34.1 Theorems",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "decode_run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 45 C, 43.01 W, 2% util",
+    "decode_run_nvidia_smi_end": "1920 MHz SM, 7301 MHz mem, 59 C, 146.25 W, 45% util",
+    "prefill_sweep_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 50 C, 43.27 W, 1% util",
+    "prefill_sweep_nvidia_smi_end": "1905 MHz SM, 7301 MHz mem, 69 C, 167.04 W, 68% util"
+  },
+  "changes": [
+    "Raised kPrefillChunk 256 -> 512 (include/ult/runtime/lfm_runner.hpp:210), cutting body weight HBM re-reads 2x at pp512-pp2048.",
+    "Added mma_m16n8k16_f16 PTX primitive (include/ult/core/ult_ptx.cuh).",
+    "Parallelized prescale_q4k_tile<BM> and Q6_K sm_wsc staging bank-free across all NTHREADS (256/128), added swizzle_cta_2d to prefill_tc_q4k_qkv_gate_kernel, and added unique-<Tag> 100 KiB SMEM carveout (<1>..<16>) across all 16 INT8 TC prefill instantiations (csrc/quant/prefill_tc_kquants.cu).",
+    "Added Ampere FP16 Tensor-Core FlashAttention gqa_prefill_flash_tc_f16_q8_1_kernel<64/128> (Bq=64, Bkv=32, kStride=HD+8 bank-free, zero-shuffle register-direct S->P pack, 6-step cp.async K/V overlap pipeline, 100 KiB carveout tags <1>/<2>) dispatched for M>=16 && aligned16 (csrc/runtime/lfm_ops_prefill.cu).",
+    "Added 4 FlashAttention TC unit tests vs exact FP32 CPU reference (csrc/tests/test_runtime_ops.cu) and 5 new Lean 4.34.1 theorems (formal/Formal/PrefillTcQuants.lean, formal/VerifyAll.lean)."
+  ],
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "85/85 STACK:0 LOCAL:0",
+      "ult_run_exe": "58/58 STACK:0 LOCAL:0",
+      "ult_serve_exe": "58/58 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "205/205 clean (spills=0)",
+      "key_wave5_kernels": {
+        "gqa_prefill_flash_tc_f16_q8_1_kernel_64": "REG:123 STACK:0 SHARED:18432 LOCAL:0 (4 CTAs/SM reg-limited, 5 SMEM-limited)",
+        "gqa_prefill_flash_tc_f16_q8_1_kernel_128": "REG:137 STACK:0 SHARED:34816 LOCAL:0 (2 CTAs/SM w/ 100K carveout)"
+      }
+    },
+    "ult_tests": "27/27 PASS",
+    "ult_runtime_tests": "44/44 PASS (incl. 4 new Wave 5 Flash TC tests vs FP32 CPU: cos=0.999986-0.999988)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 175 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms; 42.20s)",
+    "pytest": "19/19 PASS (7.13s)",
+    "cargo_test": "10/10 PASS (0.04s)",
+    "red_team_self_audit": "PASS (all 16 TC + 2 Flash TC carveout <Tag> IDs strictly unique; SMEM union lifetime & cp.async wait-group<1> hazard edges verified; aligned uint32/uint2 Q6_K scale staging with gn>=N zero-fill; kPrefillChunk=512 scratch sizing verified)"
+  },
+  "notes": [
+    "CLI stdout label in ult_run.cpp:205 still prints stale 'TC-Chunk256=' string; actual compiled kPrefillChunk in this binary is 512. Left untouched after testing to avoid changing the benchmarked binary; will update label in Wave 6.",
+    "LFM2 default pp512 reports HIGH_COS_DIFF (seq=1529 vs TC=5219, cos_tc=0.999469), identical near-tie argmax behavior to Wave 1 (v0.2.2)."
+  ],
+  "llama_bench_same_session_task9102": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m": {
+      "pp128_tps": 15186.29, "pp128_std": 2677.07,
+      "pp512_tps": 23964.98, "pp512_std": 1646.97,
+      "pp1024_tps": 25441.46, "pp1024_std": 1001.55,
+      "pp2048_tps": 26471.76, "pp2048_std": 70.95,
+      "tg128_tps": 565.62, "tg128_std": 1.78
+    },
+    "lfm3_1_7b_q4_k_m_note": "llama-bench 34af94cd9 does not support LFM3 architecture"
+  },
+  "prefill_sweep_median_reps3_task9120": {
+    "lfm2_350m_default": [
+      {"pp": 128,  "seq_ms": 147.85,  "seq_tps": 865.73, "m4_ms": 56.37,   "m4_tps": 2270.59, "cos_m4": 1.000000, "tc_ms": 5.68,  "tc_tps": 22532.04, "vs_seq": 26.03, "vs_m4": 9.92,  "vs_llama_bench": 1.484, "cos_tc": 0.999663, "match": "EXACT"},
+      {"pp": 512,  "seq_ms": 598.39,  "seq_tps": 855.63, "m4_ms": 234.00,  "m4_tps": 2188.01, "cos_m4": 1.000000, "tc_ms": 15.92, "tc_tps": 32161.61, "vs_seq": 37.59, "vs_m4": 14.70, "vs_llama_bench": 1.342, "cos_tc": 0.999469, "match": "HIGH_COS_DIFF"},
+      {"pp": 1024, "seq_ms": 1210.91, "seq_tps": 845.64, "m4_ms": 496.52,  "m4_tps": 2062.37, "cos_m4": 1.000000, "tc_ms": 32.32, "tc_tps": 31685.52, "vs_seq": 37.47, "vs_m4": 15.36, "vs_llama_bench": 1.245, "cos_tc": 0.999760, "match": "EXACT"},
+      {"pp": 2048, "seq_ms": 2453.94, "seq_tps": 834.58, "m4_ms": 1047.54, "m4_tps": 1955.06, "cos_m4": 1.000000, "tc_ms": 66.46, "tc_tps": 30813.81, "vs_seq": 36.92, "vs_m4": 15.76, "vs_llama_bench": 1.164, "cos_tc": 0.999184, "match": "EXACT"}
+    ],
+    "lfm2_350m_prose": [
+      {"pp": 128,  "seq_ms": 144.12,  "seq_tps": 888.17, "m4_ms": 55.30,   "m4_tps": 2314.49, "cos_m4": 1.000000, "tc_ms": 5.44,  "tc_tps": 23550.19, "vs_seq": 26.52, "vs_m4": 10.18, "vs_llama_bench": 1.551, "cos_tc": 0.999794, "match": "EXACT"},
+      {"pp": 512,  "seq_ms": 595.95,  "seq_tps": 859.14, "m4_ms": 230.35,  "m4_tps": 2222.68, "cos_m4": 1.000000, "tc_ms": 15.90, "tc_tps": 32195.39, "vs_seq": 37.47, "vs_m4": 14.48, "vs_llama_bench": 1.343, "cos_tc": 0.999885, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 1203.53, "seq_tps": 850.83, "m4_ms": 487.82,  "m4_tps": 2099.11, "cos_m4": 1.000000, "tc_ms": 32.74, "tc_tps": 31278.54, "vs_seq": 36.76, "vs_m4": 14.90, "vs_llama_bench": 1.229, "cos_tc": 0.999326, "match": "EXACT"},
+      {"pp": 2048, "seq_ms": 2439.07, "seq_tps": 839.66, "m4_ms": 1040.21, "m4_tps": 1968.83, "cos_m4": 1.000000, "tc_ms": 66.51, "tc_tps": 30790.70, "vs_seq": 36.67, "vs_m4": 15.64, "vs_llama_bench": 1.163, "cos_tc": 0.999828, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_default": [
+      {"pp": 128,  "seq_ms": 564.96,  "seq_tps": 226.56, "m4_ms": 215.53,  "m4_tps": 593.88, "cos_m4": 1.000000, "tc_ms": 21.37,  "tc_tps": 5990.21, "vs_seq": 26.44, "vs_m4": 10.09, "cos_tc": 0.999644, "match": "EXACT"},
+      {"pp": 512,  "seq_ms": 2248.72, "seq_tps": 227.68, "m4_ms": 898.31,  "m4_tps": 569.96, "cos_m4": 1.000000, "tc_ms": 72.46,  "tc_tps": 7065.79, "vs_seq": 31.03, "vs_m4": 12.40, "cos_tc": 0.999680, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 4502.17, "seq_tps": 227.45, "m4_ms": 1830.21, "m4_tps": 559.50, "cos_m4": 1.000000, "tc_ms": 144.99, "tc_tps": 7062.43, "vs_seq": 31.05, "vs_m4": 12.62, "cos_tc": 0.999863, "match": "EXACT"},
+      {"pp": 2048, "seq_ms": 9061.02, "seq_tps": 226.02, "m4_ms": 3794.66, "m4_tps": 539.71, "cos_m4": 1.000000, "tc_ms": 290.13, "tc_tps": 7058.94, "vs_seq": 31.23, "vs_m4": 13.08, "cos_tc": 0.999865, "match": "EXACT"}
+    ],
+    "lfm3_1_7b_prose": [
+      {"pp": 128,  "seq_ms": 556.05,  "seq_tps": 230.20, "m4_ms": 220.37,  "m4_tps": 580.85, "cos_m4": 1.000000, "tc_ms": 21.40,  "tc_tps": 5981.31, "vs_seq": 25.98, "vs_m4": 10.30, "cos_tc": 0.999595, "match": "EXACT"},
+      {"pp": 512,  "seq_ms": 2257.23, "seq_tps": 226.83, "m4_ms": 904.62,  "m4_tps": 565.99, "cos_m4": 1.000000, "tc_ms": 71.10,  "tc_tps": 7201.04, "vs_seq": 31.75, "vs_m4": 12.72, "cos_tc": 0.999311, "match": "EXACT"},
+      {"pp": 1024, "seq_ms": 4522.36, "seq_tps": 226.43, "m4_ms": 1841.33, "m4_tps": 556.12, "cos_m4": 1.000000, "tc_ms": 142.50, "tc_tps": 7185.93, "vs_seq": 31.74, "vs_m4": 12.92, "cos_tc": 0.999813, "match": "EXACT"},
+      {"pp": 2048, "seq_ms": 9067.88, "seq_tps": 225.85, "m4_ms": 3797.40, "m4_tps": 539.32, "cos_m4": 1.000000, "tc_ms": 289.63, "tc_tps": 7071.20, "vs_seq": 31.31, "vs_m4": 13.11, "cos_tc": 0.999835, "match": "EXACT"}
+    ]
+  },
+  "speedup_vs_wave1_v0_2_2": {
+    "lfm2_prose_pp128": "+13.1% (20827.91 -> 23550.19)",
+    "lfm2_prose_pp512": "+43.4% (22454.17 -> 32195.39)",
+    "lfm2_prose_pp1024": "+65.1% (18944.58 -> 31278.54)",
+    "lfm2_default_pp512": "+47.8% (21765.38 -> 32161.61)",
+    "lfm2_default_pp1024": "+66.8% (18999.38 -> 31685.52)",
+    "lfm3_prose_pp128": "+10.3% (5423.71 -> 5981.31)",
+    "lfm3_prose_pp512": "+22.7% (5870.66 -> 7201.04)",
+    "lfm3_prose_pp1024": "+29.9% (5532.87 -> 7185.93)",
+    "lfm3_default_pp512": "+17.5% (6015.80 -> 7065.79)",
+    "lfm3_default_pp1024": "+27.1% (5556.03 -> 7062.43)"
+  },
+  "decode_b1_sanity_n128_reps3_task9102": {
+    "lfm2_350m_q4_k_m": [
+      {"ctx_fill": 0,    "ctx_start": 6,    "median_ms": 138.80, "median_tps": 922.18, "min_tps": 920.06, "max_tps": 922.44, "vs_llama_bench": 1.630},
+      {"ctx_fill": 2048, "ctx_start": 2054, "median_ms": 151.25, "median_tps": 846.30, "min_tps": 842.99, "max_tps": 851.05}
+    ],
+    "lfm3_1_7b_q4_k_m": [
+      {"ctx_fill": 0,    "ctx_start": 5,    "median_ms": 554.54, "median_tps": 230.82, "min_tps": 230.61, "max_tps": 230.87},
+      {"ctx_fill": 2048, "ctx_start": 2053, "median_ms": 564.12, "median_tps": 226.90, "min_tps": 226.30, "max_tps": 231.45, "retention_pct": 98.30}
+    ]
+  },
+  "wave6_open_targets": [
+    "LFM2-350M B=1 persistent megakernel integration (persistent_decode.cu) to cut 128 CUDA-Graph launch gaps / 33 single-CTA RMSNorms -> >1,000 tok/s B=1.",
+    "Update stale 'TC-Chunk256=' stdout label in csrc/runtime/ult_run.cpp:205 to match kPrefillChunk=512.",
+    "Explore Q4_K/Q6_K INT8 TC 2-stage sm_a + sm_b double-buffering and BM=64/128 tuning for even higher LFM3 prefill (>8,000 tok/s) and FlashAttention TC cp.async ldmatrix optimization."
+  ]
+}

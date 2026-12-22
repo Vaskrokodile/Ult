@@ -167,6 +167,11 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.shortconv_commit_from_bcx_safe
 #print axioms Ult.Formal.PrefillTcQuants.swiglu_bn64_tail_guard
 #print axioms Ult.Formal.PrefillTcQuants.gqa_head_pair_same_kv
+#print axioms Ult.Formal.PrefillTcQuants.prefill_chunk512_covers
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_16x8x16_frag_bijection
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_kv_pingpong_hazard_free
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_smem_fits_100k_2cta
+#print axioms Ult.Formal.PrefillTcQuants.prescale_q4k_parallel_partition
 
 #print axioms Ult.Formal.SpeculativeTreeCascade.win_path_ge_index
 #print axioms Ult.Formal.SpeculativeTreeCascade.kv_compact_ascending_alias_free

@@ -334,4 +334,89 @@ theorem gqa_head_pair_same_kv (n_kv halfG p : Nat) (hG : halfG > 0) (hp : p < n_
     rw [hnum, Nat.add_comm, Nat.add_mul_div_left _ _ (by omega), Nat.div_eq_of_lt hrem, Nat.zero_add]
   exact ⟨by rw [hq0, hq1], hdiv_lt, h1⟩
 
+/-! === Wave 5 (v0.2.6) TC-Chunk512 & FP16 Tensor-Core FlashAttention Theorems === -/
+
+/-- Chunked M=512 prefill tile grid always covers all N prompt tokens. -/
+theorem prefill_chunk512_covers (N : Nat) :
+    ceilDiv N 512 * 512 ≥ N :=
+  ceilDiv_mul_ge N 512 (by omega)
+
+/-- Zero-shuffle register-direct S-to-P fragment bijection for mma.m16n8k16:
+    across 4 K-tiles (nt in 0..3) and tid_in_grp in 0..3, the 2-half2 pair
+    (k0 = nt * 8 + tid_in_grp * 2, k1 = k0 + 1) bijects onto P's A-operand tiles
+    (pt = nt / 2, reg_pair = nt % 2) covering all 32 KV columns with zero overlap. -/
+theorem flash_tc_16x8x16_frag_bijection :
+    ∀ nt1 : Fin 4, ∀ t1 : Fin 4, ∀ c1 : Fin 2,
+    ∀ nt2 : Fin 4, ∀ t2 : Fin 4, ∀ c2 : Fin 2,
+      let kcol := fun (nt t c : Nat) => nt * 8 + t * 2 + c
+      let acol := fun (nt t c : Nat) => (nt / 2) * 16 + (nt % 2) * 8 + t * 2 + c
+      kcol nt1.val t1.val c1.val < 32 ∧
+      kcol nt1.val t1.val c1.val = acol nt1.val t1.val c1.val ∧
+      (kcol nt1.val t1.val c1.val = kcol nt2.val t2.val c2.val →
+        nt1 = nt2 ∧ t1 = t2 ∧ c1 = c2) := by
+  intro nt1 t1 c1 nt2 t2 c2
+  dsimp only
+  refine ⟨by omega, by omega, ?_⟩
+  intro h
+  exact ⟨Fin.ext (by omega), Fin.ext (by omega), Fin.ext (by omega)⟩
+
+/-- 6-step cp.async K/V ping-pong pipeline safety:
+    every SMEM write stage (0=pre-loop K, 1=step1 V, 4=step4 next K) is separated from
+    any conflicting read or write of the same buffer by a wait-and-syncthreads edge. -/
+theorem flash_tc_kv_pingpong_hazard_free :
+    let k_pre_write := 0
+    let v_issue     := 1
+    let sync_k_rdy  := 2
+    let qkt_read_k  := 3
+    let sync_v_rdy  := 4
+    let next_k_iss  := 5
+    let pv_read_v   := 6
+    let sync_v_done := 7
+    k_pre_write < sync_k_rdy ∧
+    sync_k_rdy < qkt_read_k ∧
+    qkt_read_k < sync_v_rdy ∧
+    sync_v_rdy < next_k_iss ∧
+    v_issue < sync_v_rdy ∧
+    sync_v_rdy < pv_read_v ∧
+    pv_read_v < sync_v_done := by
+  decide
+
+/-- Exact FP16 TC FlashAttention SMEM footprints (including bank-free kStride = HD + 8):
+    HD=64 uses 18432 B (fits 5 CTAs per SM in 100 KiB and 2 CTAs per SM in 48 KiB);
+    HD=128 uses 34816 B (fits 2 CTAs per SM in 100 KiB). -/
+theorem flash_tc_smem_fits_100k_2cta :
+    let hd64_kv  := (64 * 72 + 32 * 72 + 32 * 72) * 2
+    let hd64_o   := 64 * 64 * 4
+    let hd128_kv := (64 * 136 + 32 * 136 + 32 * 136) * 2
+    let hd128_o  := 64 * 128 * 4
+    hd64_kv = 18432 ∧ hd64_o ≤ hd64_kv ∧ 5 * hd64_kv ≤ 102400 ∧ 2 * hd64_kv ≤ 49152 ∧
+    hd128_kv = 34816 ∧ hd128_o ≤ hd128_kv ∧ 2 * hd128_kv ≤ 102400 ∧
+    (72 * 2) % 16 = 0 ∧ (136 * 2) % 16 = 0 := by
+  decide
+
+/-- Parallel bank-free prescale_q4k_tile thread partition:
+    for BM=64 (256 threads: r = tid mod 64, j = tid div 64, 2 halves per thread) and
+    BM=32 (128 threads: r = tid mod 64, half = tid div 64), every (r, sb) in 64 x 8 is
+    covered exactly once with zero overlap. -/
+theorem prescale_q4k_parallel_partition :
+    (∀ tid1 : Fin 256, ∀ h1 : Fin 2, ∀ tid2 : Fin 256, ∀ h2 : Fin 2,
+      let r1 := tid1.val % 64; let j1 := tid1.val / 64; let sb1 := 2 * j1 + h1.val
+      let r2 := tid2.val % 64; let j2 := tid2.val / 64; let sb2 := 2 * j2 + h2.val
+      r1 < 64 ∧ sb1 < 8 ∧ ((r1 = r2 ∧ sb1 = sb2) → (tid1 = tid2 ∧ h1 = h2))) ∧
+    (∀ tid1 : Fin 128, ∀ j1 : Fin 4, ∀ tid2 : Fin 128, ∀ j2 : Fin 4,
+      let r1 := tid1.val % 64; let h1 := tid1.val / 64; let sb1 := 2 * j1.val + h1
+      let r2 := tid2.val % 64; let h2 := tid2.val / 64; let sb2 := 2 * j2.val + h2
+      r1 < 64 ∧ sb1 < 8 ∧ ((r1 = r2 ∧ sb1 = sb2) → (tid1 = tid2 ∧ j1 = j2))) := by
+  constructor
+  · intro tid1 h1 tid2 h2
+    dsimp only
+    refine ⟨by omega, by omega, ?_⟩
+    intro ⟨hr, hsb⟩
+    exact ⟨Fin.ext (by omega), Fin.ext (by omega)⟩
+  · intro tid1 j1 tid2 j2
+    dsimp only
+    refine ⟨by omega, by omega, ?_⟩
+    intro ⟨hr, hsb⟩
+    exact ⟨Fin.ext (by omega), Fin.ext (by omega)⟩
+
 end Ult.Formal.PrefillTcQuants

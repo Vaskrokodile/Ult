@@ -207,7 +207,7 @@ private:
 
     static constexpr int kMaxBatch     = 4;
     static constexpr int kMaxTree      = ops::kMaxTreeNodes; /* 8 */
-    static constexpr int kPrefillChunk = 256;
+    static constexpr int kPrefillChunk = 512;
     static constexpr int kGenRingCap   = 1024;
     static constexpr int kLmHeadBlocks = 256; /* Capacity >= ult_quant_lm_head_ctas() */
     static constexpr int kAttnSplits   = 28;
