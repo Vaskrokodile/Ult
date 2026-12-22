@@ -1,0 +1,106 @@
+{
+  "version": "0.2.10",
+  "wave": "Wave 9 — Bit-Exact Transposed Multi-Token Warp Reduction, 256-Thread Zero-SMEM-Loop Register-Argmax LM-Head, Streaming x0..x3 Q6_K_SoA, 2-Rows/Warp M=4 K-Tiled GEMVs & 196 Lean 4.34.1 Theorems",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 53 C, 43.69 W, 1% util, 1290 MiB",
+    "run_nvidia_smi_end": "1912 MHz SM, 7301 MHz mem, 65 C, 141.16 W, 37% util, 1290 MiB (captured immediately at end of GPU run)"
+  },
+  "changes": [
+    "Added bit-exact transposed multi-token butterfly warp reductions warp_reduce_sum_4_exact (6 shuffles vs 20; token m = lane >> 3 on lanes 8m..8m+7) and warp_reduce_sum_8_exact (9 shuffles vs 40; token m = lane >> 2 on lanes 4m..4m+3) in include/ult/core/ult_math.cuh.",
+    "Upgraded gemv_q6k_soa_argmax_batch_stage1_kernel<SmallK, MaxM> to 256 threads/CTA (kArgmaxWarps = 8, __launch_bounds__(256, 4) = 32 warps/SM) with ZERO SMEM reads/writes inside the vocab loop (lane-owned my_bv/my_bi register argmax), transposed warp_reduce_sum_4_exact/8_exact, streaming x0..x3, and parallel tid < num_tokens final reduction.",
+    "Upgraded gemv_q4k_m4_ktiled_kernel and gemv_q6k_soa_m4_ktiled_kernel to 2 rows/warp (8 rows/CTA, grid_x8 = (out_features + 7) / 8 for n_blocks > 8), scalar accumulators, streaming x0..x3 + hoisted 16 w regs in Q6_K_SoA, and transposed warp_reduce_sum_4_exact.",
+    "Switched gemv_q4k_m4_smem_kernel, gemv_q6k_soa_m4_smem_kernel, gemv_q4k_m8_smem_kernel, gemv_q6k_soa_m8_smem_kernel, gemv_q4k_m8_ktiled_kernel, and gemv_q6k_soa_m8_ktiled_kernel to transposed warp reductions + parallel lane writes, with streaming x0..x3 in Q6_K_SoA M=8 !SmallK and K-tiled kernels.",
+    "Updated runtime csrc/runtime/lfm_ops_batch.cu: transposed warp_reduce_sum_4_exact/8_exact in q4k/q6k_soa row dots, streaming x0..x3 in Q6_K_SoA M=8 !SmallK, parallel lane writes in fused_qkv_gate_gemv_m4/m8, and direct s_out[m][local_r] writes in gemv_q4k_swiglu_q8_1_m4/m8 (eliminating intermediate g0..g7 store/reload in m8).",
+    "Added 4 Wave 9 BIT-EXACT tests in csrc/tests/test_runtime_ops.cu (wave9_argmax_batch_256t_m1_to_m8_exact, wave9_m4_ktiled_2rows_odd_exact, wave9_m8_ktiled_odd_exact, wave9_qkv_swiglu_transposed_exact) and 5 new Lean 4.34.1 theorems (191 -> 196) in formal/Formal/MegakernelInvariants.lean + formal/VerifyAll.lean."
+  ],
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "87/87 STACK:0 LOCAL:0",
+      "ult_run_exe": "63/63 STACK:0 LOCAL:0",
+      "ult_serve_exe": "63/63 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "217/217 clean (spills=0)",
+      "key_wave9_kernels": {
+        "gemv_q6k_soa_argmax_batch_stage1_false_8": "REG:58 STACK:0 SHARED:20992 LOCAL:0 (256t/CTA, was REG:63 @128t)",
+        "gemv_q6k_soa_argmax_batch_stage1_false_4": "REG:55 STACK:0 SHARED:10496 LOCAL:0 (256t/CTA, was REG:63 @128t)",
+        "gemv_q6k_soa_argmax_batch_stage1_true_8": "REG:44 STACK:0 SHARED:10752 LOCAL:0 (256t/CTA, was REG:53 @128t)",
+        "gemv_q6k_soa_argmax_batch_stage1_true_4": "REG:40 STACK:0 SHARED:5376 LOCAL:0 (256t/CTA, was REG:53 @128t)",
+        "gemv_q6k_soa_m8_smem_false": "REG:77 STACK:0 SHARED:20480 LOCAL:0",
+        "gemv_q6k_soa_m8_smem_true": "REG:55 STACK:0 SHARED:10240 LOCAL:0",
+        "gemv_q4k_m8_smem_false": "REG:59 STACK:0 SHARED:20480 LOCAL:0",
+        "gemv_q4k_m8_smem_true": "REG:48 STACK:0 SHARED:10240 LOCAL:0",
+        "gemv_q6k_soa_m8_ktiled": "REG:104 STACK:0 SHARED:20480 LOCAL:0 (was REG:105)",
+        "gemv_q4k_m8_ktiled": "REG:82 STACK:0 SHARED:20480 LOCAL:0 (was REG:84)",
+        "gemv_q6k_soa_m4_smem_false": "REG:60 STACK:0 SHARED:10240 LOCAL:0",
+        "gemv_q6k_soa_m4_smem_true": "REG:48 STACK:0 SHARED:5120 LOCAL:0",
+        "gemv_q6k_soa_m4_ktiled": "REG:84 STACK:0 SHARED:10240 LOCAL:0 (2 rows/warp)",
+        "gemv_q4k_m4_smem_false": "REG:56 STACK:0 SHARED:10240 LOCAL:0",
+        "gemv_q4k_m4_smem_true": "REG:44 STACK:0 SHARED:5120 LOCAL:0",
+        "gemv_q4k_m4_ktiled": "REG:74 STACK:0 SHARED:10240 LOCAL:0 (2 rows/warp)",
+        "gemv_q4k_swiglu_q8_1_m4": "REG:71 STACK:0 SHARED:10752 LOCAL:0",
+        "fused_qkv_gate_gemv_m4": "REG:78 STACK:0 SHARED:10240 LOCAL:0",
+        "gemv_q4k_swiglu_q8_1_m8_false": "REG:96 STACK:0 SHARED:21504 LOCAL:0",
+        "gemv_q4k_swiglu_q8_1_m8_true": "REG:96 STACK:0 SHARED:11264 LOCAL:0",
+        "fused_qkv_gate_gemv_m8_false": "REG:118 STACK:0 SHARED:20480 LOCAL:0 (was REG:120)",
+        "fused_qkv_gate_gemv_m8_true": "REG:76 STACK:0 SHARED:10240 LOCAL:0"
+      }
+    },
+    "ult_tests": "27/27 PASS",
+    "ult_runtime_tests": "59/59 PASS (all 4 wave9_* tests BIT-EXACT diff=0 across M=1..8 and odd shapes)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 2 built, 13 cached, 196 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms; 30.88s)",
+    "pytest": "19/19 PASS (python/ult/tests 10/10 + app/server 9/9; 6.10s)",
+    "cargo_test": "10/10 PASS (0.04s)"
+  },
+  "microprofile_m4_m8": [
+    {"shape": "LFM2 conv_in Q4K 3072x1024",  "w8_m4_us": 14.83,  "m4_us": 10.31,  "m4_gbs": 174.4, "m4_speedup": 1.44, "w8_m8_us": 19.77,   "m8_us": 17.10,  "m8_gbs": 106.9, "m8_speedup": 1.16},
+    {"shape": "LFM2 conv_out Q4K 1024x1024", "w8_m4_us": 10.35,  "m4_us": 9.31,   "m4_gbs": 64.7,  "m4_speedup": 1.11, "w8_m8_us": 10.18,   "m8_us": 10.15,  "m8_gbs": 60.6,  "m8_speedup": 1.00},
+    {"shape": "LFM2 ffn_down Q4K 1024x4608", "w8_m4_us": 18.55,  "m4_us": 16.36,  "m4_gbs": 164.0, "m4_speedup": 1.13, "w8_m8_us": 33.93,   "m8_us": 29.38,  "m8_gbs": 92.3,  "m8_speedup": 1.15},
+    {"shape": "LFM3 conv_in Q4K 6144x2048",  "w8_m4_us": 29.64,  "m4_us": 28.49,  "m4_gbs": 250.5, "m4_speedup": 1.04, "w8_m8_us": 52.19,   "m8_us": 37.93,  "m8_gbs": 189.7, "m8_speedup": 1.38},
+    {"shape": "LFM3 conv_out Q4K 2048x2048", "w8_m4_us": 15.27,  "m4_us": 12.09,  "m4_gbs": 197.3, "m4_speedup": 1.26, "w8_m8_us": 20.78,   "m8_us": 16.93,  "m8_gbs": 142.4, "m8_speedup": 1.23},
+    {"shape": "LFM3 ffn_down Q4K 2048x7680", "w8_m4_us": 41.75,  "m4_us": 40.30,  "m4_gbs": 220.8, "m4_speedup": 1.04, "w8_m8_us": 64.77,   "m8_us": 59.16,  "m8_gbs": 151.3, "m8_speedup": 1.09},
+    {"shape": "LFM2 ffn_down Q6K 1024x4608", "w8_m4_us": 28.71,  "m4_us": 18.99,  "m4_gbs": 205.9, "m4_speedup": 1.51, "w8_m8_us": 34.37,   "m8_us": 29.48,  "m8_gbs": 133.7, "m8_speedup": 1.17},
+    {"shape": "LFM3 ffn_down Q6K 2048x7680", "w8_m4_us": 71.65,  "m4_us": 49.14,  "m4_gbs": 263.8, "m4_speedup": 1.46, "w8_m8_us": 70.41,   "m8_us": 64.38,  "m8_gbs": 202.1, "m8_speedup": 1.09},
+    {"shape": "LFM2 lm_head 65536x1024",     "w8_m4_us": 268.44, "m4_us": 186.79, "m4_gbs": 297.5, "m4_speedup": 1.44, "w8_m8_us": 448.71,  "m8_us": 291.24, "m8_gbs": 190.9, "m8_speedup": 1.54},
+    {"shape": "LFM3 lm_head 128000x2048",    "w8_m4_us": 679.27, "m4_us": 669.09, "m4_gbs": 321.4, "m4_speedup": 1.02, "w8_m8_us": 1030.99, "m8_us": 729.02, "m8_gbs": 295.0, "m8_speedup": 1.41}
+  ],
+  "llama_bench_same_session_task9747": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m": {
+      "pp128_tps": 14794.59, "pp128_std": 2861.24,
+      "pp512_tps": 24627.57, "pp512_std": 936.05,
+      "tg128_tps": 554.90, "tg128_std": 8.10
+    }
+  },
+  "decode_b1_n128_reps3": {
+    "lfm2_350m_q4_k_m": {"ctx0": {"median_tps": 937.23, "min_tps": 935.85, "max_tps": 937.40, "vs_llama_bench": 1.689, "parity": "EXACT 128/128"}},
+    "lfm3_1_7b_q4_k_m": {"ctx0": {"median_tps": 238.15, "min_tps": 233.94, "max_tps": 239.09, "parity": "EXACT 128/128"}}
+  },
+  "pulse_v2_n96_reps3_task9747": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 909.04, "m4_tps": 1376.34, "pulse_tps": 1414.56, "pulse_vs_w8_pct": +15.0, "vs_b1": 1.56, "vs_m4": 1.03, "parity": "EXACT", "stats": "acc=48/98 m4=14 m8=8 fb=26 la=0"},
+      {"case": "json_repeat",       "b1_tps": 908.77, "m4_tps": 1467.54, "pulse_tps": 1635.29, "pulse_vs_w8_pct": +19.5, "vs_b1": 1.80, "vs_m4": 1.11, "parity": "EXACT", "stats": "acc=50/77 m4=21 m8=2 fb=23 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 905.07, "m4_tps": 1640.04, "pulse_tps": 2012.88, "pulse_vs_w8_pct": +20.9, "vs_b1": 2.22, "vs_m4": 1.23, "parity": "EXACT", "stats": "acc=65/82 m4=4 m8=10 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 906.17, "m4_tps": 1558.12, "pulse_tps": 2014.22, "pulse_vs_w8_pct": +20.2, "vs_b1": 2.22, "vs_m4": 1.29, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 912.09, "m4_tps": 895.66,  "pulse_tps": 900.35,  "pulse_vs_w8_pct": -0.2,  "vs_b1": 0.99, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 238.05, "m4_tps": 470.32, "pulse_tps": 568.72, "pulse_vs_w8_pct": +11.5, "vs_b1": 2.39, "vs_m4": 1.21, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 233.13, "m4_tps": 411.49, "pulse_tps": 473.72, "pulse_vs_w8_pct": +12.1, "vs_b1": 2.03, "vs_m4": 1.15, "parity": "EXACT", "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 237.94, "m4_tps": 256.29, "pulse_tps": 252.07, "pulse_vs_w8_pct": +0.7,  "vs_b1": 1.06, "vs_m4": 0.98, "parity": "EXACT", "stats": "acc=10/22 m4=5 m8=1 fb=80 la=0"},
+      {"case": "rag_copy",          "b1_tps": 237.95, "m4_tps": 461.64, "pulse_tps": 542.13, "pulse_vs_w8_pct": +10.4, "vs_b1": 2.28, "vs_m4": 1.17, "parity": "EXACT", "stats": "acc=60/68 m4=4 m8=8 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 234.65, "m4_tps": 264.84, "pulse_tps": 267.45, "pulse_vs_w8_pct": +1.4,  "vs_b1": 1.14, "vs_m4": 1.01, "parity": "M4_DIFF (Pulse EXACT 96/96 vs B=1 via --verify-pulse-parity, 273.48 tok/s)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "notes": [
+    "All 20/20 microprofile cells (10 shapes x M=4/M=8) improved vs Wave 8 with zero regressions: LFM2 lm_head M=8 448.71 -> 291.24 us (1.54x) and M=4 268.44 -> 186.79 us (1.44x, 297.5 GB/s); LFM3 lm_head M=8 1030.99 -> 729.02 us (1.41x, 295.0 GB/s) and M=4 679.27 -> 669.09 us (321.4 GB/s).",
+    "LFM2 Ult-Pulse v2 broke 2,000 tok/s on both rag_copy (2,014.22 tok/s, +20.2% vs W8, 2.22x B=1, 3.63x llama-bench tg128) and multi_branch_code (2,012.88 tok/s, +20.9% vs W8). LFM3 Ult-Pulse v2 reached 568.72 tok/s on code_edit (+11.5% vs W8, 2.39x B=1) and 542.13 tok/s on rag_copy (+10.4% vs W8, 2.28x B=1).",
+    "LFM2 B=1 ctx=0 reached 937.23 tok/s (1.689x same-session llama-bench tg128=554.90 +/- 8.10, EXACT 128/128); LFM3 B=1 ctx=0 reached 238.15 tok/s (EXACT 128/128).",
+    "All 10/10 Ult-Pulse cases are bit-for-bit EXACT vs B=1. LFM3 open_prose reports pre-existing M4_DIFF against legacy suffix-M4 (causing --bench-pulse to exit 1); standalone --verify-pulse-parity confirmed EXACT BIT-FOR-BIT MATCH (96/96 tokens, 273.48 tok/s, exit 0)."
+  ]
+}
