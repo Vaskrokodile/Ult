@@ -518,10 +518,12 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_k2048_reg_kernel(
 }
 
 /* =========================================================================
- * Q4_K Small-K (n_blocks <= 4) M=1..4 Speculative-Verify GEMV
- * Uses exact same 8-lanes/block reduction order as gemv_q4k_smallk_kernel!
+ * Wave 7: Q4_K M=1..4 Bank-Free SmemQ8Int4Swiz64[4] (10,240 B, default 64 KiB L1!)
+ *   - SmallK == true  (n_blocks <= 4): 8-lanes/block, exact B=1 smallk FP order.
+ *   - SmallK == false (5 <= n_blocks <= 8): 4-lanes/block, exact B=1 k2048 FP order.
  * ========================================================================= */
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_smallk_kernel(
+template <bool SmallK>
+__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_smem_kernel(
     const BlockQ4_K* __restrict__ weights,
     const BlockQ8_1* __restrict__ activations,
     uint16_t* __restrict__        out_bf16,
@@ -529,62 +531,118 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_smallk_kernel(
     int                           n_blocks,
     int                           num_tokens
 ) {
-    __shared__ SmemQ8_1 s_q8[4][32];
+    __shared__ SmemQ8Int4Swiz64 s_q8[4];
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
     const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
     const int n_q8    = n_blocks << 3;
 
-    for (int m = 0; m < num_tokens; ++m) {
-        stage_q8_1_smem(activations + static_cast<size_t>(m) * static_cast<size_t>(n_q8), s_q8[m], n_q8, tid);
-    }
+    ult::quant::stage_q8_batch_int4_swiz_tile<4, kGemvThreads>(activations, s_q8, n_q8, 0, n_q8, num_tokens, tid);
     __syncthreads();
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     if (row < out_features) {
-        const int b_lane = lane >> 3;
-        const int sub    = lane & 7;
-        const int c      = sub >> 1;
-        const int half   = sub & 1;
-        if (b_lane < n_blocks) {
-            const BlockQ4_K* blk = weights + static_cast<int64_t>(row) * n_blocks + b_lane;
-            const float d    = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
-            uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
-            const int shift0 = (c & 1) * 16;
-            const uint32_t d_pack = (c < 2) ? d03 : d47;
-            const uint32_t m_pack = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
-            const float sc1 = static_cast<float>((d_pack >> (shift0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
-            const float mn1 = static_cast<float>((m_pack >> (shift0 + 8)) & 0xFFu);
-            const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
-            const int i0 = (b_lane << 3) + (2 * c + 0);
-            const int i1 = (b_lane << 3) + (2 * c + 1);
-            const int xo = half * 4;
+        if constexpr (SmallK) {
+            const int b_lane = lane >> 3;
+            const int sub    = lane & 7;
+            const int c      = sub >> 1;
+            const int half   = sub & 1;
+            if (b_lane < n_blocks) {
+                const BlockQ4_K* blk = weights + static_cast<int64_t>(row) * n_blocks + b_lane;
+                const float d    = ult::f16_to_f32(__ldg(&blk->d));
+                const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+                const int shift0 = (c & 1) * 16;
+                const uint32_t d_pack = (c < 2) ? d03 : d47;
+                const uint32_t m_pack = (c < 2) ? m03 : m47;
+                const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
+                const float sc1 = static_cast<float>((d_pack >> (shift0 + 8)) & 0xFFu);
+                const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
+                const float mn1 = static_cast<float>((m_pack >> (shift0 + 8)) & 0xFFu);
+                const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
+                const int i0 = (b_lane << 3) + (2 * c + 0);
+                const int i1 = i0 + 1;
 
-            auto do_tok = [&](int m, float& a) {
-                int32_t dot0 = 0, dot1 = 0;
-                dot0 = ult::quant::dp4a(static_cast<int32_t>(v.x & 0x0F0F0F0Fu), s_q8[m][i0].qs[xo + 0], dot0);
-                dot1 = ult::quant::dp4a(static_cast<int32_t>((v.x >> 4) & 0x0F0F0F0Fu), s_q8[m][i1].qs[xo + 0], dot1);
-                dot0 = ult::quant::dp4a(static_cast<int32_t>(v.y & 0x0F0F0F0Fu), s_q8[m][i0].qs[xo + 1], dot0);
-                dot1 = ult::quant::dp4a(static_cast<int32_t>((v.y >> 4) & 0x0F0F0F0Fu), s_q8[m][i1].qs[xo + 1], dot1);
-                dot0 = ult::quant::dp4a(static_cast<int32_t>(v.z & 0x0F0F0F0Fu), s_q8[m][i0].qs[xo + 2], dot0);
-                dot1 = ult::quant::dp4a(static_cast<int32_t>((v.z >> 4) & 0x0F0F0F0Fu), s_q8[m][i1].qs[xo + 2], dot1);
-                dot0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), s_q8[m][i0].qs[xo + 3], dot0);
-                dot1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), s_q8[m][i1].qs[xo + 3], dot1);
-                const float sum_d = fmaf(sc0 * s_q8[m][i0].d, static_cast<float>(dot0),
-                                         sc1 * s_q8[m][i1].d * static_cast<float>(dot1));
-                float r = d * sum_d;
-                if (half == 0) r = fmaf(-dmin, fmaf(mn0, s_q8[m][i0].s, mn1 * s_q8[m][i1].s), r);
-                a = r;
-            };
-            do_tok(0, acc0);
-            if (num_tokens > 1) do_tok(1, acc1);
-            if (num_tokens > 2) do_tok(2, acc2);
-            if (num_tokens > 3) do_tok(3, acc3);
+                auto do_tok = [&](int m, float& a) {
+                    const uint4 x0 = s_q8[m].load_q4(i0, half);
+                    const uint4 x1 = s_q8[m].load_q4(i1, half);
+                    int32_t dot0 = 0, dot1 = 0;
+                    dot0 = ult::quant::dp4a(static_cast<int32_t>(v.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0.x), dot0);
+                    dot1 = ult::quant::dp4a(static_cast<int32_t>((v.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.x), dot1);
+                    dot0 = ult::quant::dp4a(static_cast<int32_t>(v.y & 0x0F0F0F0Fu), static_cast<int32_t>(x0.y), dot0);
+                    dot1 = ult::quant::dp4a(static_cast<int32_t>((v.y >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.y), dot1);
+                    dot0 = ult::quant::dp4a(static_cast<int32_t>(v.z & 0x0F0F0F0Fu), static_cast<int32_t>(x0.z), dot0);
+                    dot1 = ult::quant::dp4a(static_cast<int32_t>((v.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.z), dot1);
+                    dot0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dot0);
+                    dot1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dot1);
+                    const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
+                    float r = d * fmaf(sc0 * dx0, static_cast<float>(dot0),
+                                       sc1 * dx1 * static_cast<float>(dot1));
+                    if (half == 0) {
+                        r = fmaf(-dmin, fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1)), r);
+                    }
+                    a = r;
+                };
+                do_tok(0, acc0);
+                if (num_tokens > 1) do_tok(1, acc1);
+                if (num_tokens > 2) do_tok(2, acc2);
+                if (num_tokens > 3) do_tok(3, acc3);
+            }
+        } else {
+            const int b_lane = lane >> 2;
+            const int c      = lane & 3;
+            const int shift0 = (c & 1) * 16;
+            if (b_lane < n_blocks) {
+                const BlockQ4_K* blk = weights + static_cast<int64_t>(row) * n_blocks + b_lane;
+                const float d    = ult::f16_to_f32(__ldg(&blk->d));
+                const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+                const uint32_t d_pack = (c < 2) ? d03 : d47;
+                const uint32_t m_pack = (c < 2) ? m03 : m47;
+                const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
+                const float sc1 = static_cast<float>((d_pack >> (shift0 + 8)) & 0xFFu);
+                const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
+                const float mn1 = static_cast<float>((m_pack >> (shift0 + 8)) & 0xFFu);
+                const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
+                const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+                const int i0 = (b_lane << 3) + (2 * c + 0);
+                const int i1 = i0 + 1;
+
+                auto do_tok = [&](int m, float& acc) {
+                    const uint4 x0a = s_q8[m].load_q4(i0, 0);
+                    const uint4 x1a = s_q8[m].load_q4(i1, 0);
+                    const uint4 x0b = s_q8[m].load_q4(i0, 1);
+                    const uint4 x1b = s_q8[m].load_q4(i1, 1);
+                    int32_t dt0 = 0, dt1 = 0;
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.x), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.x), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.y), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.y), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.z), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.z), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.w), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.w), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.x), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.x), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.y & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.y), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.y), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.z & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.z), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.z), dt1);
+                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.w), dt0);
+                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.w), dt1);
+                    const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), static_cast<float>(dt0),
+                                             sc1 * s_q8[m].load_d(i1) * static_cast<float>(dt1));
+                    const float sum_m = fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1));
+                    acc = fmaf(d, sum_d, -dmin * sum_m);
+                };
+                do_tok(0, acc0);
+                if (num_tokens > 1) do_tok(1, acc1);
+                if (num_tokens > 2) do_tok(2, acc2);
+                if (num_tokens > 3) do_tok(3, acc3);
+            }
         }
     }
 
@@ -602,11 +660,11 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_smallk_kernel(
 }
 
 /* =========================================================================
- * Q4_K M=1..4 Speculative-Verify GEMV (reads each BlockQ4_K weight once!)
- * 128-bit ldg_u4_exact + optional SMEM BlockQ8_1 staging (K <= 2048).
+ * Wave 7: Q4_K M=1..4 K-Tiled Bank-Free SmemQ8Int4Swiz64[4] (K > 2048!)
+ *   - 10,240 B SMEM -> default 64 KiB L1 preserved, 1x bank-free LDS.128!
+ *   - Outer k0 loop is UNCONDITIONAL across all CTA threads (barrier-safe!).
  * ========================================================================= */
-template <bool UseSmem>
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_kernel(
+__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_ktiled_kernel(
     const BlockQ4_K* __restrict__ weights,
     const BlockQ8_1* __restrict__ activations,
     uint16_t* __restrict__        out_bf16,
@@ -614,109 +672,78 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_kernel(
     int                           n_blocks,
     int                           num_tokens
 ) {
-    __shared__ SmemQ8_1 s_q8[UseSmem ? 4 : 1][UseSmem ? 64 : 1];
+    __shared__ SmemQ8Int4Swiz64 s_q8[4];
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
     const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
     const int n_q8    = n_blocks << 3;
-
-    if constexpr (UseSmem) {
-        for (int m = 0; m < num_tokens; ++m) {
-            stage_q8_1_smem(activations + static_cast<size_t>(m) * static_cast<size_t>(n_q8), s_q8[m], n_q8, tid);
-        }
-        __syncthreads();
-    }
+    const int b_lane  = lane >> 2;
+    const int c       = lane & 3;
+    const int shift0  = (c & 1) * 16;
+    const int shift1  = shift0 + 8;
+    const BlockQ4_K* row_w = (row < out_features)
+        ? (weights + static_cast<int64_t>(row) * static_cast<int64_t>(n_blocks))
+        : nullptr;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    if (row < out_features) {
-        const int64_t row_off = static_cast<int64_t>(row) * static_cast<int64_t>(n_blocks);
-        const BlockQ4_K* row_w = weights + row_off;
-        const int b_lane = lane >> 2;
-        const int c      = lane & 3;
-        const int shift0 = (c & 1) * 16;
-        const int shift1 = shift0 + 8;
+    for (int k0 = 0; k0 < n_blocks; k0 += 8) {
+        const int tile_b = (n_blocks - k0 > 8) ? 8 : (n_blocks - k0);
+        ult::quant::stage_q8_batch_int4_swiz_tile<4, kGemvThreads>(
+            activations, s_q8, n_q8, k0 << 3, tile_b << 3, num_tokens, tid);
+        __syncthreads();
 
-        for (int b = b_lane; b < n_blocks; b += 8) {
+        const int b = k0 + b_lane;
+        if (row < out_features && b < n_blocks) {
             const BlockQ4_K* blk = row_w + b;
             const float d    = ult::f16_to_f32(__ldg(&blk->d));
             const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
-
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
             ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
-
             const uint32_t d_pack = (c < 2) ? d03 : d47;
             const uint32_t m_pack = (c < 2) ? m03 : m47;
             const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
             const float sc1 = static_cast<float>((d_pack >> shift1) & 0xFFu);
             const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
             const float mn1 = static_cast<float>((m_pack >> shift1) & 0xFFu);
-
             const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
             const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
-            const int i0 = (b << 3) + (2 * c + 0);
-            const int i1 = (b << 3) + (2 * c + 1);
+            const int q0 = (b_lane << 3) + (2 * c + 0);
+            const int q1 = q0 + 1;
 
             auto do_tok = [&](int m, float& acc) {
+                const uint4 x0a = s_q8[m].load_q4(q0, 0);
+                const uint4 x1a = s_q8[m].load_q4(q1, 0);
+                const uint4 x0b = s_q8[m].load_q4(q0, 1);
+                const uint4 x1b = s_q8[m].load_q4(q1, 1);
                 int32_t dt0 = 0, dt1 = 0;
-                if constexpr (UseSmem) {
-                    const int32_t* x0 = s_q8[m][i0].qs;
-                    const int32_t* x1 = s_q8[m][i1].qs;
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), x0[0], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), x1[0], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), x0[1], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu), x1[1], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), x0[2], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu), x1[2], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.w & 0x0F0F0F0Fu), x0[3], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu), x1[3], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.x & 0x0F0F0F0Fu), x0[4], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu), x1[4], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.y & 0x0F0F0F0Fu), x0[5], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu), x1[5], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.z & 0x0F0F0F0Fu), x0[6], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), x1[6], dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), x0[7], dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), x1[7], dt1);
-                    const float sum_d = fmaf(sc0 * s_q8[m][i0].d, static_cast<float>(dt0),
-                                             sc1 * s_q8[m][i1].d * static_cast<float>(dt1));
-                    const float sum_m = fmaf(mn0, s_q8[m][i0].s, mn1 * s_q8[m][i1].s);
-                    acc += fmaf(d, sum_d, -dmin * sum_m);
-                } else {
-                    const BlockQ8_1* a = activations + static_cast<int64_t>(m) * n_q8 + i0;
-                    const int32_t* x0 = reinterpret_cast<const int32_t*>(a[0].qs);
-                    const int32_t* x1 = reinterpret_cast<const int32_t*>(a[1].qs);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), __ldg(x0 + 0), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 0), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), __ldg(x0 + 1), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 1), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), __ldg(x0 + 2), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 2), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.w & 0x0F0F0F0Fu), __ldg(x0 + 3), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 3), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.x & 0x0F0F0F0Fu), __ldg(x0 + 4), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 4), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.y & 0x0F0F0F0Fu), __ldg(x0 + 5), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 5), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.z & 0x0F0F0F0Fu), __ldg(x0 + 6), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 6), dt1);
-                    dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), __ldg(x0 + 7), dt0);
-                    dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), __ldg(x1 + 7), dt1);
-                    const float dx0 = ult::f16_to_f32(__ldg(&a[0].d_f16));
-                    const float sx0 = ult::f16_to_f32(__ldg(&a[0].s_f16));
-                    const float dx1 = ult::f16_to_f32(__ldg(&a[1].d_f16));
-                    const float sx1 = ult::f16_to_f32(__ldg(&a[1].s_f16));
-                    const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dt0),
-                                             sc1 * dx1 * static_cast<float>(dt1));
-                    const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
-                    acc += fmaf(d, sum_d, -dmin * sum_m);
-                }
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.x), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.x), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.y), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.y), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.z), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.z), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.w), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.w), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.x), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.x), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.y & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.y), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.y >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.y), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.z & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.z), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.z), dt1);
+                dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.w), dt0);
+                dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.w), dt1);
+                const float sum_d = fmaf(sc0 * s_q8[m].load_d(q0), static_cast<float>(dt0),
+                                         sc1 * s_q8[m].load_d(q1) * static_cast<float>(dt1));
+                const float sum_m = fmaf(mn0, s_q8[m].load_s(q0), mn1 * s_q8[m].load_s(q1));
+                acc += fmaf(d, sum_d, -dmin * sum_m);
             };
             do_tok(0, acc0);
             if (num_tokens > 1) do_tok(1, acc1);
             if (num_tokens > 2) do_tok(2, acc2);
             if (num_tokens > 3) do_tok(3, acc3);
         }
+        if (k0 + 8 < n_blocks) __syncthreads();
     }
 
     const float s0 = ult::warp_reduce_sum(acc0);
@@ -2039,17 +2066,17 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m4(
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     if (n_blocks <= 4) {
-        gemv_q4k_m4_smallk_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
-                                    dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
-                                    0, cuda_stream>>>(
+        gemv_q4k_m4_smem_kernel<true><<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                        dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                        0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);
     } else if (n_blocks <= 8) {
-        gemv_q4k_m4_kernel<true><<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
-                                   dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
-                                   0, cuda_stream>>>(
+        gemv_q4k_m4_smem_kernel<false><<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+                                         dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                         0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);
     } else {
-        gemv_q4k_m4_kernel<false><<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
+        gemv_q4k_m4_ktiled_kernel<<<dim3(static_cast<unsigned int>(grid_x), 1u, 1u),
                                     dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                     0, cuda_stream>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);
@@ -2192,10 +2219,9 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_stage1(
 
 namespace ult::quant::detail {
 
-/* Planar 16B-aligned Q6_K_SoA M=1..4 GEMV (reads each weight row ONCE across M tokens).
- * Keeps exact same lane->block reduction order as gemv_q6k_soa_kernel for bit-for-bit parity. */
+/* Wave 7: Bank-Free Q6_K_SoA M=1..4 GEMV using SmemQ8Int4Swiz64[4] (10,240 B, default 64 KiB L1!). */
 template <bool SmallK>
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
+__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_smem_kernel(
     const uint8_t*   __restrict__ weights_soa,
     const BlockQ8_1* __restrict__ activations,
     uint16_t*        __restrict__ out_bf16,
@@ -2204,8 +2230,7 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
     size_t                        row_stride,
     int                           num_tokens
 ) {
-    constexpr int kPerTok = SmallK ? 32 : kQ8SmemMaxBlks128;
-    __shared__ SmemQ8_1 s_q8[4][kPerTok];
+    __shared__ SmemQ8Int4Swiz64 s_q8[4];
 
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -2213,10 +2238,7 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
     const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
     const int n_q8    = n_blocks << 3;
 
-    for (int m = 0; m < num_tokens; ++m) {
-        stage_q8_1_smem(activations + static_cast<size_t>(m) * static_cast<size_t>(n_q8),
-                        s_q8[m], n_q8, tid);
-    }
+    ult::quant::stage_q8_batch_int4_swiz_tile<4, kGemvThreads>(activations, s_q8, n_q8, 0, n_q8, num_tokens, tid);
     __syncthreads();
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
@@ -2234,7 +2256,6 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
             const int hi8 = lane & 1;
             if (b < n_blocks) {
                 const int byte_off = sub * 16 + hi8 * 8;
-                const int x_off    = sub * 4  + hi8 * 2;
                 const uint2 ql0 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + byte_off));
                 const uint2 ql1 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + 32 + byte_off));
                 const uint2 qh  = __ldg(reinterpret_cast<const uint2*>(qh_row + b * 64  + n * 32 + byte_off));
@@ -2245,30 +2266,34 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
                 const int32_t sc3 = static_cast<int32_t>(__ldg(sc_base + 6));
                 const float db = ult::f16_to_f32(__ldg(d_row + b));
 
-                const uint32_t w0_0 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4((ql0.x & 0x0F0F0F0Fu) | ((qh.x & 0x03030303u) << 4)));
-                const uint32_t w1_0 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4((ql1.x & 0x0F0F0F0Fu) | (((qh.x >> 2) & 0x03030303u) << 4)));
-                const uint32_t w2_0 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(((ql0.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 4) & 0x03030303u) << 4)));
-                const uint32_t w3_0 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(((ql1.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 6) & 0x03030303u) << 4)));
-                const uint32_t w0_1 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4((ql0.y & 0x0F0F0F0Fu) | ((qh.y & 0x03030303u) << 4)));
-                const uint32_t w1_1 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4((ql1.y & 0x0F0F0F0Fu) | (((qh.y >> 2) & 0x03030303u) << 4)));
-                const uint32_t w2_1 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(((ql0.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 4) & 0x03030303u) << 4)));
-                const uint32_t w3_1 = static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(((ql1.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 6) & 0x03030303u) << 4)));
+                const int32_t w0_0 = ult::quant::q6_sub32_i8x4((ql0.x & 0x0F0F0F0Fu) | ((qh.x & 0x03030303u) << 4));
+                const int32_t w1_0 = ult::quant::q6_sub32_i8x4((ql1.x & 0x0F0F0F0Fu) | (((qh.x >> 2) & 0x03030303u) << 4));
+                const int32_t w2_0 = ult::quant::q6_sub32_i8x4(((ql0.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 4) & 0x03030303u) << 4));
+                const int32_t w3_0 = ult::quant::q6_sub32_i8x4(((ql1.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 6) & 0x03030303u) << 4));
+                const int32_t w0_1 = ult::quant::q6_sub32_i8x4((ql0.y & 0x0F0F0F0Fu) | ((qh.y & 0x03030303u) << 4));
+                const int32_t w1_1 = ult::quant::q6_sub32_i8x4((ql1.y & 0x0F0F0F0Fu) | (((qh.y >> 2) & 0x03030303u) << 4));
+                const int32_t w2_1 = ult::quant::q6_sub32_i8x4(((ql0.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 4) & 0x03030303u) << 4));
+                const int32_t w3_1 = ult::quant::q6_sub32_i8x4(((ql1.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 6) & 0x03030303u) << 4));
 
                 const int qb = (b << 3) + n * 4;
                 auto do_tok = [&](int m, float& a) {
+                    const uint2 x0 = s_q8[m].load_q2(qb + 0, sub, hi8);
+                    const uint2 x1 = s_q8[m].load_q2(qb + 1, sub, hi8);
+                    const uint2 x2 = s_q8[m].load_q2(qb + 2, sub, hi8);
+                    const uint2 x3 = s_q8[m].load_q2(qb + 3, sub, hi8);
                     int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    d0 = ult::quant::dp4a(static_cast<int32_t>(w0_0), s_q8[m][qb + 0].qs[x_off], d0);
-                    d1 = ult::quant::dp4a(static_cast<int32_t>(w1_0), s_q8[m][qb + 1].qs[x_off], d1);
-                    d2 = ult::quant::dp4a(static_cast<int32_t>(w2_0), s_q8[m][qb + 2].qs[x_off], d2);
-                    d3 = ult::quant::dp4a(static_cast<int32_t>(w3_0), s_q8[m][qb + 3].qs[x_off], d3);
-                    d0 = ult::quant::dp4a(static_cast<int32_t>(w0_1), s_q8[m][qb + 0].qs[x_off + 1], d0);
-                    d1 = ult::quant::dp4a(static_cast<int32_t>(w1_1), s_q8[m][qb + 1].qs[x_off + 1], d1);
-                    d2 = ult::quant::dp4a(static_cast<int32_t>(w2_1), s_q8[m][qb + 2].qs[x_off + 1], d2);
-                    d3 = ult::quant::dp4a(static_cast<int32_t>(w3_1), s_q8[m][qb + 3].qs[x_off + 1], d3);
-                    float ss = s_q8[m][qb + 0].d * static_cast<float>(sc0 * d0);
-                    ss = fmaf(s_q8[m][qb + 1].d, static_cast<float>(sc1 * d1), ss);
-                    ss = fmaf(s_q8[m][qb + 2].d, static_cast<float>(sc2 * d2), ss);
-                    ss = fmaf(s_q8[m][qb + 3].d, static_cast<float>(sc3 * d3), ss);
+                    d0 = ult::quant::dp4a(w0_0, static_cast<int32_t>(x0.x), d0);
+                    d1 = ult::quant::dp4a(w1_0, static_cast<int32_t>(x1.x), d1);
+                    d2 = ult::quant::dp4a(w2_0, static_cast<int32_t>(x2.x), d2);
+                    d3 = ult::quant::dp4a(w3_0, static_cast<int32_t>(x3.x), d3);
+                    d0 = ult::quant::dp4a(w0_1, static_cast<int32_t>(x0.y), d0);
+                    d1 = ult::quant::dp4a(w1_1, static_cast<int32_t>(x1.y), d1);
+                    d2 = ult::quant::dp4a(w2_1, static_cast<int32_t>(x2.y), d2);
+                    d3 = ult::quant::dp4a(w3_1, static_cast<int32_t>(x3.y), d3);
+                    float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc0 * d0);
+                    ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc1 * d1), ss);
+                    ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc2 * d2), ss);
+                    ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc3 * d3), ss);
                     a = db * ss;
                 };
                 do_tok(0, acc0);
@@ -2277,12 +2302,11 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
                 if (num_tokens > 3) do_tok(3, acc3);
             }
         } else {
-            const int b_lane = lane >> 2;
-            const int n      = (lane >> 1) & 1;
-            const int sub    = lane & 1;
-            const int bo     = sub * 16;
-            const int xo     = sub * 4;
-            for (int b = b_lane; b < n_blocks; b += 8) {
+            const int b   = lane >> 2;
+            const int n   = (lane >> 1) & 1;
+            const int sub = lane & 1;
+            if (b < n_blocks) {
+                const int bo = sub * 16;
                 const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
                 const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
                 const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + bo);
@@ -2294,31 +2318,30 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
                 const float db = ult::f16_to_f32(__ldg(d_row + b));
                 const int qb = (b << 3) + n * 4;
                 int32_t d0[4] = {}, d1[4] = {}, d2[4] = {}, d3[4] = {};
-                /* Hoist q6_sub32_i8x4 unpack ONCE per 4-weight word across all M tokens (4x fewer ALU ops, STACK:0!) */
-                auto accum_word = [&](uint32_t l0, uint32_t l1, uint32_t h0, int x_idx) {
+                auto accum_word = [&](uint32_t l0, uint32_t l1, uint32_t h0, auto pick) {
                     const int32_t w0 = ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4));
                     const int32_t w1 = ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4));
                     const int32_t w2 = ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4));
                     const int32_t w3 = ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4));
                     for (int m = 0; m < 4; ++m) {
                         if (m < num_tokens) {
-                            d0[m] = ult::quant::dp4a(w0, s_q8[m][qb + 0].qs[x_idx], d0[m]);
-                            d1[m] = ult::quant::dp4a(w1, s_q8[m][qb + 1].qs[x_idx], d1[m]);
-                            d2[m] = ult::quant::dp4a(w2, s_q8[m][qb + 2].qs[x_idx], d2[m]);
-                            d3[m] = ult::quant::dp4a(w3, s_q8[m][qb + 3].qs[x_idx], d3[m]);
+                            d0[m] = ult::quant::dp4a(w0, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 0, sub))), d0[m]);
+                            d1[m] = ult::quant::dp4a(w1, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 1, sub))), d1[m]);
+                            d2[m] = ult::quant::dp4a(w2, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 2, sub))), d2[m]);
+                            d3[m] = ult::quant::dp4a(w3, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 3, sub))), d3[m]);
                         }
                     }
                 };
-                accum_word(ql0.x, ql1.x, qh.x, xo + 0);
-                accum_word(ql0.y, ql1.y, qh.y, xo + 1);
-                accum_word(ql0.z, ql1.z, qh.z, xo + 2);
-                accum_word(ql0.w, ql1.w, qh.w, xo + 3);
+                accum_word(ql0.x, ql1.x, qh.x, [](uint4 v) { return v.x; });
+                accum_word(ql0.y, ql1.y, qh.y, [](uint4 v) { return v.y; });
+                accum_word(ql0.z, ql1.z, qh.z, [](uint4 v) { return v.z; });
+                accum_word(ql0.w, ql1.w, qh.w, [](uint4 v) { return v.w; });
                 auto fin_tok = [&](int m, float& a) {
-                    float ss = s_q8[m][qb + 0].d * static_cast<float>(sc0 * d0[m]);
-                    ss = fmaf(s_q8[m][qb + 1].d, static_cast<float>(sc1 * d1[m]), ss);
-                    ss = fmaf(s_q8[m][qb + 2].d, static_cast<float>(sc2 * d2[m]), ss);
-                    ss = fmaf(s_q8[m][qb + 3].d, static_cast<float>(sc3 * d3[m]), ss);
-                    a = fmaf(db, ss, a);
+                    float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc0 * d0[m]);
+                    ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc1 * d1[m]), ss);
+                    ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc2 * d2[m]), ss);
+                    ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc3 * d3[m]), ss);
+                    a = db * ss;
                 };
                 fin_tok(0, acc0);
                 if (num_tokens > 1) fin_tok(1, acc1);
@@ -2341,7 +2364,8 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_kernel(
     }
 }
 
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_global_kernel(
+/* Wave 7: K-Tiled Bank-Free Q6_K_SoA M=1..4 GEMV (K > 2048, 10,240 B SMEM, default 64 KiB L1!). */
+__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_ktiled_kernel(
     const uint8_t*   __restrict__ weights_soa,
     const BlockQ8_1* __restrict__ activations,
     uint16_t*        __restrict__ out_bf16,
@@ -2350,26 +2374,32 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_global_kernel
     size_t                        row_stride,
     int                           num_tokens
 ) {
+    __shared__ SmemQ8Int4Swiz64 s_q8[4];
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
     const int row     = static_cast<int>(blockIdx.x) * kGemvWarpsPerCta + warp_id;
-    const int64_t n_q8 = static_cast<int64_t>(n_blocks) << 3;
+    const int n_q8    = n_blocks << 3;
+    const int b_lane  = lane >> 2;
+    const int n       = (lane >> 1) & 1;
+    const int sub     = lane & 1;
+    const int bo      = sub * 16;
+
+    const uint8_t*  row_ptr = (row < out_features) ? (weights_soa + static_cast<size_t>(row) * row_stride) : nullptr;
+    const uint8_t*  ql_row  = row_ptr;
+    const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
+    const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
+    const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    if (row < out_features) {
-        const uint8_t*  row_ptr = weights_soa + static_cast<size_t>(row) * row_stride;
-        const uint8_t*  ql_row  = row_ptr;
-        const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
-        const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
-        const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
+    for (int k0 = 0; k0 < n_blocks; k0 += 8) {
+        const int tile_b = (n_blocks - k0 > 8) ? 8 : (n_blocks - k0);
+        ult::quant::stage_q8_batch_int4_swiz_tile<4, kGemvThreads>(
+            activations, s_q8, n_q8, k0 << 3, tile_b << 3, num_tokens, tid);
+        __syncthreads();
 
-        const int b_lane = lane >> 2;
-        const int n      = (lane >> 1) & 1;
-        const int sub    = lane & 1;
-        const int bo     = sub * 16;
-        const int xo     = sub * 4;
-        for (int b = b_lane; b < n_blocks; b += 8) {
+        const int b = k0 + b_lane;
+        if (row < out_features && b < n_blocks) {
             const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
             const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
             const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + bo);
@@ -2379,48 +2409,42 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m4_global_kernel
             const int32_t sc2 = static_cast<int32_t>(__ldg(sc_base + 4));
             const int32_t sc3 = static_cast<int32_t>(__ldg(sc_base + 6));
             const float db = ult::f16_to_f32(__ldg(d_row + b));
-            const int qb = (b << 3) + n * 4;
+            const int qb = (b_lane << 3) + n * 4;
 
-            auto do_tok = [&](int m, float& a) {
-                const BlockQ8_1* bq = activations + static_cast<int64_t>(m) * n_q8 + qb;
-                const int32_t* x0 = reinterpret_cast<const int32_t*>(bq[0].qs) + xo;
-                const int32_t* x1 = reinterpret_cast<const int32_t*>(bq[1].qs) + xo;
-                const int32_t* x2 = reinterpret_cast<const int32_t*>(bq[2].qs) + xo;
-                const int32_t* x3 = reinterpret_cast<const int32_t*>(bq[3].qs) + xo;
-                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                uint32_t l0, l1, h0;
-                l0 = ql0.x; l1 = ql1.x; h0 = qh.x;
-                d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), x0[0], d0);
-                d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), x1[0], d1);
-                d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), x2[0], d2);
-                d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), x3[0], d3);
-                l0 = ql0.y; l1 = ql1.y; h0 = qh.y;
-                d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), x0[1], d0);
-                d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), x1[1], d1);
-                d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), x2[1], d2);
-                d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), x3[1], d3);
-                l0 = ql0.z; l1 = ql1.z; h0 = qh.z;
-                d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), x0[2], d0);
-                d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), x1[2], d1);
-                d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), x2[2], d2);
-                d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), x3[2], d3);
-                l0 = ql0.w; l1 = ql1.w; h0 = qh.w;
-                d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), x0[3], d0);
-                d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), x1[3], d1);
-                d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), x2[3], d2);
-                d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), x3[3], d3);
-                float ss = ult::f16_to_f32(bq[0].d_f16) * static_cast<float>(sc0 * d0);
-                ss = fmaf(ult::f16_to_f32(bq[1].d_f16), static_cast<float>(sc1 * d1), ss);
-                ss = fmaf(ult::f16_to_f32(bq[2].d_f16), static_cast<float>(sc2 * d2), ss);
-                ss = fmaf(ult::f16_to_f32(bq[3].d_f16), static_cast<float>(sc3 * d3), ss);
+            int32_t d0[4] = {}, d1[4] = {}, d2[4] = {}, d3[4] = {};
+            auto accum_word = [&](uint32_t l0, uint32_t l1, uint32_t h0, auto pick) {
+                const int32_t w0 = ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4));
+                const int32_t w1 = ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4));
+                const int32_t w2 = ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4));
+                const int32_t w3 = ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4));
+                for (int m = 0; m < 4; ++m) {
+                    if (m < num_tokens) {
+                        d0[m] = ult::quant::dp4a(w0, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 0, sub))), d0[m]);
+                        d1[m] = ult::quant::dp4a(w1, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 1, sub))), d1[m]);
+                        d2[m] = ult::quant::dp4a(w2, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 2, sub))), d2[m]);
+                        d3[m] = ult::quant::dp4a(w3, static_cast<int32_t>(pick(s_q8[m].load_q4(qb + 3, sub))), d3[m]);
+                    }
+                }
+            };
+            accum_word(ql0.x, ql1.x, qh.x, [](uint4 v) { return v.x; });
+            accum_word(ql0.y, ql1.y, qh.y, [](uint4 v) { return v.y; });
+            accum_word(ql0.z, ql1.z, qh.z, [](uint4 v) { return v.z; });
+            accum_word(ql0.w, ql1.w, qh.w, [](uint4 v) { return v.w; });
+            auto fin_tok = [&](int m, float& a) {
+                float ss = s_q8[m].load_d(qb + 0) * static_cast<float>(sc0 * d0[m]);
+                ss = fmaf(s_q8[m].load_d(qb + 1), static_cast<float>(sc1 * d1[m]), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 2), static_cast<float>(sc2 * d2[m]), ss);
+                ss = fmaf(s_q8[m].load_d(qb + 3), static_cast<float>(sc3 * d3[m]), ss);
                 a = fmaf(db, ss, a);
             };
-            do_tok(0, acc0);
-            if (num_tokens > 1) do_tok(1, acc1);
-            if (num_tokens > 2) do_tok(2, acc2);
-            if (num_tokens > 3) do_tok(3, acc3);
+            fin_tok(0, acc0);
+            if (num_tokens > 1) fin_tok(1, acc1);
+            if (num_tokens > 2) fin_tok(2, acc2);
+            if (num_tokens > 3) fin_tok(3, acc3);
         }
+        if (k0 + 8 < n_blocks) __syncthreads();
     }
+
     const float s0 = ult::warp_reduce_sum(acc0);
     const float s1 = (num_tokens > 1) ? ult::warp_reduce_sum(acc1) : 0.0f;
     const float s2 = (num_tokens > 2) ? ult::warp_reduce_sum(acc2) : 0.0f;
@@ -2459,17 +2483,17 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m4(
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
 
     if (n_blocks <= 4) {
-        gemv_q6k_soa_m4_kernel<true><<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
-                                       dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
-                                       0, cuda_stream>>>(
+        gemv_q6k_soa_m4_smem_kernel<true><<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
+                                            dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                            0, cuda_stream>>>(
             weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
-    } else if (n_blocks <= (kQ8SmemMaxBlks128 >> 3)) {
-        gemv_q6k_soa_m4_kernel<false><<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
-                                        dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
-                                        0, cuda_stream>>>(
+    } else if (n_blocks <= 8) {
+        gemv_q6k_soa_m4_smem_kernel<false><<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
+                                             dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
+                                             0, cuda_stream>>>(
             weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
     } else {
-        gemv_q6k_soa_m4_global_kernel<<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
+        gemv_q6k_soa_m4_ktiled_kernel<<<dim3(static_cast<unsigned int>(grid_x64), 1u, 1u),
                                         dim3(static_cast<unsigned int>(kGemvThreads), 1u, 1u),
                                         0, cuda_stream>>>(
             weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);

@@ -1,0 +1,91 @@
+{
+  "version": "0.2.8",
+  "wave": "Wave 7 — Bank-Free SmemQ8Int4Swiz64 + K-Tiled M=4 GEMVs (Q4_K, Q6_K_SoA, QKV+Gate, SwiGLU), 4-CTA/SM M=8 SwiGLU & 186 Lean 4.34.1 Theorems",
+  "date": "2026-12-22",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 28 SMs, 12.00 GiB)",
+    "cuda": "13.3",
+    "compiler": "MSVC 14.44, C++20, /W4, ZERO --use_fast_math",
+    "lean": "4.34.1",
+    "run_nvidia_smi_start": "1777 MHz SM, 7501 MHz mem, 43 C, 42.56 W, 2% util",
+    "run_nvidia_smi_end": "1920 MHz SM, 7301 MHz mem, 58 C, 132.46 W, 1% util"
+  },
+  "changes": [
+    "Added shared stage_q8_batch_int4_swiz_tile<MaxM, Threads=128> helper in include/ult/quant/ggml_vecdotq.cuh (alignment-safe 32-bit __ldg + STS.128, reused by both ggml_gemv.cu and lfm_ops_batch.cu).",
+    "Replaced legacy AoS SmemQ8_1 and SHARED:0 global-thrashing M=4 kernels in csrc/quant/ggml_gemv.cu with bank-free SmemQ8Int4Swiz64[4] (10,240 B, default 64 KiB L1 preserved): gemv_q4k_m4_smem_kernel<true/false> (REG:55/54), gemv_q4k_m4_ktiled_kernel (REG:63), gemv_q6k_soa_m4_smem_kernel<true/false> (REG:51/56, down from 24,576 B), and gemv_q6k_soa_m4_ktiled_kernel (REG:78).",
+    "Removed duplicate SmemQ8Int4Swiz64B and AoS SmemQ8B from csrc/runtime/lfm_ops_batch.cu; upgraded fused_qkv_gate_gemv_m4_kernel (REG:79, 10,240 B) and gemv_q4k_swiglu_q8_1_m4_kernel (REG:69, 10,752 B) to bank-free SmemQ8Int4Swiz64[4] with exact B=1 FP32 accumulation order.",
+    "Raised gemv_q4k_swiglu_q8_1_m8_kernel occupancy from __launch_bounds__(128, 2) to __launch_bounds__(128, 4) (REG:96, 21,504 B, 4 CTAs/SM in 100 KiB carveout).",
+    "Added 3 Wave 7 BIT-EXACT M=4 unit test groups in csrc/tests/test_runtime_ops.cu (all diff=0 across all 4 tokens) and 5 new Lean 4.34.1 theorems (181 -> 186) in formal/Formal/MegakernelInvariants.lean."
+  ],
+  "verification": {
+    "spill_audit": {
+      "ult_kernels_dll": "87/87 STACK:0 LOCAL:0",
+      "ult_run_exe": "61/61 STACK:0 LOCAL:0",
+      "ult_serve_exe": "61/61 STACK:0 LOCAL:0",
+      "ult_hot_sm86_cubin": "4/4 STACK:0 LOCAL:0",
+      "total": "213/213 clean (spills=0)",
+      "key_wave7_kernels": {
+        "gemv_q4k_m4_smem_kernel_true": "REG:55 STACK:0 SHARED:10240 LOCAL:0 (was REG:80 SHARED:6144)",
+        "gemv_q4k_m4_smem_kernel_false": "REG:54 STACK:0 SHARED:10240 LOCAL:0 (was REG:80 SHARED:12288)",
+        "gemv_q4k_m4_ktiled_kernel": "REG:63 STACK:0 SHARED:10240 LOCAL:0 (was SHARED:0 global)",
+        "gemv_q6k_soa_m4_smem_kernel_true": "REG:51 STACK:0 SHARED:10240 LOCAL:0 (was REG:80 SHARED:6144)",
+        "gemv_q6k_soa_m4_smem_kernel_false": "REG:56 STACK:0 SHARED:10240 LOCAL:0 (was REG:80 SHARED:24576)",
+        "gemv_q6k_soa_m4_ktiled_kernel": "REG:78 STACK:0 SHARED:10240 LOCAL:0 (was SHARED:0 global)",
+        "gemv_q4k_swiglu_q8_1_m4_kernel": "REG:69 STACK:0 SHARED:10752 LOCAL:0 (was REG:72 SHARED:12800)",
+        "fused_qkv_gate_gemv_m4_kernel": "REG:79 STACK:0 SHARED:10240 LOCAL:0 (was REG:72 SHARED:12288)",
+        "gemv_q4k_swiglu_q8_1_m8_kernel": "REG:96 STACK:0 SHARED:21504 LOCAL:0 (__launch_bounds__(128,4))"
+      }
+    },
+    "ult_tests": "27/27 PASS",
+    "ult_runtime_tests": "51/51 PASS (all 3 wave7_* M=4 tests BIT-EXACT diff=0 across 4 tokens)",
+    "ult_server_tests": "13/13 PASS",
+    "lean_4_34_1": "PASS (14 modules, 186 theorems, 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms; 9.95s)",
+    "pytest": "19/19 PASS (6.03s)",
+    "cargo_test": "10/10 PASS (0.04s)",
+    "red_team_self_audit": "PASS (carveout tags strictly unique across all 4 TUs; 0 unsafe uint2*/uint4* casts on BlockQ8_1::qs; unconditional __syncthreads() in K-tiled loops; 0 spills; 0 new warnings)"
+  },
+  "microprofile_m4_m8_task9536": [
+    {"shape": "LFM2 conv_in Q4K 3072x1024",  "m4_us": 15.69, "m4_gbs": 114.7, "m8_us": 30.35, "m8_gbs": 60.2},
+    {"shape": "LFM2 conv_out Q4K 1024x1024", "m4_us": 10.69, "m4_gbs": 56.4,  "m8_us": 16.64, "m8_gbs": 37.0},
+    {"shape": "LFM2 ffn_down Q4K 1024x4608", "m4_us": 23.09, "m4_gbs": 116.2, "m8_us": 43.46, "m8_gbs": 62.4},
+    {"shape": "LFM3 conv_in Q4K 6144x2048",  "m4_us": 31.24, "m4_gbs": 228.5, "m8_us": 68.98, "m8_gbs": 104.3},
+    {"shape": "LFM3 conv_out Q4K 2048x2048", "m4_us": 16.09, "m4_gbs": 148.3, "m8_us": 25.51, "m8_gbs": 94.5},
+    {"shape": "LFM3 ffn_down Q4K 2048x7680", "m4_us": 40.50, "m4_gbs": 219.7, "m8_us": 102.31,"m8_gbs": 87.5},
+    {"shape": "LFM2 ffn_down Q6K 1024x4608", "m4_us": 26.17, "m4_gbs": 149.5, "m8_us": 46.97, "m8_gbs": 83.9},
+    {"shape": "LFM3 ffn_down Q6K 2048x7680", "m4_us": 69.67, "m4_gbs": 186.0, "m8_us": 130.20,"m8_gbs": 99.9},
+    {"shape": "LFM2 lm_head 65536x1024",     "m4_us": 266.84,"m4_gbs": 208.3, "m8_us": 451.18,"m8_gbs": 123.2},
+    {"shape": "LFM3 lm_head 128000x2048",    "m4_us": 670.82,"m4_gbs": 320.6, "m8_us": 1138.05,"m8_gbs": 189.0}
+  ],
+  "llama_bench_same_session_task9536": {
+    "build": "34af94cd9 (10470)",
+    "lfm2_350m_q4_k_m": {
+      "pp128_tps": 14835.83, "pp128_std": 1711.09,
+      "pp512_tps": 25781.10, "pp512_std": 1109.12,
+      "tg128_tps": 557.50, "tg128_std": 7.81
+    }
+  },
+  "decode_b1_task9536": {
+    "lfm2_350m_q4_k_m": {"ctx0": {"median_tps": 919.06, "min_tps": 913.94, "max_tps": 919.20, "vs_llama_bench": 1.649, "parity": "EXACT 128/128"}},
+    "lfm3_1_7b_q4_k_m": {"ctx0": {"median_tps": 234.33, "min_tps": 234.03, "max_tps": 238.13, "parity": "EXACT 128/128"}}
+  },
+  "pulse_v2_n96_reps3_task9536": {
+    "lfm2_350m_q4_k_m": [
+      {"case": "code_edit",         "b1_tps": 904.54, "m4_tps": 1258.72, "m4_vs_w6_pct": +5.3, "pulse_tps": 1218.57, "pulse_vs_w6_pct": +10.1, "vs_b1": 1.35, "vs_m4": 0.97, "parity": "EXACT", "stats": "acc=45/83 m4=23 m8=2 fb=26 la=0"},
+      {"case": "json_repeat",       "b1_tps": 917.52, "m4_tps": 1341.36, "m4_vs_w6_pct": +0.7, "pulse_tps": 1351.43, "pulse_vs_w6_pct": +5.0,  "vs_b1": 1.47, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=50/77 m4=21 m8=2 fb=23 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 913.82, "m4_tps": 1516.85, "m4_vs_w6_pct": +6.2, "pulse_tps": 1616.87, "pulse_vs_w6_pct": +5.1,  "vs_b1": 1.77, "vs_m4": 1.07, "parity": "EXACT", "stats": "acc=60/69 m4=16 m8=3 fb=17 la=0"},
+      {"case": "rag_copy",          "b1_tps": 913.91, "m4_tps": 1525.90, "m4_vs_w6_pct": +4.1, "pulse_tps": 1579.41, "pulse_vs_w6_pct": +0.5,  "vs_b1": 1.73, "vs_m4": 1.04, "parity": "EXACT", "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      {"case": "open_prose",        "b1_tps": 935.26, "m4_tps": 914.81,  "m4_vs_w6_pct": +2.0, "pulse_tps": 922.45,  "pulse_vs_w6_pct": +1.0,  "vs_b1": 0.99, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    ],
+    "lfm3_1_7b_q4_k_m_chat": [
+      {"case": "code_edit",         "b1_tps": 237.14, "m4_tps": 442.52, "m4_vs_w6_pct": +14.1, "pulse_tps": 470.76, "pulse_vs_w6_pct": +4.6, "vs_b1": 1.99, "vs_m4": 1.06, "parity": "EXACT", "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      {"case": "json_repeat",       "b1_tps": 238.10, "m4_tps": 393.40, "m4_vs_w6_pct": +11.7, "pulse_tps": 393.74, "pulse_vs_w6_pct": +1.0, "vs_b1": 1.65, "vs_m4": 1.00, "parity": "EXACT", "stats": "acc=47/56 m4=14 m8=2 fb=33 la=0"},
+      {"case": "multi_branch_code", "b1_tps": 238.42, "m4_tps": 250.79, "m4_vs_w6_pct": +5.2,  "pulse_tps": 252.92, "pulse_vs_w6_pct": +4.8, "vs_b1": 1.06, "vs_m4": 1.01, "parity": "EXACT", "stats": "acc=10/22 m4=5 m8=1 fb=80 la=0"},
+      {"case": "rag_copy",          "b1_tps": 238.33, "m4_tps": 427.56, "m4_vs_w6_pct": +13.1, "pulse_tps": 450.90, "pulse_vs_w6_pct": +4.2, "vs_b1": 1.89, "vs_m4": 1.05, "parity": "EXACT", "stats": "acc=60/68 m4=4 m8=8 fb=24 la=0"},
+      {"case": "open_prose",        "b1_tps": 233.88, "m4_tps": 264.19, "m4_vs_w6_pct": +3.1,  "pulse_tps": 265.42, "pulse_vs_w6_pct": +2.6, "vs_b1": 1.13, "vs_m4": 1.00, "parity": "M4_DIFF (Pulse EXACT vs B=1)", "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    ]
+  },
+  "wave8_opportunities": [
+    "M=8 is 1.69x-2.53x slower than M=4 across every major shape (LFM3 ffn_down Q4K 40.50->102.31 us, lm_head 670.82->1138.05 us, LFM2 lm_head 266.84->451.18 us); splitting M=8 or using Tensor-Core MMA / lower-reg M=8 kernels targets >550 tok/s LFM3 Pulse & >1,850 tok/s LFM2 Pulse.",
+    "Trace pre-existing LFM3 open_prose M4_DIFF (Pulse itself is EXACT vs B=1) inside shortconv/GQA batch kernels."
+  ]
+}

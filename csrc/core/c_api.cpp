@@ -16,7 +16,7 @@ ULT_API const char* ult_status_str(ult_status_t status) {
 }
 
 ULT_API const char* ult_version(void) {
-    return "0.2.7";
+    return "0.2.8";
 }
 
 ULT_API ult_status_t ult_device_info(

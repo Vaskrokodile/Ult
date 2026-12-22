@@ -75,6 +75,11 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.sm_aligned_persistent_gemv_row_bijection
 #print axioms Ult.Formal.MegakernelInvariants.embed_rmsnorm_fusion_smem_and_launch_bound
 #print axioms Ult.Formal.MegakernelInvariants.reg_pinned_q8_1_lane_partition_complete
+#print axioms Ult.Formal.MegakernelInvariants.m4_int4_swiz64_smem_fits_6cta_default_l1
+#print axioms Ult.Formal.MegakernelInvariants.m4_ktiled_k_partition_complete
+#print axioms Ult.Formal.MegakernelInvariants.m4_ktiled_q8_offset_in_bounds
+#print axioms Ult.Formal.MegakernelInvariants.m4_swiglu_int4_swiz64_smem_budget
+#print axioms Ult.Formal.MegakernelInvariants.m8_swiglu_4cta_carveout_smem_budget
 
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_assoc
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_merge_comm
