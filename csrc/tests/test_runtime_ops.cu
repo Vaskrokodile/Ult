@@ -2334,3 +2334,36 @@ void run_wave15_b1_gqa_and_m4_chain_tests(int& pass, int& fail) {
     std::printf("  [wave15 b1_gqa_templated + m4_chain] %s\n", ok ? "ALL 133 CASES BIT-EXACT (diff=0)" : "FAILED");
     check_op(ok, "wave15_b1_gqa_and_m4_chain_exact", pass, fail);
 }
+
+void run_wave16_tcb_m16_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    /* Exact LFM2 & LFM3 shapes across odd & full M in 9..16 (diff == 0 vs B=1 DP4A!) */
+    ok = ok && run_wave13_q4k_m16_case(3072, 1024, 9);
+    ok = ok && run_wave13_q4k_m16_case(3072, 1024, 16);
+    ok = ok && run_wave13_q4k_m16_case(1024, 4608, 11);
+    ok = ok && run_wave13_q4k_m16_case(1024, 4608, 16);
+    ok = ok && run_wave13_q4k_m16_case(6144, 2048, 14);
+    ok = ok && run_wave13_q4k_m16_case(6144, 2048, 16);
+    ok = ok && run_wave13_q4k_m16_case(2048, 7680, 15);
+    ok = ok && run_wave13_q4k_m16_case(2048, 7680, 16);
+
+    ok = ok && run_wave13_q6k_m16_case(1024, 4608, 9);
+    ok = ok && run_wave13_q6k_m16_case(1024, 4608, 16);
+    ok = ok && run_wave13_q6k_m16_case(2048, 7680, 14);
+    ok = ok && run_wave13_q6k_m16_case(2048, 7680, 16);
+
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(1024, 512, 0, 4608, 9, true);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(1024, 512, 0, 4608, 16, false);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 17, 7680, 11, true);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 17, 7680, 15, false);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 16, true);
+
+    ok = ok && run_wave8_argmax_batch_case(8192, 1024, 9);
+    ok = ok && run_wave8_argmax_batch_case(8192, 1024, 14);
+    ok = ok && run_wave8_argmax_batch_case(8192, 1024, 16);
+    ok = ok && run_wave8_argmax_batch_case(8192, 2048, 9);
+    ok = ok && run_wave8_argmax_batch_case(8192, 2048, 14);
+    ok = ok && run_wave8_argmax_batch_case(8192, 2048, 16);
+    std::printf("  [wave16 tcb_m16_int8_tc] %s\n", ok ? "ALL 23 SHAPES BIT-EXACT (diff=0 vs B=1)" : "FAILED");
+    check_op(ok, "wave16_tcb_m16_int8_tc_bit_exact", pass, fail);
+}

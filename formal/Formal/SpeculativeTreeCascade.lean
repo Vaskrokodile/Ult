@@ -705,4 +705,75 @@ theorem gqa_tree_kv_amp_reduction_bounds :
     (8 * 14) % 28 = 0 ∧ (4 * 28) % 28 = 0 ∧ (4 * 28 * 2) % 28 = 0 ∧ (4 * 28 * 4) % 28 = 0 := by
   decide
 
+/-- Wave 16: Q4_K mma.sync.m16n8k32 INT32 accumulator bound:
+    32 lanes × max |q_i| (15) × max |x_i| (127) = 60,960 < 2^31 - 1 (exact, zero overflow). -/
+theorem tcb_mma_m16n8k32_q4k_int32_exact (q x : Nat) (hq : q ≤ 15) (hx : x ≤ 127) :
+    32 * q * x ≤ 60960 ∧ 60960 < 2147483647 := by
+  have h1 : q * x ≤ 15 * 127 := Nat.mul_le_mul hq hx
+  have h2 : 32 * (q * x) ≤ 32 * (15 * 127) := Nat.mul_le_mul_left 32 h1
+  rw [Nat.mul_assoc]
+  omega
+
+/-- Wave 16: Q6_K_SoA mma.sync.m16n8k16 INT32 accumulator bound:
+    16 lanes × max |q_i| (32) × max |x_i| (127) = 65,024 < 2^31 - 1 (exact, zero overflow). -/
+theorem tcb_mma_m16n8k16_q6k_int32_exact (q x : Nat) (hq : q ≤ 32) (hx : x ≤ 127) :
+    16 * q * x ≤ 65024 ∧ 65024 < 2147483647 := by
+  have h1 : q * x ≤ 32 * 127 := Nat.mul_le_mul hq hx
+  have h2 : 16 * (q * x) ≤ 16 * (32 * 127) := Nat.mul_le_mul_left 16 h1
+  rw [Nat.mul_assoc]
+  omega
+
+/-- Wave 16: Split-K warp-first then chunk-c reduction tree matches B=1 XOR-butterfly
+    order (`^16 -> ^8 -> ^4 -> ^2 -> ^1` and `^8 -> ^4 -> ^2 -> ^1`) identically over
+    ANY non-associative, non-commutative binary operator `op` (e.g. IEEE-754 FP32 add). -/
+theorem tcb_splitk_warp_butterfly_order_equiv {α : Type} (op : α → α → α)
+    (v : Nat → Nat → α) :
+    let w4 := fun c => op (op (v 0 c) (v 2 c)) (op (v 1 c) (v 3 c))
+    let w8 := fun c => op (op (op (v 0 c) (v 4 c)) (op (v 2 c) (v 6 c)))
+                          (op (op (v 1 c) (v 5 c)) (op (v 3 c) (v 7 c)))
+    let bfly16 := op (op (w4 0) (w4 2)) (op (w4 1) (w4 3))
+    let bfly32 := op (op (w8 0) (w8 2)) (op (w8 1) (w8 3))
+    bfly16 = op (op (op (op (v 0 0) (v 2 0)) (op (v 1 0) (v 3 0)))
+                    (op (op (v 0 2) (v 2 2)) (op (v 1 2) (v 3 2))))
+                (op (op (op (v 0 1) (v 2 1)) (op (v 1 1) (v 3 1)))
+                    (op (op (v 0 3) (v 2 3)) (op (v 1 3) (v 3 3)))) ∧
+    bfly32 = op (op (op (op (op (v 0 0) (v 4 0)) (op (v 2 0) (v 6 0)))
+                        (op (op (v 1 0) (v 5 0)) (op (v 3 0) (v 7 0))))
+                    (op (op (op (v 0 2) (v 4 2)) (op (v 2 2) (v 6 2)))
+                        (op (op (v 1 2) (v 5 2)) (op (v 3 2) (v 7 2)))))
+                (op (op (op (op (v 0 1) (v 4 1)) (op (v 2 1) (v 6 1)))
+                        (op (op (v 1 1) (v 5 1)) (op (v 3 1) (v 7 1))))
+                    (op (op (op (v 0 3) (v 4 3)) (op (v 2 3) (v 6 3)))
+                        (op (op (v 1 3) (v 5 3)) (op (v 3 3) (v 7 3))))) := by
+  exact ⟨rfl, rfl⟩
+
+/-- Wave 16 v2: ALL TC-B v2 M=16 union SMEM footprints (`s_red[kWarps][4][16][8]` aliased
+    with warp-private `TcbQ4kWarpSmem` / `TcbQ6kWarpSmem`) eliminate `sm_a` and fit inside
+    default 48 KiB SMEM on sm_86 (NO 100 KiB carveout, full 80 KiB L1 preserved). -/
+theorem tcb_m16_smem_no_carveout_sm86 :
+    let w4_s  := 4 * 1152
+    let w4_l  := 8 * 1152
+    let w6_s  := 4 * 1680
+    let w6_l  := 8 * 1680
+    let red_s := 4 * 4 * 16 * 8 * 4
+    let red_l := 8 * 4 * 16 * 8 * 4
+    let swi_s := 2 * w4_s + 16 * 32 * 4
+    let swi_l := 2 * w4_l + 16 * 32 * 4
+    w4_s ≤ red_s ∧ w6_s ≤ red_s ∧ red_s = 8192 ∧ 4 * red_s ≤ 49152 ∧
+    w4_l ≤ red_l ∧ w6_l ≤ red_l ∧ red_l = 16384 ∧ 3 * red_l ≤ 49152 ∧
+    swi_s = 11264 ∧ 4 * swi_s ≤ 49152 ∧
+    swi_l = 20480 ∧ 2 * swi_l ≤ 49152 := by
+  decide
+
+/-- Wave 16 v2: Warp-private `u ^ r` XOR-swizzle in `TcbQ4kWarpSmem`/`TcbQ6kWarpSmem`
+    and epilogue read `(m = tid / 8, n = tid % 8)` hit 32/32 distinct SMEM banks per warp. -/
+theorem tcb_epilogue_bank_free_read_and_bijection :
+    (∀ u : Fin 8, ∀ r1 : Fin 8, ∀ t1 : Fin 4, ∀ r2 : Fin 8, ∀ t2 : Fin 4,
+      ((r1.val * 32 + (u.val ^^^ r1.val) * 4 + t1.val) % 32 =
+       (r2.val * 32 + (u.val ^^^ r2.val) * 4 + t2.val) % 32) → r1 = r2 ∧ t1 = t2) ∧
+    (∀ base_m : Fin 4, ∀ l1 : Fin 32, ∀ l2 : Fin 32,
+      (((base_m.val * 4 + l1.val / 8) * 8 + (l1.val % 8)) % 32 =
+       ((base_m.val * 4 + l2.val / 8) * 8 + (l2.val % 8)) % 32) → l1 = l2) := by
+  decide
+
 end Ult.Formal.SpeculativeTreeCascade

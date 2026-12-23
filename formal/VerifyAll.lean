@@ -243,3 +243,8 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.gqa_b1_two_pair_epilogue_bijection
 #print axioms Ult.Formal.MegakernelInvariants.gqa_b1_active1_single_split_nonempty
 #print axioms Ult.Formal.MegakernelInvariants.linear_chain_tree_causal_isomorphism
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_mma_m16n8k32_q4k_int32_exact
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_mma_m16n8k16_q6k_int32_exact
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_splitk_warp_butterfly_order_equiv
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_m16_smem_no_carveout_sm86
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_epilogue_bank_free_read_and_bijection
