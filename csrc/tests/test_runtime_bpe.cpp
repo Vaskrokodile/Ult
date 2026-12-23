@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         for (int m = 1; m < n_nodes; ++m) {
             if (meta.parent[m] < 0 || meta.parent[m] >= m) valid_topo = false;
             if (meta.depth[m] != meta.depth[meta.parent[m]] + 1) valid_topo = false;
-            const uint8_t exp_mask = static_cast<uint8_t>(meta.anc_mask[meta.parent[m]] | (1u << m));
+            const uint16_t exp_mask = static_cast<uint16_t>(meta.anc_mask[meta.parent[m]] | (1u << m));
             if (meta.anc_mask[m] != exp_mask) valid_topo = false;
         }
         check(valid_topo, "pulse_valid_tree_topology_and_anc_mask");
@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         };
         v2.index_all(mh);
         ops::DeviceTreeMeta mv2{};
-        uint8_t la_mask = 0u;
+        uint16_t la_mask = 0u;
         int nv2 = v2.build_tree(mh, 30, 100, 8, 7, mv2, nullptr, &la_mask);
         bool has_depth2_or_more = false;
         bool valid_v2 = (nv2 >= 5 && mv2.parent[0] == -1 && mv2.depth[0] == 0 && mv2.anc_mask[0] == 1u && mv2.path_slot[0][0] == 0);
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
             const int p = static_cast<int>(mv2.parent[m]);
             if (p < 0 || p >= m) valid_v2 = false;
             else if (mv2.depth[m] != mv2.depth[p] + 1) valid_v2 = false;
-            else if (mv2.anc_mask[m] != static_cast<uint8_t>(mv2.anc_mask[p] | (1u << m))) valid_v2 = false;
+            else if (mv2.anc_mask[m] != static_cast<uint16_t>(mv2.anc_mask[p] | (1u << m))) valid_v2 = false;
             else if (mv2.path_slot[m][mv2.depth[m]] != m) valid_v2 = false;
             for (int j = p + 1; j < m && valid_v2; ++j) {
                 if (mv2.parent[j] == p && mv2.tokens[j] == mv2.tokens[m]) valid_v2 = false;
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> mh_pad = {10, 20, 30, 40, 10, 20};
         v2_pad.index_all(mh_pad);
         ops::DeviceTreeMeta mp{};
-        uint8_t la_mask_p = 0u;
+        uint16_t la_mask_p = 0u;
         int np0 = v2_pad.build_tree(mh_pad, 20, 50, 4, 7, mp, nullptr, &la_mask_p);
         const int32_t pad_ctx2[2] = {20, 30};
         v2_pad.harvest_transition(pad_ctx2, 2, 777);
@@ -309,6 +309,44 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 16; ++i) dec_o.update_telemetry(4, 3, 1.5);
         const bool m8_recovered = (dec_o.choose_verify_width(8, 4) == 8);
         check(m8_blocked0 && m8_recovered, "pulse_v2_m8_cooldown_decays_on_m4");
+
+        /* Wave 13: M=16 tree builder uses uint16_t anc_mask/la_mask bits 8..15 + isolates M=16 bandit state. */
+        UltPulseOracle v3;
+        std::vector<int32_t> h16;
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int t = 1; t <= 12; ++t) h16.push_back(100 + t);
+            h16.push_back(200 + rep);
+            for (int t = 1; t <= 12; ++t) h16.push_back(300 + t);
+        }
+        h16.push_back(101); h16.push_back(102); h16.push_back(103); h16.push_back(104);
+        v3.index_all(h16);
+        ops::DeviceTreeMeta m16{};
+        uint16_t la16 = 0u;
+        const int n16 = v3.build_tree(h16, 104, 200, 16, 15, m16, nullptr, &la16);
+        bool ok16 = (n16 >= 9 && n16 <= 16 && m16.parent[0] == -1 && m16.depth[0] == 0 && m16.anc_mask[0] == 1u);
+        bool has_hi_bit = false;
+        for (int m = 1; m < n16 && ok16; ++m) {
+            const int p = static_cast<int>(m16.parent[m]);
+            if (p < 0 || p >= m) ok16 = false;
+            else if (m16.depth[m] != m16.depth[p] + 1) ok16 = false;
+            else if (m16.anc_mask[m] != static_cast<uint16_t>(m16.anc_mask[p] | (1u << m))) ok16 = false;
+            if (m >= 8 && (m16.anc_mask[m] & static_cast<uint16_t>(1u << m)) != 0u) has_hi_bit = true;
+        }
+        UltPulseOracle b16;
+        b16.update_telemetry(1, 1, 1.0);
+        b16.update_telemetry(4, 3, 1.4);
+        b16.update_telemetry(4, 3, 1.4);
+        b16.update_telemetry(8, 5, 1.6);
+        b16.update_telemetry(8, 5, 1.6);
+        b16.update_telemetry(16, 2, 2.2);
+        b16.update_telemetry(16, 2, 2.2);
+        const bool m16_blocked0 = (b16.choose_verify_width(16, 4) == 8);
+        for (int i = 0; i < 4; ++i) b16.update_telemetry(8, 5, 1.6);
+        const bool m16_still_blocked = (b16.choose_verify_width(16, 4) == 8);
+        for (int i = 0; i < 12; ++i) b16.update_telemetry(8, 5, 1.6);
+        const bool m16_recovered = (b16.choose_verify_width(16, 4) == 16);
+        check(ok16 && has_hi_bit && m16_blocked0 && m16_still_blocked && m16_recovered,
+              "pulse_v3_m16_tree_and_bandit_isolation");
     }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
@@ -333,6 +371,8 @@ int main(int argc, char** argv) {
     run_wave11_ktiled_and_fusion_tests(g_pass, g_fail);
     extern void run_wave12_b1_roofline_tests(int& pass, int& fail);
     run_wave12_b1_roofline_tests(g_pass, g_fail);
+    extern void run_wave13_m16_exact_tests(int& pass, int& fail);
+    run_wave13_m16_exact_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

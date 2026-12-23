@@ -9,21 +9,22 @@
 
 namespace ult::runtime::ops {
 
-static constexpr int kMaxTreeNodes = 8;
+static constexpr int kMaxTreeNodes = 16;
 
 /* Device-resident tree metadata uploaded once per verify step so the ENTIRE
- * M=4 / M=8 Ult-Pulse speculative verify pass runs inside a captured CUDA Graph. */
+ * M=4 / M=8 / M=16 Ult-Pulse speculative verify pass runs inside a captured CUDA Graph. */
 struct alignas(16) DeviceTreeMeta {
-    int32_t base_pos;
-    int32_t tokens[kMaxTreeNodes];
-    int32_t win_path[kMaxTreeNodes];
-    int32_t accept_k;
-    int8_t  parent[kMaxTreeNodes];                         /* parent[0] = -1, 0 <= parent[m] < m */
-    int8_t  depth[kMaxTreeNodes];                          /* depth[0] = 0, depth[m] = depth[parent[m]] + 1 */
-    uint8_t anc_mask[kMaxTreeNodes];                       /* bit j set iff j is ancestor of m or j == m */
-    int8_t  path_slot[kMaxTreeNodes][kMaxTreeNodes];       /* path_slot[m][d] = tree node at depth d on root->m path */
-    int32_t pad[2];
+    int32_t  base_pos;
+    int32_t  tokens[kMaxTreeNodes];
+    int32_t  win_path[kMaxTreeNodes];
+    int32_t  accept_k;
+    int8_t   parent[kMaxTreeNodes];                         /* parent[0] = -1, 0 <= parent[m] < m */
+    int8_t   depth[kMaxTreeNodes];                          /* depth[0] = 0, depth[m] = depth[parent[m]] + 1 */
+    uint16_t anc_mask[kMaxTreeNodes];                       /* bit j set iff j is ancestor of m or j == m */
+    int8_t   path_slot[kMaxTreeNodes][kMaxTreeNodes];       /* path_slot[m][d] = tree node at depth d on root->m path */
+    int32_t  pad[2];
 };
+static_assert(sizeof(DeviceTreeMeta) == 464, "DeviceTreeMeta must be 464 B (29x16B)");
 
 void launch_embed_lookup_q6k_soa_tree(
     const uint8_t*        embd_soa,
@@ -121,6 +122,7 @@ struct alignas(16) DeviceCommitMeta {
     int32_t win_path[kMaxTreeNodes];
     int32_t pad[2];
 };
+static_assert(sizeof(DeviceCommitMeta) == 80, "DeviceCommitMeta must be 80 B (5x16B)");
 
 /* Alias-free ascending KV compaction: k/v[base_pos + win_path[d]] -> k/v[base_pos + d]. */
 void launch_commit_tree_kv(

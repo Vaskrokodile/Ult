@@ -330,11 +330,12 @@ int main(int argc, char** argv) {
             const double m4_s = tm4[tm4.size() / 2];
             const double p_s  = tp[tp.size() / 2];
             if (!ok_m4 || !ok_p) all_exact = false;
-            std::printf("%-18s | %9.2f | %9.2f | %9.2f | %5.2fx | %5.2fx | %s (acc=%d/%d m4=%d m8=%d fb=%d la=%d)\n",
+            std::printf("%-18s | %9.2f | %9.2f | %9.2f | %5.2fx | %5.2fx | %s (acc=%d/%d m4=%d m8=%d m16=%d fb=%d la=%d)\n",
                         c.name, b1_s, m4_s, p_s, p_s / b1_s, p_s / m4_s,
                         (ok_m4 && ok_p) ? "EXACT" : (ok_p ? "M4_DIFF" : "PULSE_DIFF"),
                         last_p.draft_accepted, last_p.draft_proposed,
-                        last_p.verify_m4_steps, last_p.verify_m8_steps, last_p.fallback_steps, last_p.lookahead_hits);
+                        last_p.verify_m4_steps, last_p.verify_m8_steps, last_p.verify_m16_steps,
+                        last_p.fallback_steps, last_p.lookahead_hits);
         }
         std::printf("===================================================================================\n");
         return all_exact ? 0 : 1;
@@ -427,11 +428,12 @@ int main(int argc, char** argv) {
         runner.generate_spec_pulse(prompt_ids, t_pulse, n_gen, pulse_ids, &pstats);
 
         const bool ok = (base_ids == pulse_ids);
-        std::printf("PULSE PARITY CHECK: %s (%zu vs %zu tokens | proposed=%d accepted=%d m4=%d m8=%d fb=%d la=%d)\n",
+        std::printf("PULSE PARITY CHECK: %s (%zu vs %zu tokens | proposed=%d accepted=%d m4=%d m8=%d m16=%d fb=%d la=%d)\n",
                     ok ? "EXACT BIT-FOR-BIT MATCH" : "MISMATCH",
                     base_ids.size(), pulse_ids.size(),
                     pstats.draft_proposed, pstats.draft_accepted,
-                    pstats.verify_m4_steps, pstats.verify_m8_steps, pstats.fallback_steps, pstats.lookahead_hits);
+                    pstats.verify_m4_steps, pstats.verify_m8_steps, pstats.verify_m16_steps,
+                    pstats.fallback_steps, pstats.lookahead_hits);
         if (!ok) {
             const size_t lim = std::min(base_ids.size(), pulse_ids.size());
             for (size_t i = 0; i < lim; ++i) {
@@ -531,8 +533,8 @@ int main(int argc, char** argv) {
         const double acc_rate = (last_pstats.draft_proposed > 0)
             ? (100.0 * static_cast<double>(last_pstats.draft_accepted) / static_cast<double>(last_pstats.draft_proposed))
             : 0.0;
-        std::printf("PULSE STATS: m4=%d | m8=%d | fallback=%d | skip=%d | proposed=%d | accepted=%d (%.1f%%) | la_hits=%d\n",
-                    last_pstats.verify_m4_steps, last_pstats.verify_m8_steps,
+        std::printf("PULSE STATS: m4=%d | m8=%d | m16=%d | fallback=%d | skip=%d | proposed=%d | accepted=%d (%.1f%%) | la_hits=%d\n",
+                    last_pstats.verify_m4_steps, last_pstats.verify_m8_steps, last_pstats.verify_m16_steps,
                     last_pstats.fallback_steps, last_pstats.bandit_skips,
                     last_pstats.draft_proposed, last_pstats.draft_accepted, acc_rate,
                     last_pstats.lookahead_hits);
@@ -560,7 +562,7 @@ int main(int argc, char** argv) {
         ofs << "  \"parity_exact\": " << ((verify_parity || verify_spec_parity || verify_pulse_parity) ? (parity_ok ? "true" : "false") : "null") << ",\n";
         ofs << "  \"draft_proposed\": " << (spec_pulse ? last_pstats.draft_proposed : last_sstats.draft_proposed) << ",\n";
         ofs << "  \"draft_accepted\": " << (spec_pulse ? last_pstats.draft_accepted : last_sstats.draft_accepted) << ",\n";
-        ofs << "  \"verify_steps\": " << (spec_pulse ? (last_pstats.verify_m4_steps + last_pstats.verify_m8_steps) : last_sstats.verify_steps) << ",\n";
+        ofs << "  \"verify_steps\": " << (spec_pulse ? (last_pstats.verify_m4_steps + last_pstats.verify_m8_steps + last_pstats.verify_m16_steps) : last_sstats.verify_steps) << ",\n";
         ofs << "  \"fallback_steps\": " << (spec_pulse ? last_pstats.fallback_steps : last_sstats.fallback_steps) << ",\n";
         ofs << "  \"median_tps\": " << median_tps << ",\n";
         ofs << "  \"min_tps\": " << p10_tps << ",\n";

@@ -146,7 +146,28 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m8(
     void*            stream
 );
 
-/* Fused Multi-Token (M in [1..8]) Q6_K_SoA LM-Head + Argmax (ZERO HBM logits write!).
+/* Multi-token (M in [1..16]) Q4_K / Q6_K_SoA GEMV reading each weight row once (2-pass register-safe). */
+ULT_API ult_status_t ult_quant_gemv_q4k_m16(
+    const BlockQ4_K* weights,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    int              out_features,
+    int              in_features,
+    int              num_tokens,
+    void*            stream
+);
+
+/* Fused Multi-Token (M in [1..16]) Q6_K_SoA LM-Head + Argmax (ZERO HBM logits write!).
  * Reads the entire LM-head weight table ONCE across all M tokens and writes out_toks[0..M-1].
  * Requires part_val / part_idx workspace of size >= M * 128. */
 ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
@@ -687,8 +708,8 @@ __device__ __forceinline__ void stage_q8_batch_int4_swiz_tile(
     }
 }
 
-/* Wave 11: Zero-division 256-thread stager for SmemQ8Int4Swiz64[MaxM] (tile_q8 <= 64).
- * Maps g = tid >> 6 (0..3), q = tid & 63 (0..63); unrolls m = g and (MaxM > 4) m = g + 4. */
+/* Wave 11/13: Zero-division 256-thread stager for SmemQ8Int4Swiz64[MaxM] (tile_q8 <= 64).
+ * Maps g = tid >> 6 (0..3), q = tid & 63 (0..63); unrolls m = bm + g for bm = 0, 4, ..., MaxM-1. */
 template <int MaxM>
 __device__ __forceinline__ void stage_q8_batch_int4_swiz_tile_256(
     const BlockQ8_1* __restrict__ src,
@@ -703,23 +724,16 @@ __device__ __forceinline__ void stage_q8_batch_int4_swiz_tile_256(
     const int q = tid & 63;
     if (q < tile_q8) {
         const int idx = swiz_ds_64(q);
-        if (g < M) {
-            const BlockQ8_1& blk = src[static_cast<size_t>(g) * static_cast<size_t>(n_q8) + q8_off + q];
-            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-            dst[g].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
-            dst[g].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
-            dst[g].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
-            dst[g].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
-        }
-        if constexpr (MaxM > 4) {
-            const int m2 = g + 4;
-            if (m2 < M) {
-                const BlockQ8_1& blk = src[static_cast<size_t>(m2) * static_cast<size_t>(n_q8) + q8_off + q];
+#pragma unroll
+        for (int bm = 0; bm < MaxM; bm += 4) {
+            const int m = bm + g;
+            if (m < M) {
+                const BlockQ8_1& blk = src[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + q8_off + q];
                 const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
-                dst[m2].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
-                dst[m2].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
-                dst[m2].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
-                dst[m2].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
+                dst[m].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+                dst[m].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+                dst[m].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
+                dst[m].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
             }
         }
     }
