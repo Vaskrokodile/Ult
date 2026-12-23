@@ -1136,9 +1136,12 @@ bool LfmRunner::record_tree_verify_ops(int M) {
     const float eps = cfg_.rms_eps;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    ops::launch_embed_lookup_q6k_soa_tree(d_embd_soa_, d_tree_meta_, d_x4_, H, cfg_.vocab_size, embd_stride_, M, st);
+    ops::launch_embed_lookup_q6k_soa_tree_rmsnorm_q8_1(
+        d_embd_soa_, d_tree_meta_, layers_[0].attn_norm,
+        d_x4_, d_xq8_4_, H, cfg_.vocab_size, embd_stride_, eps, M, st);
 
     bool pending_add = false;
+    bool norm0_ready = true;
     const float* pending_post_norm = nullptr;
 
     auto run_gemv_tree = [&](const void* w, GgmlType t, const BlockQ8_1* xq, uint16_t* out, int N, int K) -> bool {
@@ -1155,9 +1158,10 @@ bool LfmRunner::record_tree_verify_ops(int M) {
             }
             pending_add = false;
             pending_post_norm = nullptr;
-        } else {
+        } else if (!norm0_ready) {
             ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, lw.attn_norm, d_xq8_4_, H, eps, M, st);
         }
+        norm0_ready = false;
 
         if (lw.is_attn) {
             const int n_kv = cfg_.n_head_kv[static_cast<size_t>(l)];
@@ -1547,12 +1551,12 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
 
     while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
         history.push_back(cur_tok);
-        oracle.index_last(history);
 
         const int rem_gen = n_gen - produced;
         const int rem_ctx = max_ctx_ - 1 - host_pos_;
         const int max_depth_allowed = std::min({kMaxTree - 1, rem_gen - 1, rem_ctx - 1});
 
+        /* Query root candidates BEFORE oracle.index_last(history) so all kMaxSlots=8 history ends remain live! */
         const int best_n = (max_depth_allowed > 0) ? oracle.peek_best_match_n(history) : 0;
         const int allowed_nodes = std::min(kMaxTree, 1 + std::max(0, max_depth_allowed));
         const int bandit_w = (max_depth_allowed > 0) ? oracle.choose_verify_width(allowed_nodes, best_n) : 1;
@@ -1566,10 +1570,12 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         }
 
         if (n_nodes <= 1) {
+            oracle.index_last(history);
             /* Zero-sync burst fallback runs on the same stream st, so CUDA stream ordering
-             * guarantees any prior pending commit graph completes BEFORE gexec_chain_/gexec_. */
+             * guarantees any prior pending commit graph completes BEFORE gexec_chain_/gexec_.
+             * Wave 11 (Bug D fix): cap burst at 4 so LFM3 multi-branch prompts re-probe quickly. */
             if (bandit_w == 1 && oracle.in_skip_cooldown() && gexec_chain_ != nullptr && rem_gen > 1 && rem_ctx > 1) {
-                const int burst = std::min({16, std::max(4, oracle.skip_budget()), rem_gen, rem_ctx});
+                const int burst = std::min({8, std::max(4, oracle.skip_budget()), rem_gen, rem_ctx});
                 std::vector<int32_t> burst_ids;
                 const auto sb0 = std::chrono::steady_clock::now();
                 const int32_t after = generate_greedy_async(cur_tok, burst, burst_ids, burst);
@@ -1603,7 +1609,22 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             out_tokens.push_back(cur_tok);
             ++produced;
             if (stats) ++stats->fallback_steps;
-            cur_tok = step_token(cur_tok, true);
+            if (gexec_chain_ && !state_dirty_ && host_pos_ < max_ctx_ - 1) {
+                /* Wave 11: Pinned scalar + no-logits gexec_chain_ single-token B=1 fallback! */
+                h_arg_pinned_[0] = cur_tok;
+                if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess ||
+                    cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) != cudaSuccess ||
+                    cudaMemcpyAsync(h_arg_pinned_, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    state_dirty_ = true;
+                    break;
+                }
+                ++host_pos_;
+                cur_tok = h_arg_pinned_[0];
+            } else {
+                cur_tok = step_token(cur_tok, true);
+            }
             const auto sb1 = std::chrono::steady_clock::now();
             if (!state_dirty_) {
                 flush_prev_telemetry();
@@ -1647,6 +1668,8 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             state_dirty_ = true;
             return cfg_.eos_id;
         }
+        /* Overlap root automaton indexing with GPU tree verify execution! */
+        oracle.index_last(history);
         /* SYNC #1 — the ONLY host-device sync per verify step! */
         if (cudaStreamSynchronize(st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
 
@@ -1656,30 +1679,11 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         /* Lossless greedy verification walk strictly inside active nodes [0..n_nodes-1]. */
         int32_t next_tok = UltPulseOracle::walk_winning_path(meta, n_nodes, h_arg_pinned_);
 
-        /* Harvest FREE exact target-model transitions from ALL verified nodes (including root & rejected branches!). */
-        const int hlen = static_cast<int>(history.size());
-        harvest_ctx_tail(h_arg_pinned_[0]);
-        for (int m = 1; m < n_nodes; ++m) {
-            int rev[kMaxTree];
-            int rlen = 0;
-            for (int p = m; p >= 0 && rlen < 4; p = meta.parent[p]) rev[rlen++] = p;
-            int clen = 0;
-            const int need_hist = std::max(0, 4 - rlen);
-            const int h_start = std::max(0, hlen - 1 - need_hist);
-            for (int hi = h_start; hi < hlen - 1 && clen < 4; ++hi) {
-                ctx_buf[clen++] = history[static_cast<size_t>(hi)];
-            }
-            for (int i = rlen - 1; i >= 0 && clen < 4; --i) {
-                ctx_buf[clen++] = meta.tokens[rev[i]];
-            }
-            if (oracle.harvest_transition(ctx_buf, clen, h_arg_pinned_[m]) && stats) ++stats->lookahead_stored;
-        }
-
-        /* Clamp winning path at exact EOS / n_gen boundary before committing state. */
+        /* Clamp winning path at exact EOS / n_gen boundary and launch ASYNC commit graph IMMEDIATELY
+         * (with cudaStreamQuery kick) so GPU commits while CPU harvests transitions & indexes! */
         bool hit_eos = false;
         int commit_k = 1;
-        out_tokens.push_back(cur_tok);
-        ++produced;
+        int prod_after_root = produced + 1;
         for (int d = 1; d < meta.accept_k; ++d) {
             const int wn = meta.win_path[d];
             const int32_t dt = meta.tokens[wn];
@@ -1687,12 +1691,8 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
                 hit_eos = true;
                 break;
             }
-            if (produced >= n_gen) break;
-            if (stats && (la_mask & static_cast<uint8_t>(1u << wn)) != 0) ++stats->lookahead_hits;
-            history.push_back(dt);
-            oracle.index_last(history);
-            out_tokens.push_back(dt);
-            ++produced;
+            if (prod_after_root >= n_gen) break;
+            ++prod_after_root;
             ++commit_k;
         }
         meta.accept_k = commit_k;
@@ -1717,12 +1717,44 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             state_dirty_ = true;
             return cfg_.eos_id;
         }
+        (void)cudaStreamQuery(st); /* Flush WDDM doorbell so GPU commit overlaps CPU harvest below. */
         host_pos_ = base_pos + commit_k;
         prev_slot = slot;
         prev_graph_m = graph_m;
         prev_commit_k = commit_k;
         has_prev_verify = true;
         pending_commit_sync = true;
+
+        /* Harvest FREE exact target-model transitions from ALL verified nodes (including root & rejected branches!). */
+        const int hlen = static_cast<int>(history.size());
+        harvest_ctx_tail(h_arg_pinned_[0]);
+        for (int m = 1; m < n_nodes; ++m) {
+            int rev[kMaxTree];
+            int rlen = 0;
+            for (int p = m; p >= 0 && rlen < 4; p = meta.parent[p]) rev[rlen++] = p;
+            int clen = 0;
+            const int need_hist = std::max(0, 4 - rlen);
+            const int h_start = std::max(0, hlen - 1 - need_hist);
+            for (int hi = h_start; hi < hlen - 1 && clen < 4; ++hi) {
+                ctx_buf[clen++] = history[static_cast<size_t>(hi)];
+            }
+            for (int i = rlen - 1; i >= 0 && clen < 4; --i) {
+                ctx_buf[clen++] = meta.tokens[rev[i]];
+            }
+            if (oracle.harvest_transition(ctx_buf, clen, h_arg_pinned_[m]) && stats) ++stats->lookahead_stored;
+        }
+
+        out_tokens.push_back(cur_tok);
+        ++produced;
+        for (int d = 1; d < commit_k; ++d) {
+            const int wn = meta.win_path[d];
+            const int32_t dt = meta.tokens[wn];
+            if (stats && (la_mask & static_cast<uint8_t>(1u << wn)) != 0) ++stats->lookahead_hits;
+            history.push_back(dt);
+            oracle.index_last(history);
+            out_tokens.push_back(dt);
+            ++produced;
+        }
 
         if (stats) {
             if (graph_m == 4) ++stats->verify_m4_steps;

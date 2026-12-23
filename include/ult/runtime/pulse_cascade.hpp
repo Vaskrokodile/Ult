@@ -30,7 +30,7 @@ public:
     static constexpr size_t kLookaheadCap = 8192;  /* power of 2 */
     static constexpr int    kMaxN         = 10;
     static constexpr int    kMinN         = 2;
-    static constexpr int    kMaxSlots     = 4;     /* up to 4 candidate ends per key */
+    static constexpr int    kMaxSlots     = 8;     /* up to 8 candidate ends per key */
 
     UltPulseOracle();
 
@@ -105,9 +105,9 @@ private:
     };
     struct LookaheadEntry {
         uint64_t hash = 0;
-        int32_t  next_tok = -1;
+        int32_t  next_tok[2] = {-1, -1};
         uint8_t  len = 0;
-        uint8_t  hits = 0;
+        uint8_t  hits[2] = {0, 0};
     };
 
     static uint64_t hash_tokens(const int32_t* p, int n);
@@ -119,10 +119,10 @@ private:
     std::vector<AutomatonEntry> table_;
     std::vector<LookaheadEntry> la_table_;
 
-    /* Adaptive throughput bandit EWMA telemetry */
+    /* Adaptive throughput bandit EWMA telemetry (Wave 11: scale-invariant priors) */
     double ewma_ms_b1_   = 1.0;
-    double ewma_ms_m4_   = 1.5;
-    double ewma_ms_m8_   = 2.6;
+    double ewma_ms_m4_   = 1.35;
+    double ewma_ms_m8_   = 1.60;
     double ewma_acc_m4_  = 2.5;
     double ewma_acc_m8_  = 4.0;
     int    seen_b1_      = 0;

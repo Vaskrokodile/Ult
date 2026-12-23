@@ -458,6 +458,13 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
     BlockQ8_1*      q_row = out_q8 + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
 
     float inv_post = 1.0f;
+    float r0_0 = 0.0f, r0_1 = 0.0f, r0_2 = 0.0f, r0_3 = 0.0f;
+    float r1_0 = 0.0f, r1_1 = 0.0f, r1_2 = 0.0f, r1_3 = 0.0f;
+    const bool use_reg_p = FusePostNorm && FuseResidual && (n_embd <= 2048) &&
+                           ((n_embd & 1) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(a_row) & 3u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(b_row) & 3u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(o_row) & 3u) == 0u);
     if constexpr (FusePostNorm) {
         float sqp = 0.0f;
         const bool vec_p = ((n_embd & 1) == 0) &&
@@ -465,11 +472,19 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
         if (vec_p) {
             const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_row);
             const int n2 = n_embd >> 1;
-            for (int i2 = tid; i2 < n2; i2 += 256) {
+            int k_it = 0;
+            for (int i2 = tid; i2 < n2; i2 += 256, ++k_it) {
                 const uint32_t pk = b2[i2];
                 const float bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk & 0xFFFFu)));
                 const float bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk >> 16)));
-                if (n_embd <= 2048) { s_x[i2 * 2] = bv0; s_x[i2 * 2 + 1] = bv1; }
+                if (use_reg_p) {
+                    if (k_it == 0)      { r0_0 = bv0; r1_0 = bv1; }
+                    else if (k_it == 1) { r0_1 = bv0; r1_1 = bv1; }
+                    else if (k_it == 2) { r0_2 = bv0; r1_2 = bv1; }
+                    else                { r0_3 = bv0; r1_3 = bv1; }
+                } else if (n_embd <= 2048) {
+                    s_x[i2 * 2] = bv0; s_x[i2 * 2 + 1] = bv1;
+                }
                 sqp = fmaf(bv0, bv0, fmaf(bv1, bv1, sqp));
             }
         } else {
@@ -504,18 +519,30 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
         const uint32_t* b2 = FuseResidual ? reinterpret_cast<const uint32_t*>(b_row) : nullptr;
         uint32_t*       o2 = FuseResidual ? reinterpret_cast<uint32_t*>(o_row) : nullptr;
         const int n2 = n_embd >> 1;
-        for (int i2 = tid; i2 < n2; i2 += 256) {
+        int k_it = 0;
+        for (int i2 = tid; i2 < n2; i2 += 256, ++k_it) {
             const uint32_t ap = a2[i2];
             float v0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap & 0xFFFFu)));
             float v1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap >> 16)));
             if constexpr (FuseResidual) {
                 float bv0, bv1;
                 if constexpr (FusePostNorm) {
-                    const uint32_t bp = (n_embd <= 2048) ? 0u : b2[i2];
-                    const float rb0 = (n_embd <= 2048) ? s_x[i2 * 2] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
-                    const float rb1 = (n_embd <= 2048) ? s_x[i2 * 2 + 1] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2]))));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2 + 1]))));
+                    float rb0, rb1;
+                    if (use_reg_p) {
+                        if (k_it == 0)      { rb0 = r0_0; rb1 = r1_0; }
+                        else if (k_it == 1) { rb0 = r0_1; rb1 = r1_1; }
+                        else if (k_it == 2) { rb0 = r0_2; rb1 = r1_2; }
+                        else                { rb0 = r0_3; rb1 = r1_3; }
+                    } else if (n_embd <= 2048) {
+                        rb0 = s_x[i2 * 2];
+                        rb1 = s_x[i2 * 2 + 1];
+                    } else {
+                        const uint32_t bp = b2[i2];
+                        rb0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
+                        rb1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
+                    }
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2)))));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1)))));
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
@@ -538,7 +565,7 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
             if constexpr (FuseResidual) {
                 float bv = FusePostNorm
                     ? ((n_embd <= 2048 ? s_x[i] : ult::finite_or_zero(ult::bf16_to_f32(b_row[i])))
-                       * inv_post * ult::finite_or_zero(w_post_f32[i]))
+                       * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i)))
                     : ult::finite_or_zero(ult::bf16_to_f32(b_row[i]));
                 if constexpr (FusePostNorm) {
                     bv = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(bv)));
@@ -571,7 +598,7 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
         const float h = (n_embd <= 2048)
             ? s_x[idx]
             : ult::finite_or_zero(ult::bf16_to_f32(FuseResidual ? o_row[idx] : a_row[idx]));
-        const float x = ult::finite_or_zero(h * inv_rms * ult::finite_or_zero(w_next_f32[idx]));
+        const float x = ult::finite_or_zero(h * inv_rms * ult::finite_or_zero(__ldg(w_next_f32 + idx)));
         ult::quant::warp_quantize_q8_1(x, lid, q_row + blk);
     }
 }
@@ -695,7 +722,7 @@ void fused_qkv_gate_gemv_m4_kernel(
  *   - SmallK == true  (K <= 1024): SmemQ8Int4Swiz32[4] + s_out = 5,632 B, 16-lane (8 sub-warps x 4 rows).
  *   - SmallK == false (K <= 2048): SmemQ8Int4Swiz64[4] + s_out = 10,752 B, 32-lane (4 warps x 8 rows). */
 template <bool SmallK>
-__global__ __launch_bounds__(kGemvThreads, SmallK ? 6 : 4)
+__global__ __launch_bounds__(kGemvThreads, SmallK ? 6 : 5)
 void gemv_q4k_swiglu_q8_1_m4_kernel(
     const BlockQ4_K* __restrict__ w_gate,
     const BlockQ4_K* __restrict__ w_up,
@@ -916,10 +943,9 @@ void gemv_q4k_swiglu_q8_1_m4_kernel(
     }
 }
 
-/* 5. Sequential-Exact Batched ShortConv Ring Buffer + Snapshot + bx log (1 launch!).
- * Optionally snapshots initial state into `snap_out` and records `bx[m, i]` into `bx_out`
- * so speculative verify rollback can restore any prefix k in [0..M] in O(1) launches. */
-__global__ __launch_bounds__(256, 4)
+/* 5. Wave 11: 32-Thread (1 warp = 1 Q8_1 block = 32/64 CTAs across all 28 SMs!)
+ * Sequential-Exact Batched ShortConv Ring Buffer + L==3 register-hoisted fast path. */
+__global__ __launch_bounds__(32, 16)
 void shortconv_gated_q8_1_ring_batch_kernel(
     const uint16_t* __restrict__ bcx,
     const float*    __restrict__ w_conv,
@@ -932,16 +958,43 @@ void shortconv_gated_q8_1_ring_batch_kernel(
     int                          L,
     int                          M
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lid = tid & 31;
-    const int blk = static_cast<int>(blockIdx.x) * 8 + wid;
+    const int lid = static_cast<int>(threadIdx.x);
+    const int blk = static_cast<int>(blockIdx.x);
     const int i   = (blk << 5) + lid;
     if (L <= 0 || H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
 
     const int hist_len = L - 1;
     const int n_q8     = H >> 5;
     const float* wc    = w_conv + static_cast<size_t>(i) * static_cast<size_t>(L);
+
+    if (L == 3) {
+        float st0 = state[i];
+        float st1 = state[static_cast<size_t>(H) + i];
+        if (snap_out != nullptr) {
+            snap_out[i] = st0;
+            snap_out[static_cast<size_t>(H) + i] = st1;
+        }
+        const float w0 = __ldg(wc + 0), w1 = __ldg(wc + 1), w2 = __ldg(wc + 2);
+        for (int m = 0; m < M; ++m) {
+            const uint16_t* bcx_m = bcx + static_cast<size_t>(m) * static_cast<size_t>(3 * H);
+            const float b_g = ult::bf16_to_f32(__ldg(bcx_m + i));
+            const float c_g = ult::bf16_to_f32(__ldg(bcx_m + H + i));
+            const float x_v = ult::bf16_to_f32(__ldg(bcx_m + 2 * H + i));
+            const float bx  = b_g * x_v;
+            if (bx_out != nullptr) {
+                bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i] = bx;
+            }
+            const int cur_slot = (base_pos + m) & 1;
+            const float t0 = (cur_slot == 0) ? st0 : st1;
+            const float t1 = (cur_slot == 0) ? st1 : st0;
+            const float acc = fmaf(bx, w2, fmaf(t1, w1, fmaf(t0, w0, 0.0f)));
+            if (cur_slot == 0) st0 = bx; else st1 = bx;
+            ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
+        }
+        state[i] = st0;
+        state[static_cast<size_t>(H) + i] = st1;
+        return;
+    }
 
     if (hist_len > 0 && snap_out != nullptr) {
         for (int k = 0; k < hist_len; ++k) {
@@ -952,9 +1005,9 @@ void shortconv_gated_q8_1_ring_batch_kernel(
 
     for (int m = 0; m < M; ++m) {
         const uint16_t* bcx_m = bcx + static_cast<size_t>(m) * static_cast<size_t>(3 * H);
-        const float b_g = ult::bf16_to_f32(bcx_m[i]);
-        const float c_g = ult::bf16_to_f32(bcx_m[H + i]);
-        const float x_v = ult::bf16_to_f32(bcx_m[2 * H + i]);
+        const float b_g = ult::bf16_to_f32(__ldg(bcx_m + i));
+        const float c_g = ult::bf16_to_f32(__ldg(bcx_m + H + i));
+        const float x_v = ult::bf16_to_f32(__ldg(bcx_m + 2 * H + i));
         const float bx  = b_g * x_v;
         if (bx_out != nullptr) {
             bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i] = bx;
@@ -966,12 +1019,12 @@ void shortconv_gated_q8_1_ring_batch_kernel(
             const int cur_slot = ((pos % hist_len) + hist_len) % hist_len;
             for (int k = 0; k < hist_len; ++k) {
                 const int slot = (cur_slot + k) % hist_len;
-                acc = fmaf(state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i], wc[k], acc);
+                acc = fmaf(state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i], __ldg(wc + k), acc);
             }
-            acc = fmaf(bx, wc[hist_len], acc);
+            acc = fmaf(bx, __ldg(wc + hist_len), acc);
             state[static_cast<size_t>(cur_slot) * static_cast<size_t>(H) + i] = bx;
         } else {
-            acc = bx * wc[0];
+            acc = bx * __ldg(wc + 0);
         }
         ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
     }
@@ -1668,6 +1721,8 @@ void launch_postnorm_res_rmsnorm_f32w_q8_1_batch(const uint16_t* a, const uint16
 }
 
 inline int gpu_sm_count_batch();
+template <int Tag, typename KernelFn>
+inline void enable_max_smem_carveout_once_b(KernelFn fn);
 
 void launch_fused_qkv_gate_gemv_m4(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa,
                                    const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k,
@@ -1689,6 +1744,7 @@ void launch_fused_qkv_gate_gemv_m4(const BlockQ4_K* wq, const BlockQ4_K* wk, con
         const int raw_gx = (total + 3) / 4;
         const int cap = sms * 6;
         const int gx = (raw_gx < cap) ? raw_gx : cap;
+        enable_max_smem_carveout_once_b<4>(fused_qkv_gate_gemv_m4_kernel<false>);
         fused_qkv_gate_gemv_m4_kernel<false><<<gx, kGemvThreads, 0, s>>>(
             wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks, M);
     }
@@ -2503,8 +2559,9 @@ void launch_q4k_swiglu_q8_1_m4(const BlockQ4_K* wg, const BlockQ4_K* wu, const B
         const int gx = (n_out_blks < cap) ? n_out_blks : cap;
         gemv_q4k_swiglu_q8_1_m4_kernel<true><<<gx, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
     } else {
-        const int cap = sms * 6;
+        const int cap = sms * 5;
         const int gx = (n_out_blks < cap) ? n_out_blks : cap;
+        enable_max_smem_carveout_once_b<5>(gemv_q4k_swiglu_q8_1_m4_kernel<false>);
         gemv_q4k_swiglu_q8_1_m4_kernel<false><<<gx, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
     }
 }
@@ -2560,8 +2617,8 @@ void launch_q4k_swiglu_q8_1_m8(const BlockQ4_K* wg, const BlockQ4_K* wu, const B
 void launch_shortconv_gated_q8_1_ring_batch(const uint16_t* bcx, const float* w_conv, float* state,
                                             float* snap_out, float* bx_out, BlockQ8_1* out_q8,
                                             int base_pos, int H, int L, int M, cudaStream_t s) {
-    const int gx = (H + 255) / 256;
-    shortconv_gated_q8_1_ring_batch_kernel<<<gx, 256, 0, s>>>(bcx, w_conv, state, snap_out, bx_out, out_q8, base_pos, H, L, M);
+    if (H <= 0 || (H & 31) != 0) return;
+    shortconv_gated_q8_1_ring_batch_kernel<<<H >> 5, 32, 0, s>>>(bcx, w_conv, state, snap_out, bx_out, out_q8, base_pos, H, L, M);
 }
 
 void launch_shortconv_rollback_replay(const float* snap_in, const float* bx_in, float* state,

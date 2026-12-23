@@ -288,6 +288,13 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
     const int lid = tid & 31;
 
     float inv_post = 1.0f;
+    float r0_0 = 0.0f, r0_1 = 0.0f, r0_2 = 0.0f, r0_3 = 0.0f;
+    float r1_0 = 0.0f, r1_1 = 0.0f, r1_2 = 0.0f, r1_3 = 0.0f;
+    const bool use_reg_p = FusePostNorm && FuseResidual && (n_embd <= 2048) &&
+                           ((n_embd & 1) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(a_bf16) & 3u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(b_bf16) & 3u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(out_resid_bf16) & 3u) == 0u);
     if constexpr (FusePostNorm) {
         float sqp = 0.0f;
         const bool vec_p = ((n_embd & 1) == 0) &&
@@ -295,11 +302,19 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
         if (vec_p) {
             const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_bf16);
             const int n2 = n_embd >> 1;
-            for (int i2 = tid; i2 < n2; i2 += 256) {
+            int k_it = 0;
+            for (int i2 = tid; i2 < n2; i2 += 256, ++k_it) {
                 const uint32_t pk = b2[i2];
                 const float bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk & 0xFFFFu)));
                 const float bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(pk >> 16)));
-                if (n_embd <= 2048) { s_x[i2 * 2] = bv0; s_x[i2 * 2 + 1] = bv1; }
+                if (use_reg_p) {
+                    if (k_it == 0)      { r0_0 = bv0; r1_0 = bv1; }
+                    else if (k_it == 1) { r0_1 = bv0; r1_1 = bv1; }
+                    else if (k_it == 2) { r0_2 = bv0; r1_2 = bv1; }
+                    else                { r0_3 = bv0; r1_3 = bv1; }
+                } else if (n_embd <= 2048) {
+                    s_x[i2 * 2] = bv0; s_x[i2 * 2 + 1] = bv1;
+                }
                 sqp = fmaf(bv0, bv0, fmaf(bv1, bv1, sqp));
             }
         } else {
@@ -334,18 +349,30 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
         const uint32_t* b2 = FuseResidual ? reinterpret_cast<const uint32_t*>(b_bf16) : nullptr;
         uint32_t*       o2 = FuseResidual ? reinterpret_cast<uint32_t*>(out_resid_bf16) : nullptr;
         const int n2 = n_embd >> 1;
-        for (int i2 = tid; i2 < n2; i2 += 256) {
+        int k_it = 0;
+        for (int i2 = tid; i2 < n2; i2 += 256, ++k_it) {
             const uint32_t ap = a2[i2];
             float v0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap & 0xFFFFu)));
             float v1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(ap >> 16)));
             if constexpr (FuseResidual) {
                 float bv0, bv1;
                 if constexpr (FusePostNorm) {
-                    const uint32_t bp = (n_embd <= 2048) ? 0u : b2[i2];
-                    const float rb0 = (n_embd <= 2048) ? s_x[i2 * 2] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
-                    const float rb1 = (n_embd <= 2048) ? s_x[i2 * 2 + 1] : ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2]))));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(w_post_f32[i2 * 2 + 1]))));
+                    float rb0, rb1;
+                    if (use_reg_p) {
+                        if (k_it == 0)      { rb0 = r0_0; rb1 = r1_0; }
+                        else if (k_it == 1) { rb0 = r0_1; rb1 = r1_1; }
+                        else if (k_it == 2) { rb0 = r0_2; rb1 = r1_2; }
+                        else                { rb0 = r0_3; rb1 = r1_3; }
+                    } else if (n_embd <= 2048) {
+                        rb0 = s_x[i2 * 2];
+                        rb1 = s_x[i2 * 2 + 1];
+                    } else {
+                        const uint32_t bp = b2[i2];
+                        rb0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
+                        rb1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
+                    }
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2)))));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1)))));
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
@@ -368,7 +395,7 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
             if constexpr (FuseResidual) {
                 float bv = FusePostNorm
                     ? ((n_embd <= 2048 ? s_x[i] : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i])))
-                       * inv_post * ult::finite_or_zero(w_post_f32[i]))
+                       * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i)))
                     : ult::finite_or_zero(ult::bf16_to_f32(b_bf16[i]));
                 if constexpr (FusePostNorm) {
                     bv = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(bv)));
@@ -403,14 +430,14 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
         const float h = (n_embd <= 2048)
             ? s_x[idx]
             : ult::finite_or_zero(ult::bf16_to_f32(FuseResidual ? out_resid_bf16[idx] : a_bf16[idx]));
-        const float x = ult::finite_or_zero(h * inv_rms * ult::finite_or_zero(w_next_f32[idx]));
+        const float x = ult::finite_or_zero(h * inv_rms * ult::finite_or_zero(__ldg(w_next_f32 + idx)));
         ult::quant::warp_quantize_q8_1(x, lid, out_q8 + blk);
     }
 }
 
-/* 3. Coalesced [L-1, H] Ring-Buffer ShortConv + Fused BlockQ8_1 Quantization (1 launch!).
- * Reads all (L-1) history taps BEFORE writing cur_slot (proven in Formal.RopeLutAndRotation). */
-__global__ __launch_bounds__(256, 4)
+/* 3. Wave 11: 32-Thread (1 warp = 1 Q8_1 block = 32/64 CTAs saturating all 28 SMs!)
+ * Coalesced [L-1, H] Ring-Buffer ShortConv + Fused BlockQ8_1 Quantization. */
+__global__ __launch_bounds__(32, 16)
 void shortconv_gated_q8_1_ring_kernel(
     const uint16_t* __restrict__ bcx,
     const float*    __restrict__ w_conv, /* [H, L] */
@@ -420,16 +447,14 @@ void shortconv_gated_q8_1_ring_kernel(
     int                          H,
     int                          L
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lid = tid & 31;
-    const int blk = static_cast<int>(blockIdx.x) * 8 + wid;
+    const int lid = static_cast<int>(threadIdx.x);
+    const int blk = static_cast<int>(blockIdx.x);
     const int i   = (blk << 5) + lid;
     if (L <= 0 || H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
 
-    const float b_g = ult::bf16_to_f32(bcx[i]);
-    const float c_g = ult::bf16_to_f32(bcx[H + i]);
-    const float x_v = ult::bf16_to_f32(bcx[2 * H + i]);
+    const float b_g = ult::bf16_to_f32(__ldg(bcx + i));
+    const float c_g = ult::bf16_to_f32(__ldg(bcx + H + i));
+    const float x_v = ult::bf16_to_f32(__ldg(bcx + 2 * H + i));
     const float bx  = b_g * x_v;
 
     const int hist_len = L - 1;
@@ -439,15 +464,14 @@ void shortconv_gated_q8_1_ring_kernel(
     if (hist_len > 0) {
         const int pos = *d_pos;
         const int cur_slot = ((pos % hist_len) + hist_len) % hist_len;
-        /* Read oldest -> newest history BEFORE overwriting cur_slot (oldest = cur_slot). */
         for (int k = 0; k < hist_len; ++k) {
             const int slot = (cur_slot + k) % hist_len;
-            acc = fmaf(state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i], wc[k], acc);
+            acc = fmaf(state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i], __ldg(wc + k), acc);
         }
-        acc = fmaf(bx, wc[hist_len], acc);
+        acc = fmaf(bx, __ldg(wc + hist_len), acc);
         state[static_cast<size_t>(cur_slot) * static_cast<size_t>(H) + i] = bx;
     } else {
-        acc = bx * wc[0];
+        acc = bx * __ldg(wc + 0);
     }
 
     ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + blk);
@@ -480,6 +504,83 @@ void qk_norm_rope_lut_kv_write_kernel(
     const int tid  = static_cast<int>(threadIdx.x);
     const int half = head_dim >> 1;
     const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(half);
+
+    if (head_dim == 64 || head_dim == 128) {
+        if (h < n_q) {
+            uint16_t* qh = q_bf16 + h * head_dim;
+            const float q0 = ult::bf16_to_f32(qh[tid]);
+            const float q1 = ult::bf16_to_f32(qh[tid + half]);
+            float sq = fmaf(q0, q0, 0.0f);
+            float q2 = 0.0f, q3 = 0.0f;
+            if (head_dim == 128) {
+                q2 = ult::bf16_to_f32(qh[tid + 32]);
+                q3 = ult::bf16_to_f32(qh[tid + 96]);
+                sq = fmaf(q2, q2, sq);
+            }
+            sq = fmaf(q1, q1, sq);
+            if (head_dim == 128) {
+                sq = fmaf(q3, q3, sq);
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            {
+                const float x0 = q0 * inv * __ldg(q_norm_w + tid);
+                const float x1 = q1 * inv * __ldg(q_norm_w + tid + half);
+                const float2 cs = __ldg(cs_row + tid);
+                qh[tid]        = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                qh[tid + half] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+            }
+            if (head_dim == 128) {
+                const float x0 = q2 * inv * __ldg(q_norm_w + tid + 32);
+                const float x1 = q3 * inv * __ldg(q_norm_w + tid + 96);
+                const float2 cs = __ldg(cs_row + tid + 32);
+                qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                qh[tid + 96] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+            }
+        } else {
+            const int kv = h - n_q;
+            if (kv >= n_kv) return;
+            const uint16_t* kh = k_bf16 + kv * head_dim;
+            const uint16_t* vh = v_bf16 + kv * head_dim;
+            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+
+            const float k0 = ult::bf16_to_f32(__ldg(kh + tid));
+            const float k1 = ult::bf16_to_f32(__ldg(kh + tid + half));
+            float sq = fmaf(k0, k0, 0.0f);
+            float k2 = 0.0f, k3 = 0.0f;
+            if (head_dim == 128) {
+                k2 = ult::bf16_to_f32(__ldg(kh + tid + 32));
+                k3 = ult::bf16_to_f32(__ldg(kh + tid + 96));
+                sq = fmaf(k2, k2, sq);
+            }
+            sq = fmaf(k1, k1, sq);
+            if (head_dim == 128) {
+                sq = fmaf(k3, k3, sq);
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            {
+                const float x0 = k0 * inv * __ldg(k_norm_w + tid);
+                const float x1 = k1 * inv * __ldg(k_norm_w + tid + half);
+                const float2 cs = __ldg(cs_row + tid);
+                kd[tid]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                kd[tid + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                vd[tid]        = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
+                vd[tid + half] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + half)));
+            }
+            if (head_dim == 128) {
+                const float x0 = k2 * inv * __ldg(k_norm_w + tid + 32);
+                const float x1 = k3 * inv * __ldg(k_norm_w + tid + 96);
+                const float2 cs = __ldg(cs_row + tid + 32);
+                kd[tid + 32] = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                kd[tid + 96] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
+                vd[tid + 96] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 96)));
+            }
+        }
+        return;
+    }
 
     if (h < n_q) {
         uint16_t* qh = q_bf16 + h * head_dim;
@@ -1768,7 +1869,8 @@ void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b,
     fused_norm_res_rmsnorm_q8_1_kernel<true, true><<<1, 256, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, n, eps);
 }
 void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8, const int32_t* d_pos, int H, int L, cudaStream_t s) {
-    shortconv_gated_q8_1_ring_kernel<<<(H + 255) / 256, 256, 0, s>>>(bcx, w, st, out_q8, d_pos, H, L);
+    if (H <= 0 || (H & 31) != 0) return;
+    shortconv_gated_q8_1_ring_kernel<<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H, L);
 }
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s) {
     qk_norm_rope_lut_kv_write_kernel<<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, d_pos, max_ctx, n_q, n_kv, hd, eps);
@@ -1784,13 +1886,15 @@ void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const 
     const int total = dim_q + 2 * dim_kv + dim_gate;
     if (total <= 0) return;
     const int n_blocks = K >> 8;
-    const int cap = ops_gpu_sm_count() * 8;
+    const int sms = ops_gpu_sm_count();
     if (n_blocks <= 4) {
+        const int cap = sms * 8;
         const int raw_gx = (total + 7) / 8;
         const int gx = (raw_gx > cap) ? cap : raw_gx;
         fused_qkv_gate_gemv_kernel<true><<<gx, kGemvThreads, 0, s>>>(
             wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks);
     } else {
+        const int cap = sms * 6;
         const int raw_gx = (total + 3) / 4;
         const int gx = (raw_gx > cap) ? cap : raw_gx;
         fused_qkv_gate_gemv_kernel<false><<<gx, kGemvThreads, 0, s>>>(

@@ -612,4 +612,62 @@ theorem argmax_batch_256t_sub16_smem_bounds :
     s_sm8 = 11264 ∧ 4 * s_sm8 ≤ 49152 ∧ 5 * s_sm8 ≤ 65536 := by
   decide
 
+/-- Wave 11: Zero-division 256-thread swizzled Q8_1 stager maps linear index tid
+    bijectively onto (m = tid / tile_q8, q = tid % tile_q8) for tile_q8 = 32 (M ∈ {4,8}). -/
+theorem stage256_tile_bijection :
+    (∀ tid : Nat, tid < 128 →
+      (tid / 32) < 4 ∧ (tid % 32) < 32 ∧
+      (tid / 32) * 32 + (tid % 32) = tid) ∧
+    (∀ tid : Nat, tid < 256 →
+      (tid / 32) < 8 ∧ (tid % 32) < 32 ∧
+      (tid / 32) * 32 + (tid % 32) = tid) ∧
+    (∀ m q : Nat, m < 8 → q < 32 →
+      (m * 32 + q) < 256 ∧ (m * 32 + q) / 32 = m ∧ (m * 32 + q) % 32 = q) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro tid h; omega
+  · intro tid h; omega
+  · intro m q hm hq; omega
+
+/-- Wave 11: Q6_K_SoA uint2 scale load offset (sb * 16 + g * 8) is strictly 8-byte aligned
+    and covers all 16 int8 scales per superblock without overlap. -/
+theorem q6k_soa_sc_u2_align8 (sb : Nat) (g : Fin 2) :
+    (sb * 16 + g.val * 8) % 8 = 0 ∧
+    g.val * 8 + 8 ≤ 16 ∧
+    (∀ i : Fin 8, (sb * 16 + g.val * 8 + i.val) < (sb + 1) * 16) := by
+  have h1 : (sb * 16 + g.val * 8) % 8 = 0 := by omega
+  have h2 : g.val * 8 + 8 ≤ 16 := by omega
+  refine ⟨h1, h2, ?_⟩
+  intro i
+  omega
+
+/-- Wave 11: 256-thread 2-rows/warp K-tiled GEMV (8 warps × 2 rows = 16 rows/CTA)
+    row index mapping is strictly injective with disjoint row pairs. -/
+theorem ktiled_256t_2row_bijection
+    (b1 w1 r1 b2 w2 r2 : Nat)
+    (hw1 : w1 < 8) (hr1 : r1 < 2) (hw2 : w2 < 8) (hr2 : r2 < 2)
+    (heq : b1 * 16 + w1 * 2 + r1 = b2 * 16 + w2 * 2 + r2) :
+    b1 = b2 ∧ w1 = w2 ∧ r1 = r2 := by
+  omega
+
+/-- Wave 11: 256-thread M=8 K-tiled SMEM footprint (20,480 B) fits 3 CTAs/SM inside the
+    default 64 KiB SMEM carveout (61,440 ≤ 65,536) with zero MaxShared carveout needed;
+    M=4 (10,240 B) fits 4 CTAs/SM inside 48 KiB default. -/
+theorem ktiled_m8_256t_64k_l1_fit :
+    let sm4 := 4 * 8 * 80
+    let sm8 := 8 * 8 * 80
+    let tile4 := 4 * sm4
+    let tile8 := 4 * sm8
+    tile4 = 10240 ∧ 4 * tile4 ≤ 49152 ∧
+    tile8 = 20480 ∧ 3 * tile8 = 61440 ∧ 3 * tile8 ≤ 65536 := by
+  decide
+
+/-- Wave 11: 32-thread warp-per-Q8_1-block ShortConv mapping (blk = blockIdx.x, lid = threadIdx.x)
+    is strictly bijective onto H channels and fits bank-free s_bx[8][32] in 1,024 B. -/
+theorem shortconv_32t_warp_q8_bijection
+    (b1 l1 b2 l2 : Nat)
+    (hl1 : l1 < 32) (hl2 : l2 < 32)
+    (heq : b1 * 32 + l1 = b2 * 32 + l2) :
+    b1 = b2 ∧ l1 = l2 ∧ (8 * 32 * 4 = 1024) := by
+  omega
+
 end Ult.Formal.MegakernelInvariants

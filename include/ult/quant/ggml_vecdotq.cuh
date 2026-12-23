@@ -650,6 +650,44 @@ __device__ __forceinline__ void stage_q8_batch_int4_swiz_tile(
     }
 }
 
+/* Wave 11: Zero-division 256-thread stager for SmemQ8Int4Swiz64[MaxM] (tile_q8 <= 64).
+ * Maps g = tid >> 6 (0..3), q = tid & 63 (0..63); unrolls m = g and (MaxM > 4) m = g + 4. */
+template <int MaxM>
+__device__ __forceinline__ void stage_q8_batch_int4_swiz_tile_256(
+    const BlockQ8_1* __restrict__ src,
+    SmemQ8Int4Swiz64              dst[MaxM],
+    int                           n_q8,
+    int                           q8_off,
+    int                           tile_q8,
+    int                           M,
+    int                           tid
+) {
+    const int g = tid >> 6;
+    const int q = tid & 63;
+    if (q < tile_q8) {
+        const int idx = swiz_ds_64(q);
+        if (g < M) {
+            const BlockQ8_1& blk = src[static_cast<size_t>(g) * static_cast<size_t>(n_q8) + q8_off + q];
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            dst[g].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+            dst[g].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+            dst[g].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
+            dst[g].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
+        }
+        if constexpr (MaxM > 4) {
+            const int m2 = g + 4;
+            if (m2 < M) {
+                const BlockQ8_1& blk = src[static_cast<size_t>(m2) * static_cast<size_t>(n_q8) + q8_off + q];
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+                dst[m2].qs_lo[idx]     = make_uint4(__ldg(s32 + 0), __ldg(s32 + 1), __ldg(s32 + 2), __ldg(s32 + 3));
+                dst[m2].qs_hi[idx ^ 5] = make_uint4(__ldg(s32 + 4), __ldg(s32 + 5), __ldg(s32 + 6), __ldg(s32 + 7));
+                dst[m2].d[idx] = ult::f16_to_f32(__ldg(&blk.d_f16));
+                dst[m2].s[idx] = ult::f16_to_f32(__ldg(&blk.s_f16));
+            }
+        }
+    }
+}
+
 /* =========================================================================
  * Wave 8: Compact vectorized zero-conflict bijective SMEM layout for 32-block
  * Q8_1 chunks (K <= 1024; exact 1,280 B/chunk = 320 words = 0 mod 32).
