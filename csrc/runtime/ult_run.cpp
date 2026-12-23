@@ -277,10 +277,27 @@ int main(int argc, char** argv) {
             {"open_prose",
              "Write a concise paragraph explaining why oceanic thermohaline circulation influences European winter temperatures:"}
         };
+        std::vector<int32_t> ctx_prefix_ids;
+        if (ctx_fill > 0) {
+            std::string bg;
+            int sec = 1;
+            while (static_cast<int>(ctx_prefix_ids.size()) < ctx_fill) {
+                bg += "Section " + std::to_string(sec++) + ": Distributed systems combine consensus protocols, "
+                      "replicated state machines, and lock-free ring buffers to achieve predictable tail latency. "
+                      "Modern compilers lower vector loops into fused multiply-add instructions while cache-oblivious "
+                      "layouts minimize memory stalls across hierarchical L1 and L2 SRAM banks. "
+                      "Numerical linear algebra relies on orthogonal factorizations, mixed-precision accumulation, "
+                      "and careful rounding invariants to keep iterative solvers stable at large scale. ";
+                if ((sec % 4) == 0 || static_cast<int>(bg.size()) >= ctx_fill * 5) {
+                    ctx_prefix_ids = runner.encode_text(bg, add_bos);
+                }
+            }
+            ctx_prefix_ids.resize(static_cast<size_t>(ctx_fill));
+        }
         const int gen_len = n_gen;
         bool all_exact = true;
         std::printf("===================================================================================\n");
-        std::printf("ULT-PULSE BENCHMARK SUITE (n_gen=%d, reps=%d)\n", gen_len, reps);
+        std::printf("ULT-PULSE BENCHMARK SUITE (n_gen=%d, reps=%d, ctx_fill=%d)\n", gen_len, reps, ctx_fill);
         std::printf("%-18s | %9s | %9s | %9s | %6s | %6s | %s\n",
                     "Case", "B=1 tok/s", "M4 tok/s", "Pulse t/s", "vs B1", "vs M4", "Parity / Stats");
         std::printf("-----------------------------------------------------------------------------------\n");
@@ -290,7 +307,7 @@ int main(int argc, char** argv) {
                 std::vector<std::pair<std::string, std::string>> msgs = {{"user", c.text}};
                 ep = runner.tokenizer().format_chatml(msgs, true);
             }
-            const auto pids = runner.encode_text(ep, add_bos);
+            const auto pids = runner.encode_text(ep, ctx_fill > 0 ? false : add_bos);
 
             std::vector<int32_t> base_ids, m4_ids, pulse_ids;
             std::vector<double> tb1, tm4, tp;
@@ -300,24 +317,36 @@ int main(int argc, char** argv) {
             bool ok_p  = true;
 
             for (int r = 0; r < reps; ++r) {
-                runner.reset_state();
-                const int32_t f0 = runner.prefill_token_by_token(pids);
+                auto prepare_ctx = [&](std::vector<int32_t>& out_hist) -> int32_t {
+                    runner.reset_state();
+                    if (ctx_fill > 0) {
+                        (void)runner.prefill(ctx_prefix_ids);
+                        const int32_t f = runner.prefill_token_by_token(pids);
+                        out_hist = ctx_prefix_ids;
+                        out_hist.insert(out_hist.end(), pids.begin(), pids.end());
+                        return f;
+                    }
+                    const int32_t f = runner.prefill_token_by_token(pids);
+                    out_hist = pids;
+                    return f;
+                };
+
+                std::vector<int32_t> hist0, hist1, hist2;
+                const int32_t f0 = prepare_ctx(hist0);
                 const auto a0 = std::chrono::steady_clock::now();
                 runner.generate_greedy_async(f0, gen_len, base_ids, 16);
                 const auto a1 = std::chrono::steady_clock::now();
                 tb1.push_back(1000.0 * static_cast<double>(base_ids.size()) / std::chrono::duration<double, std::milli>(a1 - a0).count());
 
-                runner.reset_state();
-                const int32_t f1 = runner.prefill_token_by_token(pids);
+                const int32_t f1 = prepare_ctx(hist1);
                 const auto b0 = std::chrono::steady_clock::now();
-                runner.generate_spec_suffix(pids, f1, gen_len, m4_ids, &last_m4);
+                runner.generate_spec_suffix(hist1, f1, gen_len, m4_ids, &last_m4);
                 const auto b1 = std::chrono::steady_clock::now();
                 tm4.push_back(1000.0 * static_cast<double>(m4_ids.size()) / std::chrono::duration<double, std::milli>(b1 - b0).count());
 
-                runner.reset_state();
-                const int32_t f2 = runner.prefill_token_by_token(pids);
+                const int32_t f2 = prepare_ctx(hist2);
                 const auto p0 = std::chrono::steady_clock::now();
-                runner.generate_spec_pulse(pids, f2, gen_len, pulse_ids, &last_p);
+                runner.generate_spec_pulse(hist2, f2, gen_len, pulse_ids, &last_p);
                 const auto p1 = std::chrono::steady_clock::now();
                 tp.push_back(1000.0 * static_cast<double>(pulse_ids.size()) / std::chrono::duration<double, std::milli>(p1 - p0).count());
                 ok_m4 = ok_m4 && (base_ids == m4_ids);

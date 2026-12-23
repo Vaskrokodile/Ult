@@ -106,6 +106,30 @@ bool launch_gqa_tree_f16_q8_1(
     cudaStream_t          s
 );
 
+/* Wave 14: 2-Stage Bit-Exact GQA-Shared Multi-Token Split-KV Tree Attention (default 48 KiB SMEM,
+ * zero s_sacc, warp-sharded (m, l), 3-path Lockstep / SWA-Ring / Cohort dispatch).
+ * Falls back to launch_gqa_tree_f16_q8_1 for unsupported (hd, G, max_splits). */
+bool launch_gqa_tree_splitk_f16_q8_1(
+    const uint16_t*       q_bf16,
+    const uint16_t*       k_cache,
+    const uint16_t*       v_cache,
+    const uint16_t*       attn_gate_bf16,
+    float*                part_acc,
+    float*                part_m,
+    float*                part_l,
+    BlockQ8_1*            out_q8,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   max_splits,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    int                   swa_window,
+    float                 scale,
+    int                   M,
+    cudaStream_t          s
+);
+
 /* Commits winning path bx_out[win_path[0..accept_k-1]] directly into ShortConv ring buffer. */
 void launch_commit_tree_conv(
     const float*          bx_in,

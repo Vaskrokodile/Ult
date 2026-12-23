@@ -375,6 +375,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     d_arg4_       = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * sizeof(int32_t)));
     d_lm_pv8_     = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(float)));
     d_lm_pi8_     = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(kMaxTree) * kLmHeadBlocks * sizeof(int32_t)));
+    d_attn_acc4_  = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(cfg_.n_head) * kAttnSplits * static_cast<size_t>(cfg_.head_dim) * sizeof(float)));
+    d_attn_m4_    = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float)));
+    d_attn_l4_    = static_cast<float*>(alloc_zero(static_cast<size_t>(kMaxTree) * static_cast<size_t>(cfg_.n_head) * kAttnSplits * sizeof(float)));
     d_tree_meta_   = static_cast<ops::DeviceTreeMeta*>(alloc_zero(sizeof(ops::DeviceTreeMeta)));
     d_commit_meta_ = static_cast<ops::DeviceCommitMeta*>(alloc_zero(sizeof(ops::DeviceCommitMeta)));
     for (int s = 0; s < 2; ++s) {
@@ -463,7 +466,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
         !d_tok_out_ || !d_argmax_val_ || !d_argmax_idx_ || !d_gen_ring_ || !d_gen_idx_ ||
         !d_x4_ || !d_tmp4_ || !d_q4_ || !d_k4_ || !d_v4_ || !d_gate4_ || !d_logits4_ ||
         !d_xq8_4_ || !d_ff_q8_4_ || !d_toks4_ || !d_arg4_ ||
-        !d_lm_pv8_ || !d_lm_pi8_ || !d_tree_meta_ || !d_commit_meta_ ||
+        !d_lm_pv8_ || !d_lm_pi8_ || !d_attn_acc4_ || !d_attn_m4_ || !d_attn_l4_ || !d_tree_meta_ || !d_commit_meta_ ||
         !d_x64_ || !d_tmp64_ || !d_q64_ || !d_k64_ || !d_v64_ || !d_gate64_ || !d_ff64_ ||
         !d_xq8_64_ || !d_ff_q8_64_ || !d_toks_prefill_) {
         std::fprintf(stderr, "[LfmRunner] OOM allocating scratch buffers\n");
@@ -1235,9 +1238,11 @@ bool LfmRunner::record_tree_verify_ops(int M) {
             ops::launch_qk_norm_rope_tree_kv(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
                                              lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_q, n_kv, hd, eps, M, st);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
-            if (!ops::launch_gqa_tree_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
-                                               lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, d_tree_meta_,
-                                               max_ctx_, n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
+            if (!ops::launch_gqa_tree_splitk_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
+                                                      lw.wgate ? d_gate4_ : nullptr,
+                                                      d_attn_acc4_, d_attn_m4_, d_attn_l4_,
+                                                      d_xq8_4_, d_tree_meta_,
+                                                      max_ctx_, kAttnSplits, n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
                 return false;
             }
             if (!run_gemv_tree(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H)) return false;

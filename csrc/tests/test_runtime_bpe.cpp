@@ -373,6 +373,8 @@ int main(int argc, char** argv) {
     run_wave12_b1_roofline_tests(g_pass, g_fail);
     extern void run_wave13_m16_exact_tests(int& pass, int& fail);
     run_wave13_m16_exact_tests(g_pass, g_fail);
+    extern void run_wave14_gqa_tree_splitk_tests(int& pass, int& fail);
+    run_wave14_gqa_tree_splitk_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
