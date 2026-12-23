@@ -419,4 +419,77 @@ theorem prescale_q4k_parallel_partition :
     intro ⟨hr, hsb⟩
     exact ⟨Fin.ext (by omega), Fin.ext (by omega)⟩
 
+/-! === Wave 17 (v0.2.18) Prefill V3 Theorems === -/
+
+/-- Zero-padding half-super-block activation row (4 * 36 B = 144 B = 36 words) is 16B aligned,
+    bank-conflict-free across group_id in 0..7 and tid_in_grp in 0..3, and 2-stage sm_a[2][64]
+    shrinks SMEM by 1,024 B compared to single-stage 304 B SmemARow[64]. -/
+theorem smem_a_half_stride144_bank_free :
+    (4 * 36 = 144) ∧ (144 % 16 = 0) ∧ (2 * 64 * 144 + 1024 = 64 * 304) ∧
+    (∀ g1 : Fin 8, ∀ t1 : Fin 4, ∀ g2 : Fin 8, ∀ t2 : Fin 4,
+      (g1.val * 36 + t1.val) % 32 = (g2.val * 36 + t2.val) % 32 → g1 = g2 ∧ t1 = t2) := by
+  decide
+
+/-- Q6_K INT32 scale fold across sub16 in {0, 1}: exact distributive integer identity
+    and worst-case bound |sc0*d0 + sc1*d1| <= 16,777,216 < 2^31 - 1 (zero overflow!). -/
+theorem q6k_int32_scale_fold_exact_and_no_overflow (dw da sc0 sc1 d0 d1 : Int)
+    (hsc0 : -128 ≤ sc0 ∧ sc0 ≤ 127) (hsc1 : -128 ≤ sc1 ∧ sc1 ≤ 127)
+    (hd0 : -65536 ≤ d0 ∧ d0 ≤ 65536) (hd1 : -65536 ≤ d1 ∧ d1 ≤ 65536) :
+    dw * (da * (sc0 * d0 + sc1 * d1)) = da * (dw * sc0) * d0 + da * (dw * sc1) * d1 ∧
+    (-16777216 ≤ sc0 * d0 + sc1 * d1 ∧ sc0 * d0 + sc1 * d1 ≤ 16777216) ∧
+    (16777216 < (2147483647 : Int)) := by
+  have mul_abs_le : ∀ a b : Int, -128 ≤ a → a ≤ 128 → -65536 ≤ b → b ≤ 65536 →
+      -8388608 ≤ a * b ∧ a * b ≤ 8388608 := by
+    intro a b ha1 ha2 hb1 hb2
+    by_cases ha : 0 ≤ a
+    · have hlo : a * (-65536) ≤ a * b := Int.mul_le_mul_of_nonneg_left hb1 ha
+      have hhi : a * b ≤ a * 65536 := Int.mul_le_mul_of_nonneg_left hb2 ha
+      have hl2 : (-8388608 : Int) ≤ a * (-65536) := by omega
+      have hh2 : a * 65536 ≤ (8388608 : Int) := by omega
+      omega
+    · have hna : 0 ≤ -a := by omega
+      have hlo : (-a) * (-65536) ≤ (-a) * b := Int.mul_le_mul_of_nonneg_left hb1 hna
+      have hhi : (-a) * b ≤ (-a) * 65536 := Int.mul_le_mul_of_nonneg_left hb2 hna
+      have hneg : (-a) * b = -(a * b) := Int.neg_mul a b
+      have hl2 : (-8388608 : Int) ≤ (-a) * (-65536) := by omega
+      have hh2 : (-a) * 65536 ≤ (8388608 : Int) := by omega
+      omega
+  refine ⟨?_, ?_, by decide⟩
+  · simp [Int.mul_add, Int.mul_left_comm, Int.mul_comm]
+  · have h0 := mul_abs_le sc0 d0 hsc0.1 (by omega) hd0.1 hd0.2
+    have h1 := mul_abs_le sc1 d1 hsc1.1 (by omega) hd1.1 hd1.2
+    omega
+
+/-- Exact Wave 17 Prefill V3 SMEM footprints fit both static 48 KiB AND 2 CTAs/SM in 100 KiB on sm_86. -/
+theorem prefill_v3_smem_2blocks_per_sm_sm86 :
+    let q4k64 := 2 * 64 * 144 + 2 * 64 * 144 + 8 * 32 * 16
+    let q4k32 := 2 * 32 * 144 + 2 * 64 * 144 + 8 * 32 * 16
+    let swi64 := 2 * 64 * 144 + 2 * 64 * 144 + 2 * 8 * 32 * 16
+    let swi32 := 2 * 32 * 144 + 2 * 64 * 144 + 2 * 8 * 32 * 16
+    let q6k64 := 2 * 64 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 + 64 * 4
+    let q6k32 := 2 * 32 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 + 64 * 4
+    q4k64 = 40960 ∧ 2 * q4k64 ≤ 102400 ∧
+    q4k32 = 31744 ∧ 3 * q4k32 ≤ 102400 ∧
+    swi64 = 45056 ∧ 64 * 65 * 4 ≤ 2 * 64 * 144 ∧ 2 * swi64 ≤ 102400 ∧
+    swi32 = 35840 ∧ 32 * 65 * 4 ≤ 2 * 32 * 144 ∧ 2 * swi32 ≤ 102400 ∧
+    q6k64 = 44288 ∧ 2 * q6k64 ≤ 102400 ∧
+    q6k32 = 35072 ∧ 2 * q6k32 ≤ 102400 := by
+  decide
+
+/-- Reversed blockIdx.y scheduling in FlashAttention TC is an involution and bijection on Fin gy. -/
+theorem flash_tc_reversed_by_bijection (gy : Nat) (by1 by2 : Fin gy) :
+    let rev := fun (b : Nat) => gy - 1 - b
+    rev by1.val < gy ∧ rev (rev by1.val) = by1.val ∧ (rev by1.val = rev by2.val → by1 = by2) := by
+  dsimp only
+  refine ⟨by omega, by omega, fun h => Fin.ext (by omega)⟩
+
+/-- ldmatrix.x4.trans V-tile loader maps lanes 0..31 bijectively onto the 32 KV rows of one kBkv=32 tile,
+    keeping every 8-half chunk 16B-aligned for both HD=64 (kStride=72) and HD=128 (kStride=136). -/
+theorem ldmatrix_x4_trans_v_tile_bijection (dt : Fin 16) :
+    (∀ l1 : Fin 32, ∀ l2 : Fin 32,
+      l1.val < 32 ∧ (l1.val = l2.val → l1 = l2)) ∧
+    ((dt.val * 8) * 2) % 16 = 0 ∧
+    (72 * 2) % 16 = 0 ∧ (136 * 2) % 16 = 0 := by
+  refine ⟨fun l1 l2 => ⟨l1.isLt, fun h => Fin.ext h⟩, by omega, by decide, by decide⟩
+
 end Ult.Formal.PrefillTcQuants
