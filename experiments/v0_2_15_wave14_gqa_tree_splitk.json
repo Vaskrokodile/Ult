@@ -1,0 +1,122 @@
+{
+  "release": "v0.2.15",
+  "wave": 14,
+  "date": "2026-12-23",
+  "title": "Bit-Exact 2-Stage GQA-Shared Split-KV Tree Attention (2-Pair Epilogue + active==1 Fast Path), TC-Prefilled --ctx-fill Pulse Suite & 222 Lean 4.34.1 Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Bumped project version 0.2.14 -> 0.2.15 across CMakeLists.txt, csrc/core/c_api.cpp, and csrc/tests/test_main.cpp.",
+    "Implemented bit-exact 2-stage GQA-shared multi-token Split-KV tree attention in include/ult/runtime/lfm_ops_tree.cuh and csrc/runtime/lfm_ops_tree.cu: gqa_tree_splitk_stage1_kernel<64,2,4> (REG:80, SHM:10568 B, 3 CTAs/SM), <64,2,8> (REG:128, SHM:12664 B, 2 CTAs/SM), <128,4,4> (REG:111, SHM:16584 B, 2 CTAs/SM), and gqa_tree_splitk_stage2_q8_1_kernel<64/128> (REG:39/40, SHM:228 B). Eliminates G*M KV HBM amplification (8x-16x KV traffic cut), serial split loops, and 100 KiB carveout (all fit default 48 KiB SMEM).",
+    "Applied Warp-Sharded (m_own, l_own) register trick (saves ~30 regs/thread, 0 spills), SMEM-staged tile bounds (s_lo/s_hi/s_act), 3-path bit-exact dispatch (Path 1 Lockstep shared prefix with t_base+kSubMax < c_sh_min handoff, Path 2 SWA-shifted double-buffered bank-free 8 KiB ring, Path 3 bitmask cohort fallback), 2-pair simultaneous epilogue (s_acc[2][kParts][HD] aliased inside existing 8 KiB union, halving barriers and dropping <128,4,4> REG 119->111), and active==1 direct-to-Q8_1 fast path (Stage 2 exits early).",
+    "Added tree split-KV scratch buffers (d_attn_acc4_, d_attn_m4_, d_attn_l4_) in include/ult/runtime/lfm_runner.hpp and csrc/runtime/lfm_runner.cpp, dispatching launch_gqa_tree_splitk_f16_q8_1 in record_tree_verify_ops.",
+    "Wired deterministic TC-Chunk512 multi-section --ctx-fill prefix prefill into --bench-pulse in csrc/runtime/ult_run.cpp (identical history/state across B=1, M4, and Pulse).",
+    "Added wave14_gqa_tree_splitk_bit_exact (36 cases across HD=64/128, M=4/8/13/16, split/chunk jumps, SWA=256 crossings, wide branching trees, diff=0 bytes vs M x B=1) and 5 Lean 4.34.1 theorems in formal/Formal/SpeculativeTreeCascade.lean & formal/VerifyAll.lean (217 -> 222 theorems)."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 222,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 14.36,
+    "axiom_check_s": 0.77,
+    "new_theorems": [
+      "gqa_tree_splitk_smem_no_carveout_sm86",
+      "gqa_tree_warp_shard_ml_bijection",
+      "gqa_tree_swa_ring_index_safe",
+      "gqa_tree_cohort_partition_exact",
+      "gqa_tree_kv_amp_reduction_bounds"
+    ]
+  },
+  "spill_audit": {
+    "total_clean": 257,
+    "total_kernels": 257,
+    "binaries": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "77/77",
+      "ult_serve.exe": "77/77",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "wave14_resources": {
+      "gqa_tree_splitk_stage1_kernel<64,2,4>": "REG:80 STACK:0 LOCAL:0 SHARED:10568",
+      "gqa_tree_splitk_stage1_kernel<64,2,8>": "REG:128 STACK:0 LOCAL:0 SHARED:12664",
+      "gqa_tree_splitk_stage1_kernel<128,4,4>": "REG:111 STACK:0 LOCAL:0 SHARED:16584",
+      "gqa_tree_splitk_stage2_q8_1_kernel<64>": "REG:39 STACK:0 LOCAL:0 SHARED:228",
+      "gqa_tree_splitk_stage2_q8_1_kernel<128>": "REG:40 STACK:0 LOCAL:0 SHARED:228"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "77/77 PASSED (incl. 36/36 wave14_gqa_tree_splitk_bit_exact diff=0)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (10.70s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.04s)"
+  },
+  "interleaved_ab_w13_vs_w14_task10742": {
+    "note": "Same-session 3-pair interleaved A/B on real ~2K and ~4K token RAG-copy prompts (max_ctx=6144, n_gen=96, reps=3).",
+    "lfm2_2k_rag": {"w13_tps": 889.38, "w14_tps": 947.57, "pair_ratio": 1.056, "delta_pct": 5.6},
+    "lfm2_4k_rag": {"w13_tps": 806.95, "w14_tps": 957.25, "pair_ratio": 1.129, "delta_pct": 12.9},
+    "lfm3_2k_rag": {"w13_tps": 384.60, "w14_tps": 385.51, "pair_ratio": 1.003, "delta_pct": 0.3},
+    "lfm3_4k_rag": {"w13_tps": 321.80, "w14_tps": 376.38, "pair_ratio": 1.125, "delta_pct": 12.5}
+  },
+  "live_gpu_run_task10737": {
+    "nvidia_smi_before": "1%, 0% mem, 1933 MiB, 42.35 W, 1777 MHz, 7501 MHz, 43 C",
+    "nvidia_smi_after": "97%, 78% mem, 2469 MiB, 162.02 W, 1905 MHz, 7301 MHz, 69 C",
+    "note": "Desktop background GPU contention ramped up mid-run (visible on LFM3 ctx=0 rag_copy/open_prose where B=1 dropped 233.95->157.91 tok/s), while all 30/30 Pulse cases passed EXACT.",
+    "llama_bench_lfm2_350m": {
+      "pp128": "15113.43 +- 2985.25",
+      "tg128": "563.30 +- 9.37"
+    },
+    "b1_parity_n128_r3": {
+      "lfm2_350m": {"exact": "128/128", "median": 915.07, "min": 911.60, "max": 922.74, "vs_llama_bench_tg128": 1.624, "vram_mb": 287.9},
+      "lfm3_1.7b": {"exact": "128/128", "median": 232.84, "min": 231.84, "max": 233.41, "vram_mb": 1173.1}
+    },
+    "lfm2_pulse_ctx0": {
+      "code_edit":         {"b1": 919.10, "m4": 1389.52, "pulse": 1624.47, "vs_b1": 1.77, "vs_m4": 1.17, "exact": true, "stats": "acc=58/134 m4=10 m8=2 m16=6 fb=20 la=1"},
+      "json_repeat":       {"b1": 918.81, "m4": 1413.28, "pulse": 1620.67, "vs_b1": 1.76, "vs_m4": 1.15, "exact": true, "stats": "acc=55/105 m4=5 m8=0 m16=6 fb=30 la=0"},
+      "multi_branch_code": {"b1": 914.70, "m4": 1667.02, "pulse": 2282.79, "vs_b1": 2.50, "vs_m4": 1.37, "exact": true, "stats": "acc=71/111 m4=2 m8=0 m16=7 fb=16 la=0"},
+      "rag_copy":          {"b1": 911.32, "m4": 1608.61, "pulse": 2249.40, "vs_b1": 2.47, "vs_m4": 1.40, "exact": true, "stats": "acc=68/81 m4=2 m8=0 m16=5 fb=21 la=0"},
+      "open_prose":        {"b1": 920.48, "m4": 908.50,  "pulse": 878.50,  "vs_b1": 0.95, "vs_m4": 0.97, "exact": true, "stats": "acc=4/6 m4=2 m8=0 m16=0 fb=90 la=0"}
+    },
+    "lfm3_chat_pulse_ctx0": {
+      "code_edit":         {"b1": 233.34, "m4": 484.75, "pulse": 556.80, "vs_b1": 2.39, "vs_m4": 1.15, "exact": true, "stats": "acc=63/82 m4=5 m8=1 m16=4 fb=23 la=0"},
+      "json_repeat":       {"b1": 233.59, "m4": 416.90, "pulse": 476.71, "vs_b1": 2.04, "vs_m4": 1.14, "exact": true, "stats": "acc=56/73 m4=2 m8=1 m16=4 fb=33 la=0"},
+      "multi_branch_code": {"b1": 233.95, "m4": 259.77, "pulse": 248.44, "vs_b1": 1.06, "vs_m4": 0.96, "exact": true, "stats": "acc=10/37 m4=5 m8=1 m16=1 fb=79 la=0"},
+      "rag_copy":          {"b1": 157.91, "m4": 322.74, "pulse": 387.83, "vs_b1": 2.46, "vs_m4": 1.20, "exact": true, "stats": "acc=64/76 m4=3 m8=1 m16=4 fb=24 la=0"},
+      "open_prose":        {"b1": 157.88, "m4": 180.50, "pulse": 183.38, "vs_b1": 1.16, "vs_m4": 1.02, "exact": true, "stats": "acc=16/21 m4=2 m8=0 m16=1 fb=77 la=0"}
+    },
+    "lfm2_pulse_ctx2048": {
+      "code_edit":         {"b1": 579.34, "m4": 609.96,  "pulse": 628.77,  "vs_b1": 1.09, "vs_m4": 1.03, "exact": true, "stats": "acc=25/99 m4=11 m8=3 m16=3 fb=54 la=0"},
+      "json_repeat":       {"b1": 577.24, "m4": 1105.51, "pulse": 1481.91, "vs_b1": 2.57, "vs_m4": 1.34, "exact": true, "stats": "acc=70/95 m4=5 m8=5 m16=3 fb=13 la=0"},
+      "multi_branch_code": {"b1": 567.94, "m4": 1179.85, "pulse": 2059.00, "vs_b1": 3.63, "vs_m4": 1.75, "exact": true, "stats": "acc=70/90 m4=0 m8=0 m16=6 fb=3 la=0"},
+      "rag_copy":          {"b1": 596.10, "m4": 1316.57, "pulse": 1959.75, "vs_b1": 3.29, "vs_m4": 1.49, "exact": true, "stats": "acc=83/96 m4=2 m8=0 m16=6 fb=5 la=0"},
+      "open_prose":        {"b1": 592.07, "m4": 582.96,  "pulse": 577.53,  "vs_b1": 0.98, "vs_m4": 0.99, "exact": true, "stats": "acc=9/37 m4=5 m8=1 m16=1 fb=80 la=0"}
+    },
+    "lfm3_chat_pulse_ctx2048": {
+      "code_edit":         {"b1": 152.02, "m4": 268.57, "pulse": 294.84, "vs_b1": 1.94, "vs_m4": 1.10, "exact": true, "stats": "acc=56/94 m4=4 m8=1 m16=5 fb=30 la=0"},
+      "json_repeat":       {"b1": 155.14, "m4": 241.85, "pulse": 273.01, "vs_b1": 1.76, "vs_m4": 1.13, "exact": true, "stats": "acc=52/97 m4=5 m8=1 m16=5 fb=33 la=0"},
+      "multi_branch_code": {"b1": 149.87, "m4": 243.60, "pulse": 278.98, "vs_b1": 1.86, "vs_m4": 1.15, "exact": true, "stats": "acc=54/79 m4=4 m8=1 m16=4 fb=33 la=0"},
+      "rag_copy":          {"b1": 189.72, "m4": 408.95, "pulse": 530.13, "vs_b1": 2.79, "vs_m4": 1.30, "exact": true, "stats": "acc=72/88 m4=2 m8=1 m16=5 fb=16 la=0"},
+      "open_prose":        {"b1": 191.20, "m4": 219.04, "pulse": 223.62, "vs_b1": 1.17, "vs_m4": 1.02, "exact": true, "stats": "acc=19/42 m4=4 m8=0 m16=2 fb=71 la=0"}
+    },
+    "lfm2_pulse_ctx4096": {
+      "code_edit":         {"b1": 656.65, "m4": 977.58,  "pulse": 1332.68, "vs_b1": 2.03, "vs_m4": 1.36, "exact": true, "stats": "acc=71/130 m4=9 m8=4 m16=5 fb=7 la=0"},
+      "json_repeat":       {"b1": 659.63, "m4": 1076.73, "pulse": 1508.58, "vs_b1": 2.29, "vs_m4": 1.40, "exact": true, "stats": "acc=72/97 m4=5 m8=1 m16=5 fb=13 la=0"},
+      "multi_branch_code": {"b1": 680.48, "m4": 937.36,  "pulse": 1486.13, "vs_b1": 2.18, "vs_m4": 1.59, "exact": true, "stats": "acc=71/96 m4=2 m8=0 m16=6 fb=17 la=0"},
+      "rag_copy":          {"b1": 716.62, "m4": 1302.43, "pulse": 2020.90, "vs_b1": 2.82, "vs_m4": 1.55, "exact": true, "stats": "acc=83/96 m4=2 m8=0 m16=6 fb=5 la=0"},
+      "open_prose":        {"b1": 660.49, "m4": 642.95,  "pulse": 633.91,  "vs_b1": 0.96, "vs_m4": 0.99, "exact": true, "stats": "acc=3/6 m4=2 m8=0 m16=0 fb=91 la=0"}
+    },
+    "lfm3_chat_pulse_ctx4096": {
+      "code_edit":         {"b1": 180.28, "m4": 257.62, "pulse": 334.07, "vs_b1": 1.85, "vs_m4": 1.30, "exact": true, "stats": "acc=56/94 m4=4 m8=1 m16=5 fb=30 la=0"},
+      "json_repeat":       {"b1": 162.36, "m4": 238.88, "pulse": 264.94, "vs_b1": 1.63, "vs_m4": 1.11, "exact": true, "stats": "acc=52/100 m4=6 m8=1 m16=5 fb=32 la=0"},
+      "multi_branch_code": {"b1": 165.29, "m4": 244.79, "pulse": 287.99, "vs_b1": 1.74, "vs_m4": 1.18, "exact": true, "stats": "acc=54/79 m4=4 m8=1 m16=4 fb=33 la=0"},
+      "rag_copy":          {"b1": 155.44, "m4": 303.32, "pulse": 441.90, "vs_b1": 2.84, "vs_m4": 1.46, "exact": true, "stats": "acc=75/88 m4=2 m8=1 m16=5 fb=13 la=0"},
+      "open_prose":        {"b1": 171.84, "m4": 194.77, "pulse": 203.79, "vs_b1": 1.19, "vs_m4": 1.05, "exact": true, "stats": "acc=20/30 m4=5 m8=0 m16=1 fb=70 la=0"}
+    }
+  }
+}

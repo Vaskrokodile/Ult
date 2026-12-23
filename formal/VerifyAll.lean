@@ -234,3 +234,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.m16_lane_argmax_bijection
 #print axioms Ult.Formal.SpeculativeTreeCascade.bandit_per_width_isolation_m16
 #print axioms Ult.Formal.SpeculativeTreeCascade.ktiled_m16_block_visit_parity
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_splitk_smem_no_carveout_sm86
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_warp_shard_ml_bijection
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_swa_ring_index_safe
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_cohort_partition_exact
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_kv_amp_reduction_bounds

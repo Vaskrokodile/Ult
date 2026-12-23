@@ -1976,3 +1976,130 @@ void run_wave13_m16_exact_tests(int& pass, int& fail) {
              run_wave11_shortconv_and_qknorm_tree_case(1024, 4, 64, 16, 8, 13),
              "wave13_tree_ops_m16_bit_exact", pass, fail);
 }
+
+static bool run_wave14_gqa_tree_splitk_case(int n_q, int n_kv, int hd, int M, int base_pos, int swa_window, bool use_gate, bool wide_branch) {
+    const int max_splits = 28;
+    const int max_ctx = base_pos + M + 32;
+    const int n_q8_head = hd >> 5;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(141000 + n_q * 7 + n_kv * 13 + hd * 3 + M * 17 + base_pos * 11 + swa_window + (wide_branch ? 5 : 0)));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = base_pos;
+    meta.parent[0] = -1; meta.depth[0] = 0; meta.anc_mask[0] = 1u; meta.path_slot[0][0] = 0;
+    for (int m = 1; m < M; ++m) {
+        const int p = wide_branch ? ((m <= 3) ? 0 : (m - 1)) : ((m - 1) / 2);
+        meta.parent[m] = static_cast<int8_t>(p);
+        meta.depth[m]  = static_cast<int8_t>(meta.depth[p] + 1);
+        meta.anc_mask[m] = static_cast<uint16_t>(meta.anc_mask[p] | (1u << m));
+        for (int d = 0; d < meta.depth[m]; ++d) meta.path_slot[m][d] = meta.path_slot[p][d];
+        meta.path_slot[m][meta.depth[m]] = static_cast<int8_t>(m);
+    }
+
+    const size_t q_sz = static_cast<size_t>(M) * n_q * hd;
+    const size_t kv_sz = static_cast<size_t>(n_kv) * max_ctx * hd;
+    const size_t g_sz = static_cast<size_t>(M) * n_q;
+    std::vector<uint16_t> hq(q_sz), hk(kv_sz), hv(kv_sz), hg(g_sz);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hv) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hg) v = ult::f32_to_bf16(fd(rng));
+
+    uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+    float *dacc = nullptr, *dm_buf = nullptr, *dl_buf = nullptr;
+    float *dacc1 = nullptr, *dm1 = nullptr, *dl1 = nullptr;
+    BlockQ8_1 *dout_tree = nullptr, *dout_ref = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dmeta = nullptr;
+    int32_t* dpos = nullptr;
+    const size_t out_n = static_cast<size_t>(M) * n_q * n_q8_head;
+    const size_t p_n = static_cast<size_t>(M) * n_q * max_splits;
+    cudaMalloc(&dq, q_sz * 2); cudaMalloc(&dk, kv_sz * 2); cudaMalloc(&dv, kv_sz * 2);
+    if (use_gate) cudaMalloc(&dg, g_sz * 2);
+    cudaMalloc(&dacc, p_n * hd * 4); cudaMalloc(&dm_buf, p_n * 4); cudaMalloc(&dl_buf, p_n * 4);
+    cudaMalloc(&dacc1, static_cast<size_t>(n_q) * max_splits * hd * 4);
+    cudaMalloc(&dm1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dl1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dout_tree, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dout_ref, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dmeta, sizeof(meta));
+    cudaMalloc(&dpos, 4);
+    cudaMemcpy(dq, hq.data(), q_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    if (use_gate) cudaMemcpy(dg, hg.data(), g_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dmeta, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+
+    const bool ok_launch = ult::runtime::ops::launch_gqa_tree_splitk_f16_q8_1(
+        dq, dk, dv, use_gate ? dg : nullptr, dacc, dm_buf, dl_buf, dout_tree,
+        dmeta, max_ctx, max_splits, n_q, n_kv, hd, swa_window, scale, M, nullptr);
+
+    /* Bit-exact reference: run existing M=1 path per node m on its compacted ancestor KV view! */
+    std::vector<BlockQ8_1> href(out_n);
+    std::vector<uint16_t> hk_tmp = hk, hv_tmp = hv;
+    for (int m = 0; m < M; ++m) {
+        const int dep = static_cast<int>(meta.depth[m]);
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            for (int d = 0; d <= dep; ++d) {
+                const int src_p = base_pos + static_cast<int>(meta.path_slot[m][d]);
+                const int dst_p = base_pos + d;
+                const size_t hb = static_cast<size_t>(kvh) * max_ctx * hd;
+                std::memcpy(&hk_tmp[hb + static_cast<size_t>(dst_p) * hd], &hk[hb + static_cast<size_t>(src_p) * hd], static_cast<size_t>(hd) * 2);
+                std::memcpy(&hv_tmp[hb + static_cast<size_t>(dst_p) * hd], &hv[hb + static_cast<size_t>(src_p) * hd], static_cast<size_t>(hd) * 2);
+            }
+        }
+        cudaMemcpy(dk, hk_tmp.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, hv_tmp.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+        const int32_t pos_m = base_pos + dep;
+        cudaMemcpy(dpos, &pos_m, 4, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_gqa_splitk_f16_q8_1(
+            dq + static_cast<size_t>(m) * n_q * hd, dk, dv,
+            dacc1, dm1, dl1,
+            use_gate ? (dg + static_cast<size_t>(m) * n_q) : nullptr,
+            dout_ref + static_cast<size_t>(m) * n_q * n_q8_head,
+            dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> htree(out_n);
+    cudaMemcpy(htree.data(), dout_tree, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(href.data(), dout_ref, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::memcmp(&htree[i], &href[i], sizeof(BlockQ8_1)) != 0) ++diff;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); if (dg) cudaFree(dg);
+    cudaFree(dacc); cudaFree(dm_buf); cudaFree(dl_buf);
+    cudaFree(dacc1); cudaFree(dm1); cudaFree(dl1);
+    cudaFree(dout_tree); cudaFree(dout_ref); cudaFree(dmeta); cudaFree(dpos);
+    if (!ok_launch || err != cudaSuccess || diff != 0) {
+        std::printf("  [FAIL wave14 gqa_tree hd=%d G=%d M=%d base=%d swa=%d wide=%d] ok=%d err=%d diff=%d/%zu\n",
+                    hd, n_q / n_kv, M, base_pos, swa_window, wide_branch ? 1 : 0, ok_launch ? 1 : 0, (int)err, diff, out_n);
+    }
+    return ok_launch && err == cudaSuccess && diff == 0;
+}
+
+void run_wave14_gqa_tree_splitk_tests(int& pass, int& fail) {
+    bool ok = true;
+    /* LFM2 (HD=64, n_q=16, n_kv=8, G=2): split transitions, chunk jumps, wide branch & M=4/8/13/16 */
+    const int b_lfm2[] = {0, 61, 63, 125, 253, 502, 509};
+    for (int bp : b_lfm2) {
+        ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 4, bp, 0, false, false);
+        ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 8, bp, 0, false, true);
+    }
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 13, 502, 0, false, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 16, 509, 0, false, true);
+    /* LFM3 (HD=128, n_q=16, n_kv=4, G=4, attn_gate): split transitions, chunk jumps, SWA=256 crossings (Path 2 ring!) */
+    const int b_lfm3[] = {0, 61, 63, 125, 190, 381, 1005};
+    for (int bp : b_lfm3) {
+        ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 4, bp, 0, true, false);
+        ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 8, bp, 0, true, true);
+    }
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 8, 251, 256, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 8, 255, 256, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 8, 266, 256, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 13, 255, 256, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 266, 256, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 1005, 0, true, true);
+    std::printf("  [wave14 gqa_tree_splitk] %s\n", ok ? "ALL 36 CASES BIT-EXACT (diff=0)" : "FAILED");
+    check_op(ok, "wave14_gqa_tree_splitk_bit_exact", pass, fail);
+}

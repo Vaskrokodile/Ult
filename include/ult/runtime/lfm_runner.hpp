@@ -173,8 +173,11 @@ private:
     BlockQ8_1* d_ff_q8_4_     = nullptr;
     int32_t*   d_toks4_       = nullptr;
     int32_t*   d_arg4_        = nullptr;
-    float*     d_lm_pv8_      = nullptr; /* [8 * kLmHeadBlocks] */
-    int32_t*   d_lm_pi8_      = nullptr; /* [8 * kLmHeadBlocks] */
+    float*     d_lm_pv8_      = nullptr; /* [16 * kLmHeadBlocks] */
+    int32_t*   d_lm_pi8_      = nullptr; /* [16 * kLmHeadBlocks] */
+    float*     d_attn_acc4_   = nullptr; /* [kMaxTree, n_q, kAttnSplits, hd] */
+    float*     d_attn_m4_     = nullptr; /* [kMaxTree, n_q, kAttnSplits] */
+    float*     d_attn_l4_     = nullptr; /* [kMaxTree, n_q, kAttnSplits] */
     ops::DeviceTreeMeta*   d_tree_meta_      = nullptr;
     ops::DeviceCommitMeta* d_commit_meta_    = nullptr;
     ops::DeviceTreeMeta*   h_tree_meta_[2]   = {nullptr, nullptr}; /* Double-buffered pinned verify staging */
