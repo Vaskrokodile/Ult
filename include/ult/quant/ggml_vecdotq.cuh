@@ -241,6 +241,43 @@ __device__ __forceinline__ void get_scales_mins_k4_branchless(
     m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
 }
 
+/* Wave 12: 1x 128-bit LDG.E.128.CONSTANT replacing 5 scalar/32-bit loads for BlockQ4_K header
+ * ({d:2, dmin:2, scales[12]} = 16 B; BlockQ4_K is 144 B = 16B-aligned). */
+__device__ __forceinline__ void q4k_load_header_u4(
+    const BlockQ4_K* __restrict__ blk,
+    float& d, float& dmin,
+    uint32_t& d03, uint32_t& m03, uint32_t& d47, uint32_t& m47
+) {
+    const uint4 hdr = ldg_u4_exact(blk);
+    d    = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    dmin = ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+    d03 = s0 & 0x3F3F3F3Fu;
+    m03 = s1 & 0x3F3F3F3Fu;
+    d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
+    m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+}
+
+/* Wave 12: 8B-aligned uint2 scale load for Q6_K_SoA (proven in q6k_soa_sc_u2_align8). */
+__device__ __forceinline__ void q6k_soa_load_sc4_u2_shared(
+    const int8_t* __restrict__ sc_row,
+    int b, int n_half, int sub,
+    int32_t& s0, int32_t& s1, int32_t& s2, int32_t& s3
+) {
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(sc_row + b * 16 + n_half * 8));
+    if (sub == 0) {
+        s0 = static_cast<int32_t>(static_cast<int8_t>(u.x & 0xFFu));
+        s1 = static_cast<int32_t>(static_cast<int8_t>((u.x >> 16) & 0xFFu));
+        s2 = static_cast<int32_t>(static_cast<int8_t>(u.y & 0xFFu));
+        s3 = static_cast<int32_t>(static_cast<int8_t>((u.y >> 16) & 0xFFu));
+    } else {
+        s0 = static_cast<int32_t>(static_cast<int8_t>((u.x >> 8) & 0xFFu));
+        s1 = static_cast<int32_t>(static_cast<int8_t>((u.x >> 24) & 0xFFu));
+        s2 = static_cast<int32_t>(static_cast<int8_t>((u.y >> 8) & 0xFFu));
+        s3 = static_cast<int32_t>(static_cast<int8_t>((u.y >> 24) & 0xFFu));
+    }
+}
+
 /* =========================================================================
  * 2. Q4_K x Q8_1 exact block dot product (256 weights = 8 x BlockQ8_1)
  * ========================================================================= */

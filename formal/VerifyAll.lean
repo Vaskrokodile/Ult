@@ -223,3 +223,8 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.ktiled_256t_2row_bijection
 #print axioms Ult.Formal.MegakernelInvariants.ktiled_m8_256t_64k_l1_fit
 #print axioms Ult.Formal.MegakernelInvariants.shortconv_32t_warp_q8_bijection
+#print axioms Ult.Formal.MegakernelInvariants.q4k_header_u4_layout_exact
+#print axioms Ult.Formal.MegakernelInvariants.swiglu_epilogue_32lane_bijection
+#print axioms Ult.Formal.MegakernelInvariants.smem_tier192_6cta_default_l1_fit
+#print axioms Ult.Formal.MegakernelInvariants.gqa_b1_lfm2_14splits_and_stage2_threads
+#print axioms Ult.Formal.MegakernelInvariants.prefill_bm32_threshold_wave_balance
