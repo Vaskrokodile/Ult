@@ -239,3 +239,7 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_swa_ring_index_safe
 #print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_cohort_partition_exact
 #print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_kv_amp_reduction_bounds
+#print axioms Ult.Formal.MegakernelInvariants.gqa_b1_templated_smem_4cta_default_l1_fit
+#print axioms Ult.Formal.MegakernelInvariants.gqa_b1_two_pair_epilogue_bijection
+#print axioms Ult.Formal.MegakernelInvariants.gqa_b1_active1_single_split_nonempty
+#print axioms Ult.Formal.MegakernelInvariants.linear_chain_tree_causal_isomorphism

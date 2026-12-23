@@ -2103,3 +2103,234 @@ void run_wave14_gqa_tree_splitk_tests(int& pass, int& fail) {
     std::printf("  [wave14 gqa_tree_splitk] %s\n", ok ? "ALL 36 CASES BIT-EXACT (diff=0)" : "FAILED");
     check_op(ok, "wave14_gqa_tree_splitk_bit_exact", pass, fail);
 }
+
+static bool run_wave15_b1_vs_tree_m1_case(int n_q, int n_kv, int hd, int pos, int swa_window, bool use_gate) {
+    const int max_splits = 28;
+    const int max_ctx = pos + 16;
+    const int n_q8_head = hd >> 5;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(151000 + n_q * 11 + n_kv * 17 + hd * 5 + pos * 13 + swa_window * 3 + (use_gate ? 1 : 0)));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = pos;
+    meta.parent[0] = -1;
+    meta.depth[0] = 0;
+    meta.anc_mask[0] = 1u;
+    meta.path_slot[0][0] = 0;
+
+    const size_t q_sz = static_cast<size_t>(n_q) * hd;
+    const size_t kv_sz = static_cast<size_t>(n_kv) * max_ctx * hd;
+    const size_t g_sz = static_cast<size_t>(n_q);
+    std::vector<uint16_t> hq(q_sz), hk(kv_sz), hv(kv_sz), hg(g_sz);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hv) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hg) v = ult::f32_to_bf16(fd(rng));
+
+    uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+    float *dacc1 = nullptr, *dm1 = nullptr, *dl1 = nullptr;
+    float *dacc_t = nullptr, *dm_t = nullptr, *dl_t = nullptr;
+    BlockQ8_1 *dout_b1 = nullptr, *dout_t = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dmeta = nullptr;
+    int32_t* dpos = nullptr;
+    const size_t out_n = static_cast<size_t>(n_q) * n_q8_head;
+    const size_t p_n = static_cast<size_t>(n_q) * max_splits;
+    cudaMalloc(&dq, q_sz * 2); cudaMalloc(&dk, kv_sz * 2); cudaMalloc(&dv, kv_sz * 2);
+    if (use_gate) cudaMalloc(&dg, g_sz * 2);
+    cudaMalloc(&dacc1, p_n * hd * 4); cudaMalloc(&dm1, p_n * 4); cudaMalloc(&dl1, p_n * 4);
+    cudaMalloc(&dacc_t, p_n * hd * 4); cudaMalloc(&dm_t, p_n * 4); cudaMalloc(&dl_t, p_n * 4);
+    cudaMalloc(&dout_b1, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dout_t, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dmeta, sizeof(meta));
+    cudaMalloc(&dpos, 4);
+
+    cudaMemcpy(dq, hq.data(), q_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+    if (use_gate) cudaMemcpy(dg, hg.data(), g_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dmeta, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+    const int32_t pos_i32 = pos;
+    cudaMemcpy(dpos, &pos_i32, 4, cudaMemcpyHostToDevice);
+
+    /* Poison outputs so active==1 direct-to-Q8_1 MUST actually write every block. */
+    cudaMemset(dout_b1, 0xA5, out_n * sizeof(BlockQ8_1));
+    cudaMemset(dout_t, 0x5A, out_n * sizeof(BlockQ8_1));
+    cudaMemset(dacc1, 0x7F, p_n * hd * 4);
+    cudaMemset(dm1, 0x7F, p_n * 4);
+    cudaMemset(dl1, 0x7F, p_n * 4);
+
+    ult::runtime::ops::launch_gqa_splitk_f16_q8_1(
+        dq, dk, dv, dacc1, dm1, dl1, use_gate ? dg : nullptr, dout_b1,
+        dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr);
+    const bool ok_tree = ult::runtime::ops::launch_gqa_tree_splitk_f16_q8_1(
+        dq, dk, dv, use_gate ? dg : nullptr, dacc_t, dm_t, dl_t, dout_t,
+        dmeta, max_ctx, max_splits, n_q, n_kv, hd, swa_window, scale, 1, nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+
+    std::vector<BlockQ8_1> hb1(out_n), ht(out_n);
+    cudaMemcpy(hb1.data(), dout_b1, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(ht.data(), dout_t, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::memcmp(&hb1[i], &ht[i], sizeof(BlockQ8_1)) != 0) ++diff;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); if (dg) cudaFree(dg);
+    cudaFree(dacc1); cudaFree(dm1); cudaFree(dl1);
+    cudaFree(dacc_t); cudaFree(dm_t); cudaFree(dl_t);
+    cudaFree(dout_b1); cudaFree(dout_t); cudaFree(dmeta); cudaFree(dpos);
+    if (!ok_tree || err != cudaSuccess || diff != 0) {
+        std::printf("  [FAIL wave15 b1_vs_tree hd=%d G=%d pos=%d swa=%d] ok=%d err=%d diff=%d/%zu\n",
+                    hd, n_q / n_kv, pos, swa_window, ok_tree ? 1 : 0, (int)err, diff, out_n);
+    }
+    return ok_tree && err == cudaSuccess && diff == 0;
+}
+
+static bool run_wave15_b1_oob_zero_case(int n_q, int n_kv, int hd, int pos, bool use_gate) {
+    const int max_splits = 28;
+    const int max_ctx = 64;
+    const int n_q8_head = hd >> 5;
+    const size_t q_sz = static_cast<size_t>(n_q) * hd;
+    const size_t kv_sz = static_cast<size_t>(n_kv) * max_ctx * hd;
+    const size_t out_n = static_cast<size_t>(n_q) * n_q8_head;
+    const size_t p_n = static_cast<size_t>(n_q) * max_splits;
+
+    uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+    float *dacc = nullptr, *dm = nullptr, *dl = nullptr;
+    BlockQ8_1 *dout = nullptr;
+    int32_t* dpos = nullptr;
+    cudaMalloc(&dq, q_sz * 2); cudaMalloc(&dk, kv_sz * 2); cudaMalloc(&dv, kv_sz * 2);
+    if (use_gate) cudaMalloc(&dg, static_cast<size_t>(n_q) * 2);
+    cudaMalloc(&dacc, p_n * hd * 4); cudaMalloc(&dm, p_n * 4); cudaMalloc(&dl, p_n * 4);
+    cudaMalloc(&dout, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dpos, 4);
+    cudaMemset(dq, 0, q_sz * 2); cudaMemset(dk, 0, kv_sz * 2); cudaMemset(dv, 0, kv_sz * 2);
+    if (use_gate) cudaMemset(dg, 0, static_cast<size_t>(n_q) * 2);
+    cudaMemset(dout, 0xFF, out_n * sizeof(BlockQ8_1));
+    const int32_t p_oob = pos;
+    cudaMemcpy(dpos, &p_oob, 4, cudaMemcpyHostToDevice);
+
+    ult::runtime::ops::launch_gqa_splitk_f16_q8_1(
+        dq, dk, dv, dacc, dm, dl, use_gate ? dg : nullptr, dout,
+        dpos, max_ctx, n_q, n_kv, hd, 0, 1.0f / std::sqrt(static_cast<float>(hd)), nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> hout(out_n);
+    cudaMemcpy(hout.data(), dout, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    /* warp_quantize_q8_1(0.0f) emits all-zero qs, d=0, s=0 */
+    BlockQ8_1 z{};
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::memcmp(&hout[i], &z, sizeof(BlockQ8_1)) != 0) ++diff;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); if (dg) cudaFree(dg);
+    cudaFree(dacc); cudaFree(dm); cudaFree(dl); cudaFree(dout); cudaFree(dpos);
+    return err == cudaSuccess && diff == 0;
+}
+
+static bool run_wave15_m4_chain_case(int n_q, int n_kv, int hd, int M, int base_pos, int swa_window, bool use_gate) {
+    const int max_splits = 28;
+    const int max_ctx = base_pos + M + 32;
+    const int n_q8_head = hd >> 5;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(155000 + n_q * 7 + n_kv * 13 + hd * 3 + M * 19 + base_pos * 11 + swa_window));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = base_pos;
+    meta.accept_k = M;
+    for (int m = 0; m < M; ++m) {
+        meta.win_path[m] = m;
+        meta.parent[m] = static_cast<int8_t>(m - 1);
+        meta.depth[m] = static_cast<int8_t>(m);
+        meta.anc_mask[m] = static_cast<uint16_t>((1u << (m + 1)) - 1u);
+        for (int d = 0; d <= m; ++d) meta.path_slot[m][d] = static_cast<int8_t>(d);
+    }
+
+    const size_t q_sz = static_cast<size_t>(M) * n_q * hd;
+    const size_t kv_sz = static_cast<size_t>(n_kv) * max_ctx * hd;
+    const size_t g_sz = static_cast<size_t>(M) * n_q;
+    std::vector<uint16_t> hq(q_sz), hk(kv_sz), hv(kv_sz), hg(g_sz);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hv) v = ult::f32_to_f16(fd(rng));
+    for (auto& v : hg) v = ult::f32_to_bf16(fd(rng));
+
+    uint16_t *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+    float *dacc = nullptr, *dm = nullptr, *dl = nullptr;
+    float *dacc1 = nullptr, *dm1 = nullptr, *dl1 = nullptr;
+    BlockQ8_1 *dout_c = nullptr, *dout_r = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dmeta = nullptr;
+    int32_t* dpos = nullptr;
+    const size_t out_n = static_cast<size_t>(M) * n_q * n_q8_head;
+    const size_t p_n = static_cast<size_t>(M) * n_q * max_splits;
+    cudaMalloc(&dq, q_sz * 2); cudaMalloc(&dk, kv_sz * 2); cudaMalloc(&dv, kv_sz * 2);
+    if (use_gate) cudaMalloc(&dg, g_sz * 2);
+    cudaMalloc(&dacc, p_n * hd * 4); cudaMalloc(&dm, p_n * 4); cudaMalloc(&dl, p_n * 4);
+    cudaMalloc(&dacc1, static_cast<size_t>(n_q) * max_splits * hd * 4);
+    cudaMalloc(&dm1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dl1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dout_c, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dout_r, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dmeta, sizeof(meta));
+    cudaMalloc(&dpos, 4);
+    cudaMemcpy(dq, hq.data(), q_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), kv_sz * 2, cudaMemcpyHostToDevice);
+    if (use_gate) cudaMemcpy(dg, hg.data(), g_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dmeta, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+
+    const bool ok_launch = ult::runtime::ops::launch_gqa_tree_splitk_f16_q8_1(
+        dq, dk, dv, use_gate ? dg : nullptr, dacc, dm, dl, dout_c,
+        dmeta, max_ctx, max_splits, n_q, n_kv, hd, swa_window, scale, M, nullptr);
+    for (int m = 0; m < M; ++m) {
+        const int32_t pos_m = base_pos + m;
+        cudaMemcpy(dpos, &pos_m, 4, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_gqa_splitk_f16_q8_1(
+            dq + static_cast<size_t>(m) * n_q * hd, dk, dv,
+            dacc1, dm1, dl1,
+            use_gate ? (dg + static_cast<size_t>(m) * n_q) : nullptr,
+            dout_r + static_cast<size_t>(m) * n_q * n_q8_head,
+            dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> hc(out_n), hr(out_n);
+    cudaMemcpy(hc.data(), dout_c, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hr.data(), dout_r, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::memcmp(&hc[i], &hr[i], sizeof(BlockQ8_1)) != 0) ++diff;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); if (dg) cudaFree(dg);
+    cudaFree(dacc); cudaFree(dm); cudaFree(dl);
+    cudaFree(dacc1); cudaFree(dm1); cudaFree(dl1);
+    cudaFree(dout_c); cudaFree(dout_r); cudaFree(dmeta); cudaFree(dpos);
+    if (!ok_launch || err != cudaSuccess || diff != 0) {
+        std::printf("  [FAIL wave15 m4_chain hd=%d G=%d M=%d base=%d swa=%d] ok=%d err=%d diff=%d/%zu\n",
+                    hd, n_q / n_kv, M, base_pos, swa_window, ok_launch ? 1 : 0, (int)err, diff, out_n);
+    }
+    return ok_launch && err == cudaSuccess && diff == 0;
+}
+
+void run_wave15_b1_gqa_and_m4_chain_tests(int& pass, int& fail) {
+    bool ok = true;
+    const int positions[] = {0, 1, 15, 16, 17, 31, 63, 64, 127, 128, 191, 192, 255, 256, 383, 384, 511, 512, 1024};
+    for (int p : positions) {
+        ok = ok && run_wave15_b1_vs_tree_m1_case(16, 8, 64, p, 0, false);
+        ok = ok && run_wave15_b1_vs_tree_m1_case(16, 4, 128, p, 0, true);
+        ok = ok && run_wave15_b1_vs_tree_m1_case(16, 4, 128, p, 256, true);
+    }
+    ok = ok && run_wave15_b1_oob_zero_case(16, 8, 64, -1, false);
+    ok = ok && run_wave15_b1_oob_zero_case(16, 8, 64, 64, false);
+    ok = ok && run_wave15_b1_oob_zero_case(16, 4, 128, -1, true);
+    ok = ok && run_wave15_b1_oob_zero_case(16, 4, 128, 64, true);
+    const int chain_bases[] = {0, 62, 126, 254, 510, 1020};
+    for (int bp : chain_bases) {
+        for (int m = 1; m <= 4; ++m) {
+            ok = ok && run_wave15_m4_chain_case(16, 8, 64, m, bp, 0, false);
+            ok = ok && run_wave15_m4_chain_case(16, 4, 128, m, bp, 0, true);
+            ok = ok && run_wave15_m4_chain_case(16, 4, 128, m, bp, 256, true);
+        }
+    }
+    std::printf("  [wave15 b1_gqa_templated + m4_chain] %s\n", ok ? "ALL 133 CASES BIT-EXACT (diff=0)" : "FAILED");
+    check_op(ok, "wave15_b1_gqa_and_m4_chain_exact", pass, fail);
+}

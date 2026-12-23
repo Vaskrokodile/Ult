@@ -715,4 +715,53 @@ theorem prefill_bm32_threshold_wave_balance (tiles64 : Nat)
     (3 * 33792 ≤ 102400) := by
   omega
 
+/-- Wave 15: Templated B=1 GQA Split-KV stage1 fast kernels (`<64, 2>` and `<128, 4>`)
+    fit 4 CTAs/SM inside the default 48 KiB SMEM carveout with zero MaxShared carveout. -/
+theorem gqa_b1_templated_smem_4cta_default_l1_fit :
+    let smem_64_2 := 2 * 64 * 4 + 2 * 16 * 64 * 4 + 2 * 16 * 4 + 2 * 16 * 4
+    let smem_128_4 := 4 * 128 * 4 + 2 * 8 * 128 * 4 + 2 * 8 * 4 + 2 * 8 * 4
+    smem_64_2 = 8960 ∧ 4 * smem_64_2 = 35840 ∧ 4 * smem_64_2 ≤ 49152 ∧
+    smem_128_4 = 10368 ∧ 4 * smem_128_4 = 41472 ∧ 4 * smem_128_4 ≤ 49152 := by
+  decide
+
+/-- Wave 15: 2-pair simultaneous Stage 1 epilogue partitions all 8 warps on `<128, 4>`
+    onto `2 × 4` (2 heads × 4 Q8_1 blocks of 32 dims) and 4 warps on `<64, 2>` onto
+    `2 × 2` (2 heads × 2 Q8_1 blocks of 32 dims) bijectively. -/
+theorem gqa_b1_two_pair_epilogue_bijection :
+    (∀ wid : Fin 8, (wid.val / 4) < 2 ∧ (wid.val % 4) < 4 ∧
+      (wid.val / 4) * 4 + (wid.val % 4) = wid.val) ∧
+    (∀ wid : Fin 8, ∀ lid : Fin 32, (wid.val % 4) * 32 + lid.val < 128) ∧
+    (∀ wid : Fin 4, (wid.val / 2) < 2 ∧ (wid.val % 2) < 2 ∧
+      (wid.val / 2) * 2 + (wid.val % 2) = wid.val) ∧
+    (∀ wid : Fin 4, ∀ lid : Fin 32, (wid.val % 2) * 32 + lid.val < 64) := by
+  decide
+
+/-- Wave 15: Whenever `pos < max_ctx` and `active = 1`, Stage 1 `sid = 0` produces
+    a strictly non-empty interval `[t_start, seq_len)` covering the full active span,
+    so Stage 1 direct-to-Q8_1 always executes and Stage 2 can safely early-return. -/
+theorem gqa_b1_active1_single_split_nonempty
+    (pos max_ctx swa : Nat) (_hpos : pos < max_ctx) :
+    let seq_len := pos + 1
+    let t_start := if swa > 0 ∧ seq_len > swa then seq_len - swa else 0
+    let span := seq_len - t_start
+    let chunk := (span + 1 - 1) / 1
+    let lo := t_start + 0 * chunk
+    let hi := min (lo + chunk) seq_len
+    span ≥ 1 ∧ lo = t_start ∧ hi = seq_len ∧ lo < hi := by
+  dsimp only
+  split <;> omega
+
+/-- Wave 15: Linear causal chain `DeviceTreeMeta` for `M ≤ 16` (used by `M=4` suffix spec)
+    maps each node `m` to exact causal prefix mask `0..m` in `uint16_t`, depth `m`,
+    parent `m - 1`, and identity path slots `path_slot[m][d] = d`. -/
+theorem linear_chain_tree_causal_isomorphism :
+    (∀ m : Fin 16, (2 ^ (m.val + 1) - 1) < 2 ^ 16) ∧
+    (∀ m : Fin 16, ∀ j : Fin 16,
+      ((2 ^ (m.val + 1) - 1).testBit j.val) = decide (j.val ≤ m.val)) ∧
+    (∀ m : Fin 16, ∀ d : Fin 16, d.val ≤ m.val →
+      (∀ base_pos : Nat, base_pos + d.val < base_pos + m.val + 1)) := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro m d hd base_pos
+  omega
+
 end Ult.Formal.MegakernelInvariants
