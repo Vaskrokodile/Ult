@@ -1212,15 +1212,15 @@ __device__ __forceinline__ float q4k_row_dot_regpin(
     const BlockQ4_K* blk = row_ptr + b;
     float d, dmin;
     uint32_t d03, m03, d47, m47;
-    ult::quant::q4k_load_header_u4(blk, d, dmin, d03, m03, d47, m47);
+    ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
     const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
     const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
     const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
     const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
-    const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
-    const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+    const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
+    const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
     int32_t dt0 = 0, dt1 = 0;
     dt0 = ult::quant::dp4a(static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), static_cast<int32_t>(x0a.x), dt0);
     dt1 = ult::quant::dp4a(static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1a.x), dt1);
@@ -1744,6 +1744,67 @@ void gemv_q4k_swiglu_q8_1_k2048_reg_kernel(
     }
 }
 
+/* Wave 18: 64-thread (2 warps, 16 CTAs/SM) single-wave SwiGLU K<=2048 for LFM3 I=7680 (240 blocks).
+ * Eliminates the 16-CTA Wave-2 tail of 128t (224 max) while preserving 0-ULP bit-exact parity. */
+__global__ __launch_bounds__(64, 16)
+void gemv_q4k_swiglu_q8_1_k2048_reg64_kernel(
+    const BlockQ4_K* __restrict__ w_gate,
+    const BlockQ4_K* __restrict__ w_up,
+    const BlockQ8_1* __restrict__ activations,
+    BlockQ8_1*       __restrict__ out_q8,
+    int                           out_features,
+    int                           n_blocks
+) {
+    __shared__ float s_g[32];
+    __shared__ float s_u[32];
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int b        = lane >> 2;
+    const int c        = lane & 3;
+    const int sh0      = (c & 1) * 16;
+    const int base_row = static_cast<int>(blockIdx.x) << 5;
+
+    uint4 x0a = make_uint4(0u, 0u, 0u, 0u), x1a = make_uint4(0u, 0u, 0u, 0u);
+    uint4 x0b = make_uint4(0u, 0u, 0u, 0u), x1b = make_uint4(0u, 0u, 0u, 0u);
+    float dx0 = 0.0f, sx0 = 0.0f, dx1 = 0.0f, sx1 = 0.0f;
+    if (b < n_blocks) {
+        const BlockQ8_1* bq0 = activations + (b << 3) + (2 * c + 0);
+        const BlockQ8_1* bq1 = bq0 + 1;
+        x0a = ult::quant::ldg_q8_half4(bq0, 0);
+        x1a = ult::quant::ldg_q8_half4(bq1, 0);
+        x0b = ult::quant::ldg_q8_half4(bq0, 1);
+        x1b = ult::quant::ldg_q8_half4(bq1, 1);
+        dx0 = ult::f16_to_f32(__ldg(&bq0->d_f16)); sx0 = ult::f16_to_f32(__ldg(&bq0->s_f16));
+        dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16)); sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
+    }
+
+#pragma unroll 1
+    for (int iter = 0; iter < 16; ++iter) {
+        const int local_r = wid * 16 + iter;
+        const int row     = base_row + local_r;
+        float acc_g = 0.0f, acc_u = 0.0f;
+        if (row < out_features && b < n_blocks) {
+            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(n_blocks) + b;
+            acc_g = q4k_row_dot_regpin(w_gate + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_u = q4k_row_dot_regpin(w_up   + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+        }
+        const float ga = ult::warp_reduce_sum(acc_g);
+        const float ua = ult::warp_reduce_sum(acc_u);
+        if (lane == 0) {
+            s_g[local_r] = (row < out_features) ? ga : 0.0f;
+            s_u[local_r] = (row < out_features) ? ua : 0.0f;
+        }
+    }
+    __syncthreads();
+    if (wid == 0) {
+        const float val = (base_row + lane < out_features)
+            ? ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(s_g[lane]) * s_u[lane]))
+            : 0.0f;
+        ult::quant::warp_quantize_q8_1(val, lane, out_q8 + static_cast<int>(blockIdx.x));
+    }
+}
+
 __global__ __launch_bounds__(kGemvThreads, 4)
 void gemv_q4k_swiglu_q8_1_kernel(
     const BlockQ4_K* __restrict__ w_gate,
@@ -1987,12 +2048,12 @@ void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const 
     const int sms = ops_gpu_sm_count();
     if (n_blocks <= 4) {
         const int raw_gx = (total + 7) / 8;
-        const int gx = (raw_gx <= sms * 16) ? raw_gx : (sms * 12);
+        const int gx = (raw_gx < sms * 8) ? raw_gx : (sms * 8);
         fused_qkv_gate_gemv_kernel<0><<<gx, kGemvThreads, 0, s>>>(
             wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks);
     } else if (n_blocks <= 8) {
         const int raw_gx = (total + 3) / 4;
-        const int gx = (raw_gx <= sms * 16) ? raw_gx : (sms * 12);
+        const int gx = (raw_gx < sms * 8) ? raw_gx : (sms * 8);
         fused_qkv_gate_gemv_kernel<1><<<gx, kGemvThreads, 0, s>>>(
             wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks);
     } else {
@@ -2009,7 +2070,13 @@ void launch_q4k_swiglu_q8_1(const BlockQ4_K* wg, const BlockQ4_K* wu, const Bloc
     if (n_blocks <= 4) {
         gemv_q4k_swiglu_q8_1_k1024_reg_kernel<<<M >> 5, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, M, n_blocks);
     } else if (n_blocks <= 8) {
-        gemv_q4k_swiglu_q8_1_k2048_reg_kernel<<<M >> 5, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, M, n_blocks);
+        const int n_ctas = M >> 5;
+        const int sms = ops_gpu_sm_count();
+        if (n_ctas > sms * 8 && n_ctas <= sms * 16) {
+            gemv_q4k_swiglu_q8_1_k2048_reg64_kernel<<<n_ctas, 64, 0, s>>>(wg, wu, xq, out_q8, M, n_blocks);
+        } else {
+            gemv_q4k_swiglu_q8_1_k2048_reg_kernel<<<n_ctas, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, M, n_blocks);
+        }
     } else {
         gemv_q4k_swiglu_q8_1_kernel<<<M >> 5, kGemvThreads, 0, s>>>(wg, wu, xq, out_q8, M, n_blocks);
     }

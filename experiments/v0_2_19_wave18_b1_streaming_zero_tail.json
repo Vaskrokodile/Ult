@@ -1,0 +1,137 @@
+{
+  "version": "v0.2.19",
+  "wave": 18,
+  "title": "B=1 Streaming Bandwidth & Zero-Tail Overhaul across LFM2-350M & LFM3-1.7B",
+  "date": "2026-12-24",
+  "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 324.94 GB/s STREAM)",
+  "baseline_wave": "v0.2.18 (Wave 17, 3bc26ce)",
+  "summary_changes": {
+    "streaming_loads": "Added ldg_u4_cs_exact (ld.global.cs.nc.v4.u32) and q4k_load_header_u4_cs in include/ult/quant/ggml_vecdotq.cuh for one-shot B=1 weight streaming.",
+    "lm_head_224cta_uint2": "Split lm_head_ctas_for_device() -> min(sms * 8, 256) (224 CTAs = 8 CTAs/SM) for B=1 ult_quant_gemv_q6k_soa_argmax_stage1 while keeping lm_head_batch_ctas_for_device() at min(sms * 4, 128) (112 CTAs) for M=4/8/16 argmax_batch; gemv_q6k_soa_argmax_stage1_kernel<0,1> uses __launch_bounds__(128, 8), ldg_u4_cs_exact, and q6k_soa_load_sc4_u2_shared (1x uint2 replacing 4x int8 __ldg), dropping registers from 70/67 to 54/54.",
+    "persistent_ffn_down_zero_tail": "Converted gemv_q4k_kernel<128/192/256> and gemv_q6k_soa_kernel<128/192/256> to SM-aligned persistent row loops (min(grid_x64, sms * 6) = 168 CTAs for <128/192>, min(grid_x64, sms * 4) = 112 CTAs for <256>, default 48 KiB SMEM, 0% wave tail) using q4k_chunk64_u4_dot_swiz_hdr_cs (1x LDG.128.CS header) and ldg_u4_cs_exact; gemv_q6k_soa_kernel registers dropped 64 -> 56.",
+    "smallk_and_qkv_gate": "Upgraded gemv_q4k_smallk_kernel to q4k_chunk64_u4_dot_swiz_hdr (1x LDG.128 header) and launch_gx8 = min(grid_x8, sms * 8) (224 CTAs) on n_blocks <= 4 (ult_quant_gemv_q4k and ult_quant_gemv_q6k_soa), and launch_fused_qkv_gate_gemv to gx = min(raw_gx, sms * 8) on n_blocks <= 8.",
+    "single_wave_swiglu_k2048": "Added gemv_q4k_swiglu_q8_1_k2048_reg64_kernel (__launch_bounds__(64, 16), REG:62, SMEM:256 B) launching all 240 blocks of LFM3 I=7680 in one single wave on 28 SMs (<= 9 CTAs/SM <= 16), plus streaming header/loads in q4k_row_dot_regpin.",
+    "k2048_reg_reverted_note": "gemv_q4k_k2048_reg_kernel regressed (0.756x on 6144x2048) with the streaming change and was reverted to q4k_chunk64_u4_dot_swiz_hdr + sms * 12 dispatch.",
+    "empirically_rejected_alternative": "Monolithic 112-CTA cooperative persistent full-model LFM2 decode kernel (REG:122, SMEM:7680, 4 CTAs/SM = 33% occupancy, ~66 global barriers) regressed -22.3% to -28.4% live (511-557 tok/s vs W17 681-718 tok/s) due to halved DRAM latency-hiding occupancy and global spin-wait overhead, and diverged at token 51 on Spec/Pulse parity (8-subwarp vs 16-subwarp GQA). Fully discarded and reverted."
+  },
+  "verification": {
+    "zero_spills": "269/269 STACK:0, LOCAL:0",
+    "zero_spills_breakdown": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "83/83",
+      "ult_serve.exe": "83/83",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "key_registers": {
+      "argmax_stage1_0_1": 54,
+      "gemv_q6k_soa_192_256": 56,
+      "gemv_q4k_192_256": "60/63",
+      "swiglu_k2048_reg64": "62 (SMEM 256 B)",
+      "smallk": 45,
+      "k2048_reg": 49
+    },
+    "lean": "14 modules, 241 theorems (+5), 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms (37.79s)",
+    "lean_new_theorems": [
+      "lm_head_8cta_224_fits_256_and_balanced",
+      "persistent_ffn_down_6cta_4cta_default_l1_sm86",
+      "swiglu_k2048_64t_single_wave_240_sm86",
+      "q4k_sms8_wave_align_bijection",
+      "q6k_soa_lmhead_sc4_u2_aligned_and_disjoint"
+    ],
+    "tests": "163/163 PASS",
+    "tests_breakdown": {
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "81/81 (incl. wave18_b1_streaming_exact 15/15)",
+      "ult_server_tests": "13/13",
+      "pytest": "32/32",
+      "cargo": "10/10"
+    },
+    "live_parity": "6/6 128/128 EXACT (LFM2-350M & LFM3-1.7B sync==chain, --verify-spec-parity, --verify-pulse-parity)"
+  },
+  "dll_microbench_vs_w17": {
+    "exact": "10/10 exact=True",
+    "clean_3pair_run": {
+      "lfm2_conv_in_q4k": { "w17_us": 12.50, "w18_us": 9.90, "speedup": 1.263 },
+      "lfm3_ffn_dn_q4k": { "w17_us": 37.59, "w18_us": 29.71, "speedup": 1.265, "bw_gbps": 297.8 },
+      "lfm2_ffn_dn_q4k": { "w17_us": 11.03, "w18_us": 10.26, "speedup": 1.075 },
+      "lfm3_ffn_dn_q6k": { "w17_us": 50.01, "w18_us": 47.12, "speedup": 1.061 }
+    },
+    "post_revert_5pair_final_binary_run": {
+      "lfm2_lm_head_q6k": { "w18_us": 183.75, "bw_gbps": 302.4, "speedup": 0.997 },
+      "lfm3_lm_head_q6k": { "w18_us": 364.37, "bw_gbps": 302.2, "speedup": 0.997 },
+      "lfm3_ffn_dn_q6k": { "w17_us": 46.34, "w18_us": 43.23, "speedup": 1.072, "bw_gbps": 298.7 },
+      "lfm3_ffn_dn_q4k": { "w17_us": 36.93, "w18_us": 32.89, "speedup": 1.123, "bw_gbps": 269.0 }
+    }
+  },
+  "live_interleaved_ab_vs_w17": {
+    "same_session_llama_bench": {
+      "lfm2_350m_tg128_tps": 412.63,
+      "lfm2_350m_tg128_std": 5.77,
+      "lfm3_1_7b_note": "unsupported by llama-bench"
+    },
+    "run_ctx0_clean": {
+      "desktop_gpu_load": "18-25%",
+      "lfm2_c0": {
+        "w17_median_tps": 728.61,
+        "w18_median_tps": 741.56,
+        "delta_pct": 1.78,
+        "wins": "2/3",
+        "w18_max_tps": 760.77,
+        "vs_llama_bench_x": 1.80
+      },
+      "lfm3_c0": {
+        "w17_median_tps": 181.31,
+        "w18_median_tps": 185.39,
+        "delta_pct": 2.25,
+        "wins": "3/3",
+        "w18_max_tps": 189.47
+      }
+    },
+    "run_ctx0_and_4096": {
+      "desktop_gpu_load": "ramped 19% -> 35%",
+      "lfm2_c4096": {
+        "w17_median_tps": 598.88,
+        "w18_median_tps": 621.42,
+        "delta_pct": 3.76,
+        "wins": "3/3",
+        "pairs": [
+          { "w17": 622.19, "w18": 626.04, "delta_pct": 0.62 },
+          { "w17": 598.88, "w18": 621.42, "delta_pct": 3.76 },
+          { "w17": 463.78, "w18": 525.81, "delta_pct": 13.37 }
+        ],
+        "w18_max_tps": 650.06
+      },
+      "lfm3_c0": {
+        "wins": "3/3",
+        "pairs": [
+          { "w17": 176.27, "w18": 180.18, "delta_pct": 2.22 },
+          { "w17": 175.91, "w18": 177.69, "delta_pct": 1.01 },
+          { "w17": 123.71, "w18": 129.06, "delta_pct": 4.32 }
+        ]
+      },
+      "lfm3_c4096": {
+        "note": "P2 experienced mid-pair desktop GPU contention shift",
+        "pairs": [
+          { "w17": 164.41, "w18": 171.11, "delta_pct": 4.08 },
+          { "w17": 211.45, "w18": 139.57, "delta_pct": -33.99 },
+          { "w17": 139.16, "w18": 142.88, "delta_pct": 2.67 }
+        ]
+      },
+      "lfm2_c0_contended": {
+        "pairs": [
+          { "w17": 727.17, "w18": 700.74 },
+          { "w17": 703.73, "w18": 693.06 },
+          { "w17": 546.33, "w18": 582.18 }
+        ]
+      }
+    },
+    "run_lfm3_c4096_confirmation": {
+      "desktop_gpu_load": "26-28%",
+      "lfm3_c4096": {
+        "w17_tps": 134.47,
+        "w18_tps": 138.42,
+        "delta_pct": 2.94
+      }
+    }
+  }
+}

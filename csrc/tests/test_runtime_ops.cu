@@ -24,6 +24,7 @@ void launch_gqa_splitk_f16_q8_1(
 void launch_q4k_swiglu_q8_1(
     const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq,
     BlockQ8_1* out_q8, int M, int K, cudaStream_t s);
+void launch_silu_mul_bf16(uint16_t* up_dst, const uint16_t* gate, int n, cudaStream_t s);
 bool launch_gqa_prefill_flash_f16_q8_1(
     const uint16_t* q_bf16, const uint16_t* k_cache_f16, const uint16_t* v_cache_f16,
     const uint16_t* attn_gate_bf16, BlockQ8_1* out_q8,
@@ -33,6 +34,7 @@ void launch_embed_lookup_q6k_soa_rmsnorm_q8_1(const uint8_t* embd_soa, const int
 void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s);
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s);
+void launch_argmax_stage2(const float* part_val, const int32_t* part_idx, int32_t* out_tok, int32_t* d_pos, int32_t* d_tok_in_chain, int32_t* d_gen_ring, int32_t* d_gen_idx, int gen_ring_cap, int n_parts, cudaStream_t s);
 }
 
 namespace {
@@ -2627,4 +2629,206 @@ void run_wave17_prefill_v3_exact_tests(int& pass, int& fail) {
     }
     std::printf("  [wave17 prefill_v3] %s\n", ok ? "ALL 32 CASES PASS (cos>=0.9999 / exact)" : "FAILED");
     check_op(ok, "wave17_prefill_v3_exact", pass, fail);
+}
+
+void run_wave18_b1_streaming_exact_tests(int& pass, int& fail) {
+    std::mt19937 rng(18019u);
+    auto fill_q8 = [&](std::vector<BlockQ8_1>& x) {
+        std::uniform_int_distribution<int> i8(-32, 32);
+        for (auto& blk : x) {
+            float s = 0.0f;
+            for (int i = 0; i < 32; ++i) { const int v = i8(rng); blk.qs[i] = static_cast<int8_t>(v); s += float(v); }
+            blk.d_f16 = ult::f32_to_f16(0.025f);
+            blk.s_f16 = ult::f32_to_f16(0.025f * s);
+        }
+    };
+    auto fill_q6k_soa = [&](int M, int K, std::vector<BlockQ6_K>& hq6, std::vector<uint8_t>& soa) {
+        const int nb = K / 256;
+        hq6.resize(static_cast<size_t>(M) * nb);
+        std::uniform_int_distribution<int> bd(0, 255), sd(-12, 12);
+        std::uniform_real_distribution<float> fd(0.005f, 0.03f);
+        for (auto& blk : hq6) {
+            for (int i = 0; i < 128; ++i) blk.ql[i] = static_cast<uint8_t>(bd(rng));
+            for (int i = 0; i < 64; ++i)  blk.qh[i] = static_cast<uint8_t>(bd(rng));
+            for (int i = 0; i < 16; ++i)  blk.scales[i] = static_cast<int8_t>(sd(rng));
+            blk.d = ult::f32_to_f16(fd(rng));
+        }
+        const size_t stride = ult_quant_q6k_soa_row_stride(K);
+        soa.resize(stride * M);
+        ult_quant_repack_q6k_to_soa(hq6.data(), soa.data(), M, K);
+        return stride;
+    };
+    auto cpu_q4k_row = [&](const BlockQ4_K* row, const BlockQ8_1* x, int nb) -> float {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            uint8_t sc[8], mn[8];
+            cpu_get_scales_mins_k4(row[b].scales, sc, mn);
+            const float d = ult::f16_to_f32(row[b].d), dm = ult::f16_to_f32(row[b].dmin);
+            for (int c = 0; c < 4; ++c) {
+                int32_t d0 = 0, d1 = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t qv = row[b].qs[c * 32 + i];
+                    d0 += int32_t(qv & 0x0F) * int32_t(x[b * 8 + 2 * c].qs[i]);
+                    d1 += int32_t(qv >> 4)   * int32_t(x[b * 8 + 2 * c + 1].qs[i]);
+                }
+                acc += d * (float(sc[2 * c]) * ult::f16_to_f32(x[b * 8 + 2 * c].d_f16) * float(d0) +
+                            float(sc[2 * c + 1]) * ult::f16_to_f32(x[b * 8 + 2 * c + 1].d_f16) * float(d1)) -
+                       dm * (float(mn[2 * c]) * ult::f16_to_f32(x[b * 8 + 2 * c].s_f16) +
+                             float(mn[2 * c + 1]) * ult::f16_to_f32(x[b * 8 + 2 * c + 1].s_f16));
+            }
+        }
+        return acc;
+    };
+
+    bool ok = true;
+    /* 1. Q4_K streaming + sms*8 wave align + header fusion across all LFM2/LFM3 shapes (+ odd M=1025). */
+    const std::pair<int, int> q4k_shapes[] = {
+        {3072, 1024}, {1024, 1024}, {1024, 4608}, {1025, 4608}, {6144, 2048}, {2048, 7680}, {1025, 7680}
+    };
+    for (auto [M, K] : q4k_shapes) {
+        const int nb = K / 256;
+        std::vector<BlockQ4_K> hw(static_cast<size_t>(M) * nb);
+        fill_rand_q4k(hw, rng, 0.25f);
+        std::vector<BlockQ8_1> hx(K / 32);
+        fill_q8(hx);
+        BlockQ4_K* dw = nullptr; BlockQ8_1* dx = nullptr; uint16_t* dy = nullptr;
+        cudaMalloc(&dw, hw.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dy, M * 2);
+        cudaMemcpy(dw, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        const bool rc = (ult_quant_gemv_q4k(dw, dx, dy, M, K, nullptr) == ULT_OK);
+        std::vector<uint16_t> hg(M);
+        cudaMemcpy(hg.data(), dy, M * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dw); cudaFree(dx); cudaFree(dy);
+        std::vector<float> fg(M), fc(M);
+        for (int r = 0; r < M; ++r) {
+            fg[r] = ult::bf16_to_f32(hg[r]);
+            fc[r] = cpu_q4k_row(hw.data() + static_cast<size_t>(r) * nb, hx.data(), nb);
+        }
+        const double cos = cosine_f32(fg, fc);
+        if (!rc || cos < 0.999995) {
+            std::fprintf(stderr, "  FAIL wave18 q4k %dx%d cos=%.7f\n", M, K, cos);
+            ok = false;
+        }
+    }
+
+    /* 2. Q6_K_SoA persistent streaming ffn_down (1024x4608, 1025x4608, 2048x7680). */
+    const std::pair<int, int> q6k_shapes[] = { {1024, 4608}, {1025, 4608}, {2048, 7680} };
+    for (auto [M, K] : q6k_shapes) {
+        const int nb = K / 256;
+        std::vector<BlockQ6_K> hq6; std::vector<uint8_t> soa;
+        fill_q6k_soa(M, K, hq6, soa);
+        std::vector<BlockQ8_1> hx(K / 32);
+        fill_q8(hx);
+        uint8_t* dw = nullptr; BlockQ8_1* dx = nullptr; uint16_t* dy = nullptr;
+        cudaMalloc(&dw, soa.size()); cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1)); cudaMalloc(&dy, M * 2);
+        cudaMemcpy(dw, soa.data(), soa.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        const bool rc = (ult_quant_gemv_q6k_soa(dw, dx, dy, M, K, nullptr) == ULT_OK);
+        std::vector<uint16_t> hg(M);
+        cudaMemcpy(hg.data(), dy, M * 2, cudaMemcpyDeviceToHost);
+        cudaFree(dw); cudaFree(dx); cudaFree(dy);
+        std::vector<float> fg(M), fc(M, 0.0f);
+        for (int r = 0; r < M; ++r) {
+            fg[r] = ult::bf16_to_f32(hg[r]);
+            const BlockQ6_K* row = hq6.data() + static_cast<size_t>(r) * nb;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const float d = ult::f16_to_f32(row[b].d);
+                for (int j = 0; j < 256; ++j) {
+                    const int half = j >> 7, rr = j & 127, qg = rr >> 5, l = rr & 31;
+                    const int qlb = row[b].ql[half * 64 + (qg & 1) * 32 + l];
+                    const int qlv = (qg < 2) ? (qlb & 0x0F) : (qlb >> 4);
+                    const int qhv = (row[b].qh[half * 32 + l] >> (qg * 2)) & 0x03;
+                    const int q = (qlv | (qhv << 4)) - 32;
+                    const int sci = half * 8 + qg * 2 + (l >> 4);
+                    const auto& xb = hx[b * 8 + (j >> 5)];
+                    acc += d * float(row[b].scales[sci]) * float(q) * ult::f16_to_f32(xb.d_f16) * float(xb.qs[j & 31]);
+                }
+            }
+            fc[r] = acc;
+        }
+        const double cos = cosine_f32(fg, fc);
+        if (!rc || cos < 0.999995) {
+            std::fprintf(stderr, "  FAIL wave18 q6k_soa %dx%d cos=%.7f\n", M, K, cos);
+            ok = false;
+        }
+    }
+
+    /* 3. 224-CTA (8 CTAs/SM) streaming LM-head Q6_K_SoA + uint2 scales (8192x1024, 8192x2048). */
+    const int lm_ctas = ult_quant_lm_head_ctas();
+    if (lm_ctas != 224) {
+        std::printf("  [wave18] note lm_head_ctas=%d (non-28-SM GPU)\n", lm_ctas);
+    }
+    for (int K : {1024, 2048}) {
+        constexpr int V = 8192;
+        std::vector<BlockQ6_K> hq6; std::vector<uint8_t> soa;
+        fill_q6k_soa(V, K, hq6, soa);
+        std::vector<BlockQ8_1> hx(K / 32);
+        fill_q8(hx);
+        uint8_t* dw = nullptr; BlockQ8_1* dx = nullptr; uint16_t* dlog = nullptr; uint16_t* dref = nullptr;
+        float* dv = nullptr; int32_t* di = nullptr; int32_t* dout = nullptr;
+        cudaMalloc(&dw, soa.size()); cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&dlog, V * 2); cudaMalloc(&dref, V * 2);
+        cudaMalloc(&dv, lm_ctas * 4); cudaMalloc(&di, lm_ctas * 4); cudaMalloc(&dout, 4);
+        cudaMemcpy(dw, soa.data(), soa.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        const bool rc = (ult_quant_gemv_q6k_soa_argmax_stage1(dw, dx, dlog, dv, di, V, K, nullptr) == ULT_OK) &&
+                        (ult_quant_gemv_q6k_soa(dw, dx, dref, V, K, nullptr) == ULT_OK);
+        ult::runtime::ops::launch_argmax_stage2(dv, di, dout, nullptr, nullptr, nullptr, nullptr, 0, lm_ctas, nullptr);
+        std::vector<uint16_t> hg(V), hr(V); int32_t gpu_tok = -1;
+        cudaMemcpy(hg.data(), dlog, V * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), dref, V * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&gpu_tok, dout, 4, cudaMemcpyDeviceToHost);
+        cudaFree(dw); cudaFree(dx); cudaFree(dlog); cudaFree(dref); cudaFree(dv); cudaFree(di); cudaFree(dout);
+        int32_t ref_tok = 0; float ref_max = -1e30f;
+        for (int r = 0; r < V; ++r) {
+            const float v = ult::bf16_to_f32(hr[r]);
+            if (v > ref_max) { ref_max = v; ref_tok = r; }
+        }
+        if (!rc || hg != hr || gpu_tok != ref_tok) {
+            std::fprintf(stderr, "  FAIL wave18 lm_head 8192x%d eq=%d tok=%d/%d\n", K, int(hg == hr), gpu_tok, ref_tok);
+            ok = false;
+        }
+    }
+
+    /* 4. Zero-Wave-2-Tail 64-thread SwiGLU K=2048 (LFM3 7680x2048 = 240 CTAs!) + 128t 4608x1024 & 2048x2048. */
+    const std::pair<int, int> sw_shapes[] = { {4608, 1024}, {7680, 2048}, {2048, 2048} };
+    for (auto [I, K] : sw_shapes) {
+        const int nb = K / 256, nq8_i = I / 32;
+        std::vector<BlockQ4_K> hg(static_cast<size_t>(I) * nb), hu(static_cast<size_t>(I) * nb);
+        fill_rand_q4k(hg, rng, 0.25f); fill_rand_q4k(hu, rng, 0.25f);
+        std::vector<BlockQ8_1> hx(K / 32);
+        fill_q8(hx);
+        BlockQ4_K *dg = nullptr, *du = nullptr; BlockQ8_1 *dx = nullptr, *do_sw = nullptr, *do_ref = nullptr;
+        uint16_t *t_g = nullptr, *t_u = nullptr;
+        cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K)); cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+        cudaMalloc(&do_sw, nq8_i * sizeof(BlockQ8_1)); cudaMalloc(&do_ref, nq8_i * sizeof(BlockQ8_1));
+        cudaMalloc(&t_g, I * 2); cudaMalloc(&t_u, I * 2);
+        cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_q4k_swiglu_q8_1(dg, du, dx, do_sw, I, K, nullptr);
+        ult_quant_gemv_q4k(dg, dx, t_g, I, K, nullptr);
+        ult_quant_gemv_q4k(du, dx, t_u, I, K, nullptr);
+        ult::runtime::ops::launch_silu_mul_bf16(t_u, t_g, I, nullptr);
+        ult_quantize_bf16_to_q8_1(t_u, do_ref, 1, I, nullptr);
+        std::vector<BlockQ8_1> h_sw(nq8_i), h_rf(nq8_i);
+        cudaMemcpy(h_sw.data(), do_sw, nq8_i * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_rf.data(), do_ref, nq8_i * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaFree(dg); cudaFree(du); cudaFree(dx); cudaFree(do_sw); cudaFree(do_ref); cudaFree(t_g); cudaFree(t_u);
+        std::vector<float> f_sw, f_rf;
+        dequant_q8_1(h_sw, f_sw);
+        dequant_q8_1(h_rf, f_rf);
+        const double sw_cos = cosine_f32(f_sw, f_rf);
+        if (sw_cos < 0.9999) {
+            std::fprintf(stderr, "  FAIL wave18 swiglu %dx%d cos=%.7f\n", I, K, sw_cos);
+            ok = false;
+        }
+    }
+
+    std::printf("  [wave18 b1_streaming] lm_ctas=%d %s\n", lm_ctas, ok ? "ALL 15 CASES PASS (Q4K/Q6K/LM exact, SwiGLU cos>=0.9999)" : "FAILED");
+    check_op(ok, "wave18_b1_streaming_exact", pass, fail);
 }
