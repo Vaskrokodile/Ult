@@ -116,6 +116,37 @@ void launch_q4k_swiglu_q8_1_m8(
     cudaStream_t     s
 );
 
+/* Single-weight-read M in [1..16] fused QKV+Gate & SwiGLU->Q8_1 (K <= 2048). */
+void launch_fused_qkv_gate_gemv_m16(
+    const BlockQ4_K* wq,
+    const BlockQ4_K* wk,
+    const void*      wv,
+    int              wv_is_q6k_soa,
+    const BlockQ4_K* wgate,
+    const BlockQ8_1* xq,
+    uint16_t*        out_q,
+    uint16_t*        out_k,
+    uint16_t*        out_v,
+    uint16_t*        out_gate,
+    int              dim_q,
+    int              dim_kv,
+    int              dim_gate,
+    int              K,
+    int              M,
+    cudaStream_t     s
+);
+
+void launch_q4k_swiglu_q8_1_m16(
+    const BlockQ4_K* wg,
+    const BlockQ4_K* wu,
+    const BlockQ8_1* xq,
+    BlockQ8_1*       out_q8,
+    int              out_features,
+    int              K,
+    int              M,
+    cudaStream_t     s
+);
+
 void launch_shortconv_gated_q8_1_ring_batch(
     const uint16_t* bcx,
     const float*    w_conv,

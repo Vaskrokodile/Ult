@@ -12,6 +12,7 @@ namespace ult::runtime {
 struct PulseStats {
     int    verify_m4_steps  = 0;
     int    verify_m8_steps  = 0;
+    int    verify_m16_steps = 0;
     int    fallback_steps   = 0;
     int    draft_proposed   = 0;
     int    draft_accepted   = 0;
@@ -42,7 +43,7 @@ public:
      * (including rejected sibling branches!). Returns true if stored/updated. */
     bool harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok);
 
-    /* Online adaptive bandit chooses verify width M in {1, 4, 8} maximizing E[accepted] / E[ms].
+    /* Online adaptive bandit chooses verify width M in {1, 4, 8, 16} maximizing E[accepted] / E[ms].
      * Strong matches (best_match_n >= 4) override cooldown to prevent permanent lockout. */
     int  peek_best_match_n(const std::vector<int32_t>& history) const;
     int  choose_verify_width(int max_allowed_nodes, int best_match_n) const;
@@ -60,7 +61,7 @@ public:
         int                         max_depth_allowed,
         ops::DeviceTreeMeta&        out_meta,
         bool*                       out_used_lookahead = nullptr,
-        uint8_t*                    out_from_la_mask   = nullptr
+        uint16_t*                   out_from_la_mask   = nullptr
     ) const;
 
     /* Zero-cost padding slot fill: replaces unused slots [n_nodes..graph_m-1] with lookahead/bigram
@@ -71,7 +72,7 @@ public:
         int                         n_nodes,
         int                         graph_m,
         int                         max_depth_allowed,
-        uint8_t*                    out_from_la_mask = nullptr
+        uint16_t*                   out_from_la_mask = nullptr
     ) const;
 
     /* Lossless greedy verification walk along the exact matching child branch starting at node 0.
@@ -119,21 +120,27 @@ private:
     std::vector<AutomatonEntry> table_;
     std::vector<LookaheadEntry> la_table_;
 
-    /* Adaptive throughput bandit EWMA telemetry (Wave 11: scale-invariant priors) */
-    double ewma_ms_b1_   = 1.0;
-    double ewma_ms_m4_   = 1.35;
-    double ewma_ms_m8_   = 1.60;
-    double ewma_acc_m4_  = 2.5;
-    double ewma_acc_m8_  = 4.0;
-    int    seen_b1_      = 0;
-    int    seen_m4_      = 0;
-    int    seen_m8_      = 0;
-    int    consec_miss_m4_ = 0;
-    int    skip_budget_m4_ = 0;
-    int    reprobe_cd_m4_  = 0;
-    int    consec_miss_m8_ = 0;
-    int    skip_budget_m8_ = 0;
-    int    reprobe_cd_m8_  = 0;
+    /* Adaptive throughput bandit EWMA telemetry (Wave 11/13: scale-invariant priors, M in {1,4,8,16}) */
+    double ewma_ms_b1_    = 1.0;
+    double ewma_ms_m4_    = 1.35;
+    double ewma_ms_m8_    = 1.60;
+    double ewma_ms_m16_   = 2.00;
+    double ewma_acc_m4_   = 2.5;
+    double ewma_acc_m8_   = 4.0;
+    double ewma_acc_m16_  = 7.0;
+    int    seen_b1_       = 0;
+    int    seen_m4_       = 0;
+    int    seen_m8_       = 0;
+    int    seen_m16_      = 0;
+    int    consec_miss_m4_  = 0;
+    int    skip_budget_m4_  = 0;
+    int    reprobe_cd_m4_   = 0;
+    int    consec_miss_m8_  = 0;
+    int    skip_budget_m8_  = 0;
+    int    reprobe_cd_m8_   = 0;
+    int    consec_miss_m16_ = 0;
+    int    skip_budget_m16_ = 0;
+    int    reprobe_cd_m16_  = 0;
 };
 
 } /* namespace ult::runtime */

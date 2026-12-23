@@ -571,4 +571,85 @@ theorem bf16_rne_branchless_equiv (u : Nat) (_h32 : u < 4294967296)
     omega
   · simp only [guarded, hinf, ↓reduceIte, branchless, lsb]
 
+/-- Wave 13: Tree ancestor mask bit j is safe for slot index j < 16 (fits in uint16_t). -/
+theorem tree_anc_mask_fits_u16 (m : Nat) (hm : m < 16) :
+    (1 <<< m) < 65536 := by
+  revert m hm
+  decide
+
+/-- Wave 13: In-place ascending KV cache compaction for M=16 trees is alias-free. -/
+theorem kv_compact_ascending_alias_free_m16 (base k : Nat) (winPath : Nat → Nat)
+    (hp : IsWinningPath 16 k winPath) (d' d : Nat)
+    (hdd : d' < d) (hd : d < k) :
+    base + d' < base + winPath d :=
+  kv_compact_ascending_alias_free base 16 k winPath hp d' d hdd hd
+
+/-- Wave 13: All M=16 kernel static SMEM footprints fit < 49,152 B and >= 2 CTAs/SM in sm_86 100 KiB carveout. -/
+theorem m16_smem_bounds_sm86 :
+    let swiz32_16 := 16 * 1280
+    let swiz64_16 := 16 * 2560
+    let s_out_16  := 16 * 32 * 4
+    let arg_meta  := 8 * 16 * 4
+    let arg_red   := 8 * 16 * 4 * 2
+    swiz32_16 < 49152 ∧ swiz32_16 * 4 ≤ 102400 ∧
+    swiz64_16 < 49152 ∧ swiz64_16 * 2 ≤ 102400 ∧
+    (swiz32_16 + s_out_16) < 49152 ∧ (swiz32_16 + s_out_16) * 4 ≤ 102400 ∧
+    (swiz64_16 + s_out_16) < 49152 ∧ (swiz64_16 + s_out_16) * 2 ≤ 102400 ∧
+    (swiz32_16 + arg_red) < 49152 ∧ (swiz32_16 + arg_red) * 4 ≤ 102400 ∧
+    (swiz64_16 + arg_red) < 49152 ∧ (swiz64_16 + arg_red) * 2 ≤ 102400 ∧
+    arg_meta = 512 := by
+  decide
+
+/-- Wave 13: Two-pass 8-token warp/sub-warp reduction maps (pass, group) bijectively onto token index [0, 16). -/
+theorem m16_lane_argmax_bijection (p lane : Nat) (hp : p < 2) (hl : lane < 32)
+    (hdiv : lane % 4 = 0) :
+    p * 8 + lane / 4 < 16 := by
+  omega
+
+/-- Wave 13: Per-width bandit isolation extends cleanly to M=16 — M=8 updates never clear M=16 miss/skip/reprobe. -/
+structure BanditState16 where
+  miss8     : Nat
+  skip8     : Nat
+  reprobe8  : Nat
+  miss16    : Nat
+  skip16    : Nat
+  reprobe16 : Nat
+
+def updateM8_16 (st : BanditState16) (isHit : Bool) : BanditState16 :=
+  if isHit then { st with miss8 := 0, skip8 := 0, reprobe8 := 0 }
+  else
+    let m := st.miss8 + 1
+    { st with miss8 := m, skip8 := if m ≥ 2 then 8 else st.skip8, reprobe8 := 16 }
+
+def chooseWidthGate16 (st : BanditState16) (maxNodes bestN : Nat) : Nat :=
+  if maxNodes ≥ 16 ∧ st.skip16 = 0 ∧ bestN ≥ 4 then 16
+  else if maxNodes ≥ 8 ∧ st.skip8 = 0 ∧ bestN ≥ 4 then 8
+  else if maxNodes ≥ 4 ∧ bestN ≥ 2 then 4
+  else 1
+
+theorem bandit_per_width_isolation_m16 (st : BanditState16) (isHit : Bool) (maxNodes bestN : Nat)
+    (hskip : st.skip16 > 0) :
+    (updateM8_16 st isHit).miss16 = st.miss16 ∧
+    (updateM8_16 st isHit).skip16 = st.skip16 ∧
+    (updateM8_16 st isHit).reprobe16 = st.reprobe16 ∧
+    chooseWidthGate16 (updateM8_16 st isHit) maxNodes bestN ≠ 16 := by
+  have hm : (updateM8_16 st isHit).miss16 = st.miss16 := by unfold updateM8_16; split <;> rfl
+  have hs : (updateM8_16 st isHit).skip16 = st.skip16 := by unfold updateM8_16; split <;> rfl
+  have hr : (updateM8_16 st isHit).reprobe16 = st.reprobe16 := by unfold updateM8_16; split <;> rfl
+  refine ⟨hm, hs, hr, ?_⟩
+  unfold chooseWidthGate16
+  rw [hs]
+  have hne : st.skip16 ≠ 0 := by omega
+  simp [hne]
+  split <;> try omega
+  split <;> omega
+
+/-- Wave 13: K-tiled M=16 stride k0 += 8 preserves exact B=1 block sequence b = b_lane + 8 * k. -/
+theorem ktiled_m16_block_visit_parity (nBlocks bLane : Nat) (hb : bLane < 8)
+    (t : Nat) (ht : t < (nBlocks + 7) / 8) :
+    let tile := t
+    bLane + 8 * tile < ((nBlocks + 7) / 8) * 8 ∧
+    (bLane + 8 * tile) % 8 = bLane := by
+  constructor <;> omega
+
 end Ult.Formal.SpeculativeTreeCascade

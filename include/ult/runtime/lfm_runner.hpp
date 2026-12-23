@@ -118,6 +118,7 @@ private:
     bool launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K);
     bool launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     bool launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
+    bool launch_gemv_m16(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true, bool repack_q6k_soa = true);
 
     bool              state_dirty_ = false; /* True after EOS mid-batch; cleared by reset_state() */
@@ -206,7 +207,7 @@ private:
     size_t     hot_arena_bytes_ = 0;
 
     static constexpr int kMaxBatch     = 4;
-    static constexpr int kMaxTree      = ops::kMaxTreeNodes; /* 8 */
+    static constexpr int kMaxTree      = ops::kMaxTreeNodes; /* 16 */
     static constexpr int kPrefillChunk = 512;
     static constexpr int kGenRingCap   = 1024;
     static constexpr int kLmHeadBlocks = 256; /* Capacity >= ult_quant_lm_head_ctas() */
@@ -221,6 +222,8 @@ private:
     void* gexec_tree_m4_        = nullptr;
     void* graph_tree_m8_        = nullptr;
     void* gexec_tree_m8_        = nullptr;
+    void* graph_tree_m16_       = nullptr;
+    void* gexec_tree_m16_       = nullptr;
     void* graph_commit_conv_    = nullptr;
     void* gexec_commit_conv_    = nullptr;
     void* graph_commit_conv_kv_ = nullptr;

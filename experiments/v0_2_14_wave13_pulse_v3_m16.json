@@ -1,0 +1,96 @@
+{
+  "release": "v0.2.14",
+  "wave": 13,
+  "date": "2026-12-23",
+  "title": "Bit-Exact M=16 Tree Verify (Ult-Pulse v3), 16-Bit Tree Masks, Single-Weight-Read M=16 GEMVs/QKV/SwiGLU/LM-Head & 217 Lean 4.34.1 Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Bumped project version 0.2.13 -> 0.2.14 across CMakeLists.txt, csrc/core/c_api.cpp, and csrc/tests/test_main.cpp.",
+    "Widened tree metadata in include/ult/runtime/lfm_ops_tree.cuh to kMaxTreeNodes = 16 with uint16_t anc_mask[16] (DeviceTreeMeta == 464 B, DeviceCommitMeta == 80 B).",
+    "Added single-weight-read bit-exact M=16 GEMVs and fused LM-Head Argmax in csrc/quant/ggml_gemv.cu & include/ult/quant/ggml_vecdotq.cuh: gemv_q4k_m16_smem_kernel<SmallK> (Tags 20,21), gemv_q4k_m16_ktiled_kernel (Tag 22, k0+=8 exact B=1 order), gemv_q6k_soa_m16_smem_kernel<SmallK> (Tags 23,24), gemv_q6k_soa_m16_ktiled_kernel (Tag 25, k0+=8), gemv_q6k_soa_argmax_batch_stage1_kernel<SmallK, 16> (Tags 26,27), generalized stage_q8_batch_int4_swiz_tile_256<MaxM>, and restored ult_quant_gemv_q4k_m8 / ult_quant_gemv_q6k_soa_m8 dispatchers.",
+    "Added single-weight-read bit-exact M=16 fused QKV+Gate and SwiGLU->Q8_1 kernels in csrc/runtime/lfm_ops_batch.cu (Tags 20..23): converged subwarp16_reduce_sum_8_exact after if/else on SmallK=true (128t, 4 CTAs/SM), 256t 2-pass p=0..1 on SmallK=false (2 CTAs/SM).",
+    "Upgraded UltPulseOracle to Ult-Pulse v3 (include/ult/runtime/pulse_cascade.hpp, csrc/runtime/pulse_cascade.cpp) and LfmRunner (include/ult/runtime/lfm_runner.hpp, csrc/runtime/lfm_runner.cpp, csrc/runtime/ult_run.cpp): uint16_t la_mask/anc_mask, frontier[64], cap>=16 depth decay -6/dep, branching max_k=4 at depth 0, isolated M=16 bandit state (skip_budget_m16_/reprobe_cd_m16_/consec_miss_m16_), captured graph_tree_m16_/gexec_tree_m16_, and m16=%d telemetry.",
+    "Added 4 Wave 13 unit tests (pulse_v3_m16_tree_and_bandit_isolation, wave13_q4k_q6k_m16_bit_exact, wave13_qkv_swiglu_lmhead_m16_bit_exact, wave13_tree_ops_m16_bit_exact) and 6 Lean 4.34.1 theorems in formal/Formal/SpeculativeTreeCascade.lean (211 -> 217 theorems)."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 217,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 33.16,
+    "axiom_check_s": 0.80,
+    "new_theorems": [
+      "tree_anc_mask_fits_u16",
+      "kv_compact_ascending_alias_free_m16",
+      "m16_smem_bounds_sm86",
+      "m16_lane_argmax_bijection",
+      "bandit_per_width_isolation_m16",
+      "ktiled_m16_block_visit_parity"
+    ]
+  },
+  "spill_audit": {
+    "total_clean": 247,
+    "total_kernels": 247,
+    "binaries": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "72/72",
+      "ult_serve.exe": "72/72",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "m16_resources": {
+      "gemv_q4k_m16_smem_kernel<true>": "REG:62 STACK:0 LOCAL:0 SHARED:20480",
+      "gemv_q4k_m16_smem_kernel<false>": "REG:60 STACK:0 LOCAL:0 SHARED:40960",
+      "gemv_q4k_m16_ktiled_kernel": "REG:80 STACK:0 LOCAL:0 SHARED:40960",
+      "gemv_q6k_soa_m16_smem_kernel<true>": "REG:64 STACK:0 LOCAL:0 SHARED:20480",
+      "gemv_q6k_soa_m16_smem_kernel<false>": "REG:80 STACK:0 LOCAL:0 SHARED:40960",
+      "gemv_q6k_soa_m16_ktiled_kernel": "REG:89 STACK:0 LOCAL:0 SHARED:40960",
+      "fused_qkv_gate_gemv_m16_kernel<true>": "REG:86 STACK:0 LOCAL:0 SHARED:20480",
+      "fused_qkv_gate_gemv_m16_kernel<false>": "REG:101 STACK:0 LOCAL:0 SHARED:40960",
+      "gemv_q4k_swiglu_q8_1_m16_kernel<true>": "REG:113 STACK:0 LOCAL:0 SHARED:22528",
+      "gemv_q4k_swiglu_q8_1_m16_kernel<false>": "REG:116 STACK:0 LOCAL:0 SHARED:43008"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "76/76 PASSED (incl. 4/4 wave13/pulse_v3 exact)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (13.93s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.04s)"
+  },
+  "live_gpu_run_task10582": {
+    "nvidia_smi_before": "1%, 1741 MiB, 44.64 W, 1777 MHz, 7501 MHz, 58 C",
+    "nvidia_smi_after": "1%, 1741 MiB, 127.56 W, 1920 MHz, 7501 MHz, 60 C",
+    "llama_bench_lfm2_350m": {
+      "pp128": "14785.59 +- 4037.63",
+      "tg128": "555.58 +- 8.66"
+    },
+    "prefill_pp128": {
+      "lfm2_350m": {"tc_ms": 5.66, "tc_tps": 22628.03, "vs_llama_bench_pp128": 1.53, "vs_seq": 25.97, "vs_m4": 7.77, "cos_tc": 0.999670, "match": "EXACT"},
+      "lfm3_1.7b": {"tc_ms": 20.87, "tc_tps": 6133.47, "vs_seq": 27.18, "vs_m4": 6.49, "cos_tc": 0.999644, "match": "EXACT"}
+    },
+    "b1_parity_n128_r5": {
+      "lfm2_350m": {"exact": "128/128", "median": 912.22, "min": 908.90, "max": 913.01, "vs_llama_bench_tg128": 1.642, "vram_mb": 286.1},
+      "lfm3_1.7b": {"exact": "128/128", "median": 230.78, "min": 230.66, "max": 231.22, "vram_mb": 1169.5}
+    },
+    "lfm2_pulse_v3_n96_r3": {
+      "code_edit":         {"b1": 903.42, "m4": 1377.86, "pulse": 1628.32, "vs_b1": 1.80, "vs_m4": 1.18, "exact": true, "stats": "acc=58/138 m4=11 m8=0 m16=7 fb=20 la=1"},
+      "json_repeat":       {"b1": 903.62, "m4": 1408.07, "pulse": 1635.07, "vs_b1": 1.81, "vs_m4": 1.16, "exact": true, "stats": "acc=55/105 m4=5 m8=0 m16=6 fb=30 la=0"},
+      "multi_branch_code": {"b1": 897.34, "m4": 1559.14, "pulse": 2297.02, "vs_b1": 2.56, "vs_m4": 1.47, "exact": true, "stats": "acc=71/111 m4=2 m8=0 m16=7 fb=16 la=0"},
+      "rag_copy":          {"b1": 900.51, "m4": 1639.00, "pulse": 2279.21, "vs_b1": 2.53, "vs_m4": 1.39, "exact": true, "stats": "acc=68/81 m4=2 m8=0 m16=5 fb=21 la=0"},
+      "open_prose":        {"b1": 907.08, "m4": 895.75,  "pulse": 869.62,  "vs_b1": 0.96, "vs_m4": 0.97, "exact": true, "stats": "acc=4/6 m4=2 m8=0 m16=0 fb=90 la=0"}
+    },
+    "lfm3_chat_pulse_v3_n96_r3": {
+      "code_edit":         {"b1": 230.67, "m4": 474.60, "pulse": 556.01, "vs_b1": 2.41, "vs_m4": 1.17, "exact": true, "stats": "acc=63/82 m4=5 m8=1 m16=4 fb=23 la=0"},
+      "json_repeat":       {"b1": 230.32, "m4": 412.11, "pulse": 475.45, "vs_b1": 2.06, "vs_m4": 1.15, "exact": true, "stats": "acc=56/73 m4=2 m8=1 m16=4 fb=33 la=0"},
+      "multi_branch_code": {"b1": 230.96, "m4": 254.52, "pulse": 246.29, "vs_b1": 1.07, "vs_m4": 0.97, "exact": true, "stats": "acc=10/37 m4=5 m8=1 m16=1 fb=79 la=0"},
+      "rag_copy":          {"b1": 230.51, "m4": 459.05, "pulse": 573.56, "vs_b1": 2.49, "vs_m4": 1.25, "exact": true, "stats": "acc=64/76 m4=3 m8=1 m16=4 fb=24 la=0"},
+      "open_prose":        {"b1": 230.20, "m4": 262.50, "pulse": 265.95, "vs_b1": 1.16, "vs_m4": 1.01, "exact": true, "stats": "acc=16/21 m4=2 m8=0 m16=1 fb=77 la=0"}
+    }
+  }
+}

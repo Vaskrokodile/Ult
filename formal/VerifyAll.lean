@@ -228,3 +228,9 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.smem_tier192_6cta_default_l1_fit
 #print axioms Ult.Formal.MegakernelInvariants.gqa_b1_lfm2_14splits_and_stage2_threads
 #print axioms Ult.Formal.MegakernelInvariants.prefill_bm32_threshold_wave_balance
+#print axioms Ult.Formal.SpeculativeTreeCascade.tree_anc_mask_fits_u16
+#print axioms Ult.Formal.SpeculativeTreeCascade.kv_compact_ascending_alias_free_m16
+#print axioms Ult.Formal.SpeculativeTreeCascade.m16_smem_bounds_sm86
+#print axioms Ult.Formal.SpeculativeTreeCascade.m16_lane_argmax_bijection
+#print axioms Ult.Formal.SpeculativeTreeCascade.bandit_per_width_isolation_m16
+#print axioms Ult.Formal.SpeculativeTreeCascade.ktiled_m16_block_visit_parity

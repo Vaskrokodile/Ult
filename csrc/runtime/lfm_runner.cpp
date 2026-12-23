@@ -90,6 +90,8 @@ void LfmRunner::cleanup() {
     if (graph_commit_conv_kv_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_commit_conv_kv_));         graph_commit_conv_kv_ = nullptr; }
     if (gexec_commit_conv_)    { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_commit_conv_));    gexec_commit_conv_    = nullptr; }
     if (graph_commit_conv_)    { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_commit_conv_));            graph_commit_conv_    = nullptr; }
+    if (gexec_tree_m16_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m16_)); gexec_tree_m16_ = nullptr; }
+    if (graph_tree_m16_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_tree_m16_)); graph_tree_m16_ = nullptr; }
     if (gexec_tree_m8_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m8_)); gexec_tree_m8_ = nullptr; }
     if (graph_tree_m8_) { cudaGraphDestroy(static_cast<cudaGraph_t>(graph_tree_m8_)); graph_tree_m8_ = nullptr; }
     if (gexec_tree_m4_) { cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(gexec_tree_m4_)); gexec_tree_m4_ = nullptr; }
@@ -539,7 +541,7 @@ bool LfmRunner::launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8,
 }
 
 bool LfmRunner::launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens) {
-    if (num_tokens < 1 || num_tokens > kMaxTree) return false;
+    if (num_tokens < 1 || num_tokens > 8) return false;
     if (num_tokens <= kMaxBatch) return launch_gemv_m4(w, t, x_q8, out, out_features, K, num_tokens);
     ult_status_t rc = ULT_ERR_UNSUPPORTED;
     switch (t) {
@@ -548,6 +550,32 @@ bool LfmRunner::launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8,
             break;
         case GgmlType::Q6_K:
             rc = ult_quant_gemv_q6k_soa_m8(static_cast<const uint8_t*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q5_K:
+            for (int m = 0; m < num_tokens; ++m) {
+                rc = ult_quant_gemv_q5k(static_cast<const BlockQ5_K*>(w),
+                                        x_q8 + static_cast<size_t>(m) * static_cast<size_t>(K >> 5),
+                                        out + static_cast<size_t>(m) * static_cast<size_t>(out_features),
+                                        out_features, K, stream_);
+                if (rc != ULT_OK) return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    return rc == ULT_OK;
+}
+
+bool LfmRunner::launch_gemv_m16(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens) {
+    if (num_tokens < 1 || num_tokens > kMaxTree) return false;
+    if (num_tokens <= 8) return launch_gemv_m8(w, t, x_q8, out, out_features, K, num_tokens);
+    ult_status_t rc = ULT_ERR_UNSUPPORTED;
+    switch (t) {
+        case GgmlType::Q4_K:
+            rc = ult_quant_gemv_q4k_m16(static_cast<const BlockQ4_K*>(w), x_q8, out, out_features, K, num_tokens, stream_);
+            break;
+        case GgmlType::Q6_K:
+            rc = ult_quant_gemv_q6k_soa_m16(static_cast<const uint8_t*>(w), x_q8, out, out_features, K, num_tokens, stream_);
             break;
         case GgmlType::Q5_K:
             for (int m = 0; m < num_tokens; ++m) {
@@ -1127,7 +1155,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
 }
 
 bool LfmRunner::record_tree_verify_ops(int M) {
-    if (M != 4 && M != 8) return false;
+    if (M != 4 && M != 8 && M != 16) return false;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
     const int I = cfg_.n_ff;
@@ -1145,7 +1173,7 @@ bool LfmRunner::record_tree_verify_ops(int M) {
     const float* pending_post_norm = nullptr;
 
     auto run_gemv_tree = [&](const void* w, GgmlType t, const BlockQ8_1* xq, uint16_t* out, int N, int K) -> bool {
-        return launch_gemv_m8(w, t, xq, out, N, K, M);
+        return launch_gemv_m16(w, t, xq, out, N, K, M);
     };
 
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -1169,7 +1197,16 @@ bool LfmRunner::record_tree_verify_ops(int M) {
                                        (lw.wv_t == GgmlType::Q4_K || lw.wv_t == GgmlType::Q6_K) &&
                                        (!lw.wgate || lw.wgate_t == GgmlType::Q4_K));
             if (can_fuse_qkv) {
-                if (M > kMaxBatch) {
+                if (M > 8) {
+                    ops::launch_fused_qkv_gate_gemv_m16(
+                        static_cast<const BlockQ4_K*>(lw.wq),
+                        static_cast<const BlockQ4_K*>(lw.wk),
+                        lw.wv,
+                        (lw.wv_t == GgmlType::Q6_K) ? 1 : 0,
+                        static_cast<const BlockQ4_K*>(lw.wgate),
+                        d_xq8_4_, d_q4_, d_k4_, d_v4_, lw.wgate ? d_gate4_ : nullptr,
+                        n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, M, st);
+                } else if (M > kMaxBatch) {
                     ops::launch_fused_qkv_gate_gemv_m8(
                         static_cast<const BlockQ4_K*>(lw.wq),
                         static_cast<const BlockQ4_K*>(lw.wk),
@@ -1218,7 +1255,11 @@ bool LfmRunner::record_tree_verify_ops(int M) {
         }
 
         if (H <= 2048 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K) {
-            if (M > kMaxBatch) {
+            if (M > 8) {
+                ops::launch_q4k_swiglu_q8_1_m16(static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                                static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                                d_xq8_4_, d_ff_q8_4_, I, H, M, st);
+            } else if (M > kMaxBatch) {
                 ops::launch_q4k_swiglu_q8_1_m8(static_cast<const BlockQ4_K*>(lw.ffn_gate),
                                                static_cast<const BlockQ4_K*>(lw.ffn_up),
                                                d_xq8_4_, d_ff_q8_4_, I, H, M, st);
@@ -1310,6 +1351,7 @@ bool LfmRunner::build_tree_verify_graphs() {
     };
     if (!capture_tree(4, graph_tree_m4_, gexec_tree_m4_)) return false;
     if (!capture_tree(8, graph_tree_m8_, gexec_tree_m8_)) return false;
+    if (!capture_tree(16, graph_tree_m16_, gexec_tree_m16_)) return false;
     if (!capture_commit(false, graph_commit_conv_, gexec_commit_conv_)) return false;
     return capture_commit(true, graph_commit_conv_kv_, gexec_commit_conv_kv_);
 }
@@ -1491,7 +1533,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     if (stats) *stats = PulseStats{};
     if (state_dirty_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
-    if (!gexec_tree_m4_ || !gexec_tree_m8_ || !gexec_commit_conv_ || !gexec_commit_conv_kv_) {
+    if (!gexec_tree_m4_ || !gexec_tree_m8_ || !gexec_tree_m16_ || !gexec_commit_conv_ || !gexec_commit_conv_kv_) {
         /* Fallback cleanly if tree/commit graphs were unavailable (e.g., H > 2048). */
         SpecStats ss;
         const int32_t last = generate_spec_suffix(prompt_ids, first_tok, n_gen, out_tokens, &ss);
@@ -1562,7 +1604,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         const int bandit_w = (max_depth_allowed > 0) ? oracle.choose_verify_width(allowed_nodes, best_n) : 1;
 
         int n_nodes = 1;
-        uint8_t la_mask = 0u;
+        uint16_t la_mask = 0u;
         if (bandit_w > 1) {
             n_nodes = oracle.build_tree(history, cur_tok, host_pos_, bandit_w, max_depth_allowed, meta, nullptr, &la_mask);
         } else if (stats && max_depth_allowed > 0 && best_n > 0) {
@@ -1638,7 +1680,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             continue;
         }
 
-        const int graph_m = (n_nodes <= 4) ? 4 : 8;
+        const int graph_m = (n_nodes <= 4) ? 4 : ((n_nodes <= 8) ? 8 : 16);
         const int base_pos = host_pos_;
         /* Zero-cost padding fill: replace unused slots [n_nodes..graph_m-1] with lookahead/bigram probes! */
         if (n_nodes < graph_m && max_depth_allowed > 0) {
@@ -1649,7 +1691,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             meta.tokens[p]       = cur_tok;
             meta.parent[p]       = 0;
             meta.depth[p]        = 1;
-            meta.anc_mask[p]     = static_cast<uint8_t>(1u | (1u << p));
+            meta.anc_mask[p]     = static_cast<uint16_t>(1u | (1u << p));
             meta.path_slot[p][0] = 0;
             meta.path_slot[p][1] = static_cast<int8_t>(p);
         }
@@ -1661,7 +1703,8 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             state_dirty_ = true;
             return cfg_.eos_id;
         }
-        cudaGraphExec_t ge = static_cast<cudaGraphExec_t>((graph_m == 4) ? gexec_tree_m4_ : gexec_tree_m8_);
+        cudaGraphExec_t ge = static_cast<cudaGraphExec_t>(
+            (graph_m == 4) ? gexec_tree_m4_ : ((graph_m == 8) ? gexec_tree_m8_ : gexec_tree_m16_));
         if (cudaGraphLaunch(ge, st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
         if (cudaMemcpyAsync(h_arg_pinned_, d_arg4_, static_cast<size_t>(graph_m) * sizeof(int32_t),
                             cudaMemcpyDeviceToHost, st) != cudaSuccess) {
@@ -1749,7 +1792,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         for (int d = 1; d < commit_k; ++d) {
             const int wn = meta.win_path[d];
             const int32_t dt = meta.tokens[wn];
-            if (stats && (la_mask & static_cast<uint8_t>(1u << wn)) != 0) ++stats->lookahead_hits;
+            if (stats && (la_mask & static_cast<uint16_t>(1u << wn)) != 0) ++stats->lookahead_hits;
             history.push_back(dt);
             oracle.index_last(history);
             out_tokens.push_back(dt);
@@ -1758,7 +1801,8 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
 
         if (stats) {
             if (graph_m == 4) ++stats->verify_m4_steps;
-            else ++stats->verify_m8_steps;
+            else if (graph_m == 8) ++stats->verify_m8_steps;
+            else ++stats->verify_m16_steps;
             stats->draft_proposed += (n_nodes - 1);
             stats->draft_accepted += (commit_k - 1);
         }
