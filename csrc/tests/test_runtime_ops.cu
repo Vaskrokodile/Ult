@@ -1750,3 +1750,34 @@ void run_wave11_ktiled_and_fusion_tests(int& pass, int& fail) {
              run_wave11_shortconv_and_qknorm_tree_case(1024, 4, 64, 16, 8, 6),
              "wave11_shortconv32_qknorm_embed_tree_exact", pass, fail);
 }
+
+void run_wave12_b1_roofline_tests(int& pass, int& fail) {
+    /* 1. 128-bit Q4_K header + 2-row/warp K<=2048 + tier-192 (n_blocks<=24) + tier-256 (64K carveout) + Q6_K uint2 scales */
+    check_op(run_wave11_b1_q4k_swiz_cpu_case(1024, 1024) &&
+             run_wave11_b1_q4k_swiz_cpu_case(2049, 2048) &&
+             run_wave11_b1_q4k_swiz_cpu_case(1025, 4608) &&
+             run_wave11_b1_q4k_swiz_cpu_case(1025, 6144) &&
+             run_wave11_b1_q4k_swiz_cpu_case(2049, 7680) &&
+             run_wave6_q6k_persistent_case(1024, 1024) &&
+             run_wave6_q6k_persistent_case(1025, 2048) &&
+             run_wave6_q6k_persistent_case(1025, 4608) &&
+             run_wave6_q6k_persistent_case(1025, 6144) &&
+             run_wave6_q6k_persistent_case(2049, 7680),
+             "wave12_q4k_header_u4_and_tier192_exact", pass, fail);
+
+    /* 2. Parallel 32-lane warp-0 SwiGLU epilogue (K=1024 & K=2048) */
+    check_op(run_swiglu_case(4608, 1024) &&
+             run_swiglu_case(4640, 1024) &&
+             run_swiglu_case(7680, 2048) &&
+             run_swiglu_case(7712, 2048),
+             "wave12_swiglu_parallel_epilogue_exact", pass, fail);
+
+    /* 3. Reg-pinned fused QKV+gate (K=1024/2048) + GQA Split-K (LFM2 14 splits & LFM3 28 splits) */
+    check_op(run_wave6_qkv_gate_case(1024, 512, 0) &&
+             run_wave6_qkv_gate_case(2048, 512, 16) &&
+             run_gqa_case(16, 8, 64, 512, 200, 0, false) &&
+             run_gqa_case(16, 8, 64, 512, 5, 0, false) &&
+             run_gqa_case(16, 4, 128, 512, 200, 0, true) &&
+             run_gqa_case(16, 4, 128, 512, 300, 256, true),
+             "wave12_fused_qkv_regpin_and_gqa_exact", pass, fail);
+}

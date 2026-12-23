@@ -938,7 +938,7 @@ inline int64_t ceil_div_i64(int64_t a, int64_t b) {
 inline bool use_bm32(int M, int64_t N) {
     if (M <= 32) return true;
     const int64_t tiles64 = ceil_div_i64(N, 64) * ceil_div_i64(static_cast<int64_t>(M), 64);
-    return tiles64 < 56;
+    return tiles64 <= 72;
 }
 
 /* Unlock 100 KiB SMEM carveout on sm_86 so 41-48 KiB TC CTAs hit 2-3 CTAs/SM! */

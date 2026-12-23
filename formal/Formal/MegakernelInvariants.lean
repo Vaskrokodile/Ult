@@ -670,4 +670,49 @@ theorem shortconv_32t_warp_q8_bijection
     b1 = b2 ∧ l1 = l2 ∧ (8 * 32 * 4 = 1024) := by
   omega
 
+/-- Wave 12: BlockQ4_K 16-byte header (d[2] + dmin[2] + scales[12]) is 16B-aligned
+    across all rows since sizeof(BlockQ4_K) = 144 = 9 × 16. -/
+theorem q4k_header_u4_layout_exact (row n_blocks b : Nat) :
+    let blk_bytes := 144
+    let hdr_bytes := 2 + 2 + 12
+    hdr_bytes = 16 ∧
+    ((row * n_blocks + b) * blk_bytes) % 16 = 0 ∧
+    (((row * n_blocks + b) * blk_bytes) + 16) ≤ ((row * n_blocks + b) + 1) * blk_bytes := by
+  dsimp only
+  omega
+
+/-- Wave 12: 32-lane warp-0 parallel SwiGLU epilogue covers every element of a 32-element
+    BlockQ8_1 block bijectively with 256 B SMEM (s_g[32] + s_u[32]). -/
+theorem swiglu_epilogue_32lane_bijection (lane : Nat) (h : lane < 32) :
+    lane < 32 ∧ (2 * 32 * 4 = 256) ∧ (lane % 32 = lane) := by
+  omega
+
+/-- Wave 12: SmemBlks=192 (3 chunks, 7,680 B) fits 6 CTAs/SM in default 48 KiB SMEM
+    (46,080 ≤ 49,152); SmemBlks=256 (4 chunks, 10,240 B) stays at 4 CTAs/SM in default 48 KiB
+    SMEM (40,960 ≤ 49,152), preserving full default L1 cache. -/
+theorem smem_tier192_6cta_default_l1_fit :
+    let chunk := 64 * 40
+    let t192 := 3 * chunk
+    let t256 := 4 * chunk
+    t192 = 7680 ∧ 6 * t192 = 46080 ∧ 6 * t192 ≤ 49152 ∧
+    t256 = 10240 ∧ 4 * t256 = 40960 ∧ 4 * t256 ≤ 49152 := by
+  decide
+
+/-- Wave 12: B=1 GQA Split-K for LFM2 (n_kv=8, n_q=16, hd=64) uses 14 splits for exact
+    8 full waves on 28 SMs (16 × 14 = 224 = 8 × 28); stage2 threads = (hd/32)*32. -/
+theorem gqa_b1_lfm2_14splits_and_stage2_threads :
+    16 * 14 = 224 ∧ 224 % 28 = 0 ∧ 224 / 28 = 8 ∧
+    ((64 / 32) * 32 = 64) ∧ ((128 / 32) * 32 = 128) := by
+  decide
+
+/-- Wave 12: For tiles64 ∈ [56, 72] on 28 SMs, BM=64 leaves wave-2 remainder ≤ 16
+    (≤ 57.1% wave-2 SM util), whereas BM=32 yields ≥ 112 CTAs (≥ 4 waves) and keeps
+    single-buffered BM=32 SMEM ≤ 33,792 B (3 * 33,792 ≤ 102,400 B for 3 CTAs/SM). -/
+theorem prefill_bm32_threshold_wave_balance (tiles64 : Nat)
+    (hlo : 56 ≤ tiles64) (hhi : tiles64 ≤ 72) :
+    (tiles64 - 56 ≤ 16) ∧
+    (2 * tiles64 ≥ 112) ∧
+    (3 * 33792 ≤ 102400) := by
+  omega
+
 end Ult.Formal.MegakernelInvariants

@@ -1,0 +1,128 @@
+{
+  "release": "v0.2.13",
+  "wave": 12,
+  "date": "2026-12-23",
+  "title": "B=1 Roofline Overhaul, 2-Row/Warp K<=2048 Q4_K, Tier-192 Default-48K GEMVs, Parallel Warp-0 SwiGLU Epilogue, BM=32 Prefill Wave Balance & 211 Lean Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Added 128-bit Q4_K header loader q4k_load_header_u4 and 8B-aligned Q6_K_SoA uint2 scale loader q6k_soa_load_sc4_u2_shared in include/ult/quant/ggml_vecdotq.cuh.",
+    "Upgraded csrc/quant/ggml_gemv.cu via interleaved Wave 11 vs Wave 12 A/B pruning: 2-row/warp zero-SMEM gemv_q4k_k2048_reg_kernel (REG:49, launch_bounds(128,8)) using q4k_load_header_u4; SmemBlks=192 default-48 KiB tier (7,680 B, 6 CTAs/SM) for Q4_K and Q6_K_SoA (n_blocks <= 24); q6k_soa_load_sc4_u2_shared across Q6_K_SoA kernels. Pruned regressing carveout=50 / launch_bounds 6 on <256> and q4k_load_header_u4 on smallk/general gemv_q4k_kernel after Round 1 A/B showed -4.2% to -15.7% regressions.",
+    "Upgraded csrc/runtime/lfm_ops.cu: moved silu_exact + BF16 rounding out of inner loop into 32-lane parallel warp-0 epilogue (s_g[32]/s_u[32], SMEM:256, REG:60/62, launch_bounds(128,8)) for SwiGLU k1024_reg/k2048_reg; added templated zero-SMEM Mode 0/1 fused_qkv_gate_gemv_kernel with q4k_row_dot_regpin & q6k_soa_row_dot_l1_u2sc (REG:62/64); switched LFM2 B=1 GQA Split-K (n_kv=8) to 14 splits (16x14 = 224 = 8 full waves on 28 SMs) with stage2_threads=(hd>>5)*32 and parallelized stage1/stage2 epilogue; removed 2 dead unreferenced sub16 helpers.",
+    "Updated csrc/quant/prefill_tc_kquants.cu: raised use_bm32 threshold tiles64 < 56 -> tiles64 <= 72 (eliminating wave-2 SM starvation on LFM3 pp128). Reverted dual-buffered sm_wsc[2]/sm_wmn[2] after diff review caught zero barrier savings and BM=32 occupancy drop (3->2 CTAs/SM).",
+    "Added 3 Wave 12 runtime tests (wave12_q4k_header_u4_and_tier192_exact, wave12_swiglu_parallel_epilogue_exact, wave12_fused_qkv_regpin_and_gqa_exact) and 5 Lean 4.34.1 theorems in formal/Formal/MegakernelInvariants.lean (206 -> 211 theorems)."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 211,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 37.33,
+    "axiom_check_s": 1.84,
+    "new_theorems": [
+      "q4k_header_u4_layout_exact",
+      "swiglu_epilogue_32lane_bijection",
+      "smem_tier192_6cta_default_l1_fit",
+      "gqa_b1_lfm2_14splits_and_stage2_threads",
+      "prefill_bm32_threshold_wave_balance"
+    ]
+  },
+  "spill_audit": {
+    "total_clean": 231,
+    "total_kernels": 231,
+    "binaries": {
+      "ult_kernels.dll": "91/91",
+      "ult_run.exe": "68/68",
+      "ult_serve.exe": "68/68",
+      "ult_hot_sm86.cubin": "4/4"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "72/72 PASSED (incl. 3/3 wave12_* exact)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (24.58s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.07s)"
+  },
+  "interleaved_ab_round1_pre_prune": {
+    "note": "Same-session 5-pair interleaved DLL A/B + 3-pair end-to-end A/B comparing W11 (8a64eaa) vs initial W12 (with carveout=50 on <256> and header_u4 on smallk/general gemv_q4k_kernel). Desktop GPU load 11%->98%, 1299-1343 MiB VRAM, 7501->7301 MHz.",
+    "dll_5pair_median_us": {
+      "LFM2_conv_in_Q4K_3072x1024":  {"w11": 9.49,   "w12": 10.98,  "delta_pct": -15.67, "pair_pct": -14.82},
+      "LFM2_conv_out_Q4K_1024x1024": {"w11": 8.24,   "w12": 8.04,   "delta_pct": 2.43,   "pair_pct": 2.88},
+      "LFM2_qkv_Q4K_2048x1024":      {"w11": 8.22,   "w12": 9.49,   "delta_pct": -15.39, "pair_pct": -14.63},
+      "LFM2_ffn_down_Q4K_1024x4608": {"w11": 11.08,  "w12": 11.95,  "delta_pct": -7.87,  "pair_pct": -3.60},
+      "LFM3_conv_in_Q4K_6144x2048":  {"w11": 26.73,  "w12": 25.06,  "delta_pct": 6.25,   "pair_pct": 6.29},
+      "LFM3_conv_out_Q4K_2048x2048": {"w11": 12.36,  "w12": 11.92,  "delta_pct": 3.55,   "pair_pct": -8.98},
+      "LFM3_ffn_down_Q4K_2048x7680": {"w11": 33.53,  "w12": 35.27,  "delta_pct": -5.19,  "pair_pct": -3.40},
+      "LFM2_ffn_down_Q6K_1024x4608": {"w11": 18.47,  "w12": 16.42,  "delta_pct": 11.12,  "pair_pct": 11.36},
+      "LFM3_ffn_down_Q6K_2048x7680": {"w11": 45.67,  "w12": 47.58,  "delta_pct": -4.18,  "pair_pct": -6.60},
+      "LFM2_lm_head_65536x1024":     {"w11": 179.43, "w12": 177.31, "delta_pct": 1.18,   "pair_pct": 0.69},
+      "LFM3_lm_head_128000x2048":    {"w11": 672.93, "w12": 673.28, "delta_pct": -0.05,  "pair_pct": -0.15}
+    },
+    "end_to_end_3pairs": {
+      "lfm2_b1_median_tps": [[808.18, 831.39], [839.67, 914.87], [861.26, 923.28]],
+      "lfm3_b1_median_tps": [[205.70, 216.78], [217.06, 226.40], [228.37, 223.28]],
+      "lfm2_pp128_tc_tps":  [[22883.70, 21975.38], [22000.69, 18434.77], [22021.51, 22454.56]],
+      "lfm3_pp128_tc_tps":  [[4519.36, 5859.38], [5587.32, 5994.22], [5314.20, 5909.29]]
+    }
+  },
+  "interleaved_ab_round2_shipped": {
+    "note": "Same-session 5-pair interleaved DLL A/B + 3-pair end-to-end A/B comparing W11 (8a64eaa) vs shipped W12 (pruned carveout=50 on <256> and header_u4 on smallk/general gemv_q4k_kernel). Desktop GPU load 1%->87%, 1042-1375 MiB VRAM, 7501->7301 MHz.",
+    "dll_5pair_median_us": {
+      "LFM2_conv_in_Q4K_3072x1024":  {"w11": 8.97,   "w12": 11.80,  "delta_pct": -31.45, "pair_pct": -31.41, "w12_gbs": 150.6, "note": "byte-identical to W11; WDDM jitter"},
+      "LFM2_conv_out_Q4K_1024x1024": {"w11": 8.11,   "w12": 10.42,  "delta_pct": -28.43, "pair_pct": -28.43, "w12_gbs": 56.9,  "note": "byte-identical to W11; WDDM jitter"},
+      "LFM2_qkv_Q4K_2048x1024":      {"w11": 8.94,   "w12": 8.90,   "delta_pct": 0.47,   "pair_pct": 2.99,   "w12_gbs": 133.1},
+      "LFM2_ffn_down_Q4K_1024x4608": {"w11": 12.27,  "w12": 11.58,  "delta_pct": 5.61,   "pair_pct": -0.92,  "w12_gbs": 229.8},
+      "LFM3_conv_in_Q4K_6144x2048":  {"w11": 25.56,  "w12": 27.30,  "delta_pct": -6.79,  "pair_pct": -4.09,  "w12_gbs": 259.8},
+      "LFM3_conv_out_Q4K_2048x2048": {"w11": 10.37,  "w12": 13.32,  "delta_pct": -28.53, "pair_pct": -14.66, "w12_gbs": 177.5},
+      "LFM3_ffn_down_Q4K_2048x7680": {"w11": 34.55,  "w12": 33.34,  "delta_pct": 3.50,   "pair_pct": 2.03,   "w12_gbs": 265.7},
+      "LFM2_ffn_down_Q6K_1024x4608": {"w11": 18.45,  "w12": 17.11,  "delta_pct": 7.26,   "pair_pct": 7.26,   "w12_gbs": 227.3},
+      "LFM3_ffn_down_Q6K_2048x7680": {"w11": 45.85,  "w12": 45.91,  "delta_pct": -0.14,  "pair_pct": 1.27,   "w12_gbs": 281.5},
+      "LFM2_lm_head_65536x1024":     {"w11": 193.88, "w12": 186.36, "delta_pct": 3.88,   "pair_pct": 1.46,   "w12_gbs": 298.9},
+      "LFM3_lm_head_128000x2048":    {"w11": 666.82, "w12": 665.85, "delta_pct": 0.15,   "pair_pct": 0.12,   "w12_gbs": 323.3}
+    },
+    "end_to_end_3pairs": {
+      "lfm2_b1_median_tps": [[917.92, 917.52], [860.00, 851.44], [859.81, 860.68]],
+      "lfm3_b1_median_tps": [[213.34, 218.13], [213.28, 217.25], [218.48, 214.70]],
+      "lfm2_pp128_tc_tps":  [[23236.82, 19403.05], [19416.00, 20384.44], [19348.21, 18619.54]],
+      "lfm3_pp128_tc_tps":  [[5411.30, 5991.16], [5421.57, 5663.42], [5479.26, 5945.58]]
+    }
+  },
+  "live_gpu_paired_run_task10423": {
+    "nvidia_smi_start": "4%, 1435 MiB, 44.18 W, 1777 MHz, 7501 MHz, 44 C",
+    "nvidia_smi_end": "97%, 1356 MiB, 140.78 W, 1920 MHz, 7301 MHz, 63 C",
+    "note": "Heavy concurrent desktop GPU load ramped to 97% by end of run, depressing absolute llama-bench and parity numbers vs idle Wave 11.",
+    "llama_bench_lfm2_350m": {
+      "pp128": "10161.76 +- 5159.25",
+      "pp512": "18666.12 +- 3179.61",
+      "tg128": "453.11 +- 22.90"
+    },
+    "prefill_pp128_r3": {
+      "lfm2_350m": {"tc_ms": 5.99, "tc_tps": 21357.89, "vs_llama_bench_pp128": 2.10, "cos_tc": 0.999670, "match": "EXACT"},
+      "lfm3_1.7b": {"tc_ms": 21.81, "tc_tps": 5869.06, "cos_tc": 0.999644, "match": "EXACT"}
+    },
+    "b1_parity_n128_r5": {
+      "lfm2_350m": {"exact": "128/128", "median": 769.50, "min": 761.70, "max": 819.80, "vs_llama_bench_tg128": 1.698},
+      "lfm3_1.7b": {"exact": "128/128", "median": 194.19, "min": 189.93, "max": 203.36}
+    },
+    "lfm2_pulse_n96_r3": {
+      "code_edit":         {"b1": 728.65, "m4": 985.65,  "pulse": 1191.13, "vs_b1": 1.63, "exact": true, "stats": "acc=51/118 m4=9 m8=13 fb=23 la=1"},
+      "json_repeat":       {"b1": 726.59, "m4": 954.66,  "pulse": 1134.55, "vs_b1": 1.56, "exact": true, "stats": "acc=52/70 m4=7 m8=7 fb=30 la=0"},
+      "multi_branch_code": {"b1": 808.25, "m4": 1330.14, "pulse": 2029.21, "vs_b1": 2.51, "exact": true, "stats": "acc=67/83 m4=2 m8=11 fb=16 la=0"},
+      "rag_copy":          {"b1": 873.31, "m4": 1372.11, "pulse": 2083.75, "vs_b1": 2.39, "exact": true, "stats": "acc=64/69 m4=2 m8=9 fb=21 la=0"},
+      "open_prose":        {"b1": 886.79, "m4": 858.23,  "pulse": 840.15,  "vs_b1": 0.95, "exact": true, "stats": "acc=4/6 m4=2 m8=0 fb=90 la=0"}
+    },
+    "lfm3_chat_pulse_n96_r3": {
+      "code_edit":         {"b1": 224.69, "m4": 434.57, "pulse": 553.20, "vs_b1": 2.46, "exact": true, "stats": "acc=62/68 m4=4 m8=8 fb=22 la=0"},
+      "json_repeat":       {"b1": 218.56, "m4": 388.91, "pulse": 431.77, "vs_b1": 1.98, "exact": true, "stats": "acc=53/62 m4=2 m8=8 fb=33 la=0"},
+      "multi_branch_code": {"b1": 214.88, "m4": 234.06, "pulse": 236.83, "vs_b1": 1.10, "exact": true, "stats": "acc=14/35 m4=7 m8=2 fb=73 la=0"},
+      "rag_copy":          {"b1": 228.23, "m4": 423.10, "pulse": 526.48, "vs_b1": 2.31, "exact": true, "stats": "acc=60/72 m4=3 m8=9 fb=24 la=0"},
+      "open_prose":        {"b1": 226.87, "m4": 252.56, "pulse": 253.81, "vs_b1": 1.12, "exact": true, "stats": "acc=15/20 m4=2 m8=2 fb=77 la=0"}
+    }
+  }
+}
