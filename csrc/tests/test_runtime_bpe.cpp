@@ -381,6 +381,8 @@ int main(int argc, char** argv) {
     run_wave16_tcb_m16_exact_tests(g_pass, g_fail);
     extern void run_wave17_prefill_v3_exact_tests(int& pass, int& fail);
     run_wave17_prefill_v3_exact_tests(g_pass, g_fail);
+    extern void run_wave18_b1_streaming_exact_tests(int& pass, int& fail);
+    run_wave18_b1_streaming_exact_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

@@ -234,6 +234,16 @@ __device__ __forceinline__ uint4 ldg_u4_exact(const void* ptr) {
 #endif
 }
 
+/* Wave 18: Unconditional 128-bit streaming read-only load (ld.global.cs.nc.v4.u32) to prevent
+ * L2 thrashing on large one-shot B=1 weight tables (3-110 MB) while keeping activations hot. */
+__device__ __forceinline__ uint4 ldg_u4_cs_exact(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return ult::ptx::ldg_u4_cs(ptr);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
 __device__ __forceinline__ int32_t dp4a(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ult::ptx::dp4a_s32(a, b, c);
@@ -270,6 +280,22 @@ __device__ __forceinline__ void q4k_load_header_u4(
     uint32_t& d03, uint32_t& m03, uint32_t& d47, uint32_t& m47
 ) {
     const uint4 hdr = ldg_u4_exact(blk);
+    d    = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    dmin = ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+    d03 = s0 & 0x3F3F3F3Fu;
+    m03 = s1 & 0x3F3F3F3Fu;
+    d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
+    m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+}
+
+/* Wave 18: Streaming LDG.128.CS variant of q4k_load_header_u4 (identical unpack & bit-exact math). */
+__device__ __forceinline__ void q4k_load_header_u4_cs(
+    const BlockQ4_K* __restrict__ blk,
+    float& d, float& dmin,
+    uint32_t& d03, uint32_t& m03, uint32_t& d47, uint32_t& m47
+) {
+    const uint4 hdr = ldg_u4_cs_exact(blk);
     d    = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
     dmin = ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
     const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;

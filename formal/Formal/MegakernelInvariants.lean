@@ -764,4 +764,87 @@ theorem linear_chain_tree_causal_isomorphism :
   intro m d hd base_pos
   omega
 
+/-- Wave 18: Single-token LM-head 8-CTA/SM grid (`28 * 8 = 224 ≤ 256`) has zero wave tail
+    on RTX 3060 and fits 100% of the 65,536-register SM file at `REG ≤ 64`. -/
+theorem lm_head_8cta_224_fits_256_and_balanced :
+    28 * 8 = 224 ∧ 224 ≤ 256 ∧ 224 % 28 = 0 ∧
+    8 * 128 * 64 = 65536 ∧ 224 * 64 * 128 = 1835008 := by
+  decide
+
+/-- Wave 18: Persistent SM-aligned `ffn_down` fits 6 CTAs/SM (`SmemBlks=192`, 7,680 B) and
+    4 CTAs/SM (`SmemBlks=256`, 10,240 B) inside default 48 KiB SMEM, with bijective warp-row
+    coverage `bid * 4 + wid + j * (B * 4)`. -/
+theorem persistent_ffn_down_6cta_4cta_default_l1_sm86 (B row : Nat) (hB : 0 < B) :
+    6 * 7680 = 46080 ∧ 46080 ≤ 49152 ∧
+    4 * 10240 = 40960 ∧ 40960 ≤ 49152 ∧
+    (∃ bid wid j, bid < B ∧ wid < 4 ∧ (bid * 4 + wid) + j * (B * 4) = row) ∧
+    (∀ b1 w1 j1 b2 w2 j2,
+      b1 < B → w1 < 4 → b2 < B → w2 < 4 →
+      (b1 * 4 + w1) + j1 * (B * 4) = (b2 * 4 + w2) + j2 * (B * 4) →
+      b1 = b2 ∧ w1 = w2 ∧ j1 = j2) := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_, ?_⟩
+  · refine ⟨(row / 4) % B, row % 4, (row / 4) / B, Nat.mod_lt _ hB, by omega, ?_⟩
+    have h4 := Nat.div_add_mod row 4
+    have hq := Nat.div_add_mod (row / 4) B
+    have hc1 : B * ((row / 4) / B) = ((row / 4) / B) * B := Nat.mul_comm _ _
+    have hc2 : (((row / 4) / B) * B) * 4 = ((row / 4) / B) * (B * 4) := Nat.mul_assoc _ _ _
+    rw [hc1] at hq
+    omega
+  · intro b1 w1 j1 b2 w2 j2 hb1 hw1 hb2 hw2 heq
+    have hc1 : j1 * (B * 4) = (j1 * B) * 4 := (Nat.mul_assoc _ _ _).symm
+    have hc2 : j2 * (B * 4) = (j2 * B) * 4 := (Nat.mul_assoc _ _ _).symm
+    rw [hc1, hc2] at heq
+    have hw : w1 = w2 := by omega
+    have hdiv : b1 + j1 * B = b2 + j2 * B := by omega
+    have hlt1 : b1 < B := hb1
+    have hlt2 : b2 < B := hb2
+    have hb : b1 = b2 := by
+      have hm1 : (b1 + j1 * B) % B = b1 := by
+        rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlt1]
+      have hm2 : (b2 + j2 * B) % B = b2 := by
+        rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlt2]
+      rw [hdiv] at hm1
+      rw [← hm1, hm2]
+    have hj : j1 = j2 := by
+      have hmul : j1 * B = j2 * B := by omega
+      exact Nat.eq_of_mul_eq_mul_right hB hmul
+    exact ⟨hb, hw, hj⟩
+
+/-- Wave 18: 64-thread (2 warps, 16 CTAs/SM) SwiGLU K=2048 launches all 240 blocks of
+    LFM3 (I=7680) in ONE single wave on 28 SMs (≤ 9 CTAs/SM, 576 threads/SM, 2,304 B SMEM). -/
+theorem swiglu_k2048_64t_single_wave_240_sm86 :
+    240 ≤ 28 * 16 ∧ 9 * 28 ≥ 240 ∧
+    9 * 64 = 576 ∧ 576 ≤ 1536 ∧
+    9 * 256 = 2304 ∧ 2304 ≤ 49152 ∧
+    9 * 64 * 64 = 36864 ∧ 36864 ≤ 65536 ∧
+    (∀ wid : Fin 2, ∀ iter : Fin 16, wid.val * 16 + iter.val < 32) ∧
+    (∀ r : Fin 32, (r.val / 16) < 2 ∧ (r.val % 16) < 16 ∧
+      (r.val / 16) * 16 + (r.val % 16) = r.val) := by
+  decide
+
+/-- Wave 18: `sms * 8 = 224` wave-aligned 8-row/CTA strided GEMV loop eliminates Wave-2
+    tail on 28 SMs and covers every row `row < M` uniquely. -/
+theorem q4k_sms8_wave_align_bijection (row : Nat) :
+    let B := 28 * 8
+    B = 224 ∧ B % 28 = 0 ∧
+    (∃ bid sub j, bid < B ∧ sub < 8 ∧ (bid * 8 + sub) + j * (B * 8) = row) ∧
+    (∀ b1 s1 j1 b2 s2 j2,
+      b1 < B → s1 < 8 → b2 < B → s2 < 8 →
+      (b1 * 8 + s1) + j1 * (B * 8) = (b2 * 8 + s2) + j2 * (B * 8) →
+      b1 = b2 ∧ s1 = s2 ∧ j1 = j2) := by
+  dsimp only
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · refine ⟨(row / 8) % 224, row % 8, (row / 8) / 224, by omega, by omega, ?_⟩
+    omega
+  · intro b1 s1 j1 b2 s2 j2 hb1 hs1 hb2 hs2 heq
+    exact ⟨by omega, by omega, by omega⟩
+
+/-- Wave 18: Q6_K_SoA LM-head 8B-aligned `uint2` scale load (`b * 16 + n * 8`) is always
+    8-byte aligned and `sub ∈ {0, 1}` extracts 4 disjoint scale byte lanes `{0,2,4,6}` / `{1,3,5,7}`. -/
+theorem q6k_soa_lmhead_sc4_u2_aligned_and_disjoint (b n : Nat) :
+    (b * 16 + n * 8) % 8 = 0 ∧
+    (∀ k : Fin 4, 2 * k.val + 0 < 8 ∧ 2 * k.val + 1 < 8 ∧ 2 * k.val + 0 ≠ 2 * k.val + 1) ∧
+    (∀ k1 k2 : Fin 4, 2 * k1.val = 2 * k2.val + 1 → False) := by
+  exact ⟨by omega, by decide, by decide⟩
+
 end Ult.Formal.MegakernelInvariants
