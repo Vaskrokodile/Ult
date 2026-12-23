@@ -213,3 +213,8 @@ import Formal
 #print axioms Ult.Formal.MegakernelInvariants.argmax_batch_256t_8warp_smem_4cta_bounds
 #print axioms Ult.Formal.MegakernelInvariants.argmax_batch_256t_row_bijection
 #print axioms Ult.Formal.MegakernelInvariants.m4_ktiled_2rows_per_warp_bijection
+#print axioms Ult.Formal.MegakernelInvariants.subwarp16_xor_preserves_half
+#print axioms Ult.Formal.MegakernelInvariants.subwarp16_reduce4_lane_tok_bijection
+#print axioms Ult.Formal.MegakernelInvariants.subwarp16_reduce8_lane_tok_bijection
+#print axioms Ult.Formal.MegakernelInvariants.int4_swiz32_sub16_q4k_q6k_lds128_bank_free
+#print axioms Ult.Formal.MegakernelInvariants.argmax_batch_256t_sub16_smem_bounds

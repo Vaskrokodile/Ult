@@ -308,6 +308,8 @@ int main(int argc, char** argv) {
     run_wave8_m8_overhaul_tests(g_pass, g_fail);
     extern void run_wave9_transposed_reduce_tests(int& pass, int& fail);
     run_wave9_transposed_reduce_tests(g_pass, g_fail);
+    extern void run_wave10_sub16_and_parity_tests(int& pass, int& fail);
+    run_wave10_sub16_and_parity_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
