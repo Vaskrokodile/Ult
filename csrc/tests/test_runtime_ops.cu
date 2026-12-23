@@ -31,6 +31,7 @@ void launch_embed_lookup_q6k_soa(const uint8_t* embd_soa, const int32_t* d_tok, 
 void launch_embed_lookup_q6k_soa_rmsnorm_q8_1(const uint8_t* embd_soa, const int32_t* d_tok, const float* w_next, uint16_t* out_bf16, BlockQ8_1* out_q8, int n_embd, int vocab_size, size_t row_stride, float eps, cudaStream_t s);
 void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s);
+void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s);
 }
 
 namespace {
@@ -1387,4 +1388,106 @@ void run_wave9_transposed_reduce_tests(int& pass, int& fail) {
              run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 4) &&
              run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 8),
              "wave9_qkv_swiglu_transposed_exact", pass, fail);
+}
+
+static bool run_wave10_qk_norm_rope_case(int hd, int n_q, int n_kv, int M) {
+    const int max_ctx = 64;
+    const int base_pos = 13;
+    const int half = hd >> 1;
+    std::mt19937 rng(static_cast<uint32_t>(101000 + hd * 17 + n_q * 3 + M));
+    std::uniform_real_distribution<float> fd(-1.2f, 1.2f);
+    std::vector<uint16_t> hq(static_cast<size_t>(M) * n_q * hd);
+    std::vector<uint16_t> hk(static_cast<size_t>(M) * n_kv * hd);
+    std::vector<uint16_t> hv(static_cast<size_t>(M) * n_kv * hd);
+    std::vector<float> hqn(hd), hkn(hd);
+    std::vector<float2> hrope(static_cast<size_t>(max_ctx) * half);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hv) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hqn) v = 0.5f + std::fabs(fd(rng));
+    for (auto& v : hkn) v = 0.5f + std::fabs(fd(rng));
+    for (int p = 0; p < max_ctx; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const float ang = static_cast<float>(p) * 0.03f / static_cast<float>(i + 1);
+            hrope[static_cast<size_t>(p) * half + i] = make_float2(std::cos(ang), std::sin(ang));
+        }
+    }
+    uint16_t *dq0 = nullptr, *dq1 = nullptr, *dk = nullptr, *dv = nullptr;
+    uint16_t *kc0 = nullptr, *vc0 = nullptr, *kc1 = nullptr, *vc1 = nullptr;
+    float *dqn = nullptr, *dkn = nullptr;
+    float2 *drope = nullptr;
+    int32_t *dpos = nullptr;
+    const size_t kv_sz = static_cast<size_t>(n_kv) * max_ctx * hd;
+    cudaMalloc(&dq0, hq.size() * 2); cudaMalloc(&dq1, hq.size() * 2);
+    cudaMalloc(&dk, hk.size() * 2); cudaMalloc(&dv, hv.size() * 2);
+    cudaMalloc(&kc0, kv_sz * 2); cudaMalloc(&vc0, kv_sz * 2);
+    cudaMalloc(&kc1, kv_sz * 2); cudaMalloc(&vc1, kv_sz * 2);
+    cudaMalloc(&dqn, hd * 4); cudaMalloc(&dkn, hd * 4);
+    cudaMalloc(&drope, hrope.size() * sizeof(float2));
+    cudaMalloc(&dpos, sizeof(int32_t));
+    cudaMemset(kc0, 0, kv_sz * 2); cudaMemset(vc0, 0, kv_sz * 2);
+    cudaMemset(kc1, 0, kv_sz * 2); cudaMemset(vc1, 0, kv_sz * 2);
+    cudaMemcpy(dq0, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dq1, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dqn, hqn.data(), hd * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkn, hkn.data(), hd * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(drope, hrope.data(), hrope.size() * sizeof(float2), cudaMemcpyHostToDevice);
+
+    ult::runtime::ops::launch_qk_norm_rope_lut_kv_batch(
+        dq0, dk, dv, dqn, dkn, drope, kc0, vc0, base_pos, max_ctx, n_q, n_kv, hd, 1e-5f, M, nullptr);
+    for (int m = 0; m < M; ++m) {
+        const int32_t p = base_pos + m;
+        cudaMemcpy(dpos, &p, sizeof(int32_t), cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv(
+            dq1 + static_cast<size_t>(m) * n_q * hd,
+            dk + static_cast<size_t>(m) * n_kv * hd,
+            dv + static_cast<size_t>(m) * n_kv * hd,
+            dqn, dkn, drope, kc1, vc1, dpos, max_ctx, n_q, n_kv, hd, 1e-5f, nullptr);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    auto eq16 = [](uint16_t* a, uint16_t* b, size_t n) -> int {
+        std::vector<uint16_t> ha(n), hb(n);
+        cudaMemcpy(ha.data(), a, n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hb.data(), b, n * 2, cudaMemcpyDeviceToHost);
+        int d = 0;
+        for (size_t i = 0; i < n; ++i) if (ha[i] != hb[i]) ++d;
+        return d;
+    };
+    const int dq_diff = eq16(dq0, dq1, hq.size());
+    const int dk_diff = eq16(kc0, kc1, kv_sz);
+    const int dv_diff = eq16(vc0, vc1, kv_sz);
+    cudaFree(dq0); cudaFree(dq1); cudaFree(dk); cudaFree(dv);
+    cudaFree(kc0); cudaFree(vc0); cudaFree(kc1); cudaFree(vc1);
+    cudaFree(dqn); cudaFree(dkn); cudaFree(drope); cudaFree(dpos);
+    std::printf("  [wave10 qk_norm_rope hd=%d M=%d] dq_diff=%d dk_diff=%d dv_diff=%d\n",
+                hd, M, dq_diff, dk_diff, dv_diff);
+    return err == cudaSuccess && dq_diff == 0 && dk_diff == 0 && dv_diff == 0;
+}
+
+void run_wave10_sub16_and_parity_tests(int& pass, int& fail) {
+    check_op(run_wave9_q4k_m4_case(1025, 1024, 1) &&
+             run_wave9_q4k_m4_case(1025, 1024, 4) &&
+             run_wave8_q4k_m8_case(1025, 1024, 8) &&
+             run_wave9_q6k_m4_case(1025, 1024, 4) &&
+             run_wave8_q6k_m8_case(1025, 1024, 8) &&
+             run_wave8_argmax_batch_case(4099, 1024, 4) &&
+             run_wave8_argmax_batch_case(4099, 1024, 8),
+             "wave10_smallk_sub16_b1_m4_m8_exact", pass, fail);
+    check_op(run_wave9_q4k_m4_case(1025, 4608, 4) &&
+             run_wave9_q4k_m4_case(1025, 7680, 4) &&
+             run_wave8_q4k_m8_case(1025, 4608, 8) &&
+             run_wave8_q4k_m8_case(1025, 7680, 8),
+             "wave10_q4k_hoisted_nibbles_m4_m8_exact", pass, fail);
+    check_op(run_wave9_qkv_and_swiglu_case(1024, 512, 0, 4608, 4) &&
+             run_wave9_qkv_and_swiglu_case(1024, 512, 0, 4608, 8) &&
+             run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 4) &&
+             run_wave9_qkv_and_swiglu_case(2048, 512, 16, 7680, 8),
+             "wave10_swiglu_qkv_interleaved_exact", pass, fail);
+    check_op(run_wave10_qk_norm_rope_case(64, 16, 8, 4) &&
+             run_wave10_qk_norm_rope_case(64, 16, 8, 8) &&
+             run_wave10_qk_norm_rope_case(128, 16, 4, 4) &&
+             run_wave10_qk_norm_rope_case(128, 16, 4, 8),
+             "wave10_qk_norm_rope_batch_vs_b1_exact", pass, fail);
 }

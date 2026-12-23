@@ -541,4 +541,75 @@ theorem m4_ktiled_2rows_per_warp_bijection
     b1 = b2 ∧ w1 = w2 ∧ r1 = r2 := by
   omega
 
+/-- Sub-warp-16 XOR shuffles with offset < 16 strictly preserve each 16-lane half,
+    ensuring zero cross-row bleed between dual rows packed in one 32-lane warp. -/
+theorem subwarp16_xor_preserves_half :
+    ∀ l : Fin 32, ∀ off : Fin 16,
+      (l.val ^^^ off.val) / 16 = l.val / 16 := by
+  decide
+
+/-- Transposed 16-lane 4-token butterfly maps (hi8, hi4) bijectively to token
+    m = (lane % 16) / 4 in each half-warp using 5 shuffles (vs 16 serial). -/
+theorem subwarp16_reduce4_lane_tok_bijection :
+    (∀ l : Fin 32, l.val % 4 = 0 →
+      let sl := l.val % 16
+      let hi8 := (sl / 8) % 2
+      let hi4 := (sl / 4) % 2
+      hi8 * 2 + hi4 = sl / 4) ∧
+    (∀ h : Fin 2, ∀ m : Fin 4,
+      h.val * 16 + m.val * 4 < 32 ∧
+      ((h.val * 16 + m.val * 4) % 16) / 4 = m.val) ∧
+    (5 < 16) := by
+  decide
+
+/-- Transposed 16-lane 8-token butterfly maps (hi8, hi4, hi2) bijectively to token
+    m = (lane % 16) / 2 in each half-warp using 8 shuffles (vs 32 serial). -/
+theorem subwarp16_reduce8_lane_tok_bijection :
+    (∀ l : Fin 32, l.val % 2 = 0 →
+      let sl := l.val % 16
+      let hi8 := (sl / 8) % 2
+      let hi4 := (sl / 4) % 2
+      let hi2 := (sl / 2) % 2
+      hi8 * 4 + hi4 * 2 + hi2 = sl / 2) ∧
+    (∀ h : Fin 2, ∀ m : Fin 8,
+      h.val * 16 + m.val * 2 < 32 ∧
+      ((h.val * 16 + m.val * 2) % 16) / 2 = m.val) ∧
+    (8 < 32) := by
+  decide
+
+/-- Compact SmemQ8Int4Swiz32 (^5) achieves 1x conflict-free LDS.128 across every
+    8-lane quarter-warp for BOTH 16-lane Q4_K (b=sl/4, c=sl%4) and 16-lane Q6_K_SoA
+    (b=sl/4, n=(sl/2)%2, sub=sl%2). -/
+theorem int4_swiz32_sub16_q4k_q6k_lds128_bank_free :
+    let swiz := fun (q : Nat) => ((q % 2) * 16) + (q / 2) % 16
+    (∀ iOff : Fin 2, ∀ half : Fin 2, ∀ qw : Fin 2,
+      ∀ t1 : Fin 8, ∀ k1 : Fin 4, ∀ t2 : Fin 8, ∀ k2 : Fin 4,
+        let s1 := qw.val * 8 + t1.val; let s2 := qw.val * 8 + t2.val
+        let q1 := (s1 / 4) * 8 + 2 * (s1 % 4) + iOff.val
+        let q2 := (s2 / 4) * 8 + 2 * (s2 % 4) + iOff.val
+        let h := if half.val = 1 then 5 else 0
+        ((swiz q1 ^^^ h) * 4 + k1.val) % 32 =
+        ((swiz q2 ^^^ h) * 4 + k2.val) % 32 →
+        t1 = t2 ∧ k1 = k2) ∧
+    (∀ qOff : Fin 4, ∀ qw : Fin 2,
+      ∀ t1 : Fin 8, ∀ k1 : Fin 4, ∀ t2 : Fin 8, ∀ k2 : Fin 4,
+        let s1 := qw.val * 8 + t1.val; let s2 := qw.val * 8 + t2.val
+        let q1 := (s1 / 4) * 8 + ((s1 / 2) % 2) * 4 + qOff.val
+        let q2 := (s2 / 4) * 8 + ((s2 / 2) % 2) * 4 + qOff.val
+        let h1 := if (s1 % 2) = 1 then 5 else 0
+        let h2 := if (s2 % 2) = 1 then 5 else 0
+        ((swiz q1 ^^^ h1) * 4 + k1.val) % 32 =
+        ((swiz q2 ^^^ h2) * 4 + k2.val) % 32 →
+        t1 = t2 ∧ k1 = k2) := by
+  decide
+
+/-- 256-thread 16-lane sub-warp SmallK LM-head argmax SMEM (16 partial slots/token)
+    fits 8 CTAs/SM for M=4 and 4 CTAs/SM (48 KiB default) / 5 CTAs/SM (64 KiB) for M=8. -/
+theorem argmax_batch_256t_sub16_smem_bounds :
+    let s_sm4 := 4 * 1280 + 4 * 16 * 8
+    let s_sm8 := 8 * 1280 + 8 * 16 * 8
+    s_sm4 = 5632 ∧ 8 * s_sm4 ≤ 65536 ∧ 4 * s_sm4 ≤ 49152 ∧
+    s_sm8 = 11264 ∧ 4 * s_sm8 ≤ 49152 ∧ 5 * s_sm8 ≤ 65536 := by
+  decide
+
 end Ult.Formal.MegakernelInvariants

@@ -202,6 +202,55 @@ ULT_D float warp_reduce_sum_8_exact(
     return r;
 }
 
+/* Wave 10: 16-lane sub-warp collective & transposed multi-token butterfly reductions.
+ *   subwarp16_reduce_sum:         4 shuffles; each 16-lane half reduces independently.
+ *   subwarp16_reduce_sum_4_exact: 5 shuffles (vs 16); token m = (lane & 15) >> 2, owner (lane & 3) == 0.
+ *   subwarp16_reduce_sum_8_exact: 8 shuffles (vs 32); token m = (lane & 15) >> 1, owner (lane & 1) == 0.
+ * All 32 lanes MUST execute collectively (mask 0xffffffffu). */
+ULT_D float subwarp16_reduce_sum(float val) {
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    val += __shfl_xor_sync(FULL_MASK, val, 8);
+    val += __shfl_xor_sync(FULL_MASK, val, 4);
+    val += __shfl_xor_sync(FULL_MASK, val, 2);
+    val += __shfl_xor_sync(FULL_MASK, val, 1);
+    return val;
+}
+
+ULT_D float subwarp16_reduce_sum_4_exact(
+    float v0, float v1, float v2, float v3, int lane
+) {
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    const int  sl  = lane & 15;
+    const bool hi8 = (sl & 8) != 0;
+    const bool hi4 = (sl & 4) != 0;
+    float s0 = (hi8 ? v2 : v0) + __shfl_xor_sync(FULL_MASK, hi8 ? v0 : v2, 8);
+    float s1 = (hi8 ? v3 : v1) + __shfl_xor_sync(FULL_MASK, hi8 ? v1 : v3, 8);
+    float r  = (hi4 ? s1 : s0) + __shfl_xor_sync(FULL_MASK, hi4 ? s0 : s1, 4);
+    r += __shfl_xor_sync(FULL_MASK, r, 2);
+    r += __shfl_xor_sync(FULL_MASK, r, 1);
+    return r;
+}
+
+ULT_D float subwarp16_reduce_sum_8_exact(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7, int lane
+) {
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    const int  sl  = lane & 15;
+    const bool hi8 = (sl & 8) != 0;
+    const bool hi4 = (sl & 4) != 0;
+    const bool hi2 = (sl & 2) != 0;
+    float s0 = (hi8 ? v4 : v0) + __shfl_xor_sync(FULL_MASK, hi8 ? v0 : v4, 8);
+    float s1 = (hi8 ? v5 : v1) + __shfl_xor_sync(FULL_MASK, hi8 ? v1 : v5, 8);
+    float s2 = (hi8 ? v6 : v2) + __shfl_xor_sync(FULL_MASK, hi8 ? v2 : v6, 8);
+    float s3 = (hi8 ? v7 : v3) + __shfl_xor_sync(FULL_MASK, hi8 ? v3 : v7, 8);
+    float t0 = (hi4 ? s2 : s0) + __shfl_xor_sync(FULL_MASK, hi4 ? s0 : s2, 4);
+    float t1 = (hi4 ? s3 : s1) + __shfl_xor_sync(FULL_MASK, hi4 ? s1 : s3, 4);
+    float r  = (hi2 ? t1 : t0) + __shfl_xor_sync(FULL_MASK, hi2 ? t0 : t1, 2);
+    r += __shfl_xor_sync(FULL_MASK, r, 1);
+    return r;
+}
+
 ULT_D float warp_reduce_max(float val) {
     constexpr unsigned FULL_MASK = 0xffffffffu;
     val = fmaxf(val, __shfl_xor_sync(FULL_MASK, val, 16));
