@@ -1,0 +1,124 @@
+{
+  "release": "v0.2.17",
+  "wave": 16,
+  "date": "2026-12-23",
+  "title": "Hybrid Bit-Exact M=16 Dispatch: Split-K INT8 Tensor-Core TC-B v2 (K > 2048) + Hardened Persistent DP4A (K <= 2048) & 231 Lean 4.34.1 Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Bumped project version 0.2.16 -> 0.2.17 across CMakeLists.txt, csrc/core/c_api.cpp, and csrc/tests/test_main.cpp.",
+    "Added include/ult/quant/tcb_m16.cuh implementing Wave 16 v2 Split-K Register-Direct INT8 Tensor-Core TC-B (b-outer coalesced ldg_u4_cs into XOR-swizzled warp-private TcbQ4kWarpSmem / TcbQ6kWarpSmem, 0 B sm_a, 16,384 B union SMEM with NO 100 KiB carveout, 2 barriers total per 8-row tile, exact B=1 warp-first then c XOR-butterfly reduction via reduce_wc_exact_tile8).",
+    "Configured Hybrid M=16 dispatch in csrc/quant/ggml_gemv.cu: route K > 2048 (n_blocks > 8, ffn_down Q4_K and Q6_K_SoA) to bit-exact TC-B v2 (gemv_q4k_tcb_m16_kernel<false> and gemv_q6k_soa_tcb_m16_kernel<false>); keep K <= 2048 (n_blocks <= 8) on persistent zero-barrier DP4A kernels (gemv_q4k_m16_smem_kernel with hoisted nibble masks, g-outer 1x-unpack gemv_q6k_soa_m16_smem_kernel, and W15 dual-row p=0..1 gemv_q6k_soa_argmax_batch_stage1_kernel<false,16>).",
+    "Fixed the Wave 13 2x weight re-read bug in fused_qkv_gate_gemv_m16_kernel (csrc/runtime/lfm_ops_batch.cu): loads Q/K/V/Gate weight ONCE across p=0..1 with hoisted Q4_K nibble masks and converged reductions; kept gemv_q4k_swiglu_q8_1_m16_kernel intact on persistent DP4A dispatch.",
+    "Removed unused M=16 k-tiled and unused TC-B QKV/SwiGLU/Argmax kernels to keep binary clean (263/263 kernels STACK:0, LOCAL:0).",
+    "Added wave16_tcb_m16_int8_tc_bit_exact (23 exact LFM2/LFM3 shapes across M=9..16, diff=0 vs B=1) in csrc/tests/test_runtime_ops.cu and csrc/tests/test_runtime_bpe.cpp.",
+    "Added 5 Lean 4.34.1 theorems in formal/Formal/SpeculativeTreeCascade.lean and formal/VerifyAll.lean (226 -> 231 theorems): tcb_mma_m16n8k32_q4k_int32_exact, tcb_mma_m16n8k16_q6k_int32_exact, tcb_splitk_warp_butterfly_order_equiv, tcb_m16_smem_no_carveout_sm86, and tcb_epilogue_bank_free_read_and_bijection."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 231,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 1.06,
+    "axiom_check_s": 0.88
+  },
+  "spill_audit": {
+    "total_clean": 263,
+    "total_kernels": 263,
+    "binaries": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "80/80",
+      "ult_serve.exe": "80/80",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "wave16_resources": {
+      "gemv_q4k_tcb_m16_kernel<false>": "REG:76 STACK:0 SHARED:16384 LOCAL:0",
+      "gemv_q6k_soa_tcb_m16_kernel<false>": "REG:76 STACK:0 SHARED:16384 LOCAL:0",
+      "gemv_q4k_m16_smem_kernel<true>": "REG:68 STACK:0 SHARED:20480 LOCAL:0",
+      "gemv_q4k_m16_smem_kernel<false>": "REG:66 STACK:0 SHARED:40960 LOCAL:0",
+      "gemv_q6k_soa_m16_smem_kernel<true>": "REG:77 STACK:0 SHARED:20480 LOCAL:0",
+      "gemv_q6k_soa_m16_smem_kernel<false>": "REG:64 STACK:0 SHARED:40960 LOCAL:0",
+      "gemv_q6k_soa_argmax_batch_stage1_kernel<true,16>": "REG:63 STACK:0 SHARED:22528 LOCAL:0",
+      "gemv_q6k_soa_argmax_batch_stage1_kernel<false,16>": "REG:90 STACK:0 SHARED:41984 LOCAL:0",
+      "fused_qkv_gate_gemv_m16_kernel<true>": "REG:121 STACK:0 SHARED:20480 LOCAL:0",
+      "fused_qkv_gate_gemv_m16_kernel<false>": "REG:105 STACK:0 SHARED:40960 LOCAL:0",
+      "gemv_q4k_swiglu_q8_1_m16_kernel<true>": "REG:113 STACK:0 SHARED:22528 LOCAL:0",
+      "gemv_q4k_swiglu_q8_1_m16_kernel<false>": "REG:116 STACK:0 SHARED:43008 LOCAL:0"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "79/79 PASSED (incl. 23/23 wave16_tcb_m16_int8_tc_bit_exact diff=0 vs B=1)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (15.32s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.05s)"
+  },
+  "dll_microbench_w15_vs_w16_hybrid": {
+    "all_exact": true,
+    "min_speedup": 0.994,
+    "shapes": {
+      "LFM2_ffn_dn_Q4K_1024x4608": {"w15_us": 47.10, "w15_gbs": 56.3, "w16_us": 27.14, "w16_gbs": 97.8, "speedup": 1.74, "exact": true},
+      "LFM2_ffn_dn_Q6K_1024x4608": {"w15_us": 57.86, "w15_gbs": 67.1, "w16_us": 33.79, "w16_gbs": 114.9, "speedup": 1.71, "exact": true},
+      "LFM3_ffn_dn_Q4K_2048x7680": {"w15_us": 116.74, "w15_gbs": 75.8, "w16_us": 69.63, "w16_gbs": 127.1, "speedup": 1.68, "exact": true},
+      "LFM3_ffn_dn_Q6K_2048x7680": {"w15_us": 138.24, "w15_gbs": 93.4, "w16_us": 100.35, "w16_gbs": 128.7, "speedup": 1.38, "exact": true},
+      "LFM2_conv_in_Q4K_3072x1024": {"w15_us": 27.65, "w15_gbs": 64.0, "w16_us": 25.09, "w16_gbs": 70.5, "speedup": 1.10, "exact": true},
+      "LFM3_conv_in_Q4K_6144x2048": {"w15_us": 66.56, "w15_gbs": 106.3, "w16_us": 66.56, "w16_gbs": 106.3, "speedup": 1.00, "exact": true},
+      "LFM2_lm_head_M16_65536x1024": {"w15_us": 317.44, "w15_gbs": 175.1, "w16_us": 319.49, "w16_gbs": 173.9, "speedup": 0.99, "exact": true},
+      "LFM3_lm_head_M16_128Kx2048": {"w15_us": 1355.78, "w15_gbs": 158.6, "w16_us": 1213.95, "w16_gbs": 177.1, "speedup": 1.12, "exact": true}
+    },
+    "note": "Reverted gemv_q6k_soa_argmax_batch_stage1_kernel<false,16> to W15's dual-row p=0..1 loop after g-outer variants regressed LFM3 lm_head M16 to 0.91x-0.92x. With hybrid routing, TC-B v2 delivers 1.38x-1.74x on all 4 ffn_dn shapes and 0.99x-1.12x on all K<=2048 shapes (8/8 exact=True)."
+  },
+  "interleaved_ab_w15_vs_w16_task11106": {
+    "nvidia_smi_start": "22% util, 8% mem, 2649 MiB, 1777 MHz, 51 C",
+    "nvidia_smi_end": "96% util, 76% mem, 2726 MiB, 1897 MHz, 68 C",
+    "same_session_llama_bench_lfm2": {
+      "pp128": "7906.46 +- 3160.48 tok/s",
+      "pp512": "13565.72 +- 276.88 tok/s",
+      "tg128": "319.50 +- 87.20 tok/s"
+    },
+    "note": "Heavy desktop background GPU contention ramped from 22% to 96% utilization during the session (untouched B=1 varied -8.95% to +4.01%, llama-bench tg128 std was +-27.3%). The Ult-Pulse v3 online bandit also adapts tree depth using live wall-clock latency, so both raw interleaved medians and normalized Pulse/B1 and Pulse/M4 ratios (on m16>0 runs) are reported honestly.",
+    "parity": "150/150 EXACT",
+    "configs": {
+      "lfm2_ctx0": {
+        "b1_mean_w15": 701.05, "b1_mean_w16": 682.54, "b1_delta_pct": -2.64,
+        "m4_mean_w15": 894.78, "m4_mean_w16": 795.03, "m4_delta_pct": -11.15,
+        "pulse_mean_w15": 1046.39, "pulse_mean_w16": 1175.39, "pulse_delta_pct": 12.33,
+        "norm_pulse_over_b1_w15": 1.649, "norm_pulse_over_b1_w16": 1.926, "norm_pulse_over_b1_delta_pct": 16.81,
+        "norm_pulse_over_m4_w15": 1.218, "norm_pulse_over_m4_w16": 1.499, "norm_pulse_over_m4_delta_pct": 23.08
+      },
+      "lfm2_ctx4096": {
+        "b1_mean_w15": 617.37, "b1_mean_w16": 605.39, "b1_delta_pct": -1.94,
+        "m4_mean_w15": 978.11, "m4_mean_w16": 956.14, "m4_delta_pct": -2.25,
+        "pulse_mean_w15": 1158.44, "pulse_mean_w16": 1117.62, "pulse_delta_pct": -3.52,
+        "norm_pulse_over_b1_w15": 2.080, "norm_pulse_over_b1_w16": 2.054, "norm_pulse_over_b1_delta_pct": -1.27,
+        "norm_pulse_over_m4_w15": 1.192, "norm_pulse_over_m4_w16": 1.214, "norm_pulse_over_m4_delta_pct": 1.88
+      },
+      "lfm3_ctx0": {
+        "b1_mean_w15": 172.43, "b1_mean_w16": 166.48, "b1_delta_pct": -3.45,
+        "m4_mean_w15": 272.90, "m4_mean_w16": 245.02, "m4_delta_pct": -10.22,
+        "pulse_mean_w15": 308.38, "pulse_mean_w16": 267.92, "pulse_delta_pct": -13.12,
+        "norm_pulse_over_b1_w15": 1.787, "norm_pulse_over_b1_w16": 1.679, "norm_pulse_over_b1_delta_pct": -6.03,
+        "norm_pulse_over_m4_w15": 1.136, "norm_pulse_over_m4_w16": 1.105, "norm_pulse_over_m4_delta_pct": -2.67
+      },
+      "lfm3_ctx4096": {
+        "b1_mean_w15": 169.77, "b1_mean_w16": 154.58, "b1_delta_pct": -8.95,
+        "m4_mean_w15": 261.05, "m4_mean_w16": 254.13, "m4_delta_pct": -2.65,
+        "pulse_mean_w15": 294.10, "pulse_mean_w16": 288.96, "pulse_delta_pct": -1.75,
+        "norm_pulse_over_b1_w15": 1.766, "norm_pulse_over_b1_w16": 1.828, "norm_pulse_over_b1_delta_pct": 3.51,
+        "norm_pulse_over_m4_w15": 1.084, "norm_pulse_over_m4_w16": 1.153, "norm_pulse_over_m4_delta_pct": 6.34
+      },
+      "lfm3_ctx8192": {
+        "b1_mean_w15": 158.54, "b1_mean_w16": 164.90, "b1_delta_pct": 4.01,
+        "m4_mean_w15": 238.01, "m4_mean_w16": 249.07, "m4_delta_pct": 4.65,
+        "pulse_mean_w15": 255.78, "pulse_mean_w16": 268.69, "pulse_delta_pct": 5.05,
+        "norm_pulse_over_b1_w15": 1.622, "norm_pulse_over_b1_w16": 1.624, "norm_pulse_over_b1_delta_pct": 0.14,
+        "norm_pulse_over_m4_w15": 1.056, "norm_pulse_over_m4_w16": 1.084, "norm_pulse_over_m4_delta_pct": 2.65
+      }
+    }
+  }
+}
