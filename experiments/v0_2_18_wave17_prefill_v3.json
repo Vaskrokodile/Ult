@@ -1,0 +1,101 @@
+{
+  "release": "v0.2.18",
+  "wave": 17,
+  "date": "2026-12-23",
+  "title": "Prefill V3: Zero-Padding K=128 2-Stage cp.async.ca Pipeline, 32x32 128t Warp Tile (float4 sm_ws), INT32 Scale-Folded Q6_K_SoA, ldmatrix.x4.trans FlashAttn TC & 236 Lean 4.34.1 Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Bumped project version 0.2.17 -> 0.2.18 across CMakeLists.txt, csrc/core/c_api.cpp, and csrc/tests/test_main.cpp.",
+    "Added PTX helpers cp_async_ca_16_l2_256, ldmatrix_x4, and ldmatrix_x4_trans in include/ult/core/ult_ptx.cuh.",
+    "Upgraded csrc/quant/prefill_tc_kquants.cu to Prefill V3: replaced 304 B padded SmemARow with zero-padding 144 B SmemAHalfRow sm_a[2][BM] (18,432 B for BM=64, 1,024 B smaller, 0 bank conflicts) using L1-cached cp.async.ca.L2::256B; switched all 4 TC GEMMs (q4k, qkv_gate, swiglu, q6k_soa) to 128 threads with 32x32 warp tiles (BM=64, 255 regs/t budget, 2x fewer sm_b LDS & unpacks); packed float4 sm_ws[8][32] prescale (dual sm_ws[2] in swiglu overlapping w_up prescale with w_gate compute); converted Q6_K_SoA to INT32 scale-folded (sc0*d0 + sc1*d1, max 16.77M << 2^31-1) with hoisted sm_dw[64] and gated BM=32 at tiles64 < 48.",
+    "Upgraded gqa_prefill_flash_tc_f16_q8_1_kernel in csrc/runtime/lfm_ops_prefill.cu with ldmatrix.x4 for Q/K, ldmatrix.x4.trans for V (replacing 128 scalar LDS.U16 + 64 PRMT), pre-scaled LOG2E exp2f, reversed blockIdx.y scheduling (heaviest causal rows first), and kBq=32 (64t) dispatch for M<=128.",
+    "Added wave17_prefill_v3_exact (32 cases across M={16,32,64,128,256}, aligned & unaligned, HD={64,128}, SWA={0,256}) in csrc/tests/test_runtime_ops.cu and test_runtime_bpe.cpp.",
+    "Added 5 Lean 4.34.1 theorems in formal/Formal/PrefillTcQuants.lean and formal/VerifyAll.lean (231 -> 236 theorems): smem_a_half_stride144_bank_free, q6k_int32_scale_fold_exact_and_no_overflow, prefill_v3_smem_2blocks_per_sm_sm86, flash_tc_reversed_by_bijection, and ldmatrix_x4_trans_v_tile_bijection."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 236,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 51.24,
+    "axiom_check_s": 1.07
+  },
+  "spill_audit": {
+    "total_clean": 267,
+    "total_kernels": 267,
+    "binaries": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "82/82",
+      "ult_serve.exe": "82/82",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "wave17_resources": {
+      "prefill_tc_q4k_kernel<64,true>": "REG:135 STACK:0 SHARED:40960 LOCAL:0",
+      "prefill_tc_q4k_kernel<32,true>": "REG:118 STACK:0 SHARED:31744 LOCAL:0",
+      "prefill_tc_q4k_qkv_gate_kernel<32,true>": "REG:115 STACK:0 SHARED:31744 LOCAL:0",
+      "prefill_tc_q4k_swiglu_q8_1_kernel<64,true>": "REG:167 STACK:0 SHARED:45056 LOCAL:0",
+      "prefill_tc_q4k_swiglu_q8_1_kernel<32,true>": "REG:142 STACK:0 SHARED:35840 LOCAL:0",
+      "prefill_tc_q6k_soa_kernel<64,true>": "REG:154 STACK:0 SHARED:44288 LOCAL:0",
+      "prefill_tc_q6k_soa_kernel<32,true>": "REG:128 STACK:0 SHARED:35072 LOCAL:0",
+      "gqa_prefill_flash_tc_f16_q8_1_kernel<128,64>": "REG:153 STACK:0 SHARED:34816 LOCAL:0",
+      "gqa_prefill_flash_tc_f16_q8_1_kernel<128,32>": "REG:155 STACK:0 SHARED:26112 LOCAL:0",
+      "gqa_prefill_flash_tc_f16_q8_1_kernel<64,64>": "REG:112 STACK:0 SHARED:18432 LOCAL:0",
+      "gqa_prefill_flash_tc_f16_q8_1_kernel<64,32>": "REG:114 STACK:0 SHARED:13824 LOCAL:0"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "80/80 PASSED (incl. 32/32 wave17_prefill_v3_exact cos>=0.9999/exact)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (18.36s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.05s)"
+  },
+  "dll_microbench_w16_vs_w17_prefill": {
+    "all_exact_or_cos1": true,
+    "shapes": {
+      "q4k_LFM2_ffn_dn_M128": {"w16_us": 73.73, "w17_us": 69.63, "speedup": 1.06, "cos": 1.0},
+      "q4k_LFM2_ffn_dn_M512": {"w16_us": 220.16, "w17_us": 187.39, "speedup": 1.17, "cos": 1.0},
+      "q4k_LFM3_ffn_dn_M128": {"w16_us": 189.95, "w17_us": 178.69, "speedup": 1.06, "cos": 1.0},
+      "q4k_LFM3_ffn_dn_M512": {"w16_us": 670.21, "w17_us": 583.68, "speedup": 1.15, "cos": 1.0},
+      "q6k_LFM2_ffn_dn_M128": {"w16_us": 126.46, "w17_us": 122.88, "speedup": 1.03, "cos": 1.0},
+      "q6k_LFM2_ffn_dn_M512": {"w16_us": 324.10, "w17_us": 255.49, "speedup": 1.27, "cos": 1.0},
+      "q6k_LFM3_ffn_dn_M128": {"w16_us": 313.86, "w17_us": 268.80, "speedup": 1.17, "cos": 1.0},
+      "q6k_LFM3_ffn_dn_M512": {"w16_us": 1023.49, "w17_us": 772.10, "speedup": 1.33, "cos": 1.0},
+      "swiglu_LFM2_M128": {"w16_us": 121.34, "w17_us": 122.88, "speedup": 0.99, "exact": true},
+      "swiglu_LFM2_M512": {"w16_us": 401.92, "w17_us": 410.11, "speedup": 0.98, "exact": true},
+      "swiglu_LFM3_M128": {"w16_us": 310.27, "w17_us": 292.37, "speedup": 1.06, "exact": true},
+      "swiglu_LFM3_M512": {"w16_us": 1164.29, "w17_us": 1083.39, "speedup": 1.07, "exact": true},
+      "qkv_LFM2_M512": {"w16_us": 97.79, "w17_us": 85.50, "speedup": 1.14, "cos": 1.0},
+      "qkvg_LFM3_M512": {"w16_us": 254.98, "w17_us": 212.99, "speedup": 1.20, "cos": 1.0}
+    }
+  },
+  "interleaved_prefill_ab_w16_vs_w17_task11236": {
+    "nvidia_smi_start": "96% util, 57% mem, 3448 MiB, 1935 MHz, 56 C",
+    "nvidia_smi_end": "100% util, 79% mem, 2685 MiB, 1912 MHz, 66 C",
+    "same_session_llama_bench_lfm2": {
+      "pp128": "12856.09 +- 4876.18 tok/s",
+      "pp512": "21344.15 +- 3470.45 tok/s",
+      "pp2048": "23228.59 +- 380.30 tok/s",
+      "tg128": "437.10 +- 44.60 tok/s"
+    },
+    "note": "Heavy desktop GPU background contention (96%->100% util) was active throughout this session; all 6/6 prefill configs still beat Wave 16 on interleaved 3-pair medians with match=EXACT and cos_tc>=0.999178, and LFM2 pp512/pp2048 won 3/3 pairs cleanly.",
+    "configs": {
+      "lfm2_pp128":  {"w16_med_tps": 11637.32, "w17_med_tps": 20068.36, "w17_max_tps": 21230.72, "speedup": 1.724, "delta_pct": 72.45, "cos_tc": 0.999849, "match": "EXACT", "pair_deltas_pct": [-2.59, 164.0, -40.0]},
+      "lfm2_pp512":  {"w16_med_tps": 24294.42, "w17_med_tps": 29634.43, "w17_max_tps": 32488.55, "speedup": 1.220, "delta_pct": 21.98, "cos_tc": 0.999864, "match": "EXACT", "pair_deltas_pct": [146.78, 11.63, 32.6]},
+      "lfm2_pp2048": {"w16_med_tps": 22747.85, "w17_med_tps": 26455.81, "w17_max_tps": 32113.10, "speedup": 1.163, "delta_pct": 16.30, "cos_tc": 0.999747, "match": "EXACT", "pair_deltas_pct": [7.26, 46.81, 16.3]},
+      "lfm3_pp128":  {"w16_med_tps": 4879.20,  "w17_med_tps": 5310.67,  "w17_max_tps": 5314.27,  "speedup": 1.088, "delta_pct": 8.84,  "cos_tc": 0.999178, "match": "EXACT", "pair_deltas_pct": [-11.13, 8.92, 2.01]},
+      "lfm3_pp512":  {"w16_med_tps": 5706.59,  "w17_med_tps": 6340.91,  "w17_max_tps": 6546.57,  "speedup": 1.111, "delta_pct": 11.12, "cos_tc": 0.999810, "match": "EXACT", "pair_deltas_pct": [9.43, -9.3, 16.09]},
+      "lfm3_pp2048": {"w16_med_tps": 5331.72,  "w17_med_tps": 5997.05,  "w17_max_tps": 6401.89,  "speedup": 1.125, "delta_pct": 12.48, "cos_tc": 0.999723, "match": "EXACT", "pair_deltas_pct": [-9.16, 12.48, 22.11]}
+    },
+    "pulse_parity": {
+      "lfm2": "EXACT (64/64 tokens, 721.57 tok/s under 100% desktop load)",
+      "lfm3": "EXACT (64/64 tokens, 168.15 tok/s under 100% desktop load)"
+    }
+  }
+}

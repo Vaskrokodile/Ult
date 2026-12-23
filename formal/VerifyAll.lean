@@ -248,3 +248,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_splitk_warp_butterfly_order_equiv
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_m16_smem_no_carveout_sm86
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_epilogue_bank_free_read_and_bijection
+#print axioms Ult.Formal.PrefillTcQuants.smem_a_half_stride144_bank_free
+#print axioms Ult.Formal.PrefillTcQuants.q6k_int32_scale_fold_exact_and_no_overflow
+#print axioms Ult.Formal.PrefillTcQuants.prefill_v3_smem_2blocks_per_sm_sm86
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_reversed_by_bijection
+#print axioms Ult.Formal.PrefillTcQuants.ldmatrix_x4_trans_v_tile_bijection

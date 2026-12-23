@@ -473,8 +473,11 @@ inline void enable_max_smem_carveout_once_pf(KernelFn fn) {
     }
 }
 
-template <int HD>
-__global__ __launch_bounds__(128, 2)
+/* Wave 17 (Prefill V3): Tensor-Core FlashAttention with ldmatrix.x4/.x4.trans,
+ * reversed blockIdx.y (heaviest causal rows first), pre-scaled LOG2E exp2f, and
+ * kBq=32 (64t) for M<=128 to eliminate tail waves at pp128. */
+template <int HD, int kBq>
+__global__ __launch_bounds__((kBq / 16) * 32, 2)
 void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const uint16_t* __restrict__ q_bf16,
     const uint16_t* __restrict__ k_cache_f16,
@@ -490,13 +493,14 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     int                          M
 ) {
     static_assert(HD == 64 || HD == 128, "TC FlashAttention supports HD in {64, 128}");
-    constexpr int kBq      = 64;
+    static_assert(kBq == 32 || kBq == 64, "TC FlashAttention supports kBq in {32, 64}");
+    constexpr int kThreads = (kBq / 16) * 32; /* 64 or 128 */
     constexpr int kBkv     = 32;
-    constexpr int kStride  = HD + 8;       /* 72 or 136 halfs (16B aligned, bank-free!) */
-    constexpr int kU4Row   = HD / 8;       /* 8 or 16 uint4s per KV row */
+    constexpr int kStride  = HD + 8;          /* 72 or 136 halfs (16B aligned, bank-free!) */
+    constexpr int kU4Row   = HD / 8;          /* 8 or 16 uint4s per KV row */
     constexpr int kStageU4 = kBkv * kU4Row;
-    constexpr int kDTiles  = HD / 8;       /* 8 or 16 m16n8k16 N-tiles for P*V */
-    constexpr int kKTiles  = HD / 16;      /* 4 or 8  m16n8k16 K-tiles for Q*K^T */
+    constexpr int kDTiles  = HD / 8;          /* 8 or 16 m16n8k16 N-tiles for P*V */
+    constexpr int kKTiles  = HD / 16;         /* 4 or 8  m16n8k16 K-tiles for Q*K^T */
 
     __shared__ union {
         struct {
@@ -508,7 +512,8 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     } smem_u;
 
     const int qh     = static_cast<int>(blockIdx.x);
-    const int m_base = static_cast<int>(blockIdx.y) * kBq;
+    const int by_rev = static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y);
+    const int m_base = by_rev * kBq;
     if (qh >= n_q || m_base >= M || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return;
 
     const int tid        = static_cast<int>(threadIdx.x);
@@ -542,22 +547,23 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const int t0_s = (r0_m < M && swa_window > 0 && seq0 > swa_window) ? (seq0 - swa_window) : 0;
     const int t1_s = (r1_m < M && swa_window > 0 && seq1 > swa_window) ? (seq1 - swa_window) : 0;
 
-    /* Stage Q[64][HD] once per CTA (pre-scaled in FP32 -> FP16). */
+    /* Stage Q[kBq][HD] once per CTA (pre-scaled in FP32 by scale * LOG2E -> FP16 for exp2f). */
+    const float q_scale_log2e = scale * 1.4426950408889634f;
     constexpr int kQTotal = kBq * HD;
-    for (int idx = tid; idx < kQTotal; idx += 128) {
+    for (int idx = tid; idx < kQTotal; idx += kThreads) {
         const int ml = idx / HD;
         const int d  = idx - ml * HD;
         const int mg = m_base + ml;
         float qv = 0.0f;
         if (mg < M) {
-            qv = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD + d)) * scale;
+            qv = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD + d)) * q_scale_log2e;
         }
         smem_u.kv.q[ml][d] = __float2half(qv);
     }
 
     auto stage_kv_tile = [&](__half dst_arr[kBkv][kStride], const uint4* src_u4, int t_start) {
         const int tlen = min(kBkv, seq_len_hi - t_start);
-        for (int idx = tid; idx < kStageU4; idx += 128) {
+        for (int idx = tid; idx < kStageU4; idx += kThreads) {
             const int tk = idx / kU4Row;
             const int c4 = idx - tk * kU4Row;
             uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + c4;
@@ -596,7 +602,7 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
         ult::ptx::cp_async_commit();
         ult::ptx::cp_async_wait_group<1>();
 #endif
-        /* Step 2: Barrier + Q*K^T + online softmax + zero-shuffle S -> P pack. */
+        /* Step 2: Barrier + Q*K^T (ldmatrix.x4) + online softmax (exp2f) + register-direct P pack. */
         __syncthreads();
         const bool compute_tile = warp_active && (t0 < warp_seq_hi) && (t0 + tile_len > warp_t_lo);
         uint32_t pa0[4] = {0u, 0u, 0u, 0u};
@@ -607,28 +613,28 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             for (int nt = 0; nt < 4; ++nt) {
                 s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
             }
+            const int q_ld_r = m_loc_base + (lid & 15);
+            const int q_ld_c = (lid >> 4) * 8;
+            const int k_ld_r = ((lid >> 4) * 8) + (lid & 7);
+            const int k_ld_c = ((lid >> 3) & 1) * 8;
 #pragma unroll
             for (int kt = 0; kt < kKTiles; ++kt) {
-                const int kd = kt * 16 + tid_in_grp * 2;
-                const uint32_t a[4] = {
-                    *reinterpret_cast<const uint32_t*>(&smem_u.kv.q[m_loc_base + group_id][kd]),
-                    *reinterpret_cast<const uint32_t*>(&smem_u.kv.q[m_loc_base + group_id + 8][kd]),
-                    *reinterpret_cast<const uint32_t*>(&smem_u.kv.q[m_loc_base + group_id][kd + 8]),
-                    *reinterpret_cast<const uint32_t*>(&smem_u.kv.q[m_loc_base + group_id + 8][kd + 8])
-                };
-#pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int kn = nt * 8 + group_id;
-                    const uint32_t b[2] = {
-                        *reinterpret_cast<const uint32_t*>(&smem_u.kv.k[kn][kd]),
-                        *reinterpret_cast<const uint32_t*>(&smem_u.kv.k[kn][kd + 8])
-                    };
+                const int kd0 = kt * 16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    ult::ptx::mma_m16n8k16_f16(s_acc[nt], a, b, s_acc[nt]);
-#else
-                    (void)a; (void)b;
-#endif
+                uint32_t a[4];
+                ult::ptx::ldmatrix_x4(a, &smem_u.kv.q[q_ld_r][kd0 + q_ld_c]);
+#pragma unroll
+                for (int nt_pair = 0; nt_pair < 2; ++nt_pair) {
+                    uint32_t bk[4];
+                    ult::ptx::ldmatrix_x4(bk, &smem_u.kv.k[nt_pair * 16 + k_ld_r][kd0 + k_ld_c]);
+                    const uint32_t b0[2] = { bk[0], bk[1] };
+                    const uint32_t b1[2] = { bk[2], bk[3] };
+                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 0], a, b0, s_acc[nt_pair * 2 + 0]);
+                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 1], a, b1, s_acc[nt_pair * 2 + 1]);
                 }
+#else
+                (void)kd0; (void)q_ld_r; (void)q_ld_c; (void)k_ld_r; (void)k_ld_c;
+#endif
             }
             /* Mask causal + SWA + compute 4-lane quad row max. */
             float r0_max = -1e30f;
@@ -649,11 +655,11 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             r1_max = fmaxf(r1_max, __shfl_xor_sync(0xffffffffu, r1_max, 1));
             r1_max = fmaxf(r1_max, __shfl_xor_sync(0xffffffffu, r1_max, 2));
 
-            /* Online softmax rescale & register-direct pack into pa0/pa1 (zero shuffle!). */
+            /* Online softmax rescale (exp2f on LOG2E-scaled Q*K^T) & register-direct pack into pa0/pa1. */
             float alpha0 = 1.0f, m0_new = m0;
             if (r0_max > -1e29f) {
                 m0_new = fmaxf(m0, r0_max);
-                alpha0 = (m0 <= -1e29f) ? 0.0f : __expf(m0 - m0_new);
+                alpha0 = (m0 <= -1e29f) ? 0.0f : exp2f(m0 - m0_new);
                 l0 *= alpha0;
 #pragma unroll
                 for (int dt = 0; dt < kDTiles; ++dt) {
@@ -664,7 +670,7 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             float alpha1 = 1.0f, m1_new = m1;
             if (r1_max > -1e29f) {
                 m1_new = fmaxf(m1, r1_max);
-                alpha1 = (m1 <= -1e29f) ? 0.0f : __expf(m1 - m1_new);
+                alpha1 = (m1 <= -1e29f) ? 0.0f : exp2f(m1 - m1_new);
                 l1 *= alpha1;
 #pragma unroll
                 for (int dt = 0; dt < kDTiles; ++dt) {
@@ -678,31 +684,31 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
                 return *reinterpret_cast<const uint32_t*>(&h2);
             };
             float p00, p01, p10, p11;
-            p00 = (s_acc[0][0] > -1e29f) ? __expf(s_acc[0][0] - m0_new) : 0.0f;
-            p01 = (s_acc[0][1] > -1e29f) ? __expf(s_acc[0][1] - m0_new) : 0.0f;
-            p10 = (s_acc[0][2] > -1e29f) ? __expf(s_acc[0][2] - m1_new) : 0.0f;
-            p11 = (s_acc[0][3] > -1e29f) ? __expf(s_acc[0][3] - m1_new) : 0.0f;
+            p00 = (s_acc[0][0] > -1e29f) ? exp2f(s_acc[0][0] - m0_new) : 0.0f;
+            p01 = (s_acc[0][1] > -1e29f) ? exp2f(s_acc[0][1] - m0_new) : 0.0f;
+            p10 = (s_acc[0][2] > -1e29f) ? exp2f(s_acc[0][2] - m1_new) : 0.0f;
+            p11 = (s_acc[0][3] > -1e29f) ? exp2f(s_acc[0][3] - m1_new) : 0.0f;
             sum0 += p00 + p01; sum1 += p10 + p11;
             pa0[0] = pack_h2(p00, p01); pa0[1] = pack_h2(p10, p11);
 
-            p00 = (s_acc[1][0] > -1e29f) ? __expf(s_acc[1][0] - m0_new) : 0.0f;
-            p01 = (s_acc[1][1] > -1e29f) ? __expf(s_acc[1][1] - m0_new) : 0.0f;
-            p10 = (s_acc[1][2] > -1e29f) ? __expf(s_acc[1][2] - m1_new) : 0.0f;
-            p11 = (s_acc[1][3] > -1e29f) ? __expf(s_acc[1][3] - m1_new) : 0.0f;
+            p00 = (s_acc[1][0] > -1e29f) ? exp2f(s_acc[1][0] - m0_new) : 0.0f;
+            p01 = (s_acc[1][1] > -1e29f) ? exp2f(s_acc[1][1] - m0_new) : 0.0f;
+            p10 = (s_acc[1][2] > -1e29f) ? exp2f(s_acc[1][2] - m1_new) : 0.0f;
+            p11 = (s_acc[1][3] > -1e29f) ? exp2f(s_acc[1][3] - m1_new) : 0.0f;
             sum0 += p00 + p01; sum1 += p10 + p11;
             pa0[2] = pack_h2(p00, p01); pa0[3] = pack_h2(p10, p11);
 
-            p00 = (s_acc[2][0] > -1e29f) ? __expf(s_acc[2][0] - m0_new) : 0.0f;
-            p01 = (s_acc[2][1] > -1e29f) ? __expf(s_acc[2][1] - m0_new) : 0.0f;
-            p10 = (s_acc[2][2] > -1e29f) ? __expf(s_acc[2][2] - m1_new) : 0.0f;
-            p11 = (s_acc[2][3] > -1e29f) ? __expf(s_acc[2][3] - m1_new) : 0.0f;
+            p00 = (s_acc[2][0] > -1e29f) ? exp2f(s_acc[2][0] - m0_new) : 0.0f;
+            p01 = (s_acc[2][1] > -1e29f) ? exp2f(s_acc[2][1] - m0_new) : 0.0f;
+            p10 = (s_acc[2][2] > -1e29f) ? exp2f(s_acc[2][2] - m1_new) : 0.0f;
+            p11 = (s_acc[2][3] > -1e29f) ? exp2f(s_acc[2][3] - m1_new) : 0.0f;
             sum0 += p00 + p01; sum1 += p10 + p11;
             pa1[0] = pack_h2(p00, p01); pa1[1] = pack_h2(p10, p11);
 
-            p00 = (s_acc[3][0] > -1e29f) ? __expf(s_acc[3][0] - m0_new) : 0.0f;
-            p01 = (s_acc[3][1] > -1e29f) ? __expf(s_acc[3][1] - m0_new) : 0.0f;
-            p10 = (s_acc[3][2] > -1e29f) ? __expf(s_acc[3][2] - m1_new) : 0.0f;
-            p11 = (s_acc[3][3] > -1e29f) ? __expf(s_acc[3][3] - m1_new) : 0.0f;
+            p00 = (s_acc[3][0] > -1e29f) ? exp2f(s_acc[3][0] - m0_new) : 0.0f;
+            p01 = (s_acc[3][1] > -1e29f) ? exp2f(s_acc[3][1] - m0_new) : 0.0f;
+            p10 = (s_acc[3][2] > -1e29f) ? exp2f(s_acc[3][2] - m1_new) : 0.0f;
+            p11 = (s_acc[3][3] > -1e29f) ? exp2f(s_acc[3][3] - m1_new) : 0.0f;
             sum0 += p00 + p01; sum1 += p10 + p11;
             pa1[2] = pack_h2(p00, p01); pa1[3] = pack_h2(p10, p11);
 
@@ -727,29 +733,17 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             ult::ptx::cp_async_commit();
 #endif
         }
-        /* Step 5: P*V(t0) accumulation into O[kDTiles][4]. */
+        /* Step 5: P*V(t0) via ldmatrix.x4.trans (replaces 128 scalar LDS.U16 + 64 PRMT!). */
         if (compute_tile) {
-            auto pack_v = [](const __half v0, const __half v1) -> uint32_t {
-                const __half2 h2 = __halves2half2(v0, v1);
-                return *reinterpret_cast<const uint32_t*>(&h2);
-            };
-            const int kr0 = tid_in_grp * 2;
 #pragma unroll
             for (int dt = 0; dt < kDTiles; ++dt) {
-                const int col = dt * 8 + group_id;
-                const uint32_t b0[2] = {
-                    pack_v(smem_u.kv.v[kr0 + 0][col], smem_u.kv.v[kr0 + 1][col]),
-                    pack_v(smem_u.kv.v[kr0 + 8][col], smem_u.kv.v[kr0 + 9][col])
-                };
-                const uint32_t b1[2] = {
-                    pack_v(smem_u.kv.v[kr0 + 16][col], smem_u.kv.v[kr0 + 17][col]),
-                    pack_v(smem_u.kv.v[kr0 + 24][col], smem_u.kv.v[kr0 + 25][col])
-                };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                uint32_t bv[4];
+                ult::ptx::ldmatrix_x4_trans(bv, &smem_u.kv.v[lid][dt * 8]);
+                const uint32_t b0[2] = { bv[0], bv[1] };
+                const uint32_t b1[2] = { bv[2], bv[3] };
                 ult::ptx::mma_m16n8k16_f16(o_acc[dt], pa0, b0, o_acc[dt]);
                 ult::ptx::mma_m16n8k16_f16(o_acc[dt], pa1, b1, o_acc[dt]);
-#else
-                (void)b0; (void)b1;
 #endif
             }
         }
@@ -875,10 +869,17 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     const int gx = gqa_pair ? (n_q / 2) : n_q;
     if (hd == 64) {
         if (M >= 16 && aligned16) {
-            enable_max_smem_carveout_once_pf<1>(gqa_prefill_flash_tc_f16_q8_1_kernel<64>);
-            const int gy_tc = (M + 63) / 64;
-            gqa_prefill_flash_tc_f16_q8_1_kernel<64><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            if (M <= 128) {
+                enable_max_smem_carveout_once_pf<1>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32>);
+                const int gy_tc = (M + 31) / 32;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32><<<dim3(n_q, gy_tc), 64, 0, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            } else {
+                enable_max_smem_carveout_once_pf<2>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64>);
+                const int gy_tc = (M + 63) / 64;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64><<<dim3(n_q, gy_tc), 128, 0, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            }
             return true;
         }
         if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<64, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
@@ -888,10 +889,17 @@ bool launch_gqa_prefill_flash_f16_q8_1(
         return true;
     } else if (hd == 128) {
         if (M >= 16 && aligned16) {
-            enable_max_smem_carveout_once_pf<2>(gqa_prefill_flash_tc_f16_q8_1_kernel<128>);
-            const int gy_tc = (M + 63) / 64;
-            gqa_prefill_flash_tc_f16_q8_1_kernel<128><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            if (M <= 128) {
+                enable_max_smem_carveout_once_pf<3>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32>);
+                const int gy_tc = (M + 31) / 32;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32><<<dim3(n_q, gy_tc), 64, 0, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            } else {
+                enable_max_smem_carveout_once_pf<4>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64>);
+                const int gy_tc = (M + 63) / 64;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64><<<dim3(n_q, gy_tc), 128, 0, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+            }
             return true;
         }
         if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<128, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
