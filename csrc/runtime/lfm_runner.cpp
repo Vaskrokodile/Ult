@@ -864,6 +864,26 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
     if (cudaMemcpyAsync(d_toks4_, tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
         return false;
     }
+    /* Wave 15: Populate linear causal chain metadata so M=4 suffix spec reuses GQA-shared Split-KV! */
+    bool chain_meta_ready = false;
+    if (d_tree_meta_ && h_tree_meta_[0] && d_attn_acc4_ && d_attn_m4_ && d_attn_l4_) {
+        ops::DeviceTreeMeta& cm = *h_tree_meta_[0];
+        cm.base_pos = base_pos;
+        cm.accept_k = M;
+        for (int m = 0; m < M; ++m) {
+            cm.tokens[m]   = tokens[m];
+            cm.win_path[m] = m;
+            cm.parent[m]   = static_cast<int8_t>(m - 1);
+            cm.depth[m]    = static_cast<int8_t>(m);
+            cm.anc_mask[m] = static_cast<uint16_t>((1u << (m + 1)) - 1u);
+            for (int d = 0; d <= m; ++d) {
+                cm.path_slot[m][d] = static_cast<int8_t>(d);
+            }
+        }
+        if (cudaMemcpyAsync(d_tree_meta_, &cm, sizeof(ops::DeviceTreeMeta), cudaMemcpyHostToDevice, st) == cudaSuccess) {
+            chain_meta_ready = true;
+        }
+    }
     ops::launch_embed_lookup_q6k_soa_batch(d_embd_soa_, d_toks4_, d_x4_, H, cfg_.vocab_size, embd_stride_, M, st);
 
     bool pending_add = false;
@@ -907,9 +927,20 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
             ops::launch_qk_norm_rope_lut_kv_batch(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
                                                   lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
-            ops::launch_gqa_causal_batch_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
-                                                  lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos, max_ctx_,
-                                                  n_q, n_kv, hd, swa_win, attn_scale, M, st);
+            bool attn_done = false;
+            if (chain_meta_ready) {
+                attn_done = ops::launch_gqa_tree_splitk_f16_q8_1(
+                    d_q4_, lw.k_cache, lw.v_cache,
+                    lw.wgate ? d_gate4_ : nullptr,
+                    d_attn_acc4_, d_attn_m4_, d_attn_l4_,
+                    d_xq8_4_, d_tree_meta_, max_ctx_, kAttnSplits,
+                    n_q, n_kv, hd, swa_win, attn_scale, M, st);
+            }
+            if (!attn_done) {
+                ops::launch_gqa_causal_batch_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
+                                                      lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos, max_ctx_,
+                                                      n_q, n_kv, hd, swa_win, attn_scale, M, st);
+            }
             if (!launch_gemv_m4(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H, M)) return false;
         } else {
             if (!launch_gemv_m4(lw.conv_in, lw.conv_in_t, d_xq8_4_, d_tmp4_, 3 * H, H, M)) return false;

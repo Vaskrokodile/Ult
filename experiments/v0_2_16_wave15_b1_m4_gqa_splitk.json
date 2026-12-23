@@ -1,0 +1,129 @@
+{
+  "release": "v0.2.16",
+  "wave": 15,
+  "date": "2026-12-23",
+  "title": "Templated B=1 GQA Split-KV Overhaul (2-Pair Epilogue + active==1 Fast Path), Linear-Chain M=4 Split-KV Suffix Spec, 8K LFM3 Context & 226 Lean 4.34.1 Theorems",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs)",
+    "os": "Windows",
+    "cuda_toolchain": "CUDA 13.3"
+  },
+  "changes": [
+    "Bumped project version 0.2.15 -> 0.2.16 across CMakeLists.txt, csrc/core/c_api.cpp, and csrc/tests/test_main.cpp.",
+    "Replaced monolithic B=1 GQA Split-KV fast paths in csrc/runtime/lfm_ops.cu with specialized templates gqa_splitk_f16_stage1_fast_kernel<64, 2> (REG:56, STACK:0, SHM:8960 B, 4 CTAs/SM default 48 KiB SMEM) and <128, 4> (REG:56, STACK:0, SHM:10368 B, 4 CTAs/SM default 48 KiB SMEM), featuring 2-pair simultaneous epilogues (1 barrier on <64,2>, 2 on <128,4>), branch-free #pragma unroll 2 main loop on <64,2>, and active==1 direct-to-Q8_1 fast path paired with gqa_splitk_f16_stage2_q8_1_kernel<true> early exit.",
+    "Upgraded M=4 suffix speculation (LfmRunner::step_batch in csrc/runtime/lfm_runner.cpp) to populate linear causal chain DeviceTreeMeta and reuse Wave 14's 2-stage GQA-shared Split-KV kernel (launch_gqa_tree_splitk_f16_q8_1) with automatic fallback to launch_gqa_causal_batch_f16_q8_1.",
+    "Added wave15_b1_gqa_and_m4_chain_exact (133 cases: <64,2>/<128,4> B=1 vs tree M=1 across 19 positions + SWA=256 + OOB zero checks + linear chain M=1..4 at base_pos up to 1020, diff=0) in csrc/tests/test_runtime_ops.cu & test_runtime_bpe.cpp.",
+    "Added 4 Lean 4.34.1 theorems in formal/Formal/MegakernelInvariants.lean & formal/VerifyAll.lean (222 -> 226 theorems): gqa_b1_templated_smem_4cta_default_l1_fit, gqa_b1_two_pair_epilogue_bijection, gqa_b1_active1_single_split_nonempty, and linear_chain_tree_causal_isomorphism."
+  ],
+  "lean_verification": {
+    "version": "Lean 4.34.1",
+    "modules": 14,
+    "theorems": 226,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 60.36,
+    "axiom_check_s": 1.67
+  },
+  "spill_audit": {
+    "total_clean": 263,
+    "total_kernels": 263,
+    "binaries": {
+      "ult_kernels.dll": "99/99",
+      "ult_run.exe": "80/80",
+      "ult_serve.exe": "80/80",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "wave15_resources": {
+      "gqa_splitk_f16_stage1_fast_kernel<64,2>": "REG:56 STACK:0 SHARED:8960 LOCAL:0",
+      "gqa_splitk_f16_stage1_fast_kernel<128,4>": "REG:56 STACK:0 SHARED:10368 LOCAL:0",
+      "gqa_splitk_f16_stage2_q8_1_kernel<false>": "REG:31 STACK:0 SHARED:228 LOCAL:0",
+      "gqa_splitk_f16_stage2_q8_1_kernel<true>": "REG:31 STACK:0 SHARED:228 LOCAL:0"
+    }
+  },
+  "test_suites": {
+    "ult_tests": "27/27 PASSED",
+    "ult_runtime_tests": "78/78 PASSED (incl. 36/36 wave14 + 133/133 wave15 diff=0)",
+    "ult_server_tests": "13/13 PASSED",
+    "pytest_python_ult_and_flashfactor": "32/32 passed (22.01s)",
+    "cargo_test_rust_polyinfer": "10/10 passed (0.05s)"
+  },
+  "interleaved_ab_w14_vs_w15_task10845": {
+    "nvidia_smi_start": "26% util, 8% mem, 2485 MiB, 1777 MHz, 52 C",
+    "nvidia_smi_end": "98% util, 77% mem, 2444 MiB, 1905 MHz, 68 C",
+    "note": "Desktop background GPU contention was active throughout this session (same-session llama-bench LFM2 pp128=9882.83+-3047.65, tg128=329.32+-17.57). All W14 vs W15 comparisons use strictly interleaved 3-pair medians.",
+    "parity": "120/120 EXACT",
+    "lfm2_ctx0": {
+      "b1_mean_w14": 647.45,
+      "b1_mean_w15": 662.90,
+      "b1_mean_delta_pct": 2.39,
+      "m4_mean_w14": 907.49,
+      "m4_mean_w15": 920.79,
+      "m4_mean_delta_pct": 1.52,
+      "pulse_mean_w14": 1079.72,
+      "pulse_mean_w15": 1101.82,
+      "pulse_mean_delta_pct": 1.80
+    },
+    "lfm2_ctx4096": {
+      "b1_mean_w14": 565.02,
+      "b1_mean_w15": 572.39,
+      "b1_mean_delta_pct": 1.31,
+      "m4_mean_w14": 787.27,
+      "m4_mean_w15": 905.69,
+      "m4_mean_delta_pct": 13.60,
+      "m4_cases": {
+        "code_edit": {"w14": 723.26, "w15": 827.67, "delta_pct": 14.44},
+        "json_repeat": {"w14": 888.40, "w15": 1039.43, "delta_pct": 17.00},
+        "multi_branch_code": {"w14": 779.41, "w15": 860.40, "delta_pct": 10.39},
+        "rag_copy": {"w14": 1008.67, "w15": 1255.14, "delta_pct": 24.44},
+        "open_prose": {"w14": 536.61, "w15": 545.81, "delta_pct": 1.71}
+      },
+      "pulse_mean_w14": 1062.84,
+      "pulse_mean_w15": 1071.76,
+      "pulse_mean_delta_pct": 0.39
+    },
+    "lfm3_ctx0": {
+      "b1_mean_w14": 165.12,
+      "b1_mean_w15": 167.14,
+      "b1_mean_delta_pct": 1.24,
+      "m4_mean_w14": 263.34,
+      "m4_mean_w15": 260.29,
+      "m4_mean_delta_pct": -1.06,
+      "pulse_mean_w14": 289.09,
+      "pulse_mean_w15": 292.38,
+      "pulse_mean_delta_pct": 1.33
+    },
+    "lfm3_ctx4096": {
+      "b1_mean_w14": 160.47,
+      "b1_mean_w15": 161.05,
+      "b1_mean_delta_pct": 0.36,
+      "m4_mean_w14": 245.45,
+      "m4_mean_w15": 263.92,
+      "m4_mean_delta_pct": 7.11,
+      "m4_cases": {
+        "code_edit": {"w14": 279.30, "w15": 305.74, "delta_pct": 9.47},
+        "json_repeat": {"w14": 207.19, "w15": 220.22, "delta_pct": 6.29},
+        "multi_branch_code": {"w14": 266.99, "w15": 289.20, "delta_pct": 8.32},
+        "rag_copy": {"w14": 298.39, "w15": 323.98, "delta_pct": 8.58},
+        "open_prose": {"w14": 175.39, "w15": 180.48, "delta_pct": 2.90}
+      },
+      "pulse_mean_w14": 290.12,
+      "pulse_mean_w15": 292.79,
+      "pulse_mean_delta_pct": 0.91
+    }
+  },
+  "lfm3_ctx8192_w14_vs_w15_task10854": {
+    "nvidia_smi_start": "14% util, 4% mem, 2435 MiB, 1777 MHz, 56 C",
+    "nvidia_smi_end": "98% util, 80% mem, 2442 MiB, 1897 MHz, 69 C",
+    "vram_mb": 1311.1,
+    "max_ctx": 10240,
+    "parity": "10/10 EXACT",
+    "cases": {
+      "code_edit":         {"w14_b1": 175.49, "w15_b1": 176.60, "w14_m4": 269.15, "w15_m4": 317.88, "m4_delta_pct": 18.11, "w14_pulse": 316.87, "w15_pulse": 317.09, "exact": true},
+      "json_repeat":       {"w14_b1": 175.50, "w15_b1": 175.80, "w14_m4": 212.38, "w15_m4": 233.90, "m4_delta_pct": 10.13, "w14_pulse": 244.38, "w15_pulse": 241.08, "exact": true},
+      "multi_branch_code": {"w14_b1": 175.65, "w15_b1": 175.94, "w14_m4": 251.80, "w15_m4": 277.06, "m4_delta_pct": 10.03, "w14_pulse": 311.11, "w15_pulse": 308.90, "exact": true},
+      "rag_copy":          {"w14_b1": 175.55, "w15_b1": 175.95, "w14_m4": 297.32, "w15_m4": 338.42, "m4_delta_pct": 13.82, "w14_pulse": 386.84, "w15_pulse": 378.24, "exact": true},
+      "open_prose":        {"w14_b1": 174.73, "w15_b1": 189.98, "w14_m4": 188.16, "w15_m4": 217.75, "m4_delta_pct": 15.73, "w14_pulse": 194.55, "w15_pulse": 194.90, "exact": true}
+    }
+  }
+}
