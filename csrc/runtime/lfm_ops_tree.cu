@@ -50,9 +50,98 @@ void embed_lookup_q6k_soa_tree_kernel(
     }
 }
 
-/* 2. Tree-Masked ShortConv: NEVER mutates conv_state; writes bx_out[m, i] and walks
- * L-1 parent pointers per node m to match exact sequential ring-buffer execution! */
+/* 1b. Wave 11: Fused Tree Embedding Lookup + Layer-0 RMSNorm -> Direct BlockQ8_1.
+ * Bit-exact vs unfused 2-kernel path (rounds to BF16 before RMSNorm accumulation). */
 __global__ __launch_bounds__(256, 4)
+void embed_lookup_q6k_soa_tree_rmsnorm_q8_1_kernel(
+    const uint8_t*        __restrict__ embd_soa,
+    const DeviceTreeMeta* __restrict__ d_meta,
+    const float*          __restrict__ w_next_f32,
+    uint16_t*             __restrict__ out_bf16,
+    BlockQ8_1*            __restrict__ out_q8,
+    int                                n_embd,
+    int                                vocab_size,
+    size_t                             row_stride,
+    float                              eps
+) {
+    __shared__ float s_x[2048];
+    __shared__ float s_wsum[8];
+    __shared__ float s_inv;
+
+    const int m   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lid = tid & 31;
+    const int nb  = n_embd >> 8;
+
+    int tok = d_meta->tokens[m];
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    const uint8_t*  row    = embd_soa + static_cast<size_t>(tok) * row_stride;
+    const uint8_t*  ql_row = row;
+    const uint8_t*  qh_row = row + nb * 128;
+    const int8_t*   sc_row = reinterpret_cast<const int8_t*>(row + nb * 192);
+    const uint16_t* d_row  = reinterpret_cast<const uint16_t*>(row + nb * 208);
+    uint16_t*       dst    = out_bf16 + static_cast<size_t>(m) * static_cast<size_t>(n_embd);
+
+    auto dequant_elem = [&](int idx) -> uint16_t {
+        const int sb   = idx >> 8;
+        const int j    = idx & 255;
+        const float d  = ult::f16_to_f32(__ldg(d_row + sb));
+        const int half = j >> 7;
+        const int r    = j & 127;
+        const int qgrp = r >> 5;
+        const int l    = r & 31;
+        const uint8_t qb = __ldg(ql_row + sb * 128 + half * 64 + (qgrp & 1) * 32 + l);
+        const int ql_v = (qgrp < 2) ? (qb & 0x0F) : (qb >> 4);
+        const int qh_v = (__ldg(qh_row + sb * 64 + half * 32 + l) >> (qgrp * 2)) & 0x03;
+        const int q    = (ql_v | (qh_v << 4)) - 32;
+        const int sc_i = half * 8 + qgrp * 2 + (l >> 4);
+        return ult::f32_to_bf16(d * static_cast<float>(__ldg(sc_row + sb * 16 + sc_i)) * static_cast<float>(q));
+    };
+
+    /* Pairwise i2 accumulation order MUST match embed_lookup_q6k_soa_rmsnorm_q8_1_kernel bit-for-bit! */
+    float sq = 0.0f;
+    const int n2 = n_embd >> 1;
+    for (int i2 = tid; i2 < n2; i2 += 256) {
+        const int idx0 = i2 * 2;
+        const int idx1 = idx0 + 1;
+        const uint16_t vb0 = dequant_elem(idx0);
+        const uint16_t vb1 = dequant_elem(idx1);
+        dst[idx0] = vb0;
+        dst[idx1] = vb1;
+        const float v0 = ult::finite_or_zero(ult::bf16_to_f32(vb0));
+        const float v1 = ult::finite_or_zero(ult::bf16_to_f32(vb1));
+        s_x[idx0] = v0;
+        s_x[idx1] = v1;
+        sq = fmaf(v0, v0, fmaf(v1, v1, sq));
+    }
+    sq = ult::warp_reduce_sum(sq);
+    if (lid == 0) s_wsum[wid] = sq;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lid < 8) ? s_wsum[lid] : 0.0f;
+        t = ult::warp_reduce_sum(t);
+        if (lid == 0) {
+            const float denom = t / static_cast<float>(n_embd) + eps;
+            s_inv = (denom > 0.0f) ? rsqrtf(denom) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    const int n_q8 = n_embd >> 5;
+    BlockQ8_1* q8_dst = out_q8 + static_cast<size_t>(m) * static_cast<size_t>(n_q8);
+    for (int blk = wid; blk < n_q8; blk += 8) {
+        const int i = (blk << 5) + lid;
+        const float x = ult::finite_or_zero(s_x[i] * inv * ult::finite_or_zero(__ldg(w_next_f32 + i)));
+        ult::quant::warp_quantize_q8_1(x, lid, q8_dst + blk);
+    }
+}
+
+/* 2. Wave 11: Tree-Masked ShortConv — 1 warp/Q8_1 block (<<<H>>5, 32>>>) with bank-free
+ * s_bx[kMaxTreeNodes][32] shared cache + L==3 register-hoisted weights.
+ * NEVER mutates conv_state; writes bx_out[m, i] for commit_tree_conv_all_kernel. */
+__global__ __launch_bounds__(32, 16)
 void shortconv_tree_q8_1_kernel(
     const uint16_t*       __restrict__ bcx,
     const float*          __restrict__ w_conv,
@@ -64,10 +153,10 @@ void shortconv_tree_q8_1_kernel(
     int                                L,
     int                                M
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lid = tid & 31;
-    const int blk = static_cast<int>(blockIdx.x) * 8 + wid;
+    __shared__ float s_bx[kMaxTreeNodes][32];
+
+    const int blk = static_cast<int>(blockIdx.x);
+    const int lid = static_cast<int>(threadIdx.x);
     const int i   = (blk << 5) + lid;
     if (L <= 0 || H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
 
@@ -77,12 +166,60 @@ void shortconv_tree_q8_1_kernel(
     const float* wc    = w_conv + static_cast<size_t>(i) * static_cast<size_t>(L);
     const size_t sbcx  = static_cast<size_t>(3 * H);
 
-    /* Write bx_out[m, i] to global (L1-resident) to avoid dynamic local-array STACK spill! */
     for (int m = 0; m < M; ++m) {
         const uint16_t* bcx_m = bcx + static_cast<size_t>(m) * sbcx;
         const float b_g = ult::bf16_to_f32(__ldg(bcx_m + i));
         const float x_v = ult::bf16_to_f32(__ldg(bcx_m + 2 * H + i));
-        bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i] = b_g * x_v;
+        const float bx  = b_g * x_v;
+        s_bx[m][lid] = bx;
+        bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i] = bx;
+    }
+
+    if (L == 3) {
+        const float wc0 = __ldg(wc);
+        const float wc1 = __ldg(wc + 1);
+        const float wc2 = __ldg(wc + 2);
+        const int s0_hist = ((base_pos - 2) & 1);
+        const int s1_hist = ((base_pos - 1) & 1);
+        const float h0 = (base_pos >= 2) ? __ldg(state + static_cast<size_t>(s0_hist) * static_cast<size_t>(H) + i) : 0.0f;
+        const float h1 = (base_pos >= 1) ? __ldg(state + static_cast<size_t>(s1_hist) * static_cast<size_t>(H) + i) : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const uint16_t* bcx_m = bcx + static_cast<size_t>(m) * sbcx;
+            const float c_g = ult::bf16_to_f32(__ldg(bcx_m + H + i));
+            const int depth_m = static_cast<int>(d_meta->depth[m]);
+            const int pos_m   = base_pos + depth_m;
+            float tap0 = 0.0f;
+            const int t0 = pos_m - 2;
+            if (t0 >= 0) {
+                if (t0 < base_pos) {
+                    tap0 = (t0 == base_pos - 2) ? h0 : h1;
+                } else {
+                    const int sd = t0 - base_pos;
+                    if (sd >= 0 && sd < kMaxTreeNodes) {
+                        const int anc = static_cast<int>(d_meta->path_slot[m][sd]);
+                        if (anc >= 0 && anc < M) tap0 = s_bx[anc][lid];
+                    }
+                }
+            }
+            float tap1 = 0.0f;
+            const int t1 = pos_m - 1;
+            if (t1 >= 0) {
+                if (t1 < base_pos) {
+                    tap1 = h1;
+                } else {
+                    const int sd = t1 - base_pos;
+                    if (sd >= 0 && sd < kMaxTreeNodes) {
+                        const int anc = static_cast<int>(d_meta->path_slot[m][sd]);
+                        if (anc >= 0 && anc < M) tap1 = s_bx[anc][lid];
+                    }
+                }
+            }
+            float acc = fmaf(tap0, wc0, 0.0f);
+            acc = fmaf(tap1, wc1, acc);
+            acc = fmaf(s_bx[m][lid], wc2, acc);
+            ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
+        }
+        return;
     }
 
     for (int m = 0; m < M; ++m) {
@@ -99,29 +236,30 @@ void shortconv_tree_q8_1_kernel(
                 if (t_pos >= 0) {
                     if (t_pos < base_pos) {
                         const int slot = ((t_pos % hist_len) + hist_len) % hist_len;
-                        tap = state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i];
+                        tap = __ldg(state + static_cast<size_t>(slot) * static_cast<size_t>(H) + i);
                     } else {
                         const int slot_d = t_pos - base_pos;
                         if (slot_d >= 0 && slot_d < kMaxTreeNodes) {
                             const int anc = static_cast<int>(d_meta->path_slot[m][slot_d]);
                             if (anc >= 0 && anc < M) {
-                                tap = bx_out[static_cast<size_t>(anc) * static_cast<size_t>(H) + i];
+                                tap = s_bx[anc][lid];
                             }
                         }
                     }
                 }
-                acc = fmaf(tap, wc[k], acc);
+                acc = fmaf(tap, __ldg(wc + k), acc);
             }
-            acc = fmaf(bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i], wc[hist_len], acc);
+            acc = fmaf(s_bx[m][lid], __ldg(wc + hist_len), acc);
         } else {
-            acc = bx_out[static_cast<size_t>(m) * static_cast<size_t>(H) + i] * wc[0];
+            acc = s_bx[m][lid] * __ldg(wc);
         }
         ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
     }
 }
 
-/* 3. Depth-Indexed QK RMSNorm + NEOX RoPE LUT + Tentative KV Write at slot (base_pos + m). */
-__global__ __launch_bounds__(32, 16)
+/* 3. Wave 11: Depth-Indexed QK RMSNorm + NEOX RoPE LUT + Tentative KV Write (256t, 8 heads/CTA)
+ * with single-pass register caching (0, 32, 64, 96) + __ldg. */
+__global__ __launch_bounds__(256, 4)
 void qk_norm_rope_tree_kv_kernel(
     uint16_t*             __restrict__ q_bf16,
     const uint16_t*       __restrict__ k_bf16,
@@ -145,26 +283,63 @@ void qk_norm_rope_tree_kv_kernel(
     const int rope_pos = base_pos + static_cast<int>(d_meta->depth[m]);
     if (slot_pos < 0 || slot_pos >= max_ctx || rope_pos < 0 || rope_pos >= max_ctx) return;
 
-    const int h    = static_cast<int>(blockIdx.x);
-    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = static_cast<int>(threadIdx.x) >> 5;
+    const int tid  = static_cast<int>(threadIdx.x) & 31;
+    const int h    = static_cast<int>(blockIdx.x) * 8 + wid;
+    if (h >= n_q + n_kv) return;
     const int half = head_dim >> 1;
     const float2* cs_row = rope_lut + static_cast<size_t>(rope_pos) * static_cast<size_t>(half);
 
     if (h < n_q) {
         uint16_t* qh = q_bf16 + (static_cast<size_t>(m) * n_q + h) * head_dim;
-        float sq = 0.0f;
-        for (int i = tid; i < head_dim; i += 32) {
-            const float v = ult::bf16_to_f32(qh[i]);
-            sq = fmaf(v, v, sq);
-        }
-        sq = ult::warp_reduce_sum(sq);
-        const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
-        for (int i = tid; i < half; i += 32) {
-            const float x0 = ult::bf16_to_f32(qh[i]) * inv * q_norm_w[i];
-            const float x1 = ult::bf16_to_f32(qh[i + half]) * inv * q_norm_w[i + half];
-            const float2 cs = __ldg(cs_row + i);
-            qh[i]        = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-            qh[i + half] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+        if (head_dim == 128) {
+            const float x0 = ult::bf16_to_f32(__ldg(qh + tid));
+            const float x1 = ult::bf16_to_f32(__ldg(qh + tid + 32));
+            const float x2 = ult::bf16_to_f32(__ldg(qh + tid + 64));
+            const float x3 = ult::bf16_to_f32(__ldg(qh + tid + 96));
+            float sq = fmaf(x0, x0, 0.0f);
+            sq = fmaf(x1, x1, sq);
+            sq = fmaf(x2, x2, sq);
+            sq = fmaf(x3, x3, sq);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / 128.0f + eps);
+            const float2 cs0 = __ldg(cs_row + tid);
+            const float2 cs1 = __ldg(cs_row + tid + 32);
+            const float a0 = x0 * inv * __ldg(q_norm_w + tid);
+            const float a1 = x2 * inv * __ldg(q_norm_w + tid + 64);
+            qh[tid]      = ult::f32_to_bf16(fmaf(a0, cs0.x, -a1 * cs0.y));
+            qh[tid + 64] = ult::f32_to_bf16(fmaf(a0, cs0.y,  a1 * cs0.x));
+            const float b0 = x1 * inv * __ldg(q_norm_w + tid + 32);
+            const float b1 = x3 * inv * __ldg(q_norm_w + tid + 96);
+            qh[tid + 32] = ult::f32_to_bf16(fmaf(b0, cs1.x, -b1 * cs1.y));
+            qh[tid + 96] = ult::f32_to_bf16(fmaf(b0, cs1.y,  b1 * cs1.x));
+        } else if (head_dim == 64) {
+            const float x0 = ult::bf16_to_f32(__ldg(qh + tid));
+            const float x1 = ult::bf16_to_f32(__ldg(qh + tid + 32));
+            float sq = fmaf(x0, x0, 0.0f);
+            sq = fmaf(x1, x1, sq);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / 64.0f + eps);
+            const float2 cs = __ldg(cs_row + tid);
+            const float a0 = x0 * inv * __ldg(q_norm_w + tid);
+            const float a1 = x1 * inv * __ldg(q_norm_w + tid + 32);
+            qh[tid]      = ult::f32_to_bf16(fmaf(a0, cs.x, -a1 * cs.y));
+            qh[tid + 32] = ult::f32_to_bf16(fmaf(a0, cs.y,  a1 * cs.x));
+        } else {
+            float sq = 0.0f;
+            for (int i = tid; i < head_dim; i += 32) {
+                const float v = ult::bf16_to_f32(__ldg(qh + i));
+                sq = fmaf(v, v, sq);
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            for (int i = tid; i < half; i += 32) {
+                const float x0 = ult::bf16_to_f32(__ldg(qh + i)) * inv * __ldg(q_norm_w + i);
+                const float x1 = ult::bf16_to_f32(__ldg(qh + i + half)) * inv * __ldg(q_norm_w + i + half);
+                const float2 cs = __ldg(cs_row + i);
+                qh[i]        = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                qh[i + half] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+            }
         }
     } else {
         const int kv = h - n_q;
@@ -174,21 +349,62 @@ void qk_norm_rope_tree_kv_kernel(
         uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
         uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
 
-        float sq = 0.0f;
-        for (int i = tid; i < head_dim; i += 32) {
-            const float v = ult::bf16_to_f32(kh[i]);
-            sq = fmaf(v, v, sq);
-        }
-        sq = ult::warp_reduce_sum(sq);
-        const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
-        for (int i = tid; i < half; i += 32) {
-            const float x0 = ult::bf16_to_f32(kh[i]) * inv * k_norm_w[i];
-            const float x1 = ult::bf16_to_f32(kh[i + half]) * inv * k_norm_w[i + half];
-            const float2 cs = __ldg(cs_row + i);
-            kd[i]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
-            kd[i + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
-            vd[i]        = ult::f32_to_f16(ult::bf16_to_f32(vh[i]));
-            vd[i + half] = ult::f32_to_f16(ult::bf16_to_f32(vh[i + half]));
+        if (head_dim == 128) {
+            const float x0 = ult::bf16_to_f32(__ldg(kh + tid));
+            const float x1 = ult::bf16_to_f32(__ldg(kh + tid + 32));
+            const float x2 = ult::bf16_to_f32(__ldg(kh + tid + 64));
+            const float x3 = ult::bf16_to_f32(__ldg(kh + tid + 96));
+            float sq = fmaf(x0, x0, 0.0f);
+            sq = fmaf(x1, x1, sq);
+            sq = fmaf(x2, x2, sq);
+            sq = fmaf(x3, x3, sq);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / 128.0f + eps);
+            const float2 cs0 = __ldg(cs_row + tid);
+            const float2 cs1 = __ldg(cs_row + tid + 32);
+            const float a0 = x0 * inv * __ldg(k_norm_w + tid);
+            const float a1 = x2 * inv * __ldg(k_norm_w + tid + 64);
+            kd[tid]      = ult::f32_to_f16(fmaf(a0, cs0.x, -a1 * cs0.y));
+            kd[tid + 64] = ult::f32_to_f16(fmaf(a0, cs0.y,  a1 * cs0.x));
+            vd[tid]      = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
+            vd[tid + 64] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 64)));
+            const float b0 = x1 * inv * __ldg(k_norm_w + tid + 32);
+            const float b1 = x3 * inv * __ldg(k_norm_w + tid + 96);
+            kd[tid + 32] = ult::f32_to_f16(fmaf(b0, cs1.x, -b1 * cs1.y));
+            kd[tid + 96] = ult::f32_to_f16(fmaf(b0, cs1.y,  b1 * cs1.x));
+            vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
+            vd[tid + 96] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 96)));
+        } else if (head_dim == 64) {
+            const float x0 = ult::bf16_to_f32(__ldg(kh + tid));
+            const float x1 = ult::bf16_to_f32(__ldg(kh + tid + 32));
+            float sq = fmaf(x0, x0, 0.0f);
+            sq = fmaf(x1, x1, sq);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / 64.0f + eps);
+            const float2 cs = __ldg(cs_row + tid);
+            const float a0 = x0 * inv * __ldg(k_norm_w + tid);
+            const float a1 = x1 * inv * __ldg(k_norm_w + tid + 32);
+            kd[tid]      = ult::f32_to_f16(fmaf(a0, cs.x, -a1 * cs.y));
+            kd[tid + 32] = ult::f32_to_f16(fmaf(a0, cs.y,  a1 * cs.x));
+            vd[tid]      = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
+            vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
+        } else {
+            float sq = 0.0f;
+            for (int i = tid; i < head_dim; i += 32) {
+                const float v = ult::bf16_to_f32(__ldg(kh + i));
+                sq = fmaf(v, v, sq);
+            }
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
+            for (int i = tid; i < half; i += 32) {
+                const float x0 = ult::bf16_to_f32(__ldg(kh + i)) * inv * __ldg(k_norm_w + i);
+                const float x1 = ult::bf16_to_f32(__ldg(kh + i + half)) * inv * __ldg(k_norm_w + i + half);
+                const float2 cs = __ldg(cs_row + i);
+                kd[i]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                kd[i + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                vd[i]        = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i)));
+                vd[i + half] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i + half)));
+            }
         }
     }
 }
@@ -521,6 +737,15 @@ void commit_tree_kv_kernel(
 
 } /* namespace */
 
+template <int Dummy>
+static inline void enable_max_smem_carveout_once_t(const void* fn) {
+    static bool done = false;
+    if (!done) {
+        done = true;
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    }
+}
+
 void launch_embed_lookup_q6k_soa_tree(
     const uint8_t*        embd_soa,
     const DeviceTreeMeta* d_meta,
@@ -536,6 +761,24 @@ void launch_embed_lookup_q6k_soa_tree(
         embd_soa, d_meta, out_bf16, n_embd, vocab_size, row_stride);
 }
 
+void launch_embed_lookup_q6k_soa_tree_rmsnorm_q8_1(
+    const uint8_t*        embd_soa,
+    const DeviceTreeMeta* d_meta,
+    const float*          w_next_f32,
+    uint16_t*             out_bf16,
+    BlockQ8_1*            out_q8,
+    int                   n_embd,
+    int                   vocab_size,
+    size_t                row_stride,
+    float                 eps,
+    int                   M,
+    cudaStream_t          s
+) {
+    if (M <= 0 || n_embd <= 0 || n_embd > 2048 || (n_embd & 255) != 0) return;
+    embed_lookup_q6k_soa_tree_rmsnorm_q8_1_kernel<<<M, 256, 0, s>>>(
+        embd_soa, d_meta, w_next_f32, out_bf16, out_q8, n_embd, vocab_size, row_stride, eps);
+}
+
 void launch_shortconv_tree_q8_1(
     const uint16_t*       bcx,
     const float*          w_conv,
@@ -548,8 +791,8 @@ void launch_shortconv_tree_q8_1(
     int                   M,
     cudaStream_t          s
 ) {
-    const int gx = (H + 255) / 256;
-    shortconv_tree_q8_1_kernel<<<gx, 256, 0, s>>>(bcx, w_conv, state, bx_out, out_q8, d_meta, H, L, M);
+    if (H <= 0 || M <= 0 || (H & 31) != 0) return;
+    shortconv_tree_q8_1_kernel<<<H >> 5, 32, 0, s>>>(bcx, w_conv, state, bx_out, out_q8, d_meta, H, L, M);
 }
 
 void launch_qk_norm_rope_tree_kv(
@@ -570,7 +813,8 @@ void launch_qk_norm_rope_tree_kv(
     int                   M,
     cudaStream_t          s
 ) {
-    qk_norm_rope_tree_kv_kernel<<<dim3(n_q + n_kv, M), 32, 0, s>>>(
+    const int gx = (n_q + n_kv + 7) / 8;
+    qk_norm_rope_tree_kv_kernel<<<dim3(gx, M), 256, 0, s>>>(
         q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache, d_meta, max_ctx, n_q, n_kv, hd, eps);
 }
 
@@ -597,6 +841,7 @@ bool launch_gqa_tree_f16_q8_1(
             q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M);
         return true;
     } else if (hd == 128) {
+        enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128>));
         gqa_tree_f16_q8_1_kernel<128><<<dim3(n_q, M), 256, 0, s>>>(
             q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M);
         return true;

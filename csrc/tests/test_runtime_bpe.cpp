@@ -290,6 +290,25 @@ int main(int argc, char** argv) {
         bo.update_telemetry(4, 3, 1.5);
         const bool blocked_after = (bo.choose_verify_width(8, 4) == 4 && bo.choose_verify_width(8, 6) == 4);
         check(blocked_before && blocked_after && !bo.in_skip_cooldown(), "pulse_v2_bandit_per_width_isolation");
+
+        /* Wave 11: Scale-invariant B=1 bootstrap on LFM3 (~4.3 ms B=1, ~5.3 ms M=4) must NOT false-miss! */
+        UltPulseOracle lfm3_o;
+        lfm3_o.update_telemetry(4, 4, 5.3);
+        lfm3_o.update_telemetry(4, 4, 5.3);
+        check(!lfm3_o.in_skip_cooldown() && lfm3_o.choose_verify_width(8, 4) == 8,
+              "pulse_v2_scale_invariant_lfm3_no_false_miss");
+
+        /* Wave 11: M=8 cooldown MUST decay across M=4 steps (no permanent lockout!). */
+        UltPulseOracle dec_o;
+        dec_o.update_telemetry(1, 1, 1.0);
+        dec_o.update_telemetry(4, 3, 1.5);
+        dec_o.update_telemetry(4, 3, 1.5);
+        dec_o.update_telemetry(8, 1, 2.5);
+        dec_o.update_telemetry(8, 1, 2.5);
+        const bool m8_blocked0 = (dec_o.choose_verify_width(8, 4) == 4);
+        for (int i = 0; i < 16; ++i) dec_o.update_telemetry(4, 3, 1.5);
+        const bool m8_recovered = (dec_o.choose_verify_width(8, 4) == 8);
+        check(m8_blocked0 && m8_recovered, "pulse_v2_m8_cooldown_decays_on_m4");
     }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
@@ -310,6 +329,8 @@ int main(int argc, char** argv) {
     run_wave9_transposed_reduce_tests(g_pass, g_fail);
     extern void run_wave10_sub16_and_parity_tests(int& pass, int& fail);
     run_wave10_sub16_and_parity_tests(g_pass, g_fail);
+    extern void run_wave11_ktiled_and_fusion_tests(int& pass, int& fail);
+    run_wave11_ktiled_and_fusion_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

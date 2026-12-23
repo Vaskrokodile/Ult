@@ -36,6 +36,21 @@ void launch_embed_lookup_q6k_soa_tree(
     cudaStream_t          s
 );
 
+/* Wave 11: Fused Tree Q6_K_SoA Embedding Lookup + Layer-0 RMSNorm -> Direct BlockQ8_1. */
+void launch_embed_lookup_q6k_soa_tree_rmsnorm_q8_1(
+    const uint8_t*        embd_soa,
+    const DeviceTreeMeta* d_meta,
+    const float*          w_next_f32,
+    uint16_t*             out_bf16,
+    BlockQ8_1*            out_q8,
+    int                   n_embd,
+    int                   vocab_size,
+    size_t                row_stride,
+    float                 eps,
+    int                   M,
+    cudaStream_t          s
+);
+
 /* Tree-masked ShortConv: reads conv_state WITHOUT mutating it, writes bx_out[m, h],
  * and walks L-1 parent pointers per node m to produce exact causal outputs in BlockQ8_1. */
 void launch_shortconv_tree_q8_1(

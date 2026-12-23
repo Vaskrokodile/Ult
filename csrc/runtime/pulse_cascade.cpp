@@ -11,8 +11,8 @@ void UltPulseOracle::reset() {
     std::fill(table_.begin(), table_.end(), AutomatonEntry{});
     std::fill(la_table_.begin(), la_table_.end(), LookaheadEntry{});
     ewma_ms_b1_  = 1.0;
-    ewma_ms_m4_  = 1.5;
-    ewma_ms_m8_  = 2.6;
+    ewma_ms_m4_  = 1.35;
+    ewma_ms_m8_  = 1.60;
     ewma_acc_m4_ = 2.5;
     ewma_acc_m8_ = 4.0;
     seen_b1_ = seen_m4_ = seen_m8_ = 0;
@@ -79,6 +79,10 @@ void UltPulseOracle::index_last(const std::vector<int32_t>& history) {
 
 void UltPulseOracle::index_all(const std::vector<int32_t>& history) {
     const size_t sz = history.size();
+    for (size_t pos = 1; pos < sz; ++pos) {
+        /* Seed prompt n=1 bigrams into 2-slot lookahead pool (requires hits>=2 to fire). */
+        harvest_transition(history.data() + (pos - 1), 1, history[pos]);
+    }
     for (size_t pos = static_cast<size_t>(kMinN); pos <= sz; ++pos) {
         const int max_n = std::min(kMaxN, static_cast<int>(pos));
         for (int n = kMinN; n <= max_n; ++n) {
@@ -90,20 +94,36 @@ void UltPulseOracle::index_all(const std::vector<int32_t>& history) {
 bool UltPulseOracle::harvest_transition(const int32_t* ctx_tail, int ctx_len, int32_t next_tok) {
     if (!ctx_tail || ctx_len < 1 || next_tok < 0) return false;
     const int n_use = std::min(ctx_len, 4);
-    /* Harvest n=1 bigrams through n=4 phrases with hit hysteresis to prevent thrashing. */
+    /* Wave 11: 2-slot lookahead table (n=1..4) with hit hysteresis to eliminate direct-mapped thrashing. */
     for (int n = 1; n <= n_use; ++n) {
         const uint64_t h = hash_tokens(ctx_tail + (ctx_len - n), n);
         const size_t idx = static_cast<size_t>(h) & (kLookaheadCap - 1);
         auto& e = la_table_[idx];
-        if (e.hash == h && e.len == static_cast<uint8_t>(n) && e.next_tok == next_tok) {
-            if (e.hits < 255) ++e.hits;
-        } else if (e.len == 0 || e.hits <= 1) {
-            e.hash = h;
-            e.len = static_cast<uint8_t>(n);
-            e.next_tok = next_tok;
-            e.hits = 1;
+        if (e.len == 0 || e.hash != h || e.len != static_cast<uint8_t>(n)) {
+            if (e.len == 0 || (e.hits[0] <= 1 && e.hits[1] <= 1)) {
+                e.hash = h;
+                e.len = static_cast<uint8_t>(n);
+                e.next_tok[0] = next_tok; e.hits[0] = 1;
+                e.next_tok[1] = -1;       e.hits[1] = 0;
+            } else {
+                if (e.hits[0] > 0) --e.hits[0];
+                if (e.hits[1] > 0) --e.hits[1];
+            }
+            continue;
+        }
+        if (e.next_tok[0] == next_tok) {
+            if (e.hits[0] < 255) ++e.hits[0];
+        } else if (e.next_tok[1] == next_tok) {
+            if (e.hits[1] < 255) ++e.hits[1];
+            if (e.hits[1] > e.hits[0]) {
+                std::swap(e.next_tok[0], e.next_tok[1]);
+                std::swap(e.hits[0], e.hits[1]);
+            }
+        } else if (e.next_tok[1] < 0 || e.hits[1] <= 1) {
+            e.next_tok[1] = next_tok;
+            e.hits[1] = 1;
         } else {
-            --e.hits;
+            --e.hits[1];
         }
     }
     return true;
@@ -131,14 +151,18 @@ int UltPulseOracle::lookup_lookahead_multi(const std::vector<int32_t>& history, 
     for (int n = max_n; n >= min_n && count < max_k; --n) {
         const uint64_t h = hash_tail(history, extra, extra_len, n);
         const auto& e = la_table_[static_cast<size_t>(h) & (kLookaheadCap - 1)];
-        if (e.hash == h && e.len == static_cast<uint8_t>(n) && e.next_tok >= 0) {
-            if (n == 1 && static_cast<int>(e.hits) < min_n1_hits) continue;
-            bool dup = false;
-            for (int i = 0; i < count; ++i) if (out_toks[i] == e.next_tok) { dup = true; break; }
-            if (!dup) {
-                out_toks[count] = e.next_tok;
-                if (out_lens) out_lens[count] = n;
-                ++count;
+        if (e.hash == h && e.len == static_cast<uint8_t>(n)) {
+            for (int sl = 0; sl < 2 && count < max_k; ++sl) {
+                const int32_t tk = e.next_tok[sl];
+                if (tk < 0) continue;
+                if (n == 1 && static_cast<int>(e.hits[sl]) < min_n1_hits) continue;
+                bool dup = false;
+                for (int i = 0; i < count; ++i) if (out_toks[i] == tk) { dup = true; break; }
+                if (!dup) {
+                    out_toks[count] = tk;
+                    if (out_lens) out_lens[count] = n;
+                    ++count;
+                }
             }
         }
     }
@@ -180,6 +204,7 @@ int UltPulseOracle::query_candidates(
         }
     };
 
+    /* Wave 11: Aggregate continuation frequency across kMaxSlots=8 (recency breaks ties). */
     for (int n = max_n; n >= kMinN && count < max_k; --n) {
         const uint64_t h = hash_tail(history, extra, extra_len, n);
         size_t idx = static_cast<size_t>(h) & (kAutomatonCap - 1);
@@ -187,11 +212,42 @@ int UltPulseOracle::query_candidates(
             const auto& e = table_[idx];
             if (e.ends[0] == 0) break;
             if (e.hash == h && e.n == static_cast<uint8_t>(n)) {
+                int32_t uniq_t[kMaxSlots];
+                int     uniq_c[kMaxSlots];
+                int     uniq_r[kMaxSlots];
+                int     n_uniq = 0;
                 for (int s = 0; s < kMaxSlots && e.ends[s] != 0; ++s) {
                     const uint32_t ep = e.ends[s];
                     if (ep < static_cast<uint32_t>(hlen) && match_slice(history, extra, extra_len, n, ep)) {
-                        push_unique(history[static_cast<size_t>(ep)], n, false);
+                        const int32_t tk = history[static_cast<size_t>(ep)];
+                        int found = -1;
+                        for (int u = 0; u < n_uniq; ++u) if (uniq_t[u] == tk) { found = u; break; }
+                        if (found >= 0) {
+                            ++uniq_c[found];
+                        } else if (n_uniq < kMaxSlots) {
+                            uniq_t[n_uniq] = tk;
+                            uniq_c[n_uniq] = 1;
+                            uniq_r[n_uniq] = s; /* smaller s = more recent */
+                            ++n_uniq;
+                        }
                     }
+                }
+                for (int a = 0; a < n_uniq; ++a) {
+                    int best_u = a;
+                    for (int b = a + 1; b < n_uniq; ++b) {
+                        if (uniq_c[b] > uniq_c[best_u] ||
+                            (uniq_c[b] == uniq_c[best_u] && uniq_r[b] < uniq_r[best_u])) {
+                            best_u = b;
+                        }
+                    }
+                    if (best_u != a) {
+                        std::swap(uniq_t[a], uniq_t[best_u]);
+                        std::swap(uniq_c[a], uniq_c[best_u]);
+                        std::swap(uniq_r[a], uniq_r[best_u]);
+                    }
+                }
+                for (int u = 0; u < n_uniq && count < max_k; ++u) {
+                    push_unique(uniq_t[u], n, false);
                 }
                 break;
             }
@@ -226,20 +282,20 @@ int UltPulseOracle::choose_verify_width(int max_allowed_nodes, int best_match_n)
     const double tp_m4 = ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_);
     const double tp_m8 = (max_allowed_nodes >= 8) ? (ewma_acc_m8_ / std::max(0.05, ewma_ms_m8_)) : 0.0;
     const bool m8_ok = (max_allowed_nodes >= 8) && (skip_budget_m8_ == 0);
-    /* Strong repeating match (n >= 4): isolate M=8 gating so M=4 hits never re-arm failing M=8 probes! */
+    /* Wave 11: Strong repeating match (n >= 4) leverages near-free M=8 immediately while isolating cooldowns. */
     if (best_match_n >= 4) {
         if (m8_ok) {
-            const bool warmup_m8 = (seen_m8_ < 2) && (best_match_n >= 6 || ewma_acc_m4_ >= 3.2);
-            const bool wins_m8   = (seen_m8_ >= 2) && (tp_m8 >= tp_m4 * 1.05) && (tp_m8 >= tp_b1 * 1.02);
-            const bool reprobe8  = (reprobe_cd_m8_ == 0) && (best_match_n >= 6);
+            const bool warmup_m8 = (seen_m8_ < 2);
+            const bool wins_m8   = (seen_m8_ >= 2) && (tp_m8 >= tp_m4 * 0.98) && (tp_m8 >= tp_b1 * 1.00);
+            const bool reprobe8  = (reprobe_cd_m8_ == 0);
             if (warmup_m8 || wins_m8 || reprobe8) return 8;
         }
         if (!(consec_miss_m4_ >= 6 && skip_budget_m4_ > 0)) return 4;
     }
     if (skip_budget_m4_ > 0) return 1;
-    /* Medium match (n == 3): allow M=8 only once proven faster than M=4 and B=1. */
+    /* Medium match (n == 3): keep fresh oracle at 4; promote to M=8 once M=8 is observed and competitive. */
     if (best_match_n == 3) {
-        if (m8_ok && seen_m8_ >= 2 && tp_m8 >= tp_m4 * 1.05 && tp_m8 >= tp_b1 * 1.02) return 8;
+        if (m8_ok && seen_m8_ >= 1 && tp_m8 >= tp_m4 * 0.98 && tp_m8 >= tp_b1 * 1.00) return 8;
         if (seen_m4_ < 2 || tp_m4 >= tp_b1 * 0.98) return 4;
         return (reprobe_cd_m4_ == 0) ? 4 : 1;
     }
@@ -261,35 +317,45 @@ void UltPulseOracle::update_telemetry(int M, int accepted_total, double step_ms,
         skip_budget_m8_ = std::max(0, skip_budget_m8_ - dec);
         reprobe_cd_m8_  = std::max(0, reprobe_cd_m8_  - dec);
     } else if (M == 4) {
+        /* Bug A fix: bootstrap ewma_ms_b1_ BEFORE computing tp_b1 so LFM3 (~4.3 ms B=1) never false-misses! */
+        if (seen_b1_ == 0) {
+            ewma_ms_b1_ = step_ms / 1.35;
+        }
         ewma_ms_m4_  = (seen_m4_ == 0) ? step_ms : (ewma_ms_m4_  * (1.0 - kAlpha) + step_ms * kAlpha);
         ewma_acc_m4_ = (seen_m4_ == 0) ? static_cast<double>(accepted_total)
                                        : (ewma_acc_m4_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
         ++seen_m4_;
+        /* Bug B fix: decay M=8 cooldown/reprobe counters during M=4 steps without resetting consec_miss_m8_! */
+        skip_budget_m8_ = std::max(0, skip_budget_m8_ - 1);
+        reprobe_cd_m8_  = std::max(0, reprobe_cd_m8_  - 1);
         const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
         const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
-        /* M=4 telemetry ONLY updates M=4 counters — NEVER clears M=8 miss/cooldown state! */
         if (accepted_total <= 1 || inst_tp < tp_b1 * 0.98) {
             ++consec_miss_m4_;
-            if (consec_miss_m4_ >= 2) skip_budget_m4_ = 12;
-            reprobe_cd_m4_ = 24;
+            if (consec_miss_m4_ >= 2) skip_budget_m4_ = 8;
+            reprobe_cd_m4_ = 16;
         } else {
             consec_miss_m4_ = 0;
             skip_budget_m4_ = 0;
             reprobe_cd_m4_  = 0;
         }
     } else if (M == 8) {
+        if (seen_b1_ == 0) {
+            ewma_ms_b1_ = step_ms / 1.50;
+        }
         ewma_ms_m8_  = (seen_m8_ == 0) ? step_ms : (ewma_ms_m8_  * (1.0 - kAlpha) + step_ms * kAlpha);
         ewma_acc_m8_ = (seen_m8_ == 0) ? static_cast<double>(accepted_total)
                                        : (ewma_acc_m8_ * (1.0 - kAlpha) + static_cast<double>(accepted_total) * kAlpha);
         ++seen_m8_;
-        const double inst_tp = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
-        const double tp_b1   = 1.0 / std::max(0.05, ewma_ms_b1_);
-        const double tp_m4   = (seen_m4_ > 0) ? (ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_)) : 0.0;
-        const double floor_tp = (seen_m4_ > 0) ? std::max(tp_b1 * 0.98, tp_m4 * 1.02) : (tp_b1 * 0.98);
-        if (accepted_total <= 3 || inst_tp < floor_tp) {
+        const double inst_tp  = static_cast<double>(accepted_total) / std::max(0.05, step_ms);
+        const double tp_b1    = 1.0 / std::max(0.05, ewma_ms_b1_);
+        const double tp_m4    = (seen_m4_ > 0) ? (ewma_acc_m4_ / std::max(0.05, ewma_ms_m4_)) : 0.0;
+        const double floor_tp = (seen_m4_ > 0) ? std::max(tp_b1 * 0.98, tp_m4 * 0.98) : (tp_b1 * 0.98);
+        /* Bug C fix: remove hardcoded accepted_total <= 3 miss gate; judge M=8 purely on throughput! */
+        if (accepted_total <= 1 || inst_tp < floor_tp) {
             ++consec_miss_m8_;
-            if (consec_miss_m8_ >= 2) skip_budget_m8_ = 16;
-            reprobe_cd_m8_ = 32;
+            if (consec_miss_m8_ >= 2) skip_budget_m8_ = 8;
+            reprobe_cd_m8_ = 16;
         } else {
             consec_miss_m8_ = 0;
             skip_budget_m8_ = 0;
@@ -371,7 +437,9 @@ int UltPulseOracle::build_tree(
         int best_n = 0;
         const int nc = query_candidates(history, extra_buf, elen, max_k, cands, &best_n, nullptr, cn_arr, cla_arr, true, 2);
         for (int r = 0; r < nc && nf < 32; ++r) {
-            const int sc = cn_arr[r] * 16 + ((r == 0) ? 6 : 0) - dep * 2 + (cla_arr[r] ? 0 : 2);
+            /* Wave 11 (Bug E fix): cap length score at 6 and decay -10/depth so tied depth-0
+             * siblings hedge across the top 2 branches instead of collapsing to 1-chain DFS. */
+            const int sc = std::min(cn_arr[r], 6) * 12 + ((r == 0) ? 4 : 0) - dep * 10 + (cla_arr[r] ? 0 : 2);
             frontier[nf++] = CandSlot{node_id, cands[r], sc, cla_arr[r], false};
         }
     };
