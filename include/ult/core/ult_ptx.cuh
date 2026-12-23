@@ -25,6 +25,32 @@ __device__ __forceinline__ int32_t dp4a_s32(int32_t a, int32_t b, int32_t c) {
     return d;
 }
 
+__device__ __forceinline__ uint16_t cvt_rn_bf16_f32(float x) {
+    uint16_t out;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(x));
+    return out;
+}
+
+/* Packs lo -> bits [15:0], hi -> bits [31:16] via single hardware F2FP.BF16_V2.F32.
+ * PTX operand order: cvt.rn.bf16x2.f32 d, a(high), b(low). */
+__device__ __forceinline__ uint32_t cvt_rn_bf16x2_f32(float lo, float hi) {
+    uint32_t out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+__device__ __forceinline__ float ex2_approx_ftz_f32(float x) {
+    float out;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float rcp_approx_ftz_f32(float x) {
+    float out;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"

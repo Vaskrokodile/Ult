@@ -2832,3 +2832,101 @@ void run_wave18_b1_streaming_exact_tests(int& pass, int& fail) {
     std::printf("  [wave18 b1_streaming] lm_ctas=%d %s\n", lm_ctas, ok ? "ALL 15 CASES PASS (Q4K/Q6K/LM exact, SwiGLU cos>=0.9999)" : "FAILED");
     check_op(ok, "wave18_b1_streaming_exact", pass, fail);
 }
+
+static __global__ void test_cvt_bf16x2_kernel(const float* in, uint32_t* out_pk, uint16_t* out_sc, int n_pairs) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n_pairs) {
+        const float lo = in[idx * 2 + 0];
+        const float hi = in[idx * 2 + 1];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        out_pk[idx] = ult::ptx::cvt_rn_bf16x2_f32(lo, hi);
+        out_sc[idx * 2 + 0] = ult::ptx::cvt_rn_bf16_f32(lo);
+        out_sc[idx * 2 + 1] = ult::ptx::cvt_rn_bf16_f32(hi);
+#else
+        const uint16_t b0 = ult::f32_to_bf16(lo);
+        const uint16_t b1 = ult::f32_to_bf16(hi);
+        out_pk[idx] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+        out_sc[idx * 2 + 0] = b0;
+        out_sc[idx * 2 + 1] = b1;
+#endif
+    }
+}
+
+void run_wave19_prefill_v4_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+
+    /* 1. cvt_rn_bf16x2_f32 / cvt_rn_bf16_f32 exact bit-parity vs ult::f32_to_bf16 */
+    {
+        const float inf_p = std::numeric_limits<float>::infinity();
+        const float inf_n = -std::numeric_limits<float>::infinity();
+        const std::vector<float> vals = {
+            0.0f, -0.0f, 1.0f, -1.0f,
+            1.5f, -1.5f, 3.14159265f, -2.71828183f,
+            1.00390625f, 1.01171875f, /* exact BF16 half-way ties (even vs odd) */
+            -1.00390625f, -1.01171875f,
+            1e-6f, -1e-6f, 1e-38f, -1e-38f,
+            65504.0f, -65504.0f, 1e20f, -1e20f,
+            inf_p, inf_n, 42.5f, -0.125f
+        };
+        const int n_pairs = static_cast<int>(vals.size()) / 2;
+        float* d_in = nullptr;
+        uint32_t* d_pk = nullptr;
+        uint16_t* d_sc = nullptr;
+        cudaMalloc(&d_in, vals.size() * sizeof(float));
+        cudaMalloc(&d_pk, n_pairs * sizeof(uint32_t));
+        cudaMalloc(&d_sc, vals.size() * sizeof(uint16_t));
+        cudaMemcpy(d_in, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice);
+        test_cvt_bf16x2_kernel<<<1, 32>>>(d_in, d_pk, d_sc, n_pairs);
+        std::vector<uint32_t> h_pk(n_pairs);
+        std::vector<uint16_t> h_sc(vals.size());
+        cudaMemcpy(h_pk.data(), d_pk, n_pairs * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sc.data(), d_sc, vals.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaFree(d_in); cudaFree(d_pk); cudaFree(d_sc);
+        for (int i = 0; i < n_pairs; ++i) {
+            const uint16_t ref_lo = ult::f32_to_bf16(vals[i * 2 + 0]);
+            const uint16_t ref_hi = ult::f32_to_bf16(vals[i * 2 + 1]);
+            const uint32_t ref_pk = static_cast<uint32_t>(ref_lo) | (static_cast<uint32_t>(ref_hi) << 16);
+            if (h_pk[i] != ref_pk || h_sc[i * 2 + 0] != ref_lo || h_sc[i * 2 + 1] != ref_hi) {
+                std::fprintf(stderr, "  FAIL wave19 cvt_bf16x2 pair %d got=0x%08x ref=0x%08x\n", i, h_pk[i], ref_pk);
+                ok = false;
+            }
+        }
+    }
+
+    /* 2. Q4_K TC (0x4B400000 C-magic + FP16-exact FMA fold) across M=128/512/1024 + unaligned M=77 */
+    ok = ok && run_wave17_tc_q4k_case(128, 256, 1024, false);
+    ok = ok && run_wave17_tc_q4k_case(512, 256, 1024, false);
+    ok = ok && run_wave17_tc_q4k_case(1024, 256, 1024, false);
+    ok = ok && run_wave17_tc_q4k_case(77, 193, 512, true);
+    ok = ok && run_wave17_tc_q4k_case(128, 1024, 4608, false); /* LFM2 ffn_down */
+    ok = ok && run_wave17_tc_q4k_case(512, 2048, 2048, false); /* LFM3 conv_out/o_proj */
+
+    /* 3. Fused QKV+Gate TC exact match vs standalone Q4_K TC */
+    ok = ok && run_wave17_tc_qkv_gate_case(128, 2048, 512, 16, 2048);
+    ok = ok && run_wave17_tc_qkv_gate_case(512, 1024, 512, 0, 1024);
+
+    /* 4. SwiGLU TC (0x4B400000 + call-free BF16-PTX epilogue) across M=128/512 + unaligned M=77 */
+    ok = ok && run_wave17_tc_swiglu_case(128, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(512, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(77, 128, 512, true);
+
+    /* 5. Q6_K_SoA TC (BM=32 3-CTA/SM single-stage sm_a AND BM=64 path) */
+    ok = ok && run_wave17_tc_q6k_case(128, 512, 2048, false);  /* tiles64 = 16 -> BM=32 */
+    ok = ok && run_wave17_tc_q6k_case(128, 2048, 7680, false); /* tiles64 = 64 -> BM=32 (new <= 72!) */
+    ok = ok && run_wave17_tc_q6k_case(512, 512, 2048, false);  /* tiles64 = 64 -> BM=32 (wv Q6K!) */
+    ok = ok && run_wave17_tc_q6k_case(512, 1024, 4608, false); /* tiles64 = 128 -> BM=64 */
+    ok = ok && run_wave17_tc_q6k_case(77, 193, 512, true);     /* unaligned BM=32 */
+
+    /* 6. FlashAttention TC V4 (HD=64 kBkv=64, HD=128 kBkv=32, causal + SWA=256, base_pos={0,512}) */
+    ok = ok && run_flash_tc_case(16, 8, 64, 1024, 0, 32, 0, false);
+    ok = ok && run_flash_tc_case(16, 8, 64, 1024, 0, 128, 0, false);
+    ok = ok && run_flash_tc_case(16, 8, 64, 1024, 0, 300, 0, false);
+    ok = ok && run_flash_tc_case(16, 8, 64, 1024, 512, 512, 0, false);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 128, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 300, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 512, 512, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 512, 512, 0, false);
+
+    std::printf("  [wave19 prefill_v4] %s\n", ok ? "ALL 25 CHECKS PASS (cvt_bf16x2 bit-exact, TC/Flash cos>=0.9999)" : "FAILED");
+    check_op(ok, "wave19_prefill_v4_exact", pass, fail);
+}

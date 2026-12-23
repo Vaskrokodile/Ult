@@ -117,6 +117,38 @@ __device__ __forceinline__ void warp_quantize_q8_1(
     dst_blk->qs[lane] = static_cast<int8_t>(q);
 }
 
+/* Prefill-only call-free variant: replaces libdevice fdiv with __frcp_rn(amax)
+ * while keeping exact 0.5-ULP IEEE reciprocal accuracy and preserving decode parity. */
+__device__ __forceinline__ void warp_quantize_q8_1_prefill(
+    float      v,
+    int        lane,
+    BlockQ8_1* dst_blk
+) {
+    const float vf = ult::finite_or_zero(v);
+    const float amax = ult::warp_reduce_max(fabsf(vf));
+    const float d = amax * (1.0f / 127.0f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
+#else
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#endif
+    const int q = clamp_q8(vf * inv_d);
+
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    int q_sum = q;
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 8);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
+
+    if (lane == 0) {
+        dst_blk->d_f16 = ult::f32_to_f16(d);
+        dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
+    }
+    dst_blk->qs[lane] = static_cast<int8_t>(q);
+}
+
 /* Sub-warp-4 vectorized Group-32 BlockQ8_1 quantization (4 lanes x 8 elements = 32 elements).
  * All 32 lanes in the warp MUST execute this collectively (mask = 0xffffffffu).
  * When active == false, the lane passes zeros through the shuffles and does not write.

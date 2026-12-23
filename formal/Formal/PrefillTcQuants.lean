@@ -492,4 +492,76 @@ theorem ldmatrix_x4_trans_v_tile_bijection (dt : Fin 16) :
     (72 * 2) % 16 = 0 ∧ (136 * 2) % 16 = 0 := by
   refine ⟨fun l1 l2 => ⟨l1.isLt, fun h => Fin.ext h⟩, by omega, by decide, by decide⟩
 
+/-! === Wave 19 (v0.2.20) Prefill V4 Theorems === -/
+
+/-- Exact 0x4B400000 (12582912 = 3 * 2^22) C-magic INT32->FP32 bypass for Q4_K m16n8k32:
+    Every nibble q in [0,15] and Q8_1 x in [-127,127] over k=32 yields |dot| <= 60,960 < 2^22,
+    so 12582912 + dot lies strictly inside [2^22, 2^24) (exact unit-ULP integer window),
+    and the FP16-scale product (<=11+2=13 sig bits <= 24) cancels with zero rounding error. -/
+theorem q4k_cmagic_int_to_fp32_exact_and_no_carry (dot da : Int)
+    (hdot : -60960 ≤ dot ∧ dot ≤ 60960) :
+    (32 * 15 * 127 = 60960) ∧
+    (12582912 = 3 * 4194304) ∧
+    (8388608 ≤ 12582912 + dot ∧ 12582912 + dot < 16777216) ∧
+    ((12582912 + dot) * da + (-12582912) * da = dot * da) ∧
+    (11 + 2 ≤ 24) := by
+  refine ⟨by decide, by decide, ⟨by omega, by omega⟩, ?_, by decide⟩
+  have h := Int.add_mul (12582912 + dot) (-12582912) da
+  rw [← h]
+  have hz : (12582912 + dot) + (-12582912) = dot := by omega
+  rw [hz]
+
+/-- Q6_K_SoA BM=32 single-stage sm_a[1][32] shrinks SMEM from 35,072 B to 30,464 B,
+    unlocking 3 CTAs/SM (84 slots, 12 warps/SM) inside 100 KiB SMEM on RTX 3060 (sm_86). -/
+theorem q6k_bm32_single_stage_a_3cta_sm86 :
+    let smem_bm32 := 1 * 32 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 + 64 * 4
+    let reg_total := 3 * 128 * 128
+    smem_bm32 = 30464 ∧
+    30464 + 4608 = 35072 ∧
+    3 * smem_bm32 = 91392 ∧ 3 * smem_bm32 ≤ 102400 ∧
+    reg_total = 49152 ∧ reg_total ≤ 65536 ∧
+    28 * 3 = 84 := by
+  decide
+
+/-- Prefill chunk size 1024 partitions any prompt length `n` into contiguous slices
+    covering every token `i < n` with strictly positive size `<= 1024`. -/
+theorem prefill_chunk1024_covers_and_bounded (n i : Nat) (hi : i < n) :
+    let idx := (i / 1024) * 1024
+    let chunk := min 1024 (n - idx)
+    idx ≤ i ∧ i < idx + chunk ∧ 0 < chunk ∧ chunk ≤ 1024 := by
+  dsimp only
+  have hle : (i / 1024) * 1024 ≤ i := by
+    rw [Nat.mul_comm]
+    exact Nat.mul_div_le i 1024
+  have hlt : i < (i / 1024) * 1024 + 1024 := by
+    have hd := Nat.div_add_mod i 1024
+    have hm := Nat.mod_lt i (by decide : 0 < 1024)
+    omega
+  refine ⟨hle, ?_, by omega, by omega⟩
+  omega
+
+/-- Interior-tile mask-elimination soundness for FlashAttention TC V4:
+    Whenever `t0 >= warp_t_lo_max` (where `warp_t_lo_max >= seq_r - swa` for every row `r`
+    in the warp) and `t0 + kBkv <= warp_seq_lo` (where `warp_seq_lo <= seq_r`),
+    every key position `kp in [t0, t0 + kBkv)` satisfies both SWA and causal bounds. -/
+theorem flash_tc_interior_tile_sound (t0 kBkv warp_t_lo_max warp_seq_lo t_r seq_r kp : Nat)
+    (ht_lo : warp_t_lo_max ≤ t0)
+    (ht_hi : t0 + kBkv ≤ warp_seq_lo)
+    (hrow_lo : t_r ≤ warp_t_lo_max)
+    (hrow_hi : warp_seq_lo ≤ seq_r)
+    (hkp : t0 ≤ kp ∧ kp < t0 + kBkv) :
+    t_r ≤ kp ∧ kp < seq_r := by
+  exact ⟨by omega, by omega⟩
+
+/-- FlashAttention TC V4 for HD=64, kBq=64, kBkv=64 fits 3 CTAs/SM inside 100 KiB SMEM
+    (27,648 B/CTA = 82,944 B/SM <= 102,400 B) and halves K/V tile barrier iterations. -/
+theorem flash_tc_hd64_kbkv64_3cta_sm86 :
+    let kStride := 64 + 8
+    let kv_bytes := (64 * kStride + 64 * kStride + 64 * kStride) * 2
+    let o_bytes  := 64 * 64 * 4
+    kv_bytes = 27648 ∧ o_bytes = 16384 ∧ o_bytes ≤ kv_bytes ∧
+    3 * kv_bytes = 82944 ∧ 3 * kv_bytes ≤ 102400 ∧
+    (kStride * 2) % 16 = 0 ∧ 64 / 32 = 2 := by
+  decide
+
 end Ult.Formal.PrefillTcQuants

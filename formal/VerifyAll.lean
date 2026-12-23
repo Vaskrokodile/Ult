@@ -258,3 +258,8 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.prefill_v3_smem_2blocks_per_sm_sm86
 #print axioms Ult.Formal.PrefillTcQuants.flash_tc_reversed_by_bijection
 #print axioms Ult.Formal.PrefillTcQuants.ldmatrix_x4_trans_v_tile_bijection
+#print axioms Ult.Formal.PrefillTcQuants.q4k_cmagic_int_to_fp32_exact_and_no_carry
+#print axioms Ult.Formal.PrefillTcQuants.q6k_bm32_single_stage_a_3cta_sm86
+#print axioms Ult.Formal.PrefillTcQuants.prefill_chunk1024_covers_and_bounded
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_interior_tile_sound
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_hd64_kbkv64_3cta_sm86
