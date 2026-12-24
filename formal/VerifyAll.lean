@@ -314,3 +314,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_warp_argmax_smem_and_occupancy_sm86
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_warp_butterfly_b_order_perm
 #print axioms Ult.Formal.SpeculativeTreeCascade.vec8_norm_zero_smem_subwarp4_bijection
+#print axioms Ult.Formal.PrefillTcQuants.q6k_prescale_cmagic_exact_bound
+#print axioms Ult.Formal.PrefillTcQuants.q6k_v8_float4_ws_smem_fits_sm86
+#print axioms Ult.Formal.PrefillTcQuants.q4k_hmma_m_fp16_magic_exact_and_bank_free
+#print axioms Ult.Formal.PrefillTcQuants.q4k_hmma_bias_smem_shrinks_and_fits_sm86
+#print axioms Ult.Formal.PrefillTcQuants.prefill_chunk2048_covers_swa_ring_and_unlocks_lfm2_128x128
