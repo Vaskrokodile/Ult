@@ -1,0 +1,753 @@
+{
+  "wave": 28,
+  "version": "0.2.29",
+  "date": "2026-12-24",
+  "title": "Prefill V7: Q-in-Regs FlashAttn TC (HD=128 kBkv=64, 32,768 B) + Overlapped cp.async.cg.16 Q8_0 Raw-INT8 Ping-Pong, Q6_K_SoA 128x128 & Vectorized 128t QK-Norm/RoPE",
+  "hardware": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 100 KiB SMEM carveout, 324.94 GB/s STREAM)",
+  "shipped_changes": [
+    "CMakeLists.txt: version bumped 0.2.28 -> 0.2.29",
+    "FlashAttn TC V7 (csrc/runtime/lfm_ops_prefill.cu): Preloads Q into qa[kKTiles][4] registers once before the t0 loop, freeing permanent smem_u.kv.q and enabling HD=128 kBq=64 kBkv=64 in the exact 32,768 B union (2 CTAs/SM, REG:233/234, STACK:0, LOCAL:0) and HD=64 kBq=64 kBkv=64 in 18,432 B (3 CTAs/SM, REG:139/153, STACK:0). Added cp.async.cg.16_l2_256 raw-INT8 ping-pong staging (smem_u.q8.{fp16, raw, sc}) overlapping Q8_0 KV loads with Q*K^T and P*V MMAs (gated on aligned16 with aligned8 scalar fallback), flipping LFM3 q8_0 prefill faster than f16 at pp2048 and pp4096.",
+    "Q6_K_SoA 128x128 (csrc/quant/prefill_tc_kquants.cu): Added compute_q6k_half_mma_reuse_m4 and prefill_tc_q6k_soa_128x128_kernel<Aligned16> (256t, 2x4 warps, 1 CTA/SM, 88,576 B dyn SMEM, REG:246/254, STACK:0, LOCAL:0), halving both A and B traffic vs BM=64 BN=64 (dispatched for K>=2048 && tiles>=112). Keeps exact static_cast<float>(sc0e*d0 + sc1e*d1) (never 0x4B400000 after scale multiply).",
+    "Vectorized 128t QK-Norm + RoPE + KV Batch (csrc/runtime/lfm_ops_batch.cu): Added templated qk_norm_rope_lut_kv_batch_vec_kernel<HD, Q8Kv> (4 warps/CTA = 5 exact CTAs for LFM3 20 heads / 6 exact CTAs for LFM2 24 heads, 0% wasted warps, REG:24-31, STACK:0, LOCAL:0, SMEM:0) using uint32_t BF16x2/float2/float4 loads and hardware cvt.rn.bf16x2.f32 / __floats2half2_rn / uint16_t Q8 stores."
+  ],
+  "reverted_ablations_logged_transparently": [
+    {
+      "name": "prefill_tc_q4k_swiglu_128x128_q8_1_unroll_cloc_false",
+      "reason": "Changing compute_q4k_half_mma_m4<true> -> <false> (#pragma unroll 1 on c_loc) kept REG at 254 (no register relief) while adding loop overhead, regressing 3-pair DLL A/B vs W27 to 0.875x-0.959x across 1024x4608 and 256..2048x7680x2048 shapes. Reverted cleanly to <true> before live prefill A/B and shipping."
+    },
+    {
+      "name": "flash_tc_128_64_64_3cta_launch_bounds",
+      "reason": "Initial __launch_bounds__(128, 3) on <128, 64, 64, *> hit REG:168 STACK:16 (f16) and STACK:48 (q8_0). Dropped to __launch_bounds__(128, 2) -> REG:233/234, STACK:0, LOCAL:0 (346/346 zero-spill)."
+    }
+  ],
+  "verification": {
+    "cuobjdump_zero_spill": {
+      "total_funcs": 346,
+      "spills": 0,
+      "dll": 106,
+      "ult_run": 118,
+      "ult_serve": 118,
+      "cubin": 4,
+      "w28_kernel_resources": {
+        "flash_tc_64_64_64_f16": {
+          "reg": 139,
+          "stack": 0,
+          "local": 0,
+          "smem": 18432
+        },
+        "flash_tc_64_64_64_q8": {
+          "reg": 153,
+          "stack": 0,
+          "local": 0,
+          "smem": 18432
+        },
+        "flash_tc_128_32_32_f16": {
+          "reg": 182,
+          "stack": 0,
+          "local": 0,
+          "smem": 16384
+        },
+        "flash_tc_128_32_32_q8": {
+          "reg": 198,
+          "stack": 0,
+          "local": 0,
+          "smem": 16384
+        },
+        "flash_tc_128_64_64_f16": {
+          "reg": 233,
+          "stack": 0,
+          "local": 0,
+          "smem": 32768
+        },
+        "flash_tc_128_64_64_q8": {
+          "reg": 234,
+          "stack": 0,
+          "local": 0,
+          "smem": 32768
+        },
+        "q6k_soa_128x128_aligned16": {
+          "reg": 246,
+          "stack": 0,
+          "local": 0,
+          "dyn_smem": 88576
+        },
+        "q6k_soa_128x128_unaligned": {
+          "reg": 254,
+          "stack": 0,
+          "local": 0,
+          "dyn_smem": 88576
+        },
+        "qk_norm_rope_vec_64_f16": {
+          "reg": 24,
+          "stack": 0,
+          "local": 0,
+          "smem": 0
+        },
+        "qk_norm_rope_vec_64_q8": {
+          "reg": 26,
+          "stack": 0,
+          "local": 0,
+          "smem": 0
+        },
+        "qk_norm_rope_vec_128_f16": {
+          "reg": 28,
+          "stack": 0,
+          "local": 0,
+          "smem": 0
+        },
+        "qk_norm_rope_vec_128_q8": {
+          "reg": 31,
+          "stack": 0,
+          "local": 0,
+          "smem": 0
+        }
+      }
+    },
+    "lean_4_34_1": {
+      "modules": 14,
+      "theorems": 292,
+      "new_theorems": 5,
+      "sorry": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "elapsed_s": 47.54
+    },
+    "test_suites": {
+      "total_passed": 181,
+      "total_failed": 0,
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "95/95",
+      "ult_server_tests": "17/17",
+      "pytest": "32/32",
+      "cargo": "10/10",
+      "new_wave28_tests": [
+        "wave28_q6k_soa_128x128_exact",
+        "wave28_flash_tc_v7_qregs_bkv64_q8_exact",
+        "wave28_qk_norm_rope_batch_128t_vec_exact"
+      ]
+    },
+    "live_128tok_decode_parity": {
+      "passed": 12,
+      "total": 12,
+      "checks": [
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=70 accepted=19 verify=24 fallback=85)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=61 accepted=9 m4=13 m8=1 m16=1 fb=104 la=0)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=70 accepted=19 verify=24 fallback=85)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=70 accepted=12 m4=16 m8=1 m16=1 fb=98 la=0)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=59 accepted=33 verify=20 fallback=75)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=121 accepted=28 m4=13 m8=1 m16=5 fb=81 la=0)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=66 accepted=41 verify=22 fallback=65)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=110 accepted=40 m4=12 m8=2 m16=4 fb=70 la=0)"
+        }
+      ]
+    }
+  },
+  "dll_ab_3pair_post_swiglu_revert_vs_w27": {
+    "note": "Post-SwiGLU-revert 3-pair interleaved DLL microbench (warm=8, iters=25). Moderate WDDM jitter observed on identical control shapes (e.g., q6k_1024x1024x4608, swiglu_1024x7680x2048); authoritative end-to-end validation is live_prefill_ab_3pair_interleaved below.",
+    "shapes": [
+      {
+        "name": "q6k_512x1024x4608",
+        "w27_med_us": 379.32,
+        "w28_med_us": 360.94,
+        "ratio": 1.051,
+        "wins": "2/3"
+      },
+      {
+        "name": "q6k_1024x1024x4608",
+        "w27_med_us": 561.63,
+        "w28_med_us": 443.35,
+        "ratio": 1.267,
+        "wins": "3/3"
+      },
+      {
+        "name": "q6k_512x2048x2048",
+        "w27_med_us": 232.24,
+        "w28_med_us": 207.46,
+        "ratio": 1.119,
+        "wins": "1/3"
+      },
+      {
+        "name": "q6k_1024x2048x2048",
+        "w27_med_us": 504.18,
+        "w28_med_us": 374.74,
+        "ratio": 1.345,
+        "wins": "2/3"
+      },
+      {
+        "name": "q6k_2048x2048x2048",
+        "w27_med_us": 874.46,
+        "w28_med_us": 818.09,
+        "ratio": 1.069,
+        "wins": "3/3"
+      },
+      {
+        "name": "q6k_512x2048x7680",
+        "w27_med_us": 871.01,
+        "w28_med_us": 856.72,
+        "ratio": 1.017,
+        "wins": "2/3"
+      },
+      {
+        "name": "q6k_1024x2048x7680",
+        "w27_med_us": 1624.67,
+        "w28_med_us": 1547.18,
+        "ratio": 1.05,
+        "wins": "2/3"
+      },
+      {
+        "name": "q6k_2048x2048x7680",
+        "w27_med_us": 3193.94,
+        "w28_med_us": 2918.47,
+        "ratio": 1.094,
+        "wins": "3/3"
+      },
+      {
+        "name": "swiglu_512x4608x1024",
+        "w27_med_us": 494.22,
+        "w28_med_us": 389.49,
+        "ratio": 1.269,
+        "wins": "2/3"
+      },
+      {
+        "name": "swiglu_1024x4608x1024",
+        "w27_med_us": 824.12,
+        "w28_med_us": 788.93,
+        "ratio": 1.045,
+        "wins": "3/3"
+      },
+      {
+        "name": "swiglu_512x7680x2048",
+        "w27_med_us": 1152.53,
+        "w28_med_us": 1149.34,
+        "ratio": 1.003,
+        "wins": "2/3"
+      },
+      {
+        "name": "swiglu_1024x7680x2048",
+        "w27_med_us": 2392.88,
+        "w28_med_us": 2214.79,
+        "ratio": 1.08,
+        "wins": "3/3"
+      }
+    ]
+  },
+  "live_prefill_ab_3pair_interleaved_vs_w27": {
+    "smi_start": "13 %, 2106 MiB, 50, 1777 MHz",
+    "configs": {
+      "lfm2_pp512_f16": {
+        "smi_before": "13 %, 2106 MiB, 50, 1777 MHz",
+        "smi_after": "91 %, 2103 MiB, 59, 1920 MHz",
+        "w27_med_tps": 30905.2,
+        "w28_med_tps": 39514.4,
+        "w27_med_ms": 16.57,
+        "w28_med_ms": 12.96,
+        "speedup": 1.2786,
+        "delta_pct": 27.86,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          30324.6,
+          39332,
+          30905.2
+        ],
+        "w28_pairs_tps": [
+          39514.4,
+          32875.3,
+          39925.1
+        ],
+        "w27_pairs_ms": [
+          16.88,
+          13.02,
+          16.57
+        ],
+        "w28_pairs_ms": [
+          12.96,
+          15.57,
+          12.82
+        ],
+        "w28_peak_tps": 39925.1,
+        "cos_tc": 0.999352,
+        "exact_match": true,
+        "w28_line": "PREFILL pp512: seq=679.95 ms (753.00 tok/s, next=2154) | M=4=179.13 ms (2858.23 tok/s, next=2154, 3.80x, cos_m4=1.000000) | TC-Chunk512=12.96 ms (39514.41 tok/s, next=2154, 52.48x vs seq, 13.82x vs M=4, cos_tc=0.999352) | match=EXACT",
+        "w27_cos_tc": 0.999352
+      },
+      "lfm2_pp2048_f16": {
+        "smi_before": "91 %, 2103 MiB, 59, 1920 MHz",
+        "smi_after": "99 %, 2111 MiB, 66, 1875 MHz",
+        "w27_med_tps": 41089.5,
+        "w28_med_tps": 41447.1,
+        "w27_med_ms": 49.84,
+        "w28_med_ms": 49.41,
+        "speedup": 1.0087,
+        "delta_pct": 0.87,
+        "pair_wins": "3/3",
+        "w27_pairs_tps": [
+          41538.8,
+          33258.6,
+          41089.5
+        ],
+        "w28_pairs_tps": [
+          42045.6,
+          41421.8,
+          41447.1
+        ],
+        "w27_pairs_ms": [
+          49.3,
+          61.58,
+          49.84
+        ],
+        "w28_pairs_ms": [
+          48.71,
+          49.44,
+          49.41
+        ],
+        "w28_peak_tps": 42045.6,
+        "cos_tc": 0.998782,
+        "exact_match": true,
+        "w28_line": "PREFILL pp2048: seq=2837.97 ms (721.64 tok/s, next=1141) | M=4=793.23 ms (2581.86 tok/s, next=1141, 3.58x, cos_m4=1.000000) | TC-Chunk512=48.71 ms (42045.62 tok/s, next=1141, 58.26x vs seq, 16.29x vs M=4, cos_tc=0.998782) | match=EXACT",
+        "w27_cos_tc": 0.998782
+      },
+      "lfm2_pp4096_f16": {
+        "smi_before": "99 %, 2111 MiB, 66, 1875 MHz",
+        "smi_after": "100 %, 2115 MiB, 68, 1882 MHz",
+        "w27_med_tps": 32509.8,
+        "w28_med_tps": 32701.4,
+        "w27_med_ms": 125.99,
+        "w28_med_ms": 125.25,
+        "speedup": 1.0059,
+        "delta_pct": 0.59,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          39347.3,
+          32509.8,
+          32214.8
+        ],
+        "w28_pairs_tps": [
+          32435.1,
+          39135.6,
+          32701.4
+        ],
+        "w27_pairs_ms": [
+          104.1,
+          125.99,
+          127.15
+        ],
+        "w28_pairs_ms": [
+          126.28,
+          104.66,
+          125.25
+        ],
+        "w28_peak_tps": 39135.6,
+        "cos_tc": 0.999621,
+        "exact_match": true,
+        "w28_line": "PREFILL pp4096: seq=6067.08 ms (675.12 tok/s, next=4481) | M=4=1953.96 ms (2096.25 tok/s, next=4481, 3.11x, cos_m4=1.000000) | TC-Chunk512=126.28 ms (32435.06 tok/s, next=4481, 48.04x vs seq, 15.47x vs M=4, cos_tc=0.999621) | match=EXACT",
+        "w27_cos_tc": 0.999621
+      },
+      "lfm2_pp512_q8_0": {
+        "smi_before": "100 %, 2115 MiB, 68, 1882 MHz",
+        "smi_after": "83 %, 2118 MiB, 63, 1920 MHz",
+        "w27_med_tps": 31154.5,
+        "w28_med_tps": 33206.9,
+        "w27_med_ms": 16.43,
+        "w28_med_ms": 15.42,
+        "speedup": 1.0659,
+        "delta_pct": 6.59,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          31154.5,
+          38234.6,
+          29781.6
+        ],
+        "w28_pairs_tps": [
+          31195.4,
+          33206.9,
+          38112
+        ],
+        "w27_pairs_ms": [
+          16.43,
+          13.39,
+          17.19
+        ],
+        "w28_pairs_ms": [
+          16.41,
+          15.42,
+          13.43
+        ],
+        "w28_peak_tps": 38112,
+        "cos_tc": 0.999588,
+        "exact_match": true,
+        "w28_line": "PREFILL pp512: seq=704.49 ms (726.77 tok/s, next=2154) | M=4=181.45 ms (2821.70 tok/s, next=2154, 3.88x, cos_m4=1.000000) | TC-Chunk512=16.41 ms (31195.35 tok/s, next=2154, 42.92x vs seq, 11.06x vs M=4, cos_tc=0.999588) | match=EXACT",
+        "w27_cos_tc": 0.999588
+      },
+      "lfm2_pp2048_q8_0": {
+        "smi_before": "83 %, 2118 MiB, 63, 1920 MHz",
+        "smi_after": "96 %, 2118 MiB, 65, 1912 MHz",
+        "w27_med_tps": 32761.4,
+        "w28_med_tps": 32904.2,
+        "w27_med_ms": 62.51,
+        "w28_med_ms": 62.24,
+        "speedup": 1.0044,
+        "delta_pct": 0.44,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          32383.4,
+          32761.4,
+          39401.2
+        ],
+        "w28_pairs_tps": [
+          32659.3,
+          33100.9,
+          32904.2
+        ],
+        "w27_pairs_ms": [
+          63.24,
+          62.51,
+          51.98
+        ],
+        "w28_pairs_ms": [
+          62.71,
+          61.87,
+          62.24
+        ],
+        "w28_peak_tps": 33100.9,
+        "cos_tc": 0.999096,
+        "exact_match": true,
+        "w28_line": "PREFILL pp2048: seq=2898.81 ms (706.50 tok/s, next=1141) | M=4=756.62 ms (2706.78 tok/s, next=1141, 3.83x, cos_m4=1.000000) | TC-Chunk512=62.71 ms (32659.31 tok/s, next=1141, 46.23x vs seq, 12.07x vs M=4, cos_tc=0.999096) | match=EXACT",
+        "w27_cos_tc": 0.999096
+      },
+      "lfm2_pp4096_q8_0": {
+        "smi_before": "96 %, 2118 MiB, 65, 1912 MHz",
+        "smi_after": "100 %, 2110 MiB, 67, 1875 MHz",
+        "w27_med_tps": 37148.7,
+        "w28_med_tps": 38897.3,
+        "w27_med_ms": 110.26,
+        "w28_med_ms": 105.3,
+        "speedup": 1.0471,
+        "delta_pct": 4.71,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          37199.3,
+          37148.7,
+          30564.2
+        ],
+        "w28_pairs_tps": [
+          32360.8,
+          39139.6,
+          38897.3
+        ],
+        "w27_pairs_ms": [
+          110.11,
+          110.26,
+          134.01
+        ],
+        "w28_pairs_ms": [
+          126.57,
+          104.65,
+          105.3
+        ],
+        "w28_peak_tps": 39139.6,
+        "cos_tc": 0.999366,
+        "exact_match": true,
+        "w28_line": "PREFILL pp4096: seq=5854.13 ms (699.68 tok/s, next=4481) | M=4=1737.33 ms (2357.64 tok/s, next=4481, 3.37x, cos_m4=1.000000) | TC-Chunk512=126.57 ms (32360.80 tok/s, next=4481, 46.25x vs seq, 13.73x vs M=4, cos_tc=0.999366) | match=EXACT",
+        "w27_cos_tc": 0.999366
+      },
+      "lfm3_pp512_f16": {
+        "smi_before": "100 %, 2110 MiB, 67, 1875 MHz",
+        "smi_after": "16 %, 2114 MiB, 62, 1912 MHz",
+        "w27_med_tps": 7519.78,
+        "w28_med_tps": 7624.33,
+        "w27_med_ms": 68.09,
+        "w28_med_ms": 67.15,
+        "speedup": 1.0139,
+        "delta_pct": 1.39,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          7504.72,
+          7519.78,
+          7670.84
+        ],
+        "w28_pairs_tps": [
+          7624.33,
+          7496.34,
+          7722.99
+        ],
+        "w27_pairs_ms": [
+          68.22,
+          68.09,
+          66.75
+        ],
+        "w28_pairs_ms": [
+          67.15,
+          68.3,
+          66.3
+        ],
+        "w28_peak_tps": 7722.99,
+        "cos_tc": 0.999773,
+        "exact_match": true,
+        "w28_line": "PREFILL pp512: seq=2709.86 ms (188.94 tok/s, next=302) | M=4=702.77 ms (728.54 tok/s, next=302, 3.86x, cos_m4=1.000000) | TC-Chunk512=67.15 ms (7624.33 tok/s, next=302, 40.35x vs seq, 10.47x vs M=4, cos_tc=0.999773) | match=EXACT",
+        "w27_cos_tc": 0.999804
+      },
+      "lfm3_pp2048_f16": {
+        "smi_before": "16 %, 2114 MiB, 62, 1912 MHz",
+        "smi_after": "100 %, 2115 MiB, 69, 1867 MHz",
+        "w27_med_tps": 7861.31,
+        "w28_med_tps": 7956.67,
+        "w27_med_ms": 260.52,
+        "w28_med_ms": 257.39,
+        "speedup": 1.0121,
+        "delta_pct": 1.21,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          9023.12,
+          7557.92,
+          7861.31
+        ],
+        "w28_pairs_tps": [
+          7859.91,
+          7956.67,
+          7959.05
+        ],
+        "w27_pairs_ms": [
+          226.97,
+          270.97,
+          260.52
+        ],
+        "w28_pairs_ms": [
+          260.56,
+          257.39,
+          257.32
+        ],
+        "w28_peak_tps": 7959.05,
+        "cos_tc": 0.999895,
+        "exact_match": true,
+        "w28_line": "PREFILL pp2048: seq=10955.55 ms (186.94 tok/s, next=3980) | M=4=2871.24 ms (713.28 tok/s, next=3980, 3.82x, cos_m4=1.000000) | TC-Chunk512=260.56 ms (7859.91 tok/s, next=3980, 42.05x vs seq, 11.02x vs M=4, cos_tc=0.999895) | match=EXACT",
+        "w27_cos_tc": 0.999907
+      },
+      "lfm3_pp4096_f16": {
+        "smi_before": "13 %, 2115 MiB, 62, 1905 MHz",
+        "smi_after": "70 %, 2106 MiB, 65, 1905 MHz",
+        "w27_med_tps": 7664.5,
+        "w28_med_tps": 7777.98,
+        "w27_med_ms": 534.41,
+        "w28_med_ms": 526.62,
+        "speedup": 1.0148,
+        "delta_pct": 1.48,
+        "pair_wins": "3/3",
+        "w27_pairs_tps": [
+          7629.89,
+          7680.21,
+          7664.5
+        ],
+        "w28_pairs_tps": [
+          7834.86,
+          7777.98,
+          7758.63
+        ],
+        "w27_pairs_ms": [
+          536.84,
+          533.32,
+          534.41
+        ],
+        "w28_pairs_ms": [
+          522.79,
+          526.62,
+          527.93
+        ],
+        "w28_peak_tps": 7834.86,
+        "cos_tc": 0.999823,
+        "exact_match": true,
+        "w28_line": "PREFILL pp4096: seq=21700.74 ms (188.75 tok/s, next=5205) | M=4=5920.35 ms (691.85 tok/s, next=5205, 3.67x, cos_m4=1.000000) | TC-Chunk512=522.79 ms (7834.86 tok/s, next=5205, 41.51x vs seq, 11.32x vs M=4, cos_tc=0.999823) | match=EXACT",
+        "w27_cos_tc": 0.999692
+      },
+      "lfm3_pp512_q8_0": {
+        "smi_before": "70 %, 2106 MiB, 65, 1905 MHz",
+        "smi_after": "15 %, 2106 MiB, 63, 1905 MHz",
+        "w27_med_tps": 7534.15,
+        "w28_med_tps": 7559.85,
+        "w27_med_ms": 67.96,
+        "w28_med_ms": 67.73,
+        "speedup": 1.0034,
+        "delta_pct": 0.34,
+        "pair_wins": "2/3",
+        "w27_pairs_tps": [
+          7556.01,
+          7504.22,
+          7534.15
+        ],
+        "w28_pairs_tps": [
+          7559.85,
+          7486.01,
+          7607.15
+        ],
+        "w27_pairs_ms": [
+          67.76,
+          68.23,
+          67.96
+        ],
+        "w28_pairs_ms": [
+          67.73,
+          68.39,
+          67.31
+        ],
+        "w28_peak_tps": 7607.15,
+        "cos_tc": 0.999747,
+        "exact_match": true,
+        "w28_line": "PREFILL pp512: seq=2666.20 ms (192.03 tok/s, next=302) | M=4=682.44 ms (750.25 tok/s, next=302, 3.91x, cos_m4=1.000000) | TC-Chunk512=67.73 ms (7559.85 tok/s, next=302, 39.37x vs seq, 10.08x vs M=4, cos_tc=0.999747) | match=EXACT",
+        "w27_cos_tc": 0.999712
+      },
+      "lfm3_pp2048_q8_0": {
+        "smi_before": "15 %, 2106 MiB, 63, 1905 MHz",
+        "smi_after": "13 %, 2111 MiB, 63, 1905 MHz",
+        "w27_med_tps": 7762.39,
+        "w28_med_tps": 8011.15,
+        "w27_med_ms": 263.84,
+        "w28_med_ms": 255.64,
+        "speedup": 1.032,
+        "delta_pct": 3.2,
+        "pair_wins": "3/3",
+        "w27_pairs_tps": [
+          7841.26,
+          7762.39,
+          7741.8
+        ],
+        "w28_pairs_tps": [
+          7979.42,
+          8012.63,
+          8011.15
+        ],
+        "w27_pairs_ms": [
+          261.18,
+          263.84,
+          264.54
+        ],
+        "w28_pairs_ms": [
+          256.66,
+          255.6,
+          255.64
+        ],
+        "w28_peak_tps": 8012.63,
+        "cos_tc": 0.99981,
+        "exact_match": true,
+        "w28_line": "PREFILL pp2048: seq=10759.47 ms (190.34 tok/s, next=3980) | M=4=2786.68 ms (734.92 tok/s, next=3980, 3.86x, cos_m4=1.000000) | TC-Chunk512=256.66 ms (7979.42 tok/s, next=3980, 41.92x vs seq, 10.86x vs M=4, cos_tc=0.999810) | match=EXACT",
+        "w27_cos_tc": 0.999811
+      },
+      "lfm3_pp4096_q8_0": {
+        "smi_before": "13 %, 2106 MiB, 63, 1905 MHz",
+        "smi_after": "12 %, 2106 MiB, 63, 1905 MHz",
+        "w27_med_tps": 7526.43,
+        "w28_med_tps": 7789.95,
+        "w27_med_ms": 544.22,
+        "w28_med_ms": 525.81,
+        "speedup": 1.035,
+        "delta_pct": 3.5,
+        "pair_wins": "3/3",
+        "w27_pairs_tps": [
+          7526.43,
+          7536.3,
+          7512.37
+        ],
+        "w28_pairs_tps": [
+          7792.5,
+          7748.41,
+          7789.95
+        ],
+        "w27_pairs_ms": [
+          544.22,
+          543.5,
+          545.23
+        ],
+        "w28_pairs_ms": [
+          525.63,
+          528.62,
+          525.81
+        ],
+        "w28_peak_tps": 7792.5,
+        "cos_tc": 0.999682,
+        "exact_match": true,
+        "w28_line": "PREFILL pp4096: seq=21579.47 ms (189.81 tok/s, next=5205) | M=4=5728.18 ms (715.06 tok/s, next=5205, 3.77x, cos_m4=1.000000) | TC-Chunk512=525.63 ms (7792.50 tok/s, next=5205, 41.05x vs seq, 10.90x vs M=4, cos_tc=0.999682) | match=EXACT",
+        "w27_cos_tc": 0.999771
+      }
+    },
+    "smi_end": "12 %, 2106 MiB, 63, 1905 MHz"
+  },
+  "notes": [
+    "12/12 live prefill A/B configs won vs Wave 27 with 12/12 match=EXACT.",
+    "LFM2 pp2048 known BF16 TC cosine is 0.998782 (identical on W27 and W28, match=EXACT); ult_run.exe exits 1 because cos_tc < 0.999 threshold.",
+    "On idle LFM3 (12-15% SMI), cp.async.cg.16 raw-INT8 ping-pong flipped q8_0 prefill faster than f16 at pp2048 (8,011.15 vs 7,956.67 tok/s) and pp4096 (7,789.95 vs 7,777.98 tok/s).",
+    "LFM2 pp512 f16 (+27.86%) reflects WDDM background load spikes on 2 W27 pairs (91% SMI); lfm2_pp2048_f16 (3/3), lfm3_pp4096_f16 (3/3), lfm3_pp2048_q8_0 (3/3), and lfm3_pp4096_q8_0 (3/3) show clean, consistent wins."
+  ]
+}

@@ -565,11 +565,16 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     auto swiz_c4 = [](int row, int c4) -> int { return kSwiz ? (c4 ^ (row & 7)) : c4; };
 
     __shared__ union {
+        alignas(16) __half q_init[kBq][kStride];
         struct {
-            alignas(16) __half q[kBq][kStride];
             alignas(16) __half k[kBkv][kStride];
             alignas(16) __half v[kBkv][kStride];
         } kv;
+        struct {
+            alignas(16) __half   fp16[kBkv][kStride];
+            alignas(16) int8_t   raw[kBkv][HD];
+            alignas(16) uint16_t sc[kBkv];
+        } q8;
         alignas(16) float o[kBq][HD];
     } smem_u;
 
@@ -592,8 +597,8 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const size_t kv_u4_head_base = kv_tok_base * static_cast<size_t>(kU4Row);
     const uint4* k_u4 = Q8Kv ? nullptr : reinterpret_cast<const uint4*>(k_cache_f16);
     const uint4* v_u4 = Q8Kv ? nullptr : reinterpret_cast<const uint4*>(v_cache_f16);
-    const uint2* k_q8_u2 = Q8Kv ? reinterpret_cast<const uint2*>(k_cache_q8) : nullptr;
-    const uint2* v_q8_u2 = Q8Kv ? reinterpret_cast<const uint2*>(v_cache_q8) : nullptr;
+    const uint4* k_q8_u4 = Q8Kv ? reinterpret_cast<const uint4*>(k_cache_q8) : nullptr;
+    const uint4* v_q8_u4 = Q8Kv ? reinterpret_cast<const uint4*>(v_cache_q8) : nullptr;
 
     const int m_hi       = min(m_base + kBq - 1, M - 1);
     const int seq_len_hi = base_pos + m_hi + 1;
@@ -614,14 +619,15 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const int t0_s = (r0_m < M && swa_window > 0 && seq0 > swa_window) ? (seq0 - swa_window) : 0;
     const int t1_s = (r1_m < M && swa_window > 0 && seq1 > swa_window) ? (seq1 - swa_window) : 0;
 
-    /* Wave 23: Vectorized uint4 Q staging (8 BF16 -> 4 __floats2half2_rn -> XOR-swizzled STS.128). */
+    /* Wave 28 (Prefill V7): Vectorized uint4 Q staging -> preload into registers qa[kKTiles][4] ONCE
+     * so smem_u.q_init is completely freed for KV (enabling HD=128 kBkv=64 in exact 32,768 B). */
     const float q_scale_log2e = scale * 1.4426950408889634f;
     constexpr int kQU4Total = kBq * kU4Row;
     for (int idx = tid; idx < kQU4Total; idx += kThreads) {
         const int ml = idx / kU4Row;
         const int c4 = idx - ml * kU4Row;
         const int mg = m_base + ml;
-        uint4* dst = reinterpret_cast<uint4*>(smem_u.kv.q[ml]) + swiz_c4(ml, c4);
+        uint4* dst = reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, c4);
         if (mg < M) {
             const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD) + c4);
             auto cvt_pair = [&](uint32_t pair) -> uint32_t {
@@ -635,9 +641,24 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             *dst = make_uint4(0u, 0u, 0u, 0u);
         }
     }
+    __syncthreads();
 
-    auto stage_kv_tile = [&](__half dst_arr[kBkv][kStride], const uint4* src_u4,
-                             const uint2* src_q8_u2, const uint16_t* src_sc, int t_start) {
+    uint32_t qa[kKTiles][4];
+    const int q_ld_r = m_loc_base + (lid & 15);
+    const int q_c4_l = lid >> 4;
+#pragma unroll
+    for (int kt = 0; kt < kKTiles; ++kt) {
+        const int q_c4 = kt * 2 + q_c4_l;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        ult::ptx::ldmatrix_x4(qa[kt], &smem_u.q_init[q_ld_r][swiz_c4(q_ld_r, q_c4) * 8]);
+#else
+        (void)q_ld_r; (void)q_c4;
+        qa[kt][0] = 0u; qa[kt][1] = 0u; qa[kt][2] = 0u; qa[kt][3] = 0u;
+#endif
+    }
+    __syncthreads();
+
+    auto stage_kv_tile = [&](__half dst_arr[kBkv][kStride], const uint4* src_u4, int t_start) {
         const int tlen = min(kBkv, seq_len_hi - t_start);
         for (int idx = tid; idx < kStageU4; idx += kThreads) {
             const int tk = idx / kU4Row;
@@ -646,20 +667,56 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             if (tk < tlen) {
                 const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
                 const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * kU4Row + c4;
-                if constexpr (!Q8Kv) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
+                ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
 #else
-                    *dst = __ldg(src_u4 + off);
+                *dst = __ldg(src_u4 + off);
 #endif
-                } else {
-                    const uint2 qv = __ldg(src_q8_u2 + off);
-                    const uint16_t sc_u = __ldg(src_sc + kv_tok_base + static_cast<size_t>(ts));
-                    *dst = kv_q8_unpack_h2x4(qv.x, qv.y, sc_u);
-                }
             } else {
                 *dst = make_uint4(0u, 0u, 0u, 0u);
             }
+        }
+    };
+
+    constexpr int kRawU4Row   = HD / 16;
+    constexpr int kRawStageU4 = kBkv * kRawU4Row;
+    auto stage_q8_raw = [&](const uint4* src_q8_u4, const uint16_t* src_sc, int t_start) {
+        const int tlen = min(kBkv, seq_len_hi - t_start);
+        for (int idx = tid; idx < kRawStageU4; idx += kThreads) {
+            const int tk  = idx / kRawU4Row;
+            const int c16 = idx - tk * kRawU4Row;
+            uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[tk]) + c16;
+            if (tk < tlen) {
+                const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * static_cast<size_t>(kRawU4Row) + c16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_cg_16_l2_256(dst, src_q8_u4 + off);
+#else
+                *dst = __ldg(src_q8_u4 + off);
+#endif
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        for (int tk = tid; tk < kBkv; tk += kThreads) {
+            if (tk < tlen) {
+                const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                smem_u.q8.sc[tk] = __ldg(src_sc + kv_tok_base + static_cast<size_t>(ts));
+            } else {
+                smem_u.q8.sc[tk] = 0u;
+            }
+        }
+    };
+
+    auto unpack_q8_to_fp16 = [&]() {
+        for (int idx = tid; idx < kRawStageU4; idx += kThreads) {
+            const int tk  = idx / kRawU4Row;
+            const int c16 = idx - tk * kRawU4Row;
+            const uint4 r = reinterpret_cast<const uint4*>(smem_u.q8.raw[tk])[c16];
+            const uint16_t sc_u = smem_u.q8.sc[tk];
+            uint4* dst_base = reinterpret_cast<uint4*>(smem_u.q8.fp16[tk]);
+            dst_base[swiz_c4(tk, c16 * 2 + 0)] = kv_q8_unpack_h2x4(r.x, r.y, sc_u);
+            dst_base[swiz_c4(tk, c16 * 2 + 1)] = kv_q8_unpack_h2x4(r.z, r.w, sc_u);
         }
     };
 
@@ -672,25 +729,39 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     float m1 = -1e30f, l1 = 0.0f;
 
     /* Pre-loop: stage K(t_min_cta). */
-    stage_kv_tile(smem_u.kv.k, k_u4, k_q8_u2, k_scale_f16, t_min_cta);
     if constexpr (!Q8Kv) {
+        stage_kv_tile(smem_u.kv.k, k_u4, t_min_cta);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         ult::ptx::cp_async_commit();
 #endif
+    } else {
+        stage_q8_raw(k_q8_u4, k_scale_f16, t_min_cta);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        ult::ptx::cp_async_commit();
+        ult::ptx::cp_async_wait_all();
+#endif
+        __syncthreads();
+        unpack_q8_to_fp16();
+        __syncthreads();
     }
 
     for (int t0 = t_min_cta; t0 < seq_len_hi; t0 += kBkv) {
         const int tile_len = min(kBkv, seq_len_hi - t0);
         /* Step 1: Issue V(t0); wait until K(t0) is ready while V(t0) transfers! */
-        stage_kv_tile(smem_u.kv.v, v_u4, v_q8_u2, v_scale_f16, t0);
         if constexpr (!Q8Kv) {
+            stage_kv_tile(smem_u.kv.v, v_u4, t0);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_group<1>();
 #endif
+            /* Step 2: Barrier + Q*K^T + online softmax + register-direct P pack. */
+            __syncthreads();
+        } else {
+            stage_q8_raw(v_q8_u4, v_scale_f16, t0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            ult::ptx::cp_async_commit();
+#endif
         }
-        /* Step 2: Barrier + Q*K^T (ldmatrix.x4) + online softmax (exp2f) + register-direct P pack. */
-        __syncthreads();
         const bool compute_tile = warp_active && (t0 < warp_seq_hi) && (t0 + tile_len > warp_t_lo);
         uint32_t pa[kNtPairs][4];
 #pragma unroll
@@ -703,29 +774,25 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             for (int nt = 0; nt < kNtTotal; ++nt) {
                 s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
             }
-            const int q_ld_r = m_loc_base + (lid & 15);
-            const int q_c4_l = lid >> 4;
             const int k_ld_r = ((lid >> 4) * 8) + (lid & 7);
             const int k_c4_l = (lid >> 3) & 1;
+            const __half (*k_src)[kStride] = Q8Kv ? smem_u.q8.fp16 : smem_u.kv.k;
 #pragma unroll
             for (int kt = 0; kt < kKTiles; ++kt) {
-                const int q_c4 = kt * 2 + q_c4_l;
                 const int k_c4 = kt * 2 + k_c4_l;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                uint32_t a[4];
-                ult::ptx::ldmatrix_x4(a, &smem_u.kv.q[q_ld_r][swiz_c4(q_ld_r, q_c4) * 8]);
 #pragma unroll
                 for (int nt_pair = 0; nt_pair < kNtPairs; ++nt_pair) {
                     uint32_t bk[4];
                     const int k_r = nt_pair * 16 + k_ld_r;
-                    ult::ptx::ldmatrix_x4(bk, &smem_u.kv.k[k_r][swiz_c4(k_r, k_c4) * 8]);
+                    ult::ptx::ldmatrix_x4(bk, &k_src[k_r][swiz_c4(k_r, k_c4) * 8]);
                     const uint32_t b0[2] = { bk[0], bk[1] };
                     const uint32_t b1[2] = { bk[2], bk[3] };
-                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 0], a, b0, s_acc[nt_pair * 2 + 0]);
-                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 1], a, b1, s_acc[nt_pair * 2 + 1]);
+                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 0], qa[kt], b0, s_acc[nt_pair * 2 + 0]);
+                    ult::ptx::mma_m16n8k16_f16(s_acc[nt_pair * 2 + 1], qa[kt], b1, s_acc[nt_pair * 2 + 1]);
                 }
 #else
-                (void)q_c4; (void)k_c4; (void)q_ld_r; (void)k_ld_r;
+                (void)k_c4; (void)k_ld_r; (void)k_src;
 #endif
             }
 
@@ -853,23 +920,29 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             m1 = m1_new;
         }
         /* Step 3: Wait for V(t0) & confirm all warps finished reading K(t0). */
-        if constexpr (!Q8Kv) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            ult::ptx::cp_async_wait_all();
+        ult::ptx::cp_async_wait_all();
 #endif
-        }
         __syncthreads();
+        if constexpr (Q8Kv) {
+            /* Step 3b (Q8Kv): unpack V(t0) raw int8 -> fp16 in-place. */
+            unpack_q8_to_fp16();
+            __syncthreads();
+        }
         /* Step 4: Overlap next tile K(t0+kBkv) load with P*V(t0) Tensor-Core MMA! */
         if (t0 + kBkv < seq_len_hi) {
-            stage_kv_tile(smem_u.kv.k, k_u4, k_q8_u2, k_scale_f16, t0 + kBkv);
             if constexpr (!Q8Kv) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                ult::ptx::cp_async_commit();
-#endif
+                stage_kv_tile(smem_u.kv.k, k_u4, t0 + kBkv);
+            } else {
+                stage_q8_raw(k_q8_u4, k_scale_f16, t0 + kBkv);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            ult::ptx::cp_async_commit();
+#endif
         }
         /* Step 5: P*V(t0) via ldmatrix.x4.trans across kVSub32 sub-tiles. */
         if (compute_tile) {
+            const __half (*v_src)[kStride] = Q8Kv ? smem_u.q8.fp16 : smem_u.kv.v;
 #pragma unroll
             for (int v32 = 0; v32 < kVSub32; ++v32) {
 #pragma unroll
@@ -877,17 +950,33 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     uint32_t bv[4];
                     const int v_r = v32 * 32 + lid;
-                    ult::ptx::ldmatrix_x4_trans(bv, &smem_u.kv.v[v_r][swiz_c4(v_r, dt) * 8]);
+                    ult::ptx::ldmatrix_x4_trans(bv, &v_src[v_r][swiz_c4(v_r, dt) * 8]);
                     const uint32_t b0[2] = { bv[0], bv[1] };
                     const uint32_t b1[2] = { bv[2], bv[3] };
                     ult::ptx::mma_m16n8k16_f16(o_acc[dt], pa[v32 * 2 + 0], b0, o_acc[dt]);
                     ult::ptx::mma_m16n8k16_f16(o_acc[dt], pa[v32 * 2 + 1], b1, o_acc[dt]);
+#else
+                    (void)v_src;
 #endif
                 }
             }
         }
-        /* Step 6: All warps finished reading V(t0) before next loop writes V. */
-        __syncthreads();
+        if constexpr (Q8Kv) {
+            if (t0 + kBkv < seq_len_hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_wait_all();
+#endif
+            }
+            /* Step 6: All warps finished reading V(t0) and K(t0+kBkv) raw arrived. */
+            __syncthreads();
+            if (t0 + kBkv < seq_len_hi) {
+                unpack_q8_to_fp16();
+                __syncthreads();
+            }
+        } else {
+            /* Step 6: All warps finished reading V(t0) before next loop writes V. */
+            __syncthreads();
+        }
     }
 
     /* Call-free epilogue: rcp.approx.ftz.f32 + ex2.approx.ftz.f32 gate -> smem_u.o -> warp_quantize_q8_1_prefill. */
@@ -1051,9 +1140,9 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false><<<dim3(n_q, gy_tc), 64, 0, s>>>(
                     q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             } else {
-                enable_max_smem_carveout_once_pf<4>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32, false>);
+                enable_max_smem_carveout_once_pf<4>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false>);
                 const int gy_tc = (M + 63) / 64;
-                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32, false><<<dim3(n_q, gy_tc), 128, 0, s>>>(
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false><<<dim3(n_q, gy_tc), 128, 0, s>>>(
                     q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             }
             return true;
@@ -1092,9 +1181,10 @@ bool launch_gqa_prefill_flash_q8_q8_1(
     const int gy = (M + 7) / 8;
     const bool gqa_pair = (((n_q / n_kv) & 1) == 0);
     const bool aligned8 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 7u) == 0u);
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 15u) == 0u);
     const int gx = gqa_pair ? (n_q / 2) : n_q;
     if (hd == 64) {
-        if (M >= 16 && aligned8) {
+        if (M >= 16 && aligned16) {
             if (M <= 128) {
                 enable_max_smem_carveout_once_pf<5>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, true>);
                 const int gy_tc = (M + 31) / 32;
@@ -1114,16 +1204,16 @@ bool launch_gqa_prefill_flash_q8_q8_1(
         else                             gqa_prefill_flash_f16_q8_1_kernel<64, false, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     } else if (hd == 128) {
-        if (M >= 16 && aligned8) {
+        if (M >= 16 && aligned16) {
             if (M <= 128) {
                 enable_max_smem_carveout_once_pf<7>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true><<<dim3(n_q, gy_tc), 64, 0, s>>>(
                     q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             } else {
-                enable_max_smem_carveout_once_pf<8>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32, true>);
+                enable_max_smem_carveout_once_pf<8>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true>);
                 const int gy_tc = (M + 63) / 64;
-                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32, true><<<dim3(n_q, gy_tc), 128, 0, s>>>(
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true><<<dim3(n_q, gy_tc), 128, 0, s>>>(
                     q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             }
             return true;

@@ -730,4 +730,81 @@ theorem wave26_bm128_dispatch_wave_coverage :
     lfm2_q4k_dn < 112 := by
   decide
 
+/-! === Wave 28 (v0.2.29) Prefill V7 Theorems === -/
+
+/-- Wave 28: Preloading Q into `qa[kKTiles][4]` registers before the `t0` loop frees `smem_u.q_init`,
+    allowing `HD=128, kBq=64, kBkv=64` to fit in exact `32,768 B` (`k + v` = `o` union) and
+    `HD=64, kBq=64, kBkv=64` in `18,432 B` (`<= 3 * 32,768 <= 102,400 B` carveout). -/
+theorem flash_tc_v7_q_in_regs_bkv64_smem_budget :
+    let q_init_128 := 64 * 128 * 2
+    let kv_128_64  := 2 * 64 * 128 * 2
+    let o_128_64   := 64 * 128 * 4
+    let q_init_64  := 64 * 72 * 2
+    let kv_64_64   := 2 * 64 * 72 * 2
+    let o_64_64    := 64 * 64 * 4
+    q_init_128 = 16384 ∧ kv_128_64 = 32768 ∧ o_128_64 = 32768 ∧
+    q_init_128 ≤ kv_128_64 ∧ kv_128_64 = o_128_64 ∧
+    3 * kv_128_64 ≤ 102400 ∧ 2 * kv_128_64 ≤ 102400 ∧
+    q_init_64 = 9216 ∧ kv_64_64 = 18432 ∧ o_64_64 = 16384 ∧
+    o_64_64 ≤ kv_64_64 ∧ 3 * kv_64_64 ≤ 102400 := by
+  decide
+
+/-- Wave 28: In `smem_u.q8` ping-pong staging, raw INT8 (`raw[kBkv][HD]`) and FP16 scales
+    (`sc[kBkv]`) are strictly disjoint from the unpacked `fp16[kBkv][kStride]` buffer and fit
+    inside the `k + v` union for both `HD=64` (`13,440 B ≤ 18,432 B`) and `HD=128`
+    (`24,704 B ≤ 32,768 B`). -/
+theorem flash_tc_v7_q8_pingpong_smem_disjoint :
+    let fp16_64  := 64 * 72 * 2
+    let raw_64   := 64 * 64
+    let sc_64    := 64 * 2
+    let fp16_128 := 64 * 128 * 2
+    let raw_128  := 64 * 128
+    let sc_128   := 64 * 2
+    fp16_64 + raw_64 + sc_64 = 13440 ∧ fp16_64 + raw_64 + sc_64 ≤ 18432 ∧
+    fp16_128 + raw_128 + sc_128 = 24704 ∧ fp16_128 + raw_128 + sc_128 ≤ 32768 ∧
+    (64 / 16 = 4) ∧ (128 / 16 = 8) ∧
+    (16 * 2 = 32) := by
+  decide
+
+/-- Wave 28: `prefill_tc_q6k_soa_128x128_kernel` (`BM=128, BN=128`, 256t, 1 CTA/SM) fits in
+    `88,576 B ≤ 102,400 B` carveout and halves both A and B tile traffic vs `BM=64, BN=64`. -/
+theorem q6k_soa_128x128_smem_and_traffic_halving (M N : Nat) (hM : M % 128 = 0) (hN : N % 128 = 0) :
+    let sm_a   := 2 * 128 * 144
+    let sm_ql  := 2 * 128 * 128
+    let sm_qh  := 2 * 64 * 128
+    let sm_sc4 := 8 * 64 * 4
+    let sm_dw  := 128 * 4
+    let total  := sm_a + sm_ql + sm_qh + sm_sc4 + sm_dw
+    sm_a = 36864 ∧ sm_ql = 32768 ∧ sm_qh = 16384 ∧ sm_sc4 = 2048 ∧ sm_dw = 512 ∧
+    total = 88576 ∧ total ≤ 102400 ∧
+    (M / 128) * 2 = M / 64 ∧ (N / 128) * 2 = N / 64 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide, by omega, by omega⟩
+
+/-- Wave 28: In `Q6_K_SoA 128×128`, `stage_q6_scales_packed` maps `tid ∈ [0..255]` bijectively
+    to `(g = tid / 128, r = tid % 128)`, keeping even/odd row pairs adjacent inside every warp
+    for `__shfl_down_sync(1)` and covering all `8 × 64` packed `uint32_t` scale slots. -/
+theorem q6k_soa_128x128_scale_pack_warp_contiguous (tid : Fin 256) :
+    let g := tid.val / 128
+    let r := tid.val % 128
+    g < 2 ∧ r < 128 ∧
+    ((r % 2 = 0) → (tid.val % 32) + 1 < 32 ∧ (r / 2) < 64) ∧
+    (g * 4 + 3 < 8) ∧ (2 * 64 * 16 = 8 * 64 * 4) := by
+  refine ⟨by omega, by omega, ?_, by omega, by decide⟩
+  intro heven
+  omega
+
+/-- Wave 28: `qk_norm_rope_lut_kv_batch_vec_kernel` (`128t` = 4 warps/CTA) achieves 0% wasted
+    warps for both LFM3 (`16 + 4 = 20 = 5 × 4`) and LFM2 (`16 + 8 = 24 = 6 × 4`), and maps each
+    lane `tid ∈ [0..31]` bijectively onto the 128 head elements via `2*tid, 2*tid+1, 64+2*tid, 64+2*tid+1`. -/
+theorem qk_norm_rope_batch_128t_zero_waste_and_vec128_bijection (tid : Fin 32) :
+    let i0 := 2 * tid.val
+    let lfm3_ctas := ceilDiv 20 4
+    let lfm2_ctas := ceilDiv 24 4
+    lfm3_ctas * 4 = 20 ∧ lfm2_ctas * 4 = 24 ∧
+    i0 < 64 ∧ i0 + 1 < 64 ∧
+    64 ≤ 64 + i0 ∧ 64 + i0 + 1 < 128 ∧
+    i0 + 1 < 64 + i0 := by
+  refine ⟨by decide, by decide, by omega, by omega, by omega, by omega, by omega⟩
+
 end Ult.Formal.PrefillTcQuants
