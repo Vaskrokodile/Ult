@@ -89,6 +89,29 @@ void launch_qk_norm_rope_tree_kv(
     int                   kv_ring_mask = 0
 );
 
+void launch_qk_norm_rope_tree_kv_q8(
+    uint16_t*             q_bf16,
+    const uint16_t*       k_bf16,
+    const uint16_t*       v_bf16,
+    const float*          q_norm,
+    const float*          k_norm,
+    const float2*         rope_lut,
+    int8_t*               k_cache_q8,
+    int8_t*               v_cache_q8,
+    uint16_t*             k_scale,
+    uint16_t*             v_scale,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    float                 eps,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
+);
+
 /* Tree-masked Causal GQA FP16 Attention with depth-anchored SWA + optional attn_gate + Q8_1 epilogue.
  * Returns false if hd not in {64, 128}. */
 bool launch_gqa_tree_f16_q8_1(
@@ -125,6 +148,52 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     const DeviceTreeMeta* d_meta,
     int                   max_ctx,
     int                   max_splits,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    int                   swa_window,
+    float                 scale,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
+);
+
+bool launch_gqa_tree_splitk_q8_q8_1(
+    const uint16_t*       q_bf16,
+    const int8_t*         k_cache_q8,
+    const int8_t*         v_cache_q8,
+    const uint16_t*       k_scale,
+    const uint16_t*       v_scale,
+    const uint16_t*       attn_gate_bf16,
+    float*                part_acc,
+    float*                part_m,
+    float*                part_l,
+    BlockQ8_1*            out_q8,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   max_splits,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    int                   swa_window,
+    float                 scale,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
+);
+
+bool launch_gqa_tree_q8_q8_1(
+    const uint16_t*       q_bf16,
+    const int8_t*         k_cache_q8,
+    const int8_t*         v_cache_q8,
+    const uint16_t*       k_scale,
+    const uint16_t*       v_scale,
+    const uint16_t*       attn_gate_bf16,
+    BlockQ8_1*            out_q8,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
     int                   n_q,
     int                   n_kv,
     int                   hd,
@@ -183,6 +252,22 @@ void launch_commit_tree_conv_all(
 void launch_commit_tree_kv_all(
     uint16_t* const*        d_k_ptrs,
     uint16_t* const*        d_v_ptrs,
+    const int32_t*          d_n_kv_arr,
+    const DeviceCommitMeta* d_cmeta,
+    int                     n_attn,
+    int                     max_ctx,
+    int                     max_n_kv,
+    int                     hd,
+    cudaStream_t            s,
+    const int32_t*          d_kv_cap_arr = nullptr,
+    const int32_t*          d_kv_mask_arr = nullptr
+);
+
+void launch_commit_tree_kv_all_q8(
+    int8_t* const*          d_k_ptrs,
+    int8_t* const*          d_v_ptrs,
+    uint16_t* const*        d_ks_ptrs,
+    uint16_t* const*        d_vs_ptrs,
     const int32_t*          d_n_kv_arr,
     const DeviceCommitMeta* d_cmeta,
     int                     n_attn,

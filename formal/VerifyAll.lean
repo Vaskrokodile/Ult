@@ -105,6 +105,12 @@ import Formal
 #print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_tree_verify_no_alias
 #print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_commit_ascending_alias_free
 #print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_lfm3_vram_savings_128k
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_soa_offset_in_bounds_aligned_and_injective
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_symmetric_quant_range_and_error_bound
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_scale_floor_pos_and_zero_exact
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_tree_commit_payload_and_scale_alias_free
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_warp_4byte_lane_bijection
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_kv_lfm3_lfm2_vram_savings_128k
 
 #print axioms Ult.Formal.CubinAbiAndBounds.ult_mega_op_size_and_alignment
 #print axioms Ult.Formal.CubinAbiAndBounds.grid_ceil_covers

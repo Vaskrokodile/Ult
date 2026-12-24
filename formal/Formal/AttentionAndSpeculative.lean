@@ -533,4 +533,155 @@ theorem swa_ring_lfm3_vram_savings_128k :
     need ≤ 2048 := by
   decide
 
+/-! === Wave 24 (v0.2.25) Symmetric INT8 (Q8_0) Split-SoA KV Cache Theorems === -/
+
+/-- Wave 24: Split-SoA Q8_0 KV payload offset `((kvh * kvCap + slot) * hd + d)` is in bounds,
+    preserves 16B/64B/128B row alignment for `hd ∈ {64, 128}`, and is strictly injective. -/
+theorem q8_kv_soa_offset_in_bounds_aligned_and_injective
+    (n_kv kvCap hd k1 s1 d1 k2 s2 d2 : Nat)
+    (hhd : hd = 64 ∨ hd = 128)
+    (hk1 : k1 < n_kv) (hs1 : s1 < kvCap) (hd1 : d1 < hd)
+    (_hk2 : k2 < n_kv) (hs2 : s2 < kvCap) (hd2 : d2 < hd) :
+    ((k1 * kvCap + s1) * hd + d1) < n_kv * kvCap * hd ∧
+    ((k1 * kvCap + s1) * hd) % 64 = 0 ∧
+    (((k1 * kvCap + s1) * hd + d1) = ((k2 * kvCap + s2) * hd + d2) →
+      k1 = k2 ∧ s1 = s2 ∧ d1 = d2) := by
+  have hhd_pos : 0 < hd := by omega
+  have hrow_lt : k1 * kvCap + s1 < n_kv * kvCap := by
+    have hle : (k1 + 1) * kvCap ≤ n_kv * kvCap := Nat.mul_le_mul_right kvCap hk1
+    rw [Nat.add_mul, Nat.one_mul] at hle
+    omega
+  have hbound : (k1 * kvCap + s1) * hd + d1 < n_kv * kvCap * hd := by
+    have hle : (k1 * kvCap + s1 + 1) * hd ≤ n_kv * kvCap * hd := Nat.mul_le_mul_right hd hrow_lt
+    rw [Nat.add_mul, Nat.one_mul] at hle
+    omega
+  have halign : ((k1 * kvCap + s1) * hd) % 64 = 0 := by
+    rcases hhd with rfl | rfl
+    · exact Nat.mul_mod_left _ 64
+    · have h : (k1 * kvCap + s1) * 128 = ((k1 * kvCap + s1) * 2) * 64 := by omega
+      rw [h]
+      exact Nat.mul_mod_left _ 64
+  refine ⟨hbound, halign, ?_⟩
+  intro heq
+  have hdiv_row : ∀ a b, b < hd → (a * hd + b) / hd = a := by
+    intro a b hb
+    rw [Nat.mul_comm a hd, Nat.mul_add_div hhd_pos, Nat.div_eq_of_lt hb, Nat.add_zero]
+  have hrow_eq : k1 * kvCap + s1 = k2 * kvCap + s2 := by
+    have := congrArg (fun x => x / hd) heq
+    simpa [hdiv_row _ _ hd1, hdiv_row _ _ hd2] using this
+  have hd_eq : d1 = d2 := by
+    have : (k1 * kvCap + s1) * hd + d1 = (k1 * kvCap + s1) * hd + d2 := by
+      rw [← hrow_eq] at heq; exact heq
+    omega
+  have hcap_pos : 0 < kvCap := Nat.lt_of_le_of_lt (Nat.zero_le s1) hs1
+  have hk_eq : k1 = k2 := by
+    have := congrArg (fun x => x / kvCap) hrow_eq
+    have hdiv_c : ∀ a b, b < kvCap → (a * kvCap + b) / kvCap = a := by
+      intro a b hb
+      rw [Nat.mul_comm a kvCap, Nat.mul_add_div hcap_pos, Nat.div_eq_of_lt hb, Nat.add_zero]
+    simpa [hdiv_c _ _ hs1, hdiv_c _ _ hs2] using this
+  have hs_eq : s1 = s2 := by
+    rw [hk_eq] at hrow_eq; omega
+  exact ⟨hk_eq, hs_eq, hd_eq⟩
+
+/-- Wave 24: For any integer scaled magnitude `0 ≤ |x| ≤ 127 * sc` with round-up scale `sc > 0`,
+    nearest-integer quantization `q` lands inside `[-127, 127]` (zero clipping) with reconstruction
+    error `|q * sc - x| ≤ sc / 2` (exact integer form `|2 * (q * sc - x)| ≤ sc`). -/
+theorem q8_kv_symmetric_quant_range_and_error_bound (x sc q : Int)
+    (hsc : 0 < sc) (hlo : -(127 * sc) ≤ x) (hhi : x ≤ 127 * sc)
+    (hround : -(sc) ≤ 2 * (q * sc - x) ∧ 2 * (q * sc - x) ≤ sc) :
+    -127 ≤ q ∧ q ≤ 127 ∧
+    (2 * (q * sc - x) ≤ sc ∧ -(sc) ≤ 2 * (q * sc - x)) := by
+  have hq_lo : -127 ≤ q := by
+    cases Int.le_total (-127) q with
+    | inl hge => exact hge
+    | inr hle =>
+      cases Int.lt_or_eq_of_le hle with
+      | inr heq => omega
+      | inl hlt =>
+        have h1 : q ≤ -128 := by omega
+        have h2 : q * sc ≤ (-128) * sc := Int.mul_le_mul_of_nonneg_right h1 (by omega)
+        have h3 : 2 * (q * sc - x) ≤ -2 * sc := by omega
+        omega
+  have hq_hi : q ≤ 127 := by
+    cases Int.le_total q 127 with
+    | inl hle => exact hle
+    | inr hge =>
+      cases Int.lt_or_eq_of_le hge with
+      | inr heq => omega
+      | inl hgt =>
+        have h1 : 128 ≤ q := by omega
+        have h2 : 128 * sc ≤ q * sc := Int.mul_le_mul_of_nonneg_right h1 (by omega)
+        have h3 : 2 * sc ≤ 2 * (q * sc - x) := by omega
+        omega
+  exact ⟨hq_lo, hq_hi, hround.2, hround.1⟩
+
+/-- Wave 24: FP16 normal scale floor `f16_min_normal = 2^-14` (`0x0400`) is strictly positive
+    (never flushes to zero unlike FP32 `1e-8f`), while zero `amax` maps cleanly to scale `0`. -/
+theorem q8_kv_scale_floor_pos_and_zero_exact (amax_num : Nat) :
+    let floor_bits := 0x0400
+    let exp_field := (floor_bits >>> 10) &&& 0x1F
+    let mant_field := floor_bits &&& 0x3FF
+    exp_field = 1 ∧ mant_field = 0 ∧
+    ((if amax_num = 0 then 0 else floor_bits) = 0 ↔ amax_num = 0) ∧
+    (0 < amax_num → 0 < floor_bits) := by
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · cases amax_num with
+    | zero => simp
+    | succ n => simp
+  · intro _; decide
+
+/-- Wave 24: Ascending compaction along `winPath[d] >= d` with `winPath[d] < maxTree <= kvCap`
+    compacts BOTH the split-SoA `int8_t` payload rows AND the `uint16_t` scale entries without aliasing. -/
+theorem q8_kv_tree_commit_payload_and_scale_alias_free
+    (basePos maxTree kvCap kvh hd d' d w i : Nat)
+    (hcap : maxTree ≤ kvCap) (hd' : d' < d) (hdw : d ≤ w) (hw : w < maxTree) (hi : i < hd) :
+    let s_dst := (basePos + d') % kvCap
+    let s_src := (basePos + w) % kvCap
+    s_dst ≠ s_src ∧
+    (kvh * kvCap + s_dst) ≠ (kvh * kvCap + s_src) ∧
+    ((kvh * kvCap + s_dst) * hd + i) ≠ ((kvh * kvCap + s_src) * hd + i) := by
+  have hne : (basePos + d') % kvCap ≠ (basePos + w) % kvCap :=
+    mod_ne_of_lt_diff (by omega) (by omega)
+  refine ⟨hne, ?_, ?_⟩
+  · intro heq; exact hne (by omega)
+  · intro heq
+    have hmul : (kvh * kvCap + (basePos + d') % kvCap) * hd =
+                (kvh * kvCap + (basePos + w) % kvCap) * hd := by omega
+    have hhd_pos : 0 < hd := by omega
+    have hrow : kvh * kvCap + (basePos + d') % kvCap =
+                kvh * kvCap + (basePos + w) % kvCap := by
+      exact Nat.eq_of_mul_eq_mul_right hhd_pos hmul
+    exact hne (by omega)
+
+/-- Wave 24: 4-byte (`uint32_t`) packed Q8_0 lane mapping covers `[0, hd)` bijectively for
+    both `HD=128` (32 lanes × 4 B) and `HD=64` (16 sub-warp lanes × 4 B). -/
+theorem q8_kv_warp_4byte_lane_bijection (lanes lane b : Nat)
+    (_hl : lanes = 16 ∨ lanes = 32) (hlane : lane < lanes) (hb : b < 4) :
+    lane * 4 + b < lanes * 4 ∧
+    (lane * 4 + b) / 4 = lane ∧
+    (lane * 4 + b) % 4 = b := by
+  have hlt : lane * 4 + b < lanes * 4 := by omega
+  have hdiv : (lane * 4 + b) / 4 = lane := by omega
+  have hmod : (lane * 4 + b) % 4 = b := by omega
+  exact ⟨hlt, hdiv, hmod⟩
+
+/-- Wave 24: Exact 128K KV VRAM savings for split-SoA Q8_0 on top of Wave 22 SWA Ring:
+    - LFM3-1.7B (6 full + 5 SWA ring `cap=2048`): `1,593,344 -> 809,120 KiB` (`-784,224 KiB` /
+      `-765.84 MiB` vs W22/W23; `-2,074,464 KiB` / `-2,025.84 MiB` = `71.9%` vs flat W21).
+    - LFM2-350M (6 full): `1536 -> 792 MiB` (`-744 MiB`, `48.4%` KV reduction). -/
+theorem q8_kv_lfm3_lfm2_vram_savings_128k :
+    let lfm3_w21_kib := 11 * ((131072 * 4 * 128 * 2 * 2) / 1024)
+    let lfm3_w22_kib := 6 * ((131072 * 4 * 128 * 2 * 2) / 1024) + 5 * ((2048 * 4 * 128 * 2 * 2) / 1024)
+    let lfm3_q8_full_kib := (131072 * 4 * (128 + 2) * 2) / 1024
+    let lfm3_q8_ring_kib := (2048 * 4 * (128 + 2) * 2) / 1024
+    let lfm3_w24_kib := 6 * lfm3_q8_full_kib + 5 * lfm3_q8_ring_kib
+    let lfm2_f16_mib := 6 * ((131072 * 8 * 64 * 2 * 2) / (1024 * 1024))
+    let lfm2_q8_mib  := 6 * ((131072 * 8 * (64 + 2) * 2) / (1024 * 1024))
+    lfm3_w21_kib = 2883584 ∧ lfm3_w22_kib = 1593344 ∧ lfm3_w24_kib = 809120 ∧
+    lfm3_w22_kib - lfm3_w24_kib = 784224 ∧
+    lfm3_w21_kib - lfm3_w24_kib = 2074464 ∧
+    lfm2_f16_mib = 1536 ∧ lfm2_q8_mib = 792 ∧ lfm2_f16_mib - lfm2_q8_mib = 744 := by
+  decide
+
 end Ult.Formal.AttentionAndSpeculative

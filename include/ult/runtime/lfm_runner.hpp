@@ -3,6 +3,7 @@
 
 #include "ult/runtime/bpe_tokenizer.hpp"
 #include "ult/runtime/gguf_loader.hpp"
+#include "ult/runtime/kv_q8_helpers.cuh"
 #include "ult/runtime/lfm_ops_tree.cuh"
 #include "ult/runtime/pulse_cascade.hpp"
 #include "ult/runtime/sampler.hpp"
@@ -52,6 +53,10 @@ struct LayerWeightsGpu {
     float*    k_norm = nullptr;
     uint16_t* k_cache = nullptr; /* FP16 head-major [n_kv, kv_cap, head_dim] (ring when kv_ring_mask != 0) */
     uint16_t* v_cache = nullptr;
+    int8_t*   k_cache_q8 = nullptr; /* Wave 24: split-SoA Q8_0 head-major [n_kv, kv_cap, head_dim] */
+    int8_t*   v_cache_q8 = nullptr;
+    uint16_t* k_scale = nullptr;    /* Wave 24: FP16 per-token-head scales [n_kv, kv_cap] */
+    uint16_t* v_scale = nullptr;
     int       kv_cap = 0;
     int       kv_ring_mask = 0;
 
@@ -70,7 +75,7 @@ public:
     LfmRunner(const LfmRunner&) = delete;
     LfmRunner& operator=(const LfmRunner&) = delete;
 
-    bool load(const std::string& gguf_path, int max_ctx = 4096);
+    bool load(const std::string& gguf_path, int max_ctx = 4096, KvCacheType kv_type = KvCacheType::F16);
     void reset_state();
 
     int32_t step_token(int32_t token_id, bool use_graph = true);
@@ -115,6 +120,7 @@ public:
     bool                state_dirty() const { return state_dirty_; }
     double              vram_mb() const { return static_cast<double>(vram_bytes_) / (1024.0 * 1024.0); }
     double              load_ms() const { return load_ms_; }
+    KvCacheType         kv_type() const { return kv_type_; }
 
 private:
     bool build_decode_graph();
@@ -134,8 +140,9 @@ private:
     GgufFile     gguf_;
     BpeTokenizer tok_;
     LfmConfig    cfg_;
-    int       max_ctx_ = 4096;
-    int       host_pos_ = 0;
+    int         max_ctx_ = 4096;
+    KvCacheType kv_type_ = KvCacheType::F16;
+    int         host_pos_ = 0;
     size_t    vram_bytes_ = 0;
     double    load_ms_ = 0.0;
 
@@ -198,6 +205,10 @@ private:
     float**    d_conv_state_ptrs_ = nullptr;
     uint16_t** d_k_cache_ptrs_    = nullptr;
     uint16_t** d_v_cache_ptrs_    = nullptr;
+    int8_t**   d_k_q8_ptrs_       = nullptr;
+    int8_t**   d_v_q8_ptrs_       = nullptr;
+    uint16_t** d_k_scale_ptrs_    = nullptr;
+    uint16_t** d_v_scale_ptrs_    = nullptr;
     int32_t*   d_n_kv_arr_        = nullptr;
     int32_t*   d_kv_cap_arr_      = nullptr;
     int32_t*   d_kv_mask_arr_     = nullptr;

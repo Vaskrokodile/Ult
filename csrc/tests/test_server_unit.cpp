@@ -1,3 +1,4 @@
+#include "ult/runtime/kv_q8_helpers.cuh"
 #include "ult/server/decode_mode.hpp"
 #include "ult/server/http_server.hpp"
 #include "ult/server/json_lite.hpp"
@@ -78,6 +79,18 @@ int main() {
           std::string(resolve_finish_reason(42, 128, 2, 2)) == "stop" &&
           std::string(resolve_finish_reason(42, 128, 9, 2)) == "length",
           "resolve_finish_reason_parity");
+
+    /* 6. Wave 24 Q8_0 KV cache CLI type parser (pure C++20, zero CUDA header dep) */
+    ult::runtime::KvCacheType kvt = ult::runtime::KvCacheType::Q8_0;
+    check(ult::runtime::parse_kv_cache_type("f16", kvt) && kvt == ult::runtime::KvCacheType::F16 &&
+          std::string(ult::runtime::kv_cache_type_name(kvt)) == "f16" &&
+          ult::runtime::parse_kv_cache_type("q8_0", kvt) && kvt == ult::runtime::KvCacheType::Q8_0 &&
+          std::string(ult::runtime::kv_cache_type_name(kvt)) == "q8_0" &&
+          ult::runtime::parse_kv_cache_type("q8", kvt) && kvt == ult::runtime::KvCacheType::Q8_0 &&
+          !ult::runtime::parse_kv_cache_type("f8", kvt) &&
+          !ult::runtime::parse_kv_cache_type("q4_0", kvt) &&
+          !ult::runtime::parse_kv_cache_type("", kvt),
+          "kv_cache_type_parse_and_name");
 
     std::printf("========================================\n");
     std::printf("ult_server_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

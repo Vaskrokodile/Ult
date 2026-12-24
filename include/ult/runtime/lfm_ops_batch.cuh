@@ -207,10 +207,54 @@ void launch_qk_norm_rope_lut_kv_batch(
     int             kv_ring_mask = 0
 );
 
+void launch_qk_norm_rope_lut_kv_batch_q8(
+    uint16_t*       q_bf16,
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16,
+    const float*    q_norm,
+    const float*    k_norm,
+    const float2*   rope_lut,
+    int8_t*         k_cache_q8,
+    int8_t*         v_cache_q8,
+    uint16_t*       k_scale,
+    uint16_t*       v_scale,
+    int             base_pos,
+    int             max_ctx,
+    int             n_q,
+    int             n_kv,
+    int             hd,
+    float           eps,
+    int             M,
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
+);
+
 void launch_gqa_causal_batch_f16_q8_1(
     const uint16_t* q_bf16,
     const uint16_t* k_cache,
     const uint16_t* v_cache,
+    const uint16_t* attn_gate_bf16,
+    BlockQ8_1*      out_q8,
+    int             base_pos,
+    int             max_ctx,
+    int             n_q,
+    int             n_kv,
+    int             hd,
+    int             swa_window,
+    float           scale,
+    int             M,
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
+);
+
+void launch_gqa_causal_batch_q8_q8_1(
+    const uint16_t* q_bf16,
+    const int8_t*   k_cache_q8,
+    const int8_t*   v_cache_q8,
+    const uint16_t* k_scale,
+    const uint16_t* v_scale,
     const uint16_t* attn_gate_bf16,
     BlockQ8_1*      out_q8,
     int             base_pos,

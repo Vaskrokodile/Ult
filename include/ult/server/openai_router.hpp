@@ -22,6 +22,7 @@ struct OpenAiRouterState {
     int64_t     prefix_hits = 0;
     int64_t     requests    = 0;
     DecodeMode  decode_mode = DecodeMode::Pulse;
+    std::string kv_type = "f16";
 };
 
 HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req, const StreamWriteFn& write_sse);

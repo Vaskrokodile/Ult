@@ -2,6 +2,7 @@
 
 #include "ult/core/ult_math.cuh"
 #include "ult/quant/q8_1.cuh"
+#include "ult/runtime/kv_q8_helpers.cuh"
 
 #include <cfloat>
 #include <cstdint>
@@ -259,6 +260,7 @@ void shortconv_tree_q8_1_kernel(
 
 /* 3. Wave 11: Depth-Indexed QK RMSNorm + NEOX RoPE LUT + Tentative KV Write (256t, 8 heads/CTA)
  * with single-pass register caching (0, 32, 64, 96) + __ldg. */
+template <bool Q8Kv = false>
 __global__ __launch_bounds__(256, 4)
 void qk_norm_rope_tree_kv_kernel(
     uint16_t*             __restrict__ q_bf16,
@@ -269,6 +271,10 @@ void qk_norm_rope_tree_kv_kernel(
     const float2*         __restrict__ rope_lut,
     uint16_t*             __restrict__ k_cache_f16,
     uint16_t*             __restrict__ v_cache_f16,
+    int8_t*               __restrict__ k_cache_q8,
+    int8_t*               __restrict__ v_cache_q8,
+    uint16_t*             __restrict__ k_scale_f16,
+    uint16_t*             __restrict__ v_scale_f16,
     const DeviceTreeMeta* __restrict__ d_meta,
     int                                max_ctx,
     int                                n_q,
@@ -350,8 +356,9 @@ void qk_norm_rope_tree_kv_kernel(
         const int ring_slot = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
         const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
         const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
-        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * stride_kv + ring_slot) * head_dim;
-        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * stride_kv + ring_slot) * head_dim;
+        const size_t kv_tok_idx = static_cast<size_t>(kv) * stride_kv + ring_slot;
+        uint16_t* kd = Q8Kv ? nullptr : (k_cache_f16 + kv_tok_idx * head_dim);
+        uint16_t* vd = Q8Kv ? nullptr : (v_cache_f16 + kv_tok_idx * head_dim);
 
         if (head_dim == 128) {
             const float x0 = ult::bf16_to_f32(__ldg(kh + tid));
@@ -368,16 +375,48 @@ void qk_norm_rope_tree_kv_kernel(
             const float2 cs1 = __ldg(cs_row + tid + 32);
             const float a0 = x0 * inv * __ldg(k_norm_w + tid);
             const float a1 = x2 * inv * __ldg(k_norm_w + tid + 64);
-            kd[tid]      = ult::f32_to_f16(fmaf(a0, cs0.x, -a1 * cs0.y));
-            kd[tid + 64] = ult::f32_to_f16(fmaf(a0, cs0.y,  a1 * cs0.x));
-            vd[tid]      = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
-            vd[tid + 64] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 64)));
+            const float rk0 = fmaf(a0, cs0.x, -a1 * cs0.y);
+            const float rk1 = fmaf(a0, cs0.y,  a1 * cs0.x);
+            const float rv0 = ult::bf16_to_f32(__ldg(vh + tid));
+            const float rv1 = ult::bf16_to_f32(__ldg(vh + tid + 64));
             const float b0 = x1 * inv * __ldg(k_norm_w + tid + 32);
             const float b1 = x3 * inv * __ldg(k_norm_w + tid + 96);
-            kd[tid + 32] = ult::f32_to_f16(fmaf(b0, cs1.x, -b1 * cs1.y));
-            kd[tid + 96] = ult::f32_to_f16(fmaf(b0, cs1.y,  b1 * cs1.x));
-            vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
-            vd[tid + 96] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 96)));
+            const float rk2 = fmaf(b0, cs1.x, -b1 * cs1.y);
+            const float rk3 = fmaf(b0, cs1.y,  b1 * cs1.x);
+            const float rv2 = ult::bf16_to_f32(__ldg(vh + tid + 32));
+            const float rv3 = ult::bf16_to_f32(__ldg(vh + tid + 96));
+            if constexpr (!Q8Kv) {
+                kd[tid]      = ult::f32_to_f16(rk0);
+                kd[tid + 64] = ult::f32_to_f16(rk1);
+                vd[tid]      = ult::f32_to_f16(rv0);
+                vd[tid + 64] = ult::f32_to_f16(rv1);
+                kd[tid + 32] = ult::f32_to_f16(rk2);
+                kd[tid + 96] = ult::f32_to_f16(rk3);
+                vd[tid + 32] = ult::f32_to_f16(rv2);
+                vd[tid + 96] = ult::f32_to_f16(rv3);
+            } else {
+                const float k_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1))),
+                                          fmaxf(fabsf(ult::finite_or_zero(rk2)), fabsf(ult::finite_or_zero(rk3))));
+                const float v_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1))),
+                                          fmaxf(fabsf(ult::finite_or_zero(rv2)), fabsf(ult::finite_or_zero(rv3))));
+                float inv_k = 0.0f, inv_v = 0.0f;
+                const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                int8_t* kdq = k_cache_q8 + kv_tok_idx * 128;
+                int8_t* vdq = v_cache_q8 + kv_tok_idx * 128;
+                kdq[tid]      = kv_q8_pack_i8(rk0, inv_k);
+                kdq[tid + 64] = kv_q8_pack_i8(rk1, inv_k);
+                vdq[tid]      = kv_q8_pack_i8(rv0, inv_v);
+                vdq[tid + 64] = kv_q8_pack_i8(rv1, inv_v);
+                kdq[tid + 32] = kv_q8_pack_i8(rk2, inv_k);
+                kdq[tid + 96] = kv_q8_pack_i8(rk3, inv_k);
+                vdq[tid + 32] = kv_q8_pack_i8(rv2, inv_v);
+                vdq[tid + 96] = kv_q8_pack_i8(rv3, inv_v);
+                if (tid == 0) {
+                    k_scale_f16[kv_tok_idx] = ks_u;
+                    v_scale_f16[kv_tok_idx] = vs_u;
+                }
+            }
         } else if (head_dim == 64) {
             const float x0 = ult::bf16_to_f32(__ldg(kh + tid));
             const float x1 = ult::bf16_to_f32(__ldg(kh + tid + 32));
@@ -388,10 +427,32 @@ void qk_norm_rope_tree_kv_kernel(
             const float2 cs = __ldg(cs_row + tid);
             const float a0 = x0 * inv * __ldg(k_norm_w + tid);
             const float a1 = x1 * inv * __ldg(k_norm_w + tid + 32);
-            kd[tid]      = ult::f32_to_f16(fmaf(a0, cs.x, -a1 * cs.y));
-            kd[tid + 32] = ult::f32_to_f16(fmaf(a0, cs.y,  a1 * cs.x));
-            vd[tid]      = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid)));
-            vd[tid + 32] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + tid + 32)));
+            const float rk0 = fmaf(a0, cs.x, -a1 * cs.y);
+            const float rk1 = fmaf(a0, cs.y,  a1 * cs.x);
+            const float rv0 = ult::bf16_to_f32(__ldg(vh + tid));
+            const float rv1 = ult::bf16_to_f32(__ldg(vh + tid + 32));
+            if constexpr (!Q8Kv) {
+                kd[tid]      = ult::f32_to_f16(rk0);
+                kd[tid + 32] = ult::f32_to_f16(rk1);
+                vd[tid]      = ult::f32_to_f16(rv0);
+                vd[tid + 32] = ult::f32_to_f16(rv1);
+            } else {
+                const float k_loc = fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1)));
+                const float v_loc = fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1)));
+                float inv_k = 0.0f, inv_v = 0.0f;
+                const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                int8_t* kdq = k_cache_q8 + kv_tok_idx * 64;
+                int8_t* vdq = v_cache_q8 + kv_tok_idx * 64;
+                kdq[tid]      = kv_q8_pack_i8(rk0, inv_k);
+                kdq[tid + 32] = kv_q8_pack_i8(rk1, inv_k);
+                vdq[tid]      = kv_q8_pack_i8(rv0, inv_v);
+                vdq[tid + 32] = kv_q8_pack_i8(rv1, inv_v);
+                if (tid == 0) {
+                    k_scale_f16[kv_tok_idx] = ks_u;
+                    v_scale_f16[kv_tok_idx] = vs_u;
+                }
+            }
         } else {
             float sq = 0.0f;
             for (int i = tid; i < head_dim; i += 32) {
@@ -400,14 +461,45 @@ void qk_norm_rope_tree_kv_kernel(
             }
             sq = ult::warp_reduce_sum(sq);
             const float inv = rsqrtf(sq / static_cast<float>(head_dim) + eps);
-            for (int i = tid; i < half; i += 32) {
-                const float x0 = ult::bf16_to_f32(__ldg(kh + i)) * inv * __ldg(k_norm_w + i);
-                const float x1 = ult::bf16_to_f32(__ldg(kh + i + half)) * inv * __ldg(k_norm_w + i + half);
-                const float2 cs = __ldg(cs_row + i);
-                kd[i]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
-                kd[i + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
-                vd[i]        = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i)));
-                vd[i + half] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i + half)));
+            if constexpr (!Q8Kv) {
+                for (int i = tid; i < half; i += 32) {
+                    const float x0 = ult::bf16_to_f32(__ldg(kh + i)) * inv * __ldg(k_norm_w + i);
+                    const float x1 = ult::bf16_to_f32(__ldg(kh + i + half)) * inv * __ldg(k_norm_w + i + half);
+                    const float2 cs = __ldg(cs_row + i);
+                    kd[i]        = ult::f32_to_f16(fmaf(x0, cs.x, -x1 * cs.y));
+                    kd[i + half] = ult::f32_to_f16(fmaf(x0, cs.y,  x1 * cs.x));
+                    vd[i]        = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i)));
+                    vd[i + half] = ult::f32_to_f16(ult::bf16_to_f32(__ldg(vh + i + half)));
+                }
+            } else {
+                float k_loc = 0.0f, v_loc = 0.0f;
+                for (int i = tid; i < half; i += 32) {
+                    const float x0 = ult::bf16_to_f32(__ldg(kh + i)) * inv * __ldg(k_norm_w + i);
+                    const float x1 = ult::bf16_to_f32(__ldg(kh + i + half)) * inv * __ldg(k_norm_w + i + half);
+                    const float2 cs = __ldg(cs_row + i);
+                    k_loc = fmaxf(k_loc, fmaxf(fabsf(ult::finite_or_zero(fmaf(x0, cs.x, -x1 * cs.y))),
+                                               fabsf(ult::finite_or_zero(fmaf(x0, cs.y,  x1 * cs.x)))));
+                    v_loc = fmaxf(v_loc, fmaxf(fabsf(ult::finite_or_zero(ult::bf16_to_f32(__ldg(vh + i)))),
+                                               fabsf(ult::finite_or_zero(ult::bf16_to_f32(__ldg(vh + i + half))))));
+                }
+                float inv_k = 0.0f, inv_v = 0.0f;
+                const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                int8_t* kdq = k_cache_q8 + kv_tok_idx * head_dim;
+                int8_t* vdq = v_cache_q8 + kv_tok_idx * head_dim;
+                for (int i = tid; i < half; i += 32) {
+                    const float x0 = ult::bf16_to_f32(__ldg(kh + i)) * inv * __ldg(k_norm_w + i);
+                    const float x1 = ult::bf16_to_f32(__ldg(kh + i + half)) * inv * __ldg(k_norm_w + i + half);
+                    const float2 cs = __ldg(cs_row + i);
+                    kdq[i]        = kv_q8_pack_i8(fmaf(x0, cs.x, -x1 * cs.y), inv_k);
+                    kdq[i + half] = kv_q8_pack_i8(fmaf(x0, cs.y,  x1 * cs.x), inv_k);
+                    vdq[i]        = kv_q8_pack_i8(ult::bf16_to_f32(__ldg(vh + i)), inv_v);
+                    vdq[i + half] = kv_q8_pack_i8(ult::bf16_to_f32(__ldg(vh + i + half)), inv_v);
+                }
+                if (tid == 0) {
+                    k_scale_f16[kv_tok_idx] = ks_u;
+                    v_scale_f16[kv_tok_idx] = vs_u;
+                }
             }
         }
     }
@@ -453,12 +545,16 @@ __device__ __forceinline__ float subwarp16_reduce_sum_tree(float v) {
     return v;
 }
 
-template <int HD>
+template <int HD, bool Q8Kv = false>
 __global__ __launch_bounds__(256, (HD == 128) ? 2 : 4)
 void gqa_tree_f16_q8_1_kernel(
     const uint16_t*       __restrict__ q_bf16,
     const uint16_t*       __restrict__ k_cache_f16,
     const uint16_t*       __restrict__ v_cache_f16,
+    const int8_t*         __restrict__ k_cache_q8,
+    const int8_t*         __restrict__ v_cache_q8,
+    const uint16_t*       __restrict__ k_scale_f16,
+    const uint16_t*       __restrict__ v_scale_f16,
     const uint16_t*       __restrict__ attn_gate_bf16,
     BlockQ8_1*            __restrict__ out_q8,
     const DeviceTreeMeta* __restrict__ d_meta,
@@ -508,9 +604,14 @@ void gqa_tree_f16_q8_1_kernel(
     __syncthreads();
 
     const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(HD);
-    const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
-    const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+    const size_t kv_tok_base  = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
+    const size_t kv_head_base = kv_tok_base * static_cast<size_t>(HD);
+    const uint2* k_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
+    const uint2* v_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+    const uint32_t* k_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(k_cache_q8 + kv_head_base) : nullptr;
+    const uint32_t* v_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(v_cache_q8 + kv_head_base) : nullptr;
+    const uint16_t* k_sc_head = Q8Kv ? (k_scale_f16 + kv_tok_base) : nullptr;
+    const uint16_t* v_sc_head = Q8Kv ? (v_scale_f16 + kv_tok_base) : nullptr;
 
     for (int sid = 0; sid < active; ++sid) {
         const int lo = t_start + sid * chunk;
@@ -530,34 +631,47 @@ void gqa_tree_f16_q8_1_kernel(
                     : (base_pos + static_cast<int>(d_meta->path_slot[m][t - base_pos]));
                 const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
                 const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lid;
-                const uint2 ku = __ldg(k_u2 + u2_off);
-                const uint2 vu = __ldg(v_u2 + u2_off);
-                const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
-                const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
-                const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
-                const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
-                const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
-                const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
-                const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
-                const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+                float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
+                float k_sc = 1.0f, v_sc = 1.0f;
+                if constexpr (!Q8Kv) {
+                    const uint2 ku = __ldg(k_u2 + u2_off);
+                    const uint2 vu = __ldg(v_u2 + u2_off);
+                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                    kx0 = __low2float(kh0); ky0 = __high2float(kh0);
+                    kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                    vx0 = __low2float(vh0); vy0 = __high2float(vh0);
+                    vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+                } else {
+                    const float4 kf = kv_q8_unpack_f4_raw(__ldg(k_u1 + u2_off));
+                    const float4 vf = kv_q8_unpack_f4_raw(__ldg(v_u1 + u2_off));
+                    kx0 = kf.x; ky0 = kf.y; kx1 = kf.z; ky1 = kf.w;
+                    vx0 = vf.x; vy0 = vf.y; vx1 = vf.z; vy1 = vf.w;
+                    k_sc = ult::f16_to_f32(__ldg(k_sc_head + rs));
+                    v_sc = ult::f16_to_f32(__ldg(v_sc_head + rs));
+                }
 
                 float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-                dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+                dot = ult::finite_or_zero(Q8Kv ? (ult::warp_reduce_sum(dot) * k_sc) : ult::warp_reduce_sum(dot));
                 if (dot > m_val) {
                     const float a = __expf(m_val - dot);
                     l_val = fmaf(l_val, a, 1.0f);
                     m_val = dot;
-                    o0 = fmaf(o0, a, vx0);
-                    o1 = fmaf(o1, a, vy0);
-                    o2 = fmaf(o2, a, vx1);
-                    o3 = fmaf(o3, a, vy1);
+                    const float sv = Q8Kv ? v_sc : 1.0f;
+                    o0 = fmaf(o0, a, sv * vx0);
+                    o1 = fmaf(o1, a, sv * vy0);
+                    o2 = fmaf(o2, a, sv * vx1);
+                    o3 = fmaf(o3, a, sv * vy1);
                 } else {
                     const float p = __expf(dot - m_val);
                     l_val += p;
-                    o0 = fmaf(p, vx0, o0);
-                    o1 = fmaf(p, vy0, o1);
-                    o2 = fmaf(p, vx1, o2);
-                    o3 = fmaf(p, vy1, o3);
+                    const float pv = Q8Kv ? (p * v_sc) : p;
+                    o0 = fmaf(pv, vx0, o0);
+                    o1 = fmaf(pv, vy0, o1);
+                    o2 = fmaf(pv, vx1, o2);
+                    o3 = fmaf(pv, vy1, o3);
                 }
             }
             reinterpret_cast<float4*>(s_acc[wid])[lid] = make_float4(o0, o1, o2, o3);
@@ -594,41 +708,53 @@ void gqa_tree_f16_q8_1_kernel(
                 const bool valid = (t < hi);
                 float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
                 float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
+                float k_sc = 1.0f, v_sc = 1.0f;
                 if (valid) {
                     const int slot_pos = (t < base_pos)
                         ? t
                         : (base_pos + static_cast<int>(d_meta->path_slot[m][t - base_pos]));
                     const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
                     const size_t u2_off = static_cast<size_t>(rs) * kU2Row + sl;
-                    const uint2 ku = __ldg(k_u2 + u2_off);
-                    const uint2 vu = __ldg(v_u2 + u2_off);
-                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
-                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
-                    kx0 = __low2float(kh0); ky0 = __high2float(kh0);
-                    kx1 = __low2float(kh1); ky1 = __high2float(kh1);
-                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
-                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
-                    vx0 = __low2float(vh0); vy0 = __high2float(vh0);
-                    vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+                    if constexpr (!Q8Kv) {
+                        const uint2 ku = __ldg(k_u2 + u2_off);
+                        const uint2 vu = __ldg(v_u2 + u2_off);
+                        const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                        const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                        kx0 = __low2float(kh0); ky0 = __high2float(kh0);
+                        kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+                        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                        vx0 = __low2float(vh0); vy0 = __high2float(vh0);
+                        vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+                    } else {
+                        const float4 kf = kv_q8_unpack_f4_raw(__ldg(k_u1 + u2_off));
+                        const float4 vf = kv_q8_unpack_f4_raw(__ldg(v_u1 + u2_off));
+                        kx0 = kf.x; ky0 = kf.y; kx1 = kf.z; ky1 = kf.w;
+                        vx0 = vf.x; vy0 = vf.y; vx1 = vf.z; vy1 = vf.w;
+                        k_sc = ult::f16_to_f32(__ldg(k_sc_head + rs));
+                        v_sc = ult::f16_to_f32(__ldg(v_sc_head + rs));
+                    }
                 }
                 float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-                dot = ult::finite_or_zero(subwarp16_reduce_sum_tree(dot));
+                dot = ult::finite_or_zero(Q8Kv ? (subwarp16_reduce_sum_tree(dot) * k_sc) : subwarp16_reduce_sum_tree(dot));
                 if (valid) {
                     if (dot > m_val) {
                         const float a = __expf(m_val - dot);
                         l_val = fmaf(l_val, a, 1.0f);
                         m_val = dot;
-                        o0 = fmaf(o0, a, vx0);
-                        o1 = fmaf(o1, a, vy0);
-                        o2 = fmaf(o2, a, vx1);
-                        o3 = fmaf(o3, a, vy1);
+                        const float sv = Q8Kv ? v_sc : 1.0f;
+                        o0 = fmaf(o0, a, sv * vx0);
+                        o1 = fmaf(o1, a, sv * vy0);
+                        o2 = fmaf(o2, a, sv * vx1);
+                        o3 = fmaf(o3, a, sv * vy1);
                     } else {
                         const float p = __expf(dot - m_val);
                         l_val += p;
-                        o0 = fmaf(p, vx0, o0);
-                        o1 = fmaf(p, vy0, o1);
-                        o2 = fmaf(p, vx1, o2);
-                        o3 = fmaf(p, vy1, o3);
+                        const float pv = Q8Kv ? (p * v_sc) : p;
+                        o0 = fmaf(pv, vx0, o0);
+                        o1 = fmaf(pv, vy0, o1);
+                        o2 = fmaf(pv, vx1, o2);
+                        o3 = fmaf(pv, vy1, o3);
                     }
                 }
             }
@@ -831,8 +957,37 @@ void launch_qk_norm_rope_tree_kv(
     int                   kv_ring_mask
 ) {
     const int gx = (n_q + n_kv + 7) / 8;
-    qk_norm_rope_tree_kv_kernel<<<dim3(gx, M), 256, 0, s>>>(
-        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache, d_meta, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
+    qk_norm_rope_tree_kv_kernel<false><<<dim3(gx, M), 256, 0, s>>>(
+        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache,
+        nullptr, nullptr, nullptr, nullptr, d_meta, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
+}
+
+void launch_qk_norm_rope_tree_kv_q8(
+    uint16_t*             q_bf16,
+    const uint16_t*       k_bf16,
+    const uint16_t*       v_bf16,
+    const float*          q_norm,
+    const float*          k_norm,
+    const float2*         rope_lut,
+    int8_t*               k_cache_q8,
+    int8_t*               v_cache_q8,
+    uint16_t*             k_scale,
+    uint16_t*             v_scale,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    float                 eps,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
+) {
+    const int gx = (n_q + n_kv + 7) / 8;
+    qk_norm_rope_tree_kv_kernel<true><<<dim3(gx, M), 256, 0, s>>>(
+        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, nullptr, nullptr,
+        k_cache_q8, v_cache_q8, k_scale, v_scale, d_meta, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
 }
 
 bool launch_gqa_tree_f16_q8_1(
@@ -856,13 +1011,48 @@ bool launch_gqa_tree_f16_q8_1(
     if (M <= 0 || n_q <= 0 || n_kv <= 0) return false;
     if (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) != 0u) return false;
     if (hd == 64) {
-        gqa_tree_f16_q8_1_kernel<64><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        gqa_tree_f16_q8_1_kernel<64, false><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     } else if (hd == 128) {
-        enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128>));
-        gqa_tree_f16_q8_1_kernel<128><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, false>));
+        gqa_tree_f16_q8_1_kernel<128, false><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        return true;
+    }
+    return false;
+}
+
+bool launch_gqa_tree_q8_q8_1(
+    const uint16_t*       q_bf16,
+    const int8_t*         k_cache_q8,
+    const int8_t*         v_cache_q8,
+    const uint16_t*       k_scale,
+    const uint16_t*       v_scale,
+    const uint16_t*       attn_gate_bf16,
+    BlockQ8_1*            out_q8,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    int                   swa_window,
+    float                 scale,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
+) {
+    if (M <= 0 || n_q <= 0 || n_kv <= 0 || !k_scale || !v_scale) return false;
+    if (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) != 0u) return false;
+    if (hd == 64) {
+        gqa_tree_f16_q8_1_kernel<64, true><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        return true;
+    } else if (hd == 128) {
+        enable_max_smem_carveout_once_t<1>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128, true>));
+        gqa_tree_f16_q8_1_kernel<128, true><<<dim3(n_q, M), 256, 0, s>>>(
+            q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     }
     return false;
@@ -877,12 +1067,16 @@ bool launch_gqa_tree_f16_q8_1(
  * ========================================================================= */
 namespace {
 
-template <int HD, int G, int MT>
-__global__ __launch_bounds__(256, (HD == 64 && MT == 4) ? 3 : 2)
+template <int HD, int G, int MT, bool Q8Kv = false>
+__global__ __launch_bounds__(256, (HD == 64 && MT == 4 && !Q8Kv) ? 3 : 2)
 void gqa_tree_splitk_stage1_kernel(
     const uint16_t*       __restrict__ q_bf16,
     const uint16_t*       __restrict__ k_cache_f16,
     const uint16_t*       __restrict__ v_cache_f16,
+    const int8_t*         __restrict__ k_cache_q8,
+    const int8_t*         __restrict__ v_cache_q8,
+    const uint16_t*       __restrict__ k_scale_f16,
+    const uint16_t*       __restrict__ v_scale_f16,
     const uint16_t*       __restrict__ attn_gate_bf16,
     BlockQ8_1*            __restrict__ out_q8,
     float*                __restrict__ part_acc,
@@ -902,19 +1096,25 @@ void gqa_tree_splitk_stage1_kernel(
     static_assert((HD == 64 || HD == 128) && (G % 2) == 0 && G * MT <= 16, "Invalid Stage 1 config");
     constexpr int kParts  = (HD == 64) ? 16 : 8;
     constexpr int kU2Row  = HD / 4;
-    constexpr int kRing   = (HD == 64) ? 32 : 16; /* ring bytes = 4 * kRing * kU2Row * 4 = 8,192 B */
+    constexpr int kRing   = (HD == 64) ? 32 : 16; /* F16 ring = 8,192 B; Q8_0 ring = 4,096 B + 128 B = 4,224 B */
     constexpr int kPairs  = G * MT;
     constexpr int kSubMax = (HD == 64) ? 1 : 0;
 
     __shared__ alignas(16) float s_q[MT][G][HD];
     __shared__ union {
-        alignas(16) float s_acc[2][kParts][HD]; /* 2 * kParts * HD * 4 = 8,192 B == ring! */
+        alignas(16) float s_acc[2][kParts][HD]; /* 2 * kParts * HD * 4 = 8,192 B */
         struct {
             uint32_t kx[kRing][kU2Row];
             uint32_t ky[kRing][kU2Row];
             uint32_t vx[kRing][kU2Row];
             uint32_t vy[kRing][kU2Row];
         } ring;
+        struct {
+            uint32_t kq[kRing][kU2Row];
+            uint32_t vq[kRing][kU2Row];
+            uint16_t ks[kRing];
+            uint16_t vs[kRing];
+        } q8_ring;
     } u_smem;
     __shared__ float s_m[2][kParts];
     __shared__ float s_l[2][kParts];
@@ -1028,9 +1228,14 @@ void gqa_tree_splitk_stage1_kernel(
     __syncthreads();
 
     const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(HD);
-    const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
-    const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+    const size_t kv_tok_base  = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
+    const size_t kv_head_base = kv_tok_base * static_cast<size_t>(HD);
+    const uint2* k_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
+    const uint2* v_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+    const uint32_t* k_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(k_cache_q8 + kv_head_base) : nullptr;
+    const uint32_t* v_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(v_cache_q8 + kv_head_base) : nullptr;
+    const uint16_t* k_sc_head = Q8Kv ? (k_scale_f16 + kv_tok_base) : nullptr;
+    const uint16_t* v_sc_head = Q8Kv ? (v_scale_f16 + kv_tok_base) : nullptr;
 
     /* Warp-sharded (m_own, l_own): lane lane_grp owns pair p == lane_grp. */
     float o0[kPairs], o1[kPairs], o2[kPairs], o3[kPairs];
@@ -1041,21 +1246,22 @@ void gqa_tree_splitk_stage1_kernel(
     float m_own = -FLT_MAX;
     float l_own = 0.0f;
 
-    auto reduce_dot = [&](float v) -> float {
+    auto reduce_dot_raw = [&](float v) -> float {
         if constexpr (HD == 128) {
-            return ult::finite_or_zero(ult::warp_reduce_sum(v));
+            return ult::warp_reduce_sum(v);
         } else {
-            return ult::finite_or_zero(subwarp16_reduce_sum_tree(v));
+            return subwarp16_reduce_sum_tree(v);
         }
     };
 
     auto update_one_pair = [&](int i, int g, bool valid,
                                float kx0, float ky0, float kx1, float ky1,
-                               float vx0, float vy0, float vx1, float vy1) {
+                               float vx0, float vy0, float vx1, float vy1,
+                               float k_sc = 1.0f, float v_sc = 1.0f) {
         const int p = i * G + g;
         const float4 qv = reinterpret_cast<const float4*>(s_q[i][g])[lane_u2];
         float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-        dot = reduce_dot(dot);
+        dot = ult::finite_or_zero(Q8Kv ? (reduce_dot_raw(dot) * k_sc) : reduce_dot_raw(dot));
         const int src_lane = (HD == 128) ? p : ((sub << 4) | p);
         const float cur_m = __shfl_sync(0xffffffffu, m_own, src_lane);
         if (valid) {
@@ -1065,19 +1271,21 @@ void gqa_tree_splitk_stage1_kernel(
                     l_own = fmaf(l_own, a, 1.0f);
                     m_own = dot;
                 }
-                o0[p] = fmaf(o0[p], a, vx0);
-                o1[p] = fmaf(o1[p], a, vy0);
-                o2[p] = fmaf(o2[p], a, vx1);
-                o3[p] = fmaf(o3[p], a, vy1);
+                const float sv = Q8Kv ? v_sc : 1.0f;
+                o0[p] = fmaf(o0[p], a, sv * vx0);
+                o1[p] = fmaf(o1[p], a, sv * vy0);
+                o2[p] = fmaf(o2[p], a, sv * vx1);
+                o3[p] = fmaf(o3[p], a, sv * vy1);
             } else {
                 const float pr = __expf(dot - cur_m);
                 if (lane_grp == p) {
                     l_own += pr;
                 }
-                o0[p] = fmaf(pr, vx0, o0[p]);
-                o1[p] = fmaf(pr, vy0, o1[p]);
-                o2[p] = fmaf(pr, vx1, o2[p]);
-                o3[p] = fmaf(pr, vy1, o3[p]);
+                const float pv = Q8Kv ? (pr * v_sc) : pr;
+                o0[p] = fmaf(pv, vx0, o0[p]);
+                o1[p] = fmaf(pv, vy0, o1[p]);
+                o2[p] = fmaf(pv, vx1, o2[p]);
+                o3[p] = fmaf(pv, vy1, o3[p]);
             }
         }
     };
@@ -1093,6 +1301,15 @@ void gqa_tree_splitk_stage1_kernel(
         const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
         vx0 = __low2float(vh0); vy0 = __high2float(vh0);
         vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+    };
+
+    auto unpack_kv_q8 = [](uint32_t ku, uint32_t vu,
+                           float& kx0, float& ky0, float& kx1, float& ky1,
+                           float& vx0, float& vy0, float& vx1, float& vy1) {
+        const float4 kf = kv_q8_unpack_f4_raw(ku);
+        const float4 vf = kv_q8_unpack_f4_raw(vu);
+        kx0 = kf.x; ky0 = kf.y; kx1 = kf.z; ky1 = kf.w;
+        vx0 = vf.x; vy0 = vf.y; vx1 = vf.z; vy1 = vf.w;
     };
 
     auto run_lockstep_cohort = [&](uint32_t cmask, int lo_c) {
@@ -1113,15 +1330,22 @@ void gqa_tree_splitk_stage1_kernel(
             const int t = t_base + sub;
             float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
             float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+            float k_sc = 1.0f, v_sc = 1.0f;
             const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
             const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
-            unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+            if constexpr (!Q8Kv) {
+                unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+            } else {
+                unpack_kv_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
+                v_sc = ult::f16_to_f32(__ldg(v_sc_head + ts));
+            }
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
                 if (cmask & (1u << i)) {
 #pragma unroll
                     for (int g = 0; g < G; ++g) {
-                        update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1, k_sc, v_sc);
                     }
                 }
             }
@@ -1131,29 +1355,54 @@ void gqa_tree_splitk_stage1_kernel(
             const int t = t_base + sub;
             const bool t_in_prefix = (t < base_pos);
             uint2 pku = make_uint2(0u, 0u), pvu = make_uint2(0u, 0u);
+            uint32_t pk1 = 0u, pv1 = 0u;
+            int pts = 0;
             if (t_in_prefix && t < c_hi_max) {
-                const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-                const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
-                pku = __ldg(k_u2 + u2_off);
-                pvu = __ldg(v_u2 + u2_off);
+                pts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                const size_t u2_off = static_cast<size_t>(pts) * kU2Row + lane_u2;
+                if constexpr (!Q8Kv) {
+                    pku = __ldg(k_u2 + u2_off);
+                    pvu = __ldg(v_u2 + u2_off);
+                } else {
+                    pk1 = __ldg(k_u1 + u2_off);
+                    pv1 = __ldg(v_u1 + u2_off);
+                }
             }
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
                 if (cmask & (1u << i)) {
                     const bool valid = (t < s_hi[i]);
-                    uint2 ku = pku, vu = pvu;
-                    if (valid && !t_in_prefix) {
-                        const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
-                        const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
-                        const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
-                        ku = __ldg(k_u2 + u2_off);
-                        vu = __ldg(v_u2 + u2_off);
-                    }
                     float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
-                    unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                    float k_sc = 1.0f, v_sc = 1.0f;
+                    if constexpr (!Q8Kv) {
+                        uint2 ku = pku, vu = pvu;
+                        if (valid && !t_in_prefix) {
+                            const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
+                            const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
+                            ku = __ldg(k_u2 + u2_off);
+                            vu = __ldg(v_u2 + u2_off);
+                        }
+                        unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                    } else {
+                        uint32_t k1 = pk1, v1 = pv1;
+                        int rs_sc = pts;
+                        if (valid && !t_in_prefix) {
+                            const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
+                            rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const size_t u2_off = static_cast<size_t>(rs_sc) * kU2Row + lane_u2;
+                            k1 = __ldg(k_u1 + u2_off);
+                            v1 = __ldg(v_u1 + u2_off);
+                        }
+                        if (valid) {
+                            k_sc = ult::f16_to_f32(__ldg(k_sc_head + rs_sc));
+                            v_sc = ult::f16_to_f32(__ldg(v_sc_head + rs_sc));
+                        }
+                        unpack_kv_q8(k1, v1, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                    }
 #pragma unroll
                     for (int g = 0; g < G; ++g) {
-                        update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1, k_sc, v_sc);
                     }
                 }
             }
@@ -1170,17 +1419,38 @@ void gqa_tree_splitk_stage1_kernel(
         auto load_ring_half = [&](int half, int t_ld_base) {
             const int r_row = half * kParts + tok_off;
             const int t_ld  = t_ld_base + tok_off;
-            uint2 ku = make_uint2(0u, 0u), vu = make_uint2(0u, 0u);
-            if (t_ld >= 0 && t_ld < shared_end_max) {
-                const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-                const size_t off = static_cast<size_t>(ts) * kU2Row + col;
-                ku = __ldg(k_u2 + off);
-                vu = __ldg(v_u2 + off);
+            if constexpr (!Q8Kv) {
+                uint2 ku = make_uint2(0u, 0u), vu = make_uint2(0u, 0u);
+                if (t_ld >= 0 && t_ld < shared_end_max) {
+                    const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
+                    const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+                    ku = __ldg(k_u2 + off);
+                    vu = __ldg(v_u2 + off);
+                }
+                u_smem.ring.kx[r_row][col] = ku.x;
+                u_smem.ring.ky[r_row][col] = ku.y;
+                u_smem.ring.vx[r_row][col] = vu.x;
+                u_smem.ring.vy[r_row][col] = vu.y;
+            } else {
+                uint32_t k1 = 0u, v1 = 0u;
+                uint16_t ks_u = 0u, vs_u = 0u;
+                if (t_ld >= 0 && t_ld < shared_end_max) {
+                    const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
+                    const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+                    k1 = __ldg(k_u1 + off);
+                    v1 = __ldg(v_u1 + off);
+                    if (col == 0) {
+                        ks_u = __ldg(k_sc_head + ts);
+                        vs_u = __ldg(v_sc_head + ts);
+                    }
+                }
+                u_smem.q8_ring.kq[r_row][col] = k1;
+                u_smem.q8_ring.vq[r_row][col] = v1;
+                if (col == 0) {
+                    u_smem.q8_ring.ks[r_row] = ks_u;
+                    u_smem.q8_ring.vs[r_row] = vs_u;
+                }
             }
-            u_smem.ring.kx[r_row][col] = ku.x;
-            u_smem.ring.ky[r_row][col] = ku.y;
-            u_smem.ring.vx[r_row][col] = vu.x;
-            u_smem.ring.vy[r_row][col] = vu.y;
         };
         if (shared_end_max > lo_min) {
             load_ring_half(0, lo_min);
@@ -1199,15 +1469,23 @@ void gqa_tree_splitk_stage1_kernel(
                         const bool valid  = (t_i < t_end_i);
                         float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
                         float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+                        float k_sc = 1.0f, v_sc = 1.0f;
                         if (valid) {
                             const int r_idx = (half_base + shift_i + part_id) & (kRing - 1);
-                            const uint2 ku = make_uint2(u_smem.ring.kx[r_idx][lane_u2], u_smem.ring.ky[r_idx][lane_u2]);
-                            const uint2 vu = make_uint2(u_smem.ring.vx[r_idx][lane_u2], u_smem.ring.vy[r_idx][lane_u2]);
-                            unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            if constexpr (!Q8Kv) {
+                                const uint2 ku = make_uint2(u_smem.ring.kx[r_idx][lane_u2], u_smem.ring.ky[r_idx][lane_u2]);
+                                const uint2 vu = make_uint2(u_smem.ring.vx[r_idx][lane_u2], u_smem.ring.vy[r_idx][lane_u2]);
+                                unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            } else {
+                                unpack_kv_q8(u_smem.q8_ring.kq[r_idx][lane_u2], u_smem.q8_ring.vq[r_idx][lane_u2],
+                                             kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                                k_sc = ult::f16_to_f32(u_smem.q8_ring.ks[r_idx]);
+                                v_sc = ult::f16_to_f32(u_smem.q8_ring.vs[r_idx]);
+                            }
                         }
 #pragma unroll
                         for (int g = 0; g < G; ++g) {
-                            update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1, k_sc, v_sc);
                         }
                     }
                 }
@@ -1227,15 +1505,22 @@ void gqa_tree_splitk_stage1_kernel(
                     const bool valid = (t >= base_pos && t < hi_i);
                     float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
                     float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+                    float k_sc = 1.0f, v_sc = 1.0f;
                     if (valid) {
                         const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
                         const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
                         const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
-                        unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        if constexpr (!Q8Kv) {
+                            unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        } else {
+                            unpack_kv_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            k_sc = ult::f16_to_f32(__ldg(k_sc_head + rs));
+                            v_sc = ult::f16_to_f32(__ldg(v_sc_head + rs));
+                        }
                     }
 #pragma unroll
                     for (int g = 0; g < G; ++g) {
-                        update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1, k_sc, v_sc);
                     }
                 }
             }
@@ -1447,13 +1732,13 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
-            gqa_tree_splitk_stage1_kernel<64, 2, 4><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
-                q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+            gqa_tree_splitk_stage1_kernel<64, 2, 4, false><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else {
             const int mz = (M + 7) / 8;
-            gqa_tree_splitk_stage1_kernel<64, 2, 8><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
-                q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+            gqa_tree_splitk_stage1_kernel<64, 2, 8, false><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
         gqa_tree_splitk_stage2_q8_1_kernel<64><<<dim3(n_q, M), 64, 0, s>>>(
@@ -1462,8 +1747,8 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     }
     if (hd == 128 && n_q == 16 && n_kv == 4) {
         const int mz = (M + 3) / 4;
-        gqa_tree_splitk_stage1_kernel<128, 4, 4><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+        gqa_tree_splitk_stage1_kernel<128, 4, 4, false><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+            q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
             max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
@@ -1471,6 +1756,65 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     }
     return launch_gqa_tree_f16_q8_1(q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta,
                                     max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
+}
+
+bool launch_gqa_tree_splitk_q8_q8_1(
+    const uint16_t*       q_bf16,
+    const int8_t*         k_cache_q8,
+    const int8_t*         v_cache_q8,
+    const uint16_t*       k_scale,
+    const uint16_t*       v_scale,
+    const uint16_t*       attn_gate_bf16,
+    float*                part_acc,
+    float*                part_m,
+    float*                part_l,
+    BlockQ8_1*            out_q8,
+    const DeviceTreeMeta* d_meta,
+    int                   max_ctx,
+    int                   max_splits,
+    int                   n_q,
+    int                   n_kv,
+    int                   hd,
+    int                   swa_window,
+    float                 scale,
+    int                   M,
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
+) {
+    if (M <= 0 || n_q <= 0 || n_kv <= 0 || !k_scale || !v_scale ||
+        max_splits < kTreeMaxAttnSplits || !part_acc || !part_m || !part_l) {
+        return launch_gqa_tree_q8_q8_1(q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta,
+                                       max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
+    }
+    if (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) != 0u) return false;
+    const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
+    if (hd == 64 && n_q == 16 && n_kv == 8) {
+        if (M <= 4) {
+            gqa_tree_splitk_stage1_kernel<64, 2, 4, true><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else {
+            const int mz = (M + 7) / 8;
+            gqa_tree_splitk_stage1_kernel<64, 2, 8, true><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        }
+        gqa_tree_splitk_stage2_q8_1_kernel<64><<<dim3(n_q, M), 64, 0, s>>>(
+            part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
+        return true;
+    }
+    if (hd == 128 && n_q == 16 && n_kv == 4) {
+        const int mz = (M + 3) / 4;
+        gqa_tree_splitk_stage1_kernel<128, 4, 4, true><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+            q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+            max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
+            part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
+        return true;
+    }
+    return launch_gqa_tree_q8_q8_1(q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, d_meta,
+                                   max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
 }
 
 void launch_commit_tree_conv(
@@ -1610,6 +1954,63 @@ void launch_commit_tree_conv_all(
         d_bx_ptrs, d_state_ptrs, d_cmeta, d_pos, n_conv, H, L);
 }
 
+__global__ __launch_bounds__(128, 4)
+void commit_tree_kv_all_q8_kernel(
+    int8_t* const*          __restrict__ k_ptrs,
+    int8_t* const*          __restrict__ v_ptrs,
+    uint16_t* const*        __restrict__ ks_ptrs,
+    uint16_t* const*        __restrict__ vs_ptrs,
+    const int32_t*          __restrict__ n_kv_arr,
+    const int32_t*          __restrict__ kv_cap_arr,
+    const int32_t*          __restrict__ kv_mask_arr,
+    const DeviceCommitMeta* __restrict__ d_cmeta,
+    int                                  n_attn,
+    int                                  max_ctx,
+    int                                  hd
+) {
+    if (!d_cmeta) return;
+    const int a = static_cast<int>(blockIdx.y);
+    if (a >= n_attn) return;
+    const int n_kv = n_kv_arr[a];
+    const int kv_cap = kv_cap_arr ? kv_cap_arr[a] : max_ctx;
+    const int kv_mask = kv_mask_arr ? kv_mask_arr[a] : 0;
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const int row_elems = n_kv * hd;
+    const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (idx >= row_elems) return;
+    int8_t* k_cache = k_ptrs[a];
+    int8_t* v_cache = v_ptrs[a];
+    uint16_t* k_scale = ks_ptrs[a];
+    uint16_t* v_scale = vs_ptrs[a];
+    if (!k_cache || !v_cache || !k_scale || !v_scale) return;
+    const int base_pos = d_cmeta->base_pos;
+    const int accept_k = d_cmeta->accept_k;
+    const int k_lim    = (accept_k > kMaxTreeNodes) ? kMaxTreeNodes : accept_k;
+    if (k_lim <= 0) return;
+    const int kvh  = idx / hd;
+    const int d_in = idx - kvh * hd;
+    const size_t sc_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
+    const size_t head_base = sc_base * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
+    for (int d = 0; d < k_lim; ++d) {
+        const int node = d_cmeta->win_path[d];
+        if (node == d || node < 0 || node >= kMaxTreeNodes) continue;
+        const int dst_pos = base_pos + d;
+        const int src_pos = base_pos + node;
+        if (dst_pos >= 0 && dst_pos < max_ctx && src_pos >= 0 && src_pos < max_ctx) {
+            const int dst_slot = kv_mask ? (dst_pos & kv_mask) : dst_pos;
+            const int src_slot = kv_mask ? (src_pos & kv_mask) : src_pos;
+            const size_t dst_off = head_base + static_cast<size_t>(dst_slot) * static_cast<size_t>(hd);
+            const size_t src_off = head_base + static_cast<size_t>(src_slot) * static_cast<size_t>(hd);
+            k_cache[dst_off] = k_cache[src_off];
+            v_cache[dst_off] = v_cache[src_off];
+            if (d_in == 0) {
+                k_scale[sc_base + static_cast<size_t>(dst_slot)] = k_scale[sc_base + static_cast<size_t>(src_slot)];
+                v_scale[sc_base + static_cast<size_t>(dst_slot)] = v_scale[sc_base + static_cast<size_t>(src_slot)];
+            }
+        }
+    }
+}
+
 void launch_commit_tree_kv_all(
     uint16_t* const*        d_k_ptrs,
     uint16_t* const*        d_v_ptrs,
@@ -1627,6 +2028,27 @@ void launch_commit_tree_kv_all(
     const int gx = (max_n_kv * hd + 127) / 128;
     commit_tree_kv_all_kernel<<<dim3(gx, n_attn), 128, 0, s>>>(
         d_k_ptrs, d_v_ptrs, d_n_kv_arr, d_kv_cap_arr, d_kv_mask_arr, d_cmeta, n_attn, max_ctx, hd);
+}
+
+void launch_commit_tree_kv_all_q8(
+    int8_t* const*          d_k_ptrs,
+    int8_t* const*          d_v_ptrs,
+    uint16_t* const*        d_ks_ptrs,
+    uint16_t* const*        d_vs_ptrs,
+    const int32_t*          d_n_kv_arr,
+    const DeviceCommitMeta* d_cmeta,
+    int                     n_attn,
+    int                     max_ctx,
+    int                     max_n_kv,
+    int                     hd,
+    cudaStream_t            s,
+    const int32_t*          d_kv_cap_arr,
+    const int32_t*          d_kv_mask_arr
+) {
+    if (n_attn <= 0 || max_n_kv <= 0 || hd <= 0) return;
+    const int gx = (max_n_kv * hd + 127) / 128;
+    commit_tree_kv_all_q8_kernel<<<dim3(gx, n_attn), 128, 0, s>>>(
+        d_k_ptrs, d_v_ptrs, d_ks_ptrs, d_vs_ptrs, d_n_kv_arr, d_kv_cap_arr, d_kv_mask_arr, d_cmeta, n_attn, max_ctx, hd);
 }
 
 } /* namespace ult::runtime::ops */

@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
             "Usage: ult_run <model.gguf> [--prompt TEXT] [--n-gen N] [--max-ctx N] [--ctx-fill N] [--reps R]\n"
             "               [--eager] [--sync-step] [--verify-parity] [--spec-suffix] [--spec-pulse]\n"
             "               [--verify-spec-parity] [--verify-pulse-parity] [--bench-pulse]\n"
-            "               [--bench-prefill] [--chat] [--temp F] [--top-k K] [--top-p F] [--min-p F]\n"
+            "               [--bench-prefill] [--kv-type f16|q8_0] [--kv-q8] [--chat] [--temp F] [--top-k K] [--top-p F] [--min-p F]\n"
             "               [--repeat-penalty F] [--seed N] [--json PATH]\n");
         return 2;
     }
@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
     bool bench_prefill       = false;
     bool use_chat            = false;
     ult::runtime::SamplerConfig scfg;
+    ult::runtime::KvCacheType kv_type = ult::runtime::KvCacheType::F16;
     std::string json_path;
 
     auto parse_int = [](const char* s, int min_v, int max_v, const char* flag) -> int {
@@ -77,6 +78,14 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--verify-pulse-parity") == 0) verify_pulse_parity = true;
         else if (std::strcmp(argv[i], "--bench-pulse") == 0) bench_pulse = true;
         else if (std::strcmp(argv[i], "--bench-prefill") == 0) bench_prefill = true;
+        else if (std::strcmp(argv[i], "--kv-q8") == 0) kv_type = ult::runtime::KvCacheType::Q8_0;
+        else if (std::strcmp(argv[i], "--kv-type") == 0 && i + 1 < argc) {
+            const std::string kv_s = argv[++i];
+            if (!ult::runtime::parse_kv_cache_type(kv_s, kv_type)) {
+                std::fprintf(stderr, "FATAL: Invalid --kv-type '%s' (expected f16|q8_0)\n", kv_s.c_str());
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--chat") == 0) use_chat = true;
         else if (std::strcmp(argv[i], "--temp") == 0 && i + 1 < argc) scfg.temperature = parse_float(argv[++i], 0.0f, 5.0f, "--temp");
         else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) scfg.top_k = parse_int(argv[++i], 0, 100000, "--top-k");
@@ -95,7 +104,7 @@ int main(int argc, char** argv) {
     if (static_cast<int>(req_ctx) > max_ctx) max_ctx = static_cast<int>(req_ctx);
 
     ult::runtime::LfmRunner runner;
-    if (!runner.load(model_path, max_ctx)) {
+    if (!runner.load(model_path, max_ctx, kv_type)) {
         std::fprintf(stderr, "FATAL: Failed to load %s\n", model_path.c_str());
         return 1;
     }
@@ -111,11 +120,11 @@ int main(int argc, char** argv) {
     std::printf("Model: %s | arch=%s | L=%d H=%d I=%d Q=%d V=%d | VRAM=%.1f MiB | Load=%.1f ms\n",
                 model_path.c_str(), cfg.arch.c_str(), cfg.n_layers, cfg.n_embd, cfg.n_ff,
                 cfg.n_head, cfg.vocab_size, runner.vram_mb(), runner.load_ms());
-    std::printf("Tokenizer: %s (pre=%s, add_bos=%s) | Mode: %s | max_ctx=%d | ctx_fill=%d | n_gen=%d\n",
+    std::printf("Tokenizer: %s (pre=%s, add_bos=%s) | Mode: %s | kv=%s | max_ctx=%d | ctx_fill=%d | n_gen=%d\n",
                 runner.tokenizer().ready() ? "C++20 BPE" : "legacy",
                 runner.tokenizer().pre_type().c_str(),
                 runner.tokenizer().add_bos_default() ? "true" : "false",
-                mode_label, max_ctx, ctx_fill, n_gen);
+                mode_label, ult::runtime::kv_cache_type_name(runner.kv_type()), max_ctx, ctx_fill, n_gen);
     std::printf("===================================================================================\n");
 
     std::string effective_prompt = prompt;
