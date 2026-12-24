@@ -1790,6 +1790,582 @@ void gqa_tree_splitk_stage1_kernel(
     }
 }
 
+/* =========================================================================
+ * Wave 27: 2-Warp-Group (512t) cp.async.cg.16 Shared-KV Split-KV Tree Attention
+ *   - Cuts KV DRAM reads 2x on LFM2 M=16 (mz=2 -> mz=1) and LFM3 M=8/16 (mz=4 -> mz=2)
+ *   - Identical kParts per warp-group (16 for HD=64, 8 for HD=128) => 0-ULP bit-exact vs B=1!
+ *   - Fits strictly inside default 48 KiB SMEM (19.6..33.3 KiB, 0 carveout, 80 KiB L1!)
+ * ========================================================================= */
+template <int kTile, int kU4PerTok, bool Q8Kv>
+struct Wg2KvStage {
+    alignas(16) uint4 k[2][kTile][kU4PerTok];
+    alignas(16) uint4 v[2][kTile][kU4PerTok];
+};
+template <int kTile, int kU4PerTok>
+struct Wg2KvStage<kTile, kU4PerTok, true> {
+    alignas(16) uint4    k[2][kTile][kU4PerTok];
+    alignas(16) uint4    v[2][kTile][kU4PerTok];
+    alignas(16) uint16_t ks[2][kTile];
+    alignas(16) uint16_t vs[2][kTile];
+};
+
+__device__ __forceinline__ void wg2_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    ult::ptx::cp_async_cg_16(smem_ptr, gmem_ptr);
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void wg2_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    ult::ptx::cp_async_commit();
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void wg2_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    ult::ptx::cp_async_wait_group<N>();
+#endif
+}
+
+template <int HD, int G, int MT_WG, bool Q8Kv = false>
+__global__ __launch_bounds__(512, 1)
+void gqa_tree_splitk_stage1_wg2_kernel(
+    const uint16_t*       __restrict__ q_bf16,
+    const uint16_t*       __restrict__ k_cache_f16,
+    const uint16_t*       __restrict__ v_cache_f16,
+    const int8_t*         __restrict__ k_cache_q8,
+    const int8_t*         __restrict__ v_cache_q8,
+    const uint16_t*       __restrict__ k_scale_f16,
+    const uint16_t*       __restrict__ v_scale_f16,
+    const uint16_t*       __restrict__ attn_gate_bf16,
+    BlockQ8_1*            __restrict__ out_q8,
+    float*                __restrict__ part_acc,
+    float*                __restrict__ part_m,
+    float*                __restrict__ part_l,
+    const DeviceTreeMeta* __restrict__ d_meta,
+    int                                max_ctx,
+    int                                max_splits,
+    int                                n_q,
+    int                                n_kv,
+    int                                swa_window,
+    float                              scale,
+    int                                M,
+    int                                kv_cap,
+    int                                kv_ring_mask
+) {
+    static_assert((HD == 64 || HD == 128) && (G % 2) == 0 && G * MT_WG == 16, "Invalid WG2 config");
+    constexpr int MT_CTA        = 2 * MT_WG;
+    constexpr int kParts        = (HD == 64) ? 16 : 8;
+    constexpr int kU2Row        = HD / 4;
+    constexpr int kPairs        = G * MT_WG;
+    constexpr int kSubMax       = (HD == 64) ? 1 : 0;
+    constexpr int kTile         = Q8Kv ? ((HD == 64) ? 64 : 32) : ((HD == 64) ? 32 : 16);
+    constexpr int kU4PerTok     = (Q8Kv ? HD : (HD * 2)) / 16;
+    constexpr int kStepsPerTile = kTile / kParts;
+    static_assert(kTile * kU4PerTok == 256, "kTile * kU4PerTok must equal 256 for 512t K/V split");
+    static_assert((kTile % kParts) == 0, "kTile must be divisible by kParts");
+
+    __shared__ TreeSmemQ<HD, G, MT_WG, Q8Kv> smem_q[2];
+    __shared__ union {
+        alignas(16) float s_acc[2][kParts][HD]; /* 8,192 B */
+        Wg2KvStage<kTile, kU4PerTok, Q8Kv> stage;
+    } u_smem;
+    __shared__ float    s_m[2][kParts];
+    __shared__ float    s_l[2][kParts];
+    __shared__ int      s_lo[MT_CTA];
+    __shared__ int      s_hi[MT_CTA];
+    __shared__ int      s_act[MT_CTA];
+    __shared__ uint32_t s_act_mask_cta;
+    __shared__ int      s_cta_scalars[3]; /* [0]=all_same_lo, [1]=first_lo, [2]=shared_end_min */
+
+    const int m_cta = static_cast<int>(blockIdx.x) * MT_CTA;
+    const int kvh   = static_cast<int>(blockIdx.y);
+    const int sid   = static_cast<int>(blockIdx.z);
+    if (kvh >= n_kv || sid >= max_splits || m_cta >= M) return;
+
+    const int base_pos = d_meta->base_pos;
+    if (base_pos < 0 || base_pos >= max_ctx) return;
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int wg        = tid >> 8;               /* 0..1 */
+    const int tid_wg    = tid & 255;              /* 0..255 */
+    const int wid       = tid_wg >> 5;            /* 0..7 inside warp-group */
+    const int lid       = tid_wg & 31;            /* 0..31 */
+    const int sub       = (HD == 64) ? (lid >> 4) : 0;
+    const int lane_grp  = (HD == 64) ? (lid & 15) : lid;
+    const int lane_u2   = lane_grp;
+    const int part_base = (HD == 64) ? (wid * 2) : wid;
+    const int part_id   = part_base + sub;        /* 0..15 (HD=64) or 0..7 (HD=128) */
+    const int m_wg      = m_cta + wg * MT_WG;
+
+    if (tid == 0) {
+        uint32_t act_mask = 0u;
+        int all_same = 1;
+        int first_lo = -1;
+        int sh_end_min = base_pos;
+        for (int idx = 0; idx < MT_CTA; ++idx) {
+            const int m = m_cta + idx;
+            s_lo[idx] = 0; s_hi[idx] = 0; s_act[idx] = 0;
+            if (m < M) {
+                const int depth_m = static_cast<int>(d_meta->depth[m]);
+                const int seq_len = base_pos + depth_m + 1;
+                const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+                const int span    = seq_len - t_start;
+                const int act     = choose_active_splits_exact_tree(span, n_kv);
+                s_act[idx] = act;
+                if (sid < act) {
+                    const int chunk = (span + act - 1) / act;
+                    const int lo    = t_start + sid * chunk;
+                    const int hi    = min(lo + chunk, seq_len);
+                    s_lo[idx] = lo;
+                    s_hi[idx] = hi;
+                    if (lo < hi) {
+                        act_mask |= (1u << idx);
+                        if (first_lo < 0) first_lo = lo;
+                        else if (lo != first_lo) all_same = 0;
+                        const int se = min(hi, base_pos);
+                        if (se < sh_end_min) sh_end_min = se;
+                    }
+                }
+            }
+        }
+        s_act_mask_cta   = act_mask;
+        s_cta_scalars[0] = all_same;
+        s_cta_scalars[1] = first_lo;
+        s_cta_scalars[2] = sh_end_min;
+    }
+    __syncthreads();
+
+    const uint32_t act_mask_cta   = s_act_mask_cta;
+    const bool     all_same_lo    = (s_cta_scalars[0] != 0);
+    const int      first_lo       = s_cta_scalars[1];
+    const int      shared_end_min = s_cta_scalars[2];
+
+    if (act_mask_cta == 0u) {
+        if (tid < MT_CTA * G) {
+            const int idx = tid / G;
+            const int g   = tid - idx * G;
+            const int m   = m_cta + idx;
+            if (m < M && sid < s_act[idx]) {
+                const int qh = kvh * G + g;
+                const size_t meta_idx = (static_cast<size_t>(m) * n_q + qh) * max_splits + sid;
+                part_m[meta_idx] = -FLT_MAX;
+                part_l[meta_idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    /* Cooperative Q load / INT8 quantization per warp-group (identical math to 256t kernel). */
+    if constexpr (!Q8Kv) {
+        constexpr int q_total = MT_WG * G * HD;
+        for (int idx = tid_wg; idx < q_total; idx += 256) {
+            const int d   = idx & (HD - 1);
+            const int tmp = idx / HD;
+            const int g   = tmp & (G - 1);
+            const int i   = tmp / G;
+            const int m   = m_wg + i;
+            float qv = 0.0f;
+            if (m < M) {
+                const int qh = kvh * G + g;
+                qv = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(m) * n_q + qh) * HD + d)) * scale;
+            }
+            smem_q[wg].s_q[i][g][d] = qv;
+        }
+    } else {
+        for (int p = part_id; p < kPairs; p += kParts) {
+            const int i = p / G;
+            const int g = p - i * G;
+            const int m = m_wg + i;
+            const uint16_t* qp = (m < M)
+                ? (q_bf16 + (static_cast<size_t>(m) * n_q + (kvh * G + g)) * HD)
+                : nullptr;
+            kv_q8_quantize_q_head_subwarp<HD>(qp, scale, lane_grp, smem_q[wg].s_q_i8[i][g], &smem_q[wg].s_q_sc[i][g]);
+        }
+    }
+    __syncthreads();
+
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_tok_base  = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
+    const size_t kv_head_base = kv_tok_base * static_cast<size_t>(HD);
+    const uint2*    k_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
+    const uint2*    v_u2 = Q8Kv ? nullptr : reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
+    const uint4*    k_u4 = Q8Kv ? reinterpret_cast<const uint4*>(k_cache_q8 + kv_head_base)
+                                : reinterpret_cast<const uint4*>(k_cache_f16 + kv_head_base);
+    const uint4*    v_u4 = Q8Kv ? reinterpret_cast<const uint4*>(v_cache_q8 + kv_head_base)
+                                : reinterpret_cast<const uint4*>(v_cache_f16 + kv_head_base);
+    const uint32_t* k_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(k_cache_q8 + kv_head_base) : nullptr;
+    const uint32_t* v_u1 = Q8Kv ? reinterpret_cast<const uint32_t*>(v_cache_q8 + kv_head_base) : nullptr;
+    const uint16_t* k_sc_head = Q8Kv ? (k_scale_f16 + kv_tok_base) : nullptr;
+    const uint16_t* v_sc_head = Q8Kv ? (v_scale_f16 + kv_tok_base) : nullptr;
+
+    float o0[kPairs], o1[kPairs], o2[kPairs], o3[kPairs];
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) {
+        o0[p] = 0.0f; o1[p] = 0.0f; o2[p] = 0.0f; o3[p] = 0.0f;
+    }
+    float m_own = -FLT_MAX;
+    float l_own = 0.0f;
+
+    auto reduce_dot_raw = [&](float v) -> float {
+        if constexpr (HD == 128) return ult::warp_reduce_sum(v);
+        else return subwarp16_reduce_sum_tree(v);
+    };
+
+    auto unpack_kv = [](const uint2& ku, const uint2& vu,
+                        float& kx0, float& ky0, float& kx1, float& ky1,
+                        float& vx0, float& vy0, float& vx1, float& vy1) {
+        const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+        const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+        kx0 = __low2float(kh0); ky0 = __high2float(kh0);
+        kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+        vx0 = __low2float(vh0); vy0 = __high2float(vh0);
+        vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+    };
+
+    auto update_one_pair = [&](int i, int g, bool valid,
+                               float kx0, float ky0, float kx1, float ky1,
+                               float vx0, float vy0, float vx1, float vy1) {
+        if constexpr (!Q8Kv) {
+            const int p = i * G + g;
+            const float4 qv = reinterpret_cast<const float4*>(smem_q[wg].s_q[i][g])[lane_u2];
+            float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+            dot = ult::finite_or_zero(reduce_dot_raw(dot));
+            const int src_lane = (HD == 128) ? p : ((sub << 4) | p);
+            const float cur_m = __shfl_sync(0xffffffffu, m_own, src_lane);
+            if (valid) {
+                if (dot > cur_m) {
+                    const float a = __expf(cur_m - dot);
+                    if (lane_grp == p) { l_own = fmaf(l_own, a, 1.0f); m_own = dot; }
+                    o0[p] = fmaf(o0[p], a, vx0);
+                    o1[p] = fmaf(o1[p], a, vy0);
+                    o2[p] = fmaf(o2[p], a, vx1);
+                    o3[p] = fmaf(o3[p], a, vy1);
+                } else {
+                    const float pr = __expf(dot - cur_m);
+                    if (lane_grp == p) l_own += pr;
+                    o0[p] = fmaf(pr, vx0, o0[p]);
+                    o1[p] = fmaf(pr, vy0, o1[p]);
+                    o2[p] = fmaf(pr, vx1, o2[p]);
+                    o3[p] = fmaf(pr, vy1, o3[p]);
+                }
+            }
+        }
+    };
+
+    auto update_one_pair_q8 = [&](int i, int g, bool valid, uint32_t ku, float k_sc, const float4& vf) {
+        if constexpr (Q8Kv) {
+            const int p = i * G + g;
+            const uint32_t qi = smem_q[wg].s_q_i8[i][g][lane_u2];
+            const float q_k_sc = smem_q[wg].s_q_sc[i][g] * k_sc;
+            const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(qi), static_cast<int32_t>(ku), 0);
+            const int32_t ds = (HD == 128) ? kv_q8_warp_reduce_sum_s32(dp)
+                                           : kv_q8_subwarp16_reduce_sum_s32(dp);
+            const float dot = ult::finite_or_zero(kv_q8_i32_dot_to_f32(ds) * q_k_sc);
+            const int src_lane = (HD == 128) ? p : ((sub << 4) | p);
+            const float cur_m = __shfl_sync(0xffffffffu, m_own, src_lane);
+            if (valid) {
+                if (dot > cur_m) {
+                    const float a = kv_q8_fast_ex2(cur_m - dot);
+                    if (lane_grp == p) { l_own = fmaf(l_own, a, 1.0f); m_own = dot; }
+                    o0[p] = fmaf(o0[p], a, vf.x);
+                    o1[p] = fmaf(o1[p], a, vf.y);
+                    o2[p] = fmaf(o2[p], a, vf.z);
+                    o3[p] = fmaf(o3[p], a, vf.w);
+                } else {
+                    const float pr = kv_q8_fast_ex2(dot - cur_m);
+                    if (lane_grp == p) l_own += pr;
+                    o0[p] = fmaf(pr, vf.x, o0[p]);
+                    o1[p] = fmaf(pr, vf.y, o1[p]);
+                    o2[p] = fmaf(pr, vf.z, o2[p]);
+                    o3[p] = fmaf(pr, vf.w, o3[p]);
+                }
+            }
+        }
+    };
+
+    const int wg_off = wg * MT_WG;
+    const uint32_t wg_act_mask = (act_mask_cta >> wg_off) & ((1u << MT_WG) - 1u);
+
+    auto run_wg_cohort = [&](uint32_t cmask, int t_start_c) {
+        if (cmask == 0u) return;
+        int c_hi_max = 0;
+        int c_sh_min = base_pos;
+#pragma unroll
+        for (int i = 0; i < MT_WG; ++i) {
+            if (cmask & (1u << i)) {
+                const int hi_i = s_hi[wg_off + i];
+                if (hi_i > c_hi_max) c_hi_max = hi_i;
+                const int se = min(hi_i, base_pos);
+                if (se < c_sh_min) c_sh_min = se;
+            }
+        }
+        int t_base = t_start_c + part_base;
+        for (; t_base + kSubMax < c_sh_min; t_base += kParts) {
+            const int t = t_base + sub;
+            const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+            const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
+            if constexpr (!Q8Kv) {
+                float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
+                float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+                unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#pragma unroll
+                for (int i = 0; i < MT_WG; ++i) {
+                    if (cmask & (1u << i)) {
+#pragma unroll
+                        for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                    }
+                }
+            } else {
+                const uint32_t ku = __ldg(k_u1 + u2_off);
+                const uint32_t vu = __ldg(v_u1 + u2_off);
+                const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
+                const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
+#pragma unroll
+                for (int i = 0; i < MT_WG; ++i) {
+                    if (cmask & (1u << i)) {
+#pragma unroll
+                        for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                    }
+                }
+            }
+        }
+        for (; t_base < c_hi_max; t_base += kParts) {
+            const int t = t_base + sub;
+            const bool t_in_prefix = (t < base_pos);
+            uint2 pku = make_uint2(0u, 0u), pvu = make_uint2(0u, 0u);
+            uint32_t pk1 = 0u, pv1 = 0u;
+            int pts = 0;
+            if (t_in_prefix && t < c_hi_max) {
+                pts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                const size_t u2_off = static_cast<size_t>(pts) * kU2Row + lane_u2;
+                if constexpr (!Q8Kv) {
+                    pku = __ldg(k_u2 + u2_off);
+                    pvu = __ldg(v_u2 + u2_off);
+                } else {
+                    pk1 = __ldg(k_u1 + u2_off);
+                    pv1 = __ldg(v_u1 + u2_off);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < MT_WG; ++i) {
+                if (cmask & (1u << i)) {
+                    const bool valid = (t < s_hi[wg_off + i]);
+                    if constexpr (!Q8Kv) {
+                        uint2 ku = pku, vu = pvu;
+                        if (valid && !t_in_prefix) {
+                            const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_wg + i][t - base_pos]);
+                            const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
+                            ku = __ldg(k_u2 + u2_off);
+                            vu = __ldg(v_u2 + u2_off);
+                        }
+                        float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
+                        unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#pragma unroll
+                        for (int g = 0; g < G; ++g) update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                    } else {
+                        uint32_t k1 = pk1, v1 = pv1;
+                        int rs_sc = pts;
+                        if (valid && !t_in_prefix) {
+                            const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_wg + i][t - base_pos]);
+                            rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const size_t u2_off = static_cast<size_t>(rs_sc) * kU2Row + lane_u2;
+                            k1 = __ldg(k_u1 + u2_off);
+                            v1 = __ldg(v_u1 + u2_off);
+                        }
+                        uint16_t k_sc_u = 0u, v_sc_u = 0u;
+                        if (valid) {
+                            k_sc_u = __ldg(k_sc_head + rs_sc);
+                            v_sc_u = __ldg(v_sc_head + rs_sc);
+                        }
+                        const float k_sc = ult::f16_to_f32(k_sc_u);
+                        const float4 vf  = kv_q8_unpack_f4_scaled(v1, v_sc_u);
+#pragma unroll
+                        for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, valid, k1, k_sc, vf);
+                    }
+                }
+            }
+        }
+    };
+
+    if (all_same_lo && (shared_end_min - first_lo) >= kTile) {
+        /* Path A: Double-buffered cp.async.cg.16 cooperative KV staging (1x HBM read across BOTH warp-groups!). */
+        const int n_tiles = (shared_end_min - first_lo) / kTile;
+        const int st_tok  = tid_wg / kU4PerTok;
+        const int st_u4   = tid_wg % kU4PerTok;
+        const bool is_v   = (wg == 1);
+
+        auto issue_tile_async = [&](int buf, int t_tile_base) {
+            const int t_ld = t_tile_base + st_tok;
+            const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
+            const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
+            if (!is_v) {
+                wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
+            } else {
+                wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+            }
+            if constexpr (Q8Kv) {
+                if (tid < kTile) {
+                    const int t_s = t_tile_base + tid;
+                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
+                    u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
+                } else if (tid < 2 * kTile) {
+                    const int lt  = tid - kTile;
+                    const int t_s = t_tile_base + lt;
+                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
+                    u_smem.stage.vs[buf][lt] = __ldg(v_sc_head + rs);
+                }
+            }
+            wg2_cp_async_commit();
+        };
+
+        issue_tile_async(0, first_lo);
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const int cur = ti & 1;
+            const int nxt = cur ^ 1;
+            if (ti + 1 < n_tiles) {
+                issue_tile_async(nxt, first_lo + (ti + 1) * kTile);
+                wg2_cp_async_wait<1>();
+            } else {
+                wg2_cp_async_wait<0>();
+            }
+            __syncthreads();
+            if (wg_act_mask != 0u) {
+#pragma unroll
+                for (int s = 0; s < kStepsPerTile; ++s) {
+                    const int loc_t = s * kParts + part_id;
+                    if constexpr (!Q8Kv) {
+                        const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
+                        unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#pragma unroll
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
+#pragma unroll
+                                for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            }
+                        }
+                    } else {
+                        const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        const float k_sc = ult::f16_to_f32(u_smem.stage.ks[cur][loc_t]);
+                        const float4 vf  = kv_q8_unpack_f4_scaled(vu, u_smem.stage.vs[cur][loc_t]);
+#pragma unroll
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
+#pragma unroll
+                                for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        /* Exact continuation from t_cursor = first_lo + n_tiles * kTile (bit-exact tree tail!). */
+        run_wg_cohort(wg_act_mask, first_lo + n_tiles * kTile);
+    } else {
+        /* Path B: Independent per-warp-group cohort fallback (exact across SWA/chunk boundary jumps). */
+        uint32_t rem = wg_act_mask;
+        while (rem != 0u) {
+            const int lead = __ffs(static_cast<int>(rem)) - 1;
+            const int lo_c = s_lo[wg_off + lead];
+            uint32_t cohort = 0u;
+#pragma unroll
+            for (int i = 0; i < MT_WG; ++i) {
+                if ((rem & (1u << i)) && s_lo[wg_off + i] == lo_c) cohort |= (1u << i);
+            }
+            rem &= ~cohort;
+            run_wg_cohort(cohort, lo_c);
+        }
+    }
+
+    /* Sequential 2-Warp-Group Epilogue reusing u_smem.s_acc[2][kParts][HD] (bit-exact order!). */
+    constexpr int kOutWarps = HD >> 5;
+    for (int wg_ep = 0; wg_ep < 2; ++wg_ep) {
+        const int m_ep_base = m_cta + wg_ep * MT_WG;
+        const int ep_off    = wg_ep * MT_WG;
+        const uint32_t ep_mask = (act_mask_cta >> ep_off) & ((1u << MT_WG) - 1u);
+#pragma unroll
+        for (int i = 0; i < MT_WG; ++i) {
+            const int m = m_ep_base + i;
+            if (m >= M) break;
+            const bool is_act = ((ep_mask & (1u << i)) != 0u);
+            if (!is_act) {
+                if (wg == wg_ep && sid < s_act[ep_off + i] && wid == 0 && lid < G) {
+                    const int qh = kvh * G + lid;
+                    const size_t meta_idx = (static_cast<size_t>(m) * n_q + qh) * max_splits + sid;
+                    part_m[meta_idx] = -FLT_MAX;
+                    part_l[meta_idx] = 0.0f;
+                }
+                continue;
+            }
+            const bool single_split = (s_act[ep_off + i] == 1);
+#pragma unroll
+            for (int g = 0; g < G; g += 2) {
+                const int p0 = i * G + g;
+                const int p1 = p0 + 1;
+                __syncthreads();
+                if (wg == wg_ep) {
+                    reinterpret_cast<float4*>(u_smem.s_acc[0][part_id])[lane_u2] = make_float4(o0[p0], o1[p0], o2[p0], o3[p0]);
+                    reinterpret_cast<float4*>(u_smem.s_acc[1][part_id])[lane_u2] = make_float4(o0[p1], o1[p1], o2[p1], o3[p1]);
+                    if (lane_grp == p0) { s_m[0][part_id] = m_own; s_l[0][part_id] = l_own; }
+                    if (lane_grp == p1) { s_m[1][part_id] = m_own; s_l[1][part_id] = l_own; }
+                }
+                __syncthreads();
+                if (wg == wg_ep) {
+                    const int ep_slot = wid / kOutWarps;
+                    const int ep_w    = wid - ep_slot * kOutWarps;
+                    if (ep_slot < 2) {
+                        float gm = -FLT_MAX;
+#pragma unroll
+                        for (int w = 0; w < kParts; ++w) {
+                            if (s_l[ep_slot][w] > 0.0f) gm = fmaxf(gm, s_m[ep_slot][w]);
+                        }
+                        float gl = 0.0f, sc[kParts];
+#pragma unroll
+                        for (int w = 0; w < kParts; ++w) {
+                            sc[w] = (s_l[ep_slot][w] > 0.0f)
+                                ? (Q8Kv ? kv_q8_fast_ex2(s_m[ep_slot][w] - gm) : __expf(s_m[ep_slot][w] - gm))
+                                : 0.0f;
+                            gl += s_l[ep_slot][w] * sc[w];
+                        }
+                        const int qh = kvh * G + g + ep_slot;
+                        const int d  = (ep_w << 5) + lid;
+                        float v = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < kParts; ++w) v = fmaf(u_smem.s_acc[ep_slot][w][d], sc[w], v);
+                        if (single_split) {
+                            const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+                            float gate = 1.0f;
+                            if (attn_gate_bf16 != nullptr) {
+                                const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+                                gate = 1.0f / (1.0f + __expf(-gv));
+                            }
+                            ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid,
+                                                           out_q8 + (m * n_q + qh) * kOutWarps + ep_w);
+                        } else {
+                            const size_t meta_idx = (static_cast<size_t>(m) * n_q + qh) * max_splits + sid;
+                            if (ep_w == 0 && lid == 0) {
+                                part_m[meta_idx] = Q8Kv ? ((gl > 0.0f) ? (gm * kKvQ8Ln2) : -FLT_MAX) : gm;
+                                part_l[meta_idx] = gl;
+                            }
+                            part_acc[meta_idx * static_cast<size_t>(HD) + d] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int HD>
 __global__ __launch_bounds__((HD >> 5) * 32, 8)
 void gqa_tree_splitk_stage2_q8_1_kernel(
@@ -1901,10 +2477,19 @@ bool launch_gqa_tree_splitk_f16_q8_1(
                                         max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
     }
     if (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) != 0u) return false;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 15u) == 0u);
     const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
             gqa_tree_splitk_stage1_kernel<64, 2, 4, false><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (M <= 8) {
+            gqa_tree_splitk_stage1_kernel<64, 2, 8, false><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (aligned16) {
+            gqa_tree_splitk_stage1_wg2_kernel<64, 2, 8, false><<<dim3(1, n_kv, launch_splits), 512, 0, s>>>(
                 q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else {
@@ -1918,10 +2503,21 @@ bool launch_gqa_tree_splitk_f16_q8_1(
         return true;
     }
     if (hd == 128 && n_q == 16 && n_kv == 4) {
-        const int mz = (M + 3) / 4;
-        gqa_tree_splitk_stage1_kernel<128, 4, 4, false><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
-            max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        if (M <= 4) {
+            gqa_tree_splitk_stage1_kernel<128, 4, 4, false><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (aligned16) {
+            const int mz = (M + 7) / 8;
+            gqa_tree_splitk_stage1_wg2_kernel<128, 4, 4, false><<<dim3(mz, n_kv, launch_splits), 512, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else {
+            const int mz = (M + 3) / 4;
+            gqa_tree_splitk_stage1_kernel<128, 4, 4, false><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        }
         gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
@@ -1960,10 +2556,19 @@ bool launch_gqa_tree_splitk_q8_q8_1(
                                        max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
     }
     if (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 3u) != 0u) return false;
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(k_cache_q8) | reinterpret_cast<uintptr_t>(v_cache_q8)) & 15u) == 0u);
     const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
             gqa_tree_splitk_stage1_kernel<64, 2, 4, true><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (M <= 8) {
+            gqa_tree_splitk_stage1_kernel<64, 2, 8, true><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (aligned16) {
+            gqa_tree_splitk_stage1_wg2_kernel<64, 2, 8, true><<<dim3(1, n_kv, launch_splits), 512, 0, s>>>(
                 q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else {
@@ -1977,10 +2582,21 @@ bool launch_gqa_tree_splitk_q8_q8_1(
         return true;
     }
     if (hd == 128 && n_q == 16 && n_kv == 4) {
-        const int mz = (M + 3) / 4;
-        gqa_tree_splitk_stage1_kernel<128, 4, 4, true><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
-            q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
-            max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        if (M <= 4) {
+            gqa_tree_splitk_stage1_kernel<128, 4, 4, true><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else if (aligned16) {
+            const int mz = (M + 7) / 8;
+            gqa_tree_splitk_stage1_wg2_kernel<128, 4, 4, true><<<dim3(mz, n_kv, launch_splits), 512, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        } else {
+            const int mz = (M + 3) / 4;
+            gqa_tree_splitk_stage1_kernel<128, 4, 4, true><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
+                q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        }
         gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;

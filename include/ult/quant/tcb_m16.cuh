@@ -178,6 +178,18 @@ __device__ __forceinline__ void load_q4k_tile8_warp(
     __syncwarp();
 }
 
+/* Wave 27: Zero-I2F magic conversions for Q4_K TC-B MMA epilogue.
+ * 0x4B400000 (1.5 * 2^23 = 12,582,912.0f) is 0-ULP bit-exact for all |x| <= 2^22 (4,194,303).
+ * Q4_K MMA dot |dt| <= 32 * 128 * 15 = 61,440 << 2^22.
+ * 0x4B000000 (2^23 = 8,388,608.0f) is 0-ULP bit-exact for all u in [0..63]. */
+__device__ __forceinline__ float i32_to_f32_magic(int32_t x) {
+    return __uint_as_float(0x4B400000u + static_cast<uint32_t>(x)) - 12582912.0f;
+}
+
+__device__ __forceinline__ float u6_to_f32_magic(uint32_t u) {
+    return __uint_as_float(0x4B000000u | u) - 8388608.0f;
+}
+
 /* Evaluates ALL 4 chunks c=0..3 from 1x-loaded TcbQ4kWarpSmem (bit-exact vs B=1 DP4A!). */
 __device__ __forceinline__ void q4k_tile8_mma_4c(
     const TcbQ4kWarpSmem&         sm,
@@ -224,25 +236,25 @@ __device__ __forceinline__ void q4k_tile8_mma_4c(
         if (ok0) {
             const uint32_t dp = (c < 2) ? d0_03 : d0_47;
             const uint32_t mp = (c < 2) ? m0_03 : m0_47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> sh1) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> sh1) & 0xFFu);
-            v0 = fmaf(d0, fmaf(sc0 * da0_lo, static_cast<float>(dt0[0]), sc1 * da0_hi * static_cast<float>(dt1[0])),
+            const float sc0 = u6_to_f32_magic((dp >> sh0) & 0x3Fu);
+            const float sc1 = u6_to_f32_magic((dp >> sh1) & 0x3Fu);
+            const float mn0 = u6_to_f32_magic((mp >> sh0) & 0x3Fu);
+            const float mn1 = u6_to_f32_magic((mp >> sh1) & 0x3Fu);
+            v0 = fmaf(d0, fmaf(sc0 * da0_lo, i32_to_f32_magic(dt0[0]), sc1 * da0_hi * i32_to_f32_magic(dt1[0])),
                       -dm0 * fmaf(mn0, sa0_lo, mn1 * sa0_hi));
-            v2 = fmaf(d0, fmaf(sc0 * da1_lo, static_cast<float>(dt0[2]), sc1 * da1_hi * static_cast<float>(dt1[2])),
+            v2 = fmaf(d0, fmaf(sc0 * da1_lo, i32_to_f32_magic(dt0[2]), sc1 * da1_hi * i32_to_f32_magic(dt1[2])),
                       -dm0 * fmaf(mn0, sa1_lo, mn1 * sa1_hi));
         }
         if (ok1) {
             const uint32_t dp = (c < 2) ? d1_03 : d1_47;
             const uint32_t mp = (c < 2) ? m1_03 : m1_47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> sh1) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> sh1) & 0xFFu);
-            v1 = fmaf(d1, fmaf(sc0 * da0_lo, static_cast<float>(dt0[1]), sc1 * da0_hi * static_cast<float>(dt1[1])),
+            const float sc0 = u6_to_f32_magic((dp >> sh0) & 0x3Fu);
+            const float sc1 = u6_to_f32_magic((dp >> sh1) & 0x3Fu);
+            const float mn0 = u6_to_f32_magic((mp >> sh0) & 0x3Fu);
+            const float mn1 = u6_to_f32_magic((mp >> sh1) & 0x3Fu);
+            v1 = fmaf(d1, fmaf(sc0 * da0_lo, i32_to_f32_magic(dt0[1]), sc1 * da0_hi * i32_to_f32_magic(dt1[1])),
                       -dm1 * fmaf(mn0, sa0_lo, mn1 * sa0_hi));
-            v3 = fmaf(d1, fmaf(sc0 * da1_lo, static_cast<float>(dt0[3]), sc1 * da1_hi * static_cast<float>(dt1[3])),
+            v3 = fmaf(d1, fmaf(sc0 * da1_lo, i32_to_f32_magic(dt0[3]), sc1 * da1_hi * i32_to_f32_magic(dt1[3])),
                       -dm1 * fmaf(mn0, sa1_lo, mn1 * sa1_hi));
         }
         if (is_first) {

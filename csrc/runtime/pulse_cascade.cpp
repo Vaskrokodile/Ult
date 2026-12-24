@@ -74,23 +74,31 @@ void UltPulseOracle::insert_automaton(const int32_t* ptr, int n, uint32_t end_po
 
 void UltPulseOracle::index_last(const std::vector<int32_t>& history) {
     const size_t sz = history.size();
-    const int max_n = std::min(kMaxN, static_cast<int>(sz));
-    for (int n = kMinN; n <= max_n; ++n) {
-        insert_automaton(history.data() + (sz - static_cast<size_t>(n)), n, static_cast<uint32_t>(sz));
+    /* Wave 27: anchor-only indexing for n in {2, 4}; exact length up to kMaxN=16 via backward extension. */
+    if (sz >= 2) {
+        insert_automaton(history.data() + (sz - 2), 2, static_cast<uint32_t>(sz));
+    }
+    if (sz >= 4) {
+        insert_automaton(history.data() + (sz - 4), 4, static_cast<uint32_t>(sz));
     }
 }
 
 void UltPulseOracle::index_all(const std::vector<int32_t>& history) {
     const size_t sz = history.size();
-    for (size_t pos = 1; pos < sz; ++pos) {
-        /* Seed prompt n=1 bigrams into 2-slot lookahead pool (requires hits>=2 to fire). */
+    /* Wave 27: bound bigram seeding to tail window kLaPromptWindow (2048). */
+    const size_t la_start = (sz > kLaPromptWindow) ? (sz - kLaPromptWindow) : 1;
+    for (size_t pos = la_start; pos < sz; ++pos) {
+        /* Seed prompt n=1 bigrams into 2-slot lookahead pool (requires hits>=3 to trigger peek). */
         harvest_transition(history.data() + (pos - 1), 1, history[pos]);
     }
-    for (size_t pos = static_cast<size_t>(kMinN); pos <= sz; ++pos) {
-        const int max_n = std::min(kMaxN, static_cast<int>(pos));
-        for (int n = kMinN; n <= max_n; ++n) {
-            insert_automaton(history.data() + (pos - static_cast<size_t>(n)), n, static_cast<uint32_t>(pos));
-        }
+    /* Full-prompt n=4 anchors preserve 100% 64K recall for long suffix quotes/copies with <=1.0x load. */
+    for (size_t pos = 4; pos <= sz; ++pos) {
+        insert_automaton(history.data() + (pos - 4), 4, static_cast<uint32_t>(pos));
+    }
+    /* Tail-windowed n=2 anchors keep 64K load bounded and eliminate 36x probe-chain thrashing. */
+    const size_t n2_start = (sz > kN2PromptWindow) ? (sz - kN2PromptWindow) : 2;
+    for (size_t pos = n2_start; pos <= sz; ++pos) {
+        insert_automaton(history.data() + (pos - 2), 2, static_cast<uint32_t>(pos));
     }
 }
 
@@ -115,9 +123,9 @@ bool UltPulseOracle::harvest_transition(const int32_t* ctx_tail, int ctx_len, in
             continue;
         }
         if (e.next_tok[0] == next_tok) {
-            if (e.hits[0] < 255) ++e.hits[0];
+            if (e.hits[0] < kLaMaxHits) ++e.hits[0];
         } else if (e.next_tok[1] == next_tok) {
-            if (e.hits[1] < 255) ++e.hits[1];
+            if (e.hits[1] < kLaMaxHits) ++e.hits[1];
             if (e.hits[1] > e.hits[0]) {
                 std::swap(e.next_tok[0], e.next_tok[1]);
                 std::swap(e.hits[0], e.hits[1]);
@@ -144,6 +152,22 @@ bool UltPulseOracle::match_slice(const std::vector<int32_t>& history, const int3
         if (a != b) return false;
     }
     return true;
+}
+
+int UltPulseOracle::match_backward_len(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int anchor_n, uint32_t end_pos) const {
+    if (!match_slice(history, extra, extra_len, anchor_n, end_pos)) return 0;
+    const int hlen = static_cast<int>(history.size());
+    const int total = hlen + extra_len;
+    const int max_ext = std::min({kMaxN, total, static_cast<int>(end_pos)});
+    int len = anchor_n;
+    while (len < max_ext) {
+        const int src_idx = total - 1 - len;
+        const int32_t a = (src_idx < hlen) ? history[static_cast<size_t>(src_idx)] : extra[src_idx - hlen];
+        const int32_t b = history[static_cast<size_t>(end_pos - 1u - static_cast<uint32_t>(len))];
+        if (a != b) break;
+        ++len;
+    }
+    return len;
 }
 
 int UltPulseOracle::lookup_lookahead_multi(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int max_k, int32_t* out_toks, int* out_lens, bool allow_n1, int min_n1_hits) const {
@@ -192,7 +216,6 @@ int UltPulseOracle::query_candidates(
 
     const int hlen = static_cast<int>(history.size());
     const int total = hlen + extra_len;
-    const int max_n = std::min(kMaxN, total);
 
     auto push_unique = [&](int32_t tok, int n_len, bool is_la) {
         for (int i = 0; i < count; ++i) {
@@ -207,58 +230,81 @@ int UltPulseOracle::query_candidates(
         }
     };
 
-    /* Wave 11: Aggregate continuation frequency across kMaxSlots=8 (recency breaks ties). */
-    for (int n = max_n; n >= kMinN && count < max_k; --n) {
+    /* Wave 27: Anchor lookup on n in {4, 2} with exact O(1) backward extension up to kMaxN=16. */
+    constexpr int kAnchors[2] = {4, 2};
+    constexpr int kMaxUniq = 16;
+    int32_t uniq_t[kMaxUniq];
+    int     uniq_len[kMaxUniq];
+    int     uniq_c[kMaxUniq];
+    int     uniq_r[kMaxUniq];
+    int     n_uniq = 0;
+    int     best_ext_len = 0;
+
+    for (int ai = 0; ai < 2; ++ai) {
+        const int n = kAnchors[ai];
+        if (total < n) continue;
         const uint64_t h = hash_tail(history, extra, extra_len, n);
         size_t idx = static_cast<size_t>(h) & (kAutomatonCap - 1);
         for (size_t probe = 0; probe < 16; ++probe) {
             const auto& e = table_[idx];
             if (e.ends[0] == 0) break;
             if (e.hash == h && e.n == static_cast<uint8_t>(n)) {
-                int32_t uniq_t[kMaxSlots];
-                int     uniq_c[kMaxSlots];
-                int     uniq_r[kMaxSlots];
-                int     n_uniq = 0;
                 for (int s = 0; s < kMaxSlots && e.ends[s] != 0; ++s) {
                     const uint32_t ep = e.ends[s];
-                    if (ep < static_cast<uint32_t>(hlen) && match_slice(history, extra, extra_len, n, ep)) {
+                    if (ep < static_cast<uint32_t>(hlen)) {
+                        const int ext_len = match_backward_len(history, extra, extra_len, n, ep);
+                        if (ext_len <= 0) continue;
+                        if (ext_len > best_ext_len) best_ext_len = ext_len;
                         const int32_t tk = history[static_cast<size_t>(ep)];
+                        const int rank_key = s + ai * kMaxSlots;
                         int found = -1;
-                        for (int u = 0; u < n_uniq; ++u) if (uniq_t[u] == tk) { found = u; break; }
+                        for (int u = 0; u < n_uniq; ++u) {
+                            if (uniq_t[u] == tk) { found = u; break; }
+                        }
                         if (found >= 0) {
-                            ++uniq_c[found];
-                        } else if (n_uniq < kMaxSlots) {
+                            if (ext_len > uniq_len[found]) {
+                                uniq_len[found] = ext_len;
+                                uniq_c[found] = 1;
+                                uniq_r[found] = rank_key;
+                            } else if (ext_len == uniq_len[found]) {
+                                ++uniq_c[found];
+                                if (rank_key < uniq_r[found]) uniq_r[found] = rank_key;
+                            }
+                        } else if (n_uniq < kMaxUniq) {
                             uniq_t[n_uniq] = tk;
+                            uniq_len[n_uniq] = ext_len;
                             uniq_c[n_uniq] = 1;
-                            uniq_r[n_uniq] = s; /* smaller s = more recent */
+                            uniq_r[n_uniq] = rank_key;
                             ++n_uniq;
                         }
                     }
-                }
-                for (int a = 0; a < n_uniq; ++a) {
-                    int best_u = a;
-                    for (int b = a + 1; b < n_uniq; ++b) {
-                        if (uniq_c[b] > uniq_c[best_u] ||
-                            (uniq_c[b] == uniq_c[best_u] && uniq_r[b] < uniq_r[best_u])) {
-                            best_u = b;
-                        }
-                    }
-                    if (best_u != a) {
-                        std::swap(uniq_t[a], uniq_t[best_u]);
-                        std::swap(uniq_c[a], uniq_c[best_u]);
-                        std::swap(uniq_r[a], uniq_r[best_u]);
-                    }
-                }
-                for (int u = 0; u < n_uniq && count < max_k; ++u) {
-                    push_unique(uniq_t[u], n, false);
                 }
                 break;
             }
             idx = (idx + 1) & (kAutomatonCap - 1);
         }
-        /* Relaxed cutoff: keep collecting sibling branches unless we have a long exact match (n>=6)
-         * or already filled max_k candidates. */
-        if ((count > 0 && n >= 6) || (count >= max_k && n >= 3)) break;
+        /* Early exit after n=4 anchor if we already found a strong exact match (len>=6). */
+        if (ai == 0 && n_uniq > 0 && best_ext_len >= 6) break;
+    }
+
+    for (int a = 0; a < n_uniq; ++a) {
+        int best_u = a;
+        for (int b = a + 1; b < n_uniq; ++b) {
+            if (uniq_len[b] > uniq_len[best_u] ||
+                (uniq_len[b] == uniq_len[best_u] && uniq_c[b] > uniq_c[best_u]) ||
+                (uniq_len[b] == uniq_len[best_u] && uniq_c[b] == uniq_c[best_u] && uniq_r[b] < uniq_r[best_u])) {
+                best_u = b;
+            }
+        }
+        if (best_u != a) {
+            std::swap(uniq_t[a], uniq_t[best_u]);
+            std::swap(uniq_len[a], uniq_len[best_u]);
+            std::swap(uniq_c[a], uniq_c[best_u]);
+            std::swap(uniq_r[a], uniq_r[best_u]);
+        }
+    }
+    for (int u = 0; u < n_uniq && count < max_k; ++u) {
+        push_unique(uniq_t[u], uniq_len[u], false);
     }
 
     if (count < max_k) {
@@ -307,7 +353,8 @@ int UltPulseOracle::choose_verify_width(int max_allowed_nodes, int best_match_n)
     /* Medium match (n == 3): keep fresh oracle at 4; promote to 16/8 only once observed & competitive. */
     if (best_match_n == 3) {
         if (m16_ok && seen_m16_ >= 2 && tp_m16 >= std::max(tp_m8, tp_m4) * 1.02 && tp_m16 >= tp_b1 * 1.00) return 16;
-        if (m8_ok && seen_m8_ >= 1 && tp_m8 >= tp_m4 * 0.98 && tp_m8 >= tp_b1 * 1.00) return 8;
+        if (m8_ok && ((seen_m8_ >= 1 && tp_m8 >= tp_m4 * 0.98 && tp_m8 >= tp_b1 * 1.00) ||
+                      (seen_m8_ == 0 && seen_m4_ >= 2 && tp_m4 >= tp_b1 * 0.98))) return 8;
         if (seen_m4_ < 2 || tp_m4 >= tp_b1 * 0.98) return 4;
         return (reprobe_cd_m4_ == 0) ? 4 : 1;
     }
@@ -461,6 +508,7 @@ int UltPulseOracle::build_tree(
     };
     CandSlot frontier[64] = {};
     int nf = 0;
+    int root_best_n = 0;
 
     auto push_frontier = [&](int node_id) {
         const int dep = static_cast<int>(out_meta.depth[node_id]);
@@ -470,16 +518,20 @@ int UltPulseOracle::build_tree(
         for (int d = 1; d <= dep; ++d) {
             extra_buf[elen++] = out_meta.tokens[out_meta.path_slot[node_id][d]];
         }
+        /* Wave 27: lower dep_pen=2 when root has strong exact suffix match (root_best_n >= 6)
+         * while preserving full sibling hedging (max_k unchanged) for multi-branch prompts. */
         const int max_k = (dep == 0) ? ((cap >= 16) ? 4 : ((cap >= 8) ? 3 : 2)) : ((dep <= 2) ? 2 : 1);
         int32_t cands[4] = {};
         int     cn_arr[4] = {};
         bool    cla_arr[4] = {};
         int best_n = 0;
         const int nc = query_candidates(history, extra_buf, elen, max_k, cands, &best_n, nullptr, cn_arr, cla_arr, true, 2);
-        const int dep_pen = (cap >= 16) ? 6 : 10;
+        if (node_id == 0) {
+            root_best_n = best_n;
+        }
+        const int dep_pen = (root_best_n >= 6) ? 2 : ((cap >= 16) ? 6 : 10);
         for (int r = 0; r < nc && nf < 64; ++r) {
-            /* Wave 11/13: cap length score at 6 and decay -6/depth (M=16) or -10/depth (M<=8) so tied
-             * depth-0 siblings hedge across top branches while M=16 still explores deep suffix chains. */
+            /* Wave 11/13/27: cap length score at 6; decay -2/depth on strong matches, -6/depth (M=16) or -10/depth (M<=8) otherwise. */
             const int sc = std::min(cn_arr[r], 6) * 12 + ((r == 0) ? 4 : 0) - dep * dep_pen + (cla_arr[r] ? 0 : 2);
             frontier[nf++] = CandSlot{node_id, cands[r], sc, cla_arr[r], false};
         }

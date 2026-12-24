@@ -27,11 +27,14 @@ struct PulseStats {
  * + Online Adaptive Throughput Bandit Gate for Lossless CUDA-Graph Tree Speculative Decode. */
 class UltPulseOracle {
 public:
-    static constexpr size_t kAutomatonCap = 16384; /* power of 2 */
-    static constexpr size_t kLookaheadCap = 8192;  /* power of 2 */
-    static constexpr int    kMaxN         = 10;
-    static constexpr int    kMinN         = 2;
-    static constexpr int    kMaxSlots     = 8;     /* up to 8 candidate ends per key */
+    static constexpr size_t kAutomatonCap   = 65536; /* power of 2 (Wave 27: 3 MiB in host L3) */
+    static constexpr size_t kLookaheadCap   = 8192;  /* power of 2 */
+    static constexpr size_t kN2PromptWindow = 8192;  /* Wave 27: tail window for n=2 anchors */
+    static constexpr size_t kLaPromptWindow = 2048;  /* Wave 27: tail window for n=1 bigram seeding */
+    static constexpr int    kMaxN           = 16;    /* Wave 27: via O(1) backward extension from n in {2,4} */
+    static constexpr int    kMinN           = 2;
+    static constexpr int    kMaxSlots       = 8;     /* up to 8 candidate ends per key */
+    static constexpr uint8_t kLaMaxHits     = 8;     /* Wave 27: prevent stale prompt bigram lock-in */
 
     UltPulseOracle();
 
@@ -115,6 +118,7 @@ private:
     static uint64_t hash_tail(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int n);
     void insert_automaton(const int32_t* ptr, int n, uint32_t end_pos);
     bool match_slice(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int n, uint32_t end_pos) const;
+    int  match_backward_len(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int anchor_n, uint32_t end_pos) const;
     int     lookup_lookahead_multi(const std::vector<int32_t>& history, const int32_t* extra, int extra_len, int max_k, int32_t* out_toks, int* out_lens, bool allow_n1, int min_n1_hits) const;
 
     std::vector<AutomatonEntry> table_;

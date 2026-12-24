@@ -5,6 +5,7 @@
 #include "ult/runtime/suffix_trie.hpp"
 
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -347,6 +348,33 @@ int main(int argc, char** argv) {
         const bool m16_recovered = (b16.choose_verify_width(16, 4) == 16);
         check(ok16 && has_hi_bit && m16_blocked0 && m16_still_blocked && m16_recovered,
               "pulse_v3_m16_tree_and_bandit_isolation");
+
+        /* Wave 27: Ult-Pulse v4 64K bounded-load indexing, kMaxN=16 backward extension,
+         * hits cap=8, and M=8 warmup fix on n==3 (after seen_m4_>=2). */
+        UltPulseOracle v4;
+        std::vector<int32_t> h64k(65536);
+        for (size_t i = 0; i < h64k.size(); ++i) h64k[i] = static_cast<int32_t>(1000 + ((i * 2654435761u) >> 18));
+        /* Insert exact 12-token phrase at pos 100 and at end (pos 65524). */
+        for (int k = 0; k < 12; ++k) {
+            h64k[100 + k] = 90000 + k;
+            h64k[65524 + k] = 90000 + k;
+        }
+        h64k[112] = 99999;
+        const auto tp0 = std::chrono::steady_clock::now();
+        v4.index_all(h64k);
+        const double idx_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        int32_t cand4 = 0;
+        int best4 = 0;
+        const int nc4 = v4.query_candidates(h64k, nullptr, 0, 1, &cand4, &best4, nullptr);
+        UltPulseOracle b_n3;
+        b_n3.update_telemetry(1, 1, 1.0);
+        b_n3.update_telemetry(4, 3, 1.4);
+        b_n3.update_telemetry(4, 3, 1.4);
+        const bool n3_promotes_m8 = (b_n3.choose_verify_width(8, 3) == 8);
+        std::printf("  [pulse_v4 64k] index_all=%.2f ms best_n=%d cand=%d n3_m8=%d\n",
+                    idx_ms, best4, cand4, n3_promotes_m8 ? 1 : 0);
+        check(idx_ms < 50.0 && nc4 == 1 && best4 == 12 && cand4 == 99999 && n3_promotes_m8,
+              "pulse_v4_64k_speed_backext_and_n3_m8");
     }
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM2-350M-Q4_K_M.gguf", "bpe_lfm2_350m");
     test_gguf_bpe_roundtrip("E:\\lfm-bench\\LFM3-1.7B-Q4_K_M.gguf", "bpe_lfm3_1.7b");
@@ -397,6 +425,8 @@ int main(int argc, char** argv) {
     run_wave25_q8_dp4a_exact_tests(g_pass, g_fail);
     extern void run_wave26_prefill_v6_exact_tests(int& pass, int& fail);
     run_wave26_prefill_v6_exact_tests(g_pass, g_fail);
+    extern void run_wave27_decode_pulse_v4_exact_tests(int& pass, int& fail);
+    run_wave27_decode_pulse_v4_exact_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);
