@@ -1,0 +1,234 @@
+{
+  "version": "v0.2.22",
+  "wave": 21,
+  "title": "Fast Zero-Sync Async CUDA-Graph & Lossless Ult-Pulse OpenAI HTTP/SSE Serving Engine (ult_serve.exe) & 256 Lean 4.34.1 Theorems",
+  "date": "2026-12-24",
+  "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 324.94 GB/s STREAM)",
+  "baseline_wave": "v0.2.21 (Wave 20, 8405a98)",
+  "summary_changes": {
+    "streaming_token_callbacks": "Added TokenCallback = std::function<bool(int32_t)> and state_dirty() const to LfmRunner; wired on_token callback into generate_greedy_async, generate_spec_suffix, and generate_spec_pulse with exact abort/EOS state_dirty_ marking.",
+    "decode_mode_routing": "Added pure C++20 include/ult/server/decode_mode.hpp (parse_decode_mode, decode_mode_name, can_use_fast_greedy_decode, resolve_finish_reason) so ult_server_tests stays CUDA-free.",
+    "ult_serve_fast_paths": "Added --decode-mode pulse|async|sync (default: pulse) to ult_serve.exe, per-request ult_decode_mode validation (400 on invalid), decode_mode in /health, fast greedy routing for temperature<=0 && repeat_penalty==1.0 with real-time SSE streaming and ShortConv-safe prefix cache invalidation (!state_dirty() && client_ok && pos==prompt+emitted), plus decode_ms/decode_tok_s/decode_mode/pulse_proposed/pulse_accepted in timings JSON."
+  },
+  "verification": {
+    "zero_spills": "270/270 STACK:0, LOCAL:0",
+    "zero_spills_breakdown": {
+      "ult_kernels.dll": "100/100",
+      "ult_run.exe": "83/83",
+      "ult_serve.exe": "83/83",
+      "ult_hot_sm86.cubin": "4/4"
+    },
+    "lean": "14 modules, 256 theorems (+5), 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms (3.88s, axiom check 0.99s)",
+    "lean_new_theorems": [
+      "server_decode_mode_routing_exact",
+      "server_prefix_cache_post_decode_safe",
+      "server_finish_reason_parity_exact",
+      "server_async_chunk_eos_overshoot_marks_dirty",
+      "server_pulse_streaming_prefix_order"
+    ],
+    "tests": "168/168 PASS",
+    "tests_breakdown": {
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "83/83",
+      "ult_server_tests": "16/16 (+3: decode_mode_parse_and_name, fast_greedy_decode_routing, resolve_finish_reason_parity)",
+      "pytest": "32/32",
+      "cargo": "10/10"
+    },
+    "http_parity_30of30_exact": {
+      "lfm2": {
+        "health": {
+          "status": "ok",
+          "model": "LFM2-350M-Q4_K_M",
+          "max_ctx": 4096,
+          "decode_mode": "pulse",
+          "prefix_cached_tokens": 0,
+          "prefix_hits": 0,
+          "requests": 0
+        },
+        "prompts": {
+          "code_edit": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          },
+          "json_repeat": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          },
+          "open_prose": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          }
+        },
+        "invalid_mode_400": true
+      },
+      "lfm3": {
+        "health": {
+          "status": "ok",
+          "model": "LFM3-1.7B-Q4_K_M",
+          "max_ctx": 4096,
+          "decode_mode": "pulse",
+          "prefix_cached_tokens": 0,
+          "prefix_hits": 0,
+          "requests": 0
+        },
+        "prompts": {
+          "code_edit": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          },
+          "json_repeat": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          },
+          "open_prose": {
+            "sync": true,
+            "async": true,
+            "pulse": true,
+            "async_sse": true,
+            "pulse_sse": true
+          }
+        },
+        "invalid_mode_400": true
+      }
+    },
+    "cli_pulse_parity_2of2_exact": {
+      "lfm2": {
+        "ok": true,
+        "line": [
+          "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=75 accepted=20 m4=15 m8=0 m16=2 fb=91 la=0)"
+        ]
+      },
+      "lfm3": {
+        "ok": true,
+        "line": [
+          "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=42 accepted=28 m4=4 m8=0 m16=2 fb=94 la=0)"
+        ]
+      }
+    },
+    "prefix_cache_verified": {
+      "lfm3": {
+        "ok": true,
+        "reused_tokens": 46,
+        "prefix_hits": 1,
+        "exact_vs_cold": true
+      },
+      "lfm2_newline_merge_guard": {
+        "ok": false,
+        "reused_tokens": 0,
+        "prefix_hits": 0,
+        "exact_vs_cold": true
+      },
+      "lfm2_non_merging_followup": {
+        "reused_tokens": 48,
+        "prefix_hits": 1,
+        "pulse_eq_sync_reused": true,
+        "note": "Cold 54-token prompt takes TC IMMA prefill path while reused=48 takes exact DP4A decode + 6-token tail, so reused pulse matches reused sync character-for-character (True) while cold TC prefill diverges by standard IMMA vs DP4A rounding."
+      }
+    }
+  },
+  "end_to_end_http_3pair_ab_vs_w20": {
+    "nvidia_smi_start": "22 %, 2186 MiB, 1777 MHz, 55",
+    "nvidia_smi_end": "100 %, 2113 MiB, 1912 MHz, 63",
+    "bench": {
+      "lfm2": {
+        "code_edit": {
+          "w20_sync_dec_tps": 621.39,
+          "w21_async_dec_tps": 668.67,
+          "w21_pulse_dec_tps": 647.46,
+          "async_speedup": 1.076,
+          "pulse_speedup": 1.042,
+          "w20_wall_tps": 503.22,
+          "w21_async_wall_tps": 582.55,
+          "w21_pulse_wall_tps": 592.16
+        },
+        "json_repeat": {
+          "w20_sync_dec_tps": 614.55,
+          "w21_async_dec_tps": 660.06,
+          "w21_pulse_dec_tps": 809.25,
+          "async_speedup": 1.074,
+          "pulse_speedup": 1.317,
+          "w20_wall_tps": 581.35,
+          "w21_async_wall_tps": 619.07,
+          "w21_pulse_wall_tps": 767.24
+        },
+        "rag_copy": {
+          "w20_sync_dec_tps": 641.75,
+          "w21_async_dec_tps": 674.58,
+          "w21_pulse_dec_tps": 1423.84,
+          "async_speedup": 1.051,
+          "pulse_speedup": 2.219,
+          "w20_wall_tps": 582.05,
+          "w21_async_wall_tps": 590.28,
+          "w21_pulse_wall_tps": 1147.58
+        },
+        "open_prose": {
+          "w20_sync_dec_tps": 651.26,
+          "w21_async_dec_tps": 684.54,
+          "w21_pulse_dec_tps": 673.33,
+          "async_speedup": 1.051,
+          "pulse_speedup": 1.034,
+          "w20_wall_tps": 605.43,
+          "w21_async_wall_tps": 639.59,
+          "w21_pulse_wall_tps": 649.87
+        }
+      },
+      "lfm3": {
+        "code_edit": {
+          "w20_sync_dec_tps": 165.4,
+          "w21_async_dec_tps": 174.67,
+          "w21_pulse_dec_tps": 232.43,
+          "async_speedup": 1.056,
+          "pulse_speedup": 1.405,
+          "w20_wall_tps": 159.7,
+          "w21_async_wall_tps": 164.37,
+          "w21_pulse_wall_tps": 216.91
+        },
+        "json_repeat": {
+          "w20_sync_dec_tps": 160.53,
+          "w21_async_dec_tps": 172.28,
+          "w21_pulse_dec_tps": 328.18,
+          "async_speedup": 1.073,
+          "pulse_speedup": 2.044,
+          "w20_wall_tps": 155.68,
+          "w21_async_wall_tps": 163.23,
+          "w21_pulse_wall_tps": 296.16
+        },
+        "rag_copy": {
+          "w20_sync_dec_tps": 166.04,
+          "w21_async_dec_tps": 171.73,
+          "w21_pulse_dec_tps": 398.81,
+          "async_speedup": 1.034,
+          "pulse_speedup": 2.402,
+          "w20_wall_tps": 159.97,
+          "w21_async_wall_tps": 163.62,
+          "w21_pulse_wall_tps": 368.47
+        },
+        "open_prose": {
+          "w20_sync_dec_tps": 165.87,
+          "w21_async_dec_tps": 171.89,
+          "w21_pulse_dec_tps": 226.26,
+          "async_speedup": 1.036,
+          "pulse_speedup": 1.364,
+          "w20_wall_tps": 163.52,
+          "w21_async_wall_tps": 165.57,
+          "w21_pulse_wall_tps": 222.14
+        }
+      }
+    }
+  }
+}

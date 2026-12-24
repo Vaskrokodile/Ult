@@ -1,3 +1,4 @@
+#include "ult/server/decode_mode.hpp"
 #include "ult/server/http_server.hpp"
 #include "ult/server/json_lite.hpp"
 #include "ult/server/sha256.hpp"
@@ -54,6 +55,29 @@ int main() {
     check(!json_parse("1e999", v, err), "json_rejects_inf");
     check(!json_parse("\"\\uD800\"", v, err), "json_rejects_lone_surrogate");
     check(!json_parse("0x10", v, err), "json_rejects_hex_number");
+
+    /* 5. Wave 21 fast decode mode routing & finish_reason parity helpers */
+    DecodeMode dm = DecodeMode::Sync;
+    check(parse_decode_mode("pulse", dm) && dm == DecodeMode::Pulse &&
+          std::string(decode_mode_name(dm)) == "pulse" &&
+          parse_decode_mode("async", dm) && dm == DecodeMode::Async &&
+          std::string(decode_mode_name(dm)) == "async" &&
+          parse_decode_mode("sync", dm) && dm == DecodeMode::Sync &&
+          std::string(decode_mode_name(dm)) == "sync" &&
+          !parse_decode_mode("bogus", dm) && !parse_decode_mode("", dm),
+          "decode_mode_parse_and_name");
+    check(can_use_fast_greedy_decode(0.0f, 1.0f, DecodeMode::Pulse) &&
+          can_use_fast_greedy_decode(0.0f, 1.0f, DecodeMode::Async) &&
+          !can_use_fast_greedy_decode(0.0f, 1.0f, DecodeMode::Sync) &&
+          !can_use_fast_greedy_decode(0.7f, 1.0f, DecodeMode::Pulse) &&
+          !can_use_fast_greedy_decode(0.0f, 1.1f, DecodeMode::Async),
+          "fast_greedy_decode_routing");
+    check(std::string(resolve_finish_reason(0, 0, 2, 2)) == "length" &&
+          std::string(resolve_finish_reason(0, 128, 2, 2)) == "stop" &&
+          std::string(resolve_finish_reason(128, 128, 2, 2)) == "length" &&
+          std::string(resolve_finish_reason(42, 128, 2, 2)) == "stop" &&
+          std::string(resolve_finish_reason(42, 128, 9, 2)) == "length",
+          "resolve_finish_reason_parity");
 
     std::printf("========================================\n");
     std::printf("ult_server_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

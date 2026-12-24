@@ -9,6 +9,7 @@
 #include "ult/core/ult_types.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -82,14 +83,19 @@ public:
     /* Legacy v0.2 M=4 prefill kept for paired A/B comparison in --bench-prefill. */
     int32_t prefill_m4(const std::vector<int32_t>& prompt_ids);
     int32_t prefill_token_by_token(const std::vector<int32_t>& prompt_ids);
-    int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0);
+    using TokenCallback = std::function<bool(int32_t)>;
+
+    int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0,
+                                  const TokenCallback& on_token = nullptr);
     /* Lossless M=4 suffix-trie speculative greedy decode with O(1) ShortConv rollback and B=1 fallback on miss. */
     int32_t generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
-                                 std::vector<int32_t>& out_tokens, SpecStats* stats = nullptr);
+                                 std::vector<int32_t>& out_tokens, SpecStats* stats = nullptr,
+                                 const TokenCallback& on_token = nullptr);
     /* v0.2.1 Ult-Pulse: Lossless CUDA-Graph M=4/M=8 tree speculative greedy decode with
      * multi-branch automaton + self-harvested lookahead pool + adaptive throughput bandit gate. */
     int32_t generate_spec_pulse(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
-                                std::vector<int32_t>& out_tokens, PulseStats* stats = nullptr);
+                                std::vector<int32_t>& out_tokens, PulseStats* stats = nullptr,
+                                const TokenCallback& on_token = nullptr);
 
     /* Sampled generation (uses pure C++20 Sampler when temperature > 0). */
     int32_t generate_sampled(int32_t first_tok, int n_gen, const SamplerConfig& scfg,
@@ -104,6 +110,7 @@ public:
     const BpeTokenizer& tokenizer() const { return tok_; }
     const LfmConfig&    config() const { return cfg_; }
     int                 position() const { return host_pos_; }
+    bool                state_dirty() const { return state_dirty_; }
     double              vram_mb() const { return static_cast<double>(vram_bytes_) / (1024.0 * 1024.0); }
     double              load_ms() const { return load_ms_; }
 

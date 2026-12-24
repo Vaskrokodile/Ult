@@ -782,7 +782,8 @@ int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
     return next_tok;
 }
 
-int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size) {
+int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens,
+                                         int chunk_size, const TokenCallback& on_token) {
     out_tokens.clear();
     if (state_dirty_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
@@ -790,6 +791,7 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
         int32_t tok = first_tok;
         for (int i = 0; i < n_gen; ++i) {
             out_tokens.push_back(tok);
+            if (on_token && !on_token(tok)) return tok;
             tok = step_token(tok, true);
             if (chunk_size > 0 && tok == cfg_.eos_id) break;
         }
@@ -832,10 +834,17 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
         host_pos_ += batch;
 
         bool hit_eos = false;
+        bool aborted = false;
         for (int i = 0; i < batch; ++i) {
-            out_tokens.push_back(cur_tok);
+            const int32_t emitted = cur_tok;
+            out_tokens.push_back(emitted);
             cur_tok = h_ring[static_cast<size_t>(i)];
             ++produced;
+            if (on_token && !on_token(emitted)) {
+                if (i + 1 < batch) state_dirty_ = true;
+                aborted = true;
+                break;
+            }
             if (chunk_size > 0 && cur_tok == cfg_.eos_id) {
                 /* GPU already stepped full `batch` tokens; require reset_state() before reuse. */
                 if (i + 1 < batch) state_dirty_ = true;
@@ -843,7 +852,7 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
                 break;
             }
         }
-        if (hit_eos) break;
+        if (hit_eos || aborted) break;
     }
     return cur_tok;
 }
@@ -1465,7 +1474,8 @@ int32_t LfmRunner::prefill_m4(const std::vector<int32_t>& prompt_ids) {
 }
 
 int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
-                                        std::vector<int32_t>& out_tokens, SpecStats* stats) {
+                                        std::vector<int32_t>& out_tokens, SpecStats* stats,
+                                        const TokenCallback& on_token) {
     out_tokens.clear();
     if (stats) *stats = SpecStats{};
     if (state_dirty_) return cfg_.eos_id;
@@ -1498,6 +1508,7 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
             out_tokens.push_back(cur_tok);
             ++produced;
             if (stats) ++stats->fallback_steps;
+            if (on_token && !on_token(cur_tok)) break;
             cur_tok = step_token(cur_tok, true);
             if (cur_tok == cfg_.eos_id) break;
             continue;
@@ -1513,6 +1524,7 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
             rollback_after_batch(base_pos, 0);
             out_tokens.push_back(cur_tok);
             ++produced;
+            if (on_token && !on_token(cur_tok)) break;
             cur_tok = step_token(cur_tok, true);
             if (cur_tok == cfg_.eos_id) break;
             continue;
@@ -1532,9 +1544,14 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
         }
 
         bool hit_eos = false;
+        bool aborted = false;
         out_tokens.push_back(cur_tok);
         ++produced;
-        for (int i = 0; i < k; ++i) {
+        if (on_token && !on_token(cur_tok)) {
+            if (k > 0) state_dirty_ = true;
+            aborted = true;
+        }
+        for (int i = 0; !aborted && i < k; ++i) {
             const int32_t dt = draft[i];
             if (dt == cfg_.eos_id) {
                 /* Roll back to exact EOS boundary so runner state stays valid. */
@@ -1550,9 +1567,14 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
             matcher.index_last(history);
             out_tokens.push_back(dt);
             ++produced;
+            if (on_token && !on_token(dt)) {
+                if (i + 1 < k) state_dirty_ = true;
+                aborted = true;
+                break;
+            }
         }
         cur_tok = arg[k];
-        if (hit_eos || cur_tok == cfg_.eos_id) break;
+        if (hit_eos || aborted || cur_tok == cfg_.eos_id) break;
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -1564,7 +1586,8 @@ int32_t LfmRunner::generate_spec_suffix(const std::vector<int32_t>& prompt_ids, 
 }
 
 int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
-                                       std::vector<int32_t>& out_tokens, PulseStats* stats) {
+                                       std::vector<int32_t>& out_tokens, PulseStats* stats,
+                                       const TokenCallback& on_token) {
     out_tokens.clear();
     if (stats) *stats = PulseStats{};
     if (state_dirty_) return cfg_.eos_id;
@@ -1572,7 +1595,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     if (!gexec_tree_m4_ || !gexec_tree_m8_ || !gexec_tree_m16_ || !gexec_commit_conv_ || !gexec_commit_conv_kv_) {
         /* Fallback cleanly if tree/commit graphs were unavailable (e.g., H > 2048). */
         SpecStats ss;
-        const int32_t last = generate_spec_suffix(prompt_ids, first_tok, n_gen, out_tokens, &ss);
+        const int32_t last = generate_spec_suffix(prompt_ids, first_tok, n_gen, out_tokens, &ss, on_token);
         if (stats) {
             stats->verify_m4_steps = ss.verify_steps;
             stats->fallback_steps  = ss.fallback_steps;
@@ -1665,6 +1688,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
                 const int emitted_b = static_cast<int>(burst_ids.size());
                 if (stats) stats->fallback_steps += emitted_b;
                 bool hit_eos = false;
+                bool aborted = false;
                 for (int i = 0; i < emitted_b; ++i) {
                     const int32_t tk = burst_ids[static_cast<size_t>(i)];
                     if (i > 0) {
@@ -1674,19 +1698,25 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
                     }
                     out_tokens.push_back(tk);
                     ++produced;
+                    if (on_token && !on_token(tk)) {
+                        if (i + 1 < emitted_b) state_dirty_ = true;
+                        aborted = true;
+                        break;
+                    }
                 }
-                if (emitted_b > 0 && after != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(after);
+                if (!aborted && emitted_b > 0 && after != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(after);
                 const double bms = std::chrono::duration<double, std::milli>(sb1 - sb0).count();
                 if (emitted_b > 0) oracle.update_telemetry(1, 1, bms / static_cast<double>(emitted_b), emitted_b);
                 cur_tok = after;
                 if (cur_tok == cfg_.eos_id || state_dirty_) hit_eos = true;
-                if (hit_eos) break;
+                if (hit_eos || aborted) break;
                 continue;
             }
             const auto sb0 = std::chrono::steady_clock::now();
             out_tokens.push_back(cur_tok);
             ++produced;
             if (stats) ++stats->fallback_steps;
+            if (on_token && !on_token(cur_tok)) break;
             if (gexec_chain_ && !state_dirty_ && host_pos_ < max_ctx_ - 1) {
                 /* Wave 11: Pinned scalar + no-logits gexec_chain_ single-token B=1 fallback! */
                 h_arg_pinned_[0] = cur_tok;
@@ -1823,9 +1853,14 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             if (oracle.harvest_transition(ctx_buf, clen, h_arg_pinned_[m]) && stats) ++stats->lookahead_stored;
         }
 
+        bool aborted = false;
         out_tokens.push_back(cur_tok);
         ++produced;
-        for (int d = 1; d < commit_k; ++d) {
+        if (on_token && !on_token(cur_tok)) {
+            if (commit_k > 1) state_dirty_ = true;
+            aborted = true;
+        }
+        for (int d = 1; !aborted && d < commit_k; ++d) {
             const int wn = meta.win_path[d];
             const int32_t dt = meta.tokens[wn];
             if (stats && (la_mask & static_cast<uint16_t>(1u << wn)) != 0) ++stats->lookahead_hits;
@@ -1833,6 +1868,11 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             oracle.index_last(history);
             out_tokens.push_back(dt);
             ++produced;
+            if (on_token && !on_token(dt)) {
+                if (d + 1 < commit_k) state_dirty_ = true;
+                aborted = true;
+                break;
+            }
         }
 
         if (stats) {
@@ -1844,7 +1884,7 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         }
 
         cur_tok = next_tok;
-        if (hit_eos || cur_tok == cfg_.eos_id) break;
+        if (hit_eos || aborted || cur_tok == cfg_.eos_id) break;
     }
 
     if (pending_commit_sync) {

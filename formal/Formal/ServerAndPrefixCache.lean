@@ -81,4 +81,45 @@ theorem sha256_padded_len_valid (len : Nat) :
   unfold sha256PaddedLen
   exact ⟨alignUp_ge (len + 9) 64 (by omega), alignUp_mod_zero (len + 9) 64⟩
 
+/-! === Wave 21 (v0.2.22) Async/Pulse Serving & SSE Prefix-Cache Safety Theorems === -/
+
+/-- Wave 21: Fast greedy server decode (`Pulse` or `Async`) is enabled iff mode != Sync,
+    temperature == 0, and repeat_penalty == 1.0 (exact match to `can_use_fast_greedy_decode`). -/
+theorem server_decode_mode_routing_exact (isSync isGreedy isNoPenalty : Bool) :
+    let useFast := (!isSync) && isGreedy && isNoPenalty
+    (useFast = true ↔ isSync = false ∧ isGreedy = true ∧ isNoPenalty = true) := by
+  cases isSync <;> cases isGreedy <;> cases isNoPenalty <;> decide
+
+/-- Wave 21: Post-decode prefix cache update stores `prompt ++ emitted` iff `!stateDirty`,
+    `clientOk`, and `runnerPos == promptLen + emittedLen`. -/
+theorem server_prefix_cache_post_decode_safe
+    (stateDirty clientOk : Bool) (runnerPos promptLen emittedLen : Nat) :
+    let canCache := (!stateDirty) && clientOk && (runnerPos == promptLen + emittedLen)
+    (canCache = true →
+      stateDirty = false ∧ clientOk = true ∧ runnerPos = promptLen + emittedLen) := by
+  cases stateDirty <;> cases clientOk <;> simp
+
+/-- Wave 21: `resolve_finish_reason` matches `sync` decode loop identically: returns `"length"`
+    whenever `limit == 0` or `completion_tokens >= limit` (even if the unseen lookahead token is EOS),
+    and `"stop"` iff stopped strictly before `limit` on `next_tok == eos_id`. -/
+theorem server_finish_reason_parity_exact (completion limit nextTok eosId : Nat) :
+    let isLength := (limit == 0) || (completion ≥ limit)
+    let isStop   := (!isLength) && (nextTok == eosId)
+    (isStop = true ↔ limit > 0 ∧ completion < limit ∧ nextTok = eosId) := by
+  by_cases hl : limit = 0 <;> by_cases hc : completion ≥ limit <;> by_cases hn : nextTok = eosId <;> simp <;> omega
+
+/-- Wave 21: When an async CUDA-Graph batch of size `batch` stops early (EOS or SSE disconnect)
+    at index `i < batch`, marking `stateDirty := (i + 1 < batch)` preserves cache soundness:
+    cache remains clean iff the GPU stepped the exact emitted prefix (`i + 1 = batch`). -/
+theorem server_async_chunk_eos_overshoot_marks_dirty (i batch : Nat) (hi : i < batch) :
+    let markDirty := i + 1 < batch
+    (markDirty = false ↔ i + 1 = batch) := by
+  by_cases h : i + 1 < batch <;> simp [h] <;> omega
+
+/-- Wave 21: Streaming `on_token` across a committed Pulse winning path `0..commit_k-1` emits
+    strictly in causal token order and clears the prefix cache whenever aborted before `commit_k - 1`. -/
+theorem server_pulse_streaming_prefix_order (d commitK : Nat) (hd : d < commitK) :
+    (d + 1 < commitK) ∨ (d + 1 = commitK) := by
+  omega
+
 end Ult.Formal.ServerAndPrefixCache

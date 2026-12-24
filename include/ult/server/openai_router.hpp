@@ -2,6 +2,7 @@
 #define ULT_SERVER_OPENAI_ROUTER_HPP
 
 #include "ult/runtime/lfm_runner.hpp"
+#include "ult/server/decode_mode.hpp"
 #include "ult/server/http_server.hpp"
 
 #include <cstdint>
@@ -20,6 +21,7 @@ struct OpenAiRouterState {
     std::vector<int32_t> cached_tokens;
     int64_t     prefix_hits = 0;
     int64_t     requests    = 0;
+    DecodeMode  decode_mode = DecodeMode::Pulse;
 };
 
 HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req, const StreamWriteFn& write_sse);

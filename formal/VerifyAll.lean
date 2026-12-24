@@ -151,6 +151,11 @@ import Formal
 #print axioms Ult.Formal.ServerAndPrefixCache.prefix_cache_lcp_exact_match
 #print axioms Ult.Formal.ServerAndPrefixCache.json_escape_reserve_bound
 #print axioms Ult.Formal.ServerAndPrefixCache.sha256_padded_len_valid
+#print axioms Ult.Formal.ServerAndPrefixCache.server_decode_mode_routing_exact
+#print axioms Ult.Formal.ServerAndPrefixCache.server_prefix_cache_post_decode_safe
+#print axioms Ult.Formal.ServerAndPrefixCache.server_finish_reason_parity_exact
+#print axioms Ult.Formal.ServerAndPrefixCache.server_async_chunk_eos_overshoot_marks_dirty
+#print axioms Ult.Formal.ServerAndPrefixCache.server_pulse_streaming_prefix_order
 
 #print axioms Ult.Formal.PrefillTcQuants.q4k_tc_subblock_in_bounds
 #print axioms Ult.Formal.PrefillTcQuants.q4k_tc_subblock_injective
