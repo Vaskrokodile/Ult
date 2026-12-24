@@ -20,6 +20,20 @@ void launch_embed_lookup_q6k_soa_batch(
     cudaStream_t   s
 );
 
+void launch_embed_lookup_q6k_soa_batch_rmsnorm_q8_1(
+    const uint8_t* embd_soa,
+    const int32_t* d_toks,
+    const float*   w_next_f32,
+    uint16_t*      out_bf16,
+    BlockQ8_1*     out_q8,
+    int            n_embd,
+    int            vocab_size,
+    size_t         row_stride,
+    float          eps,
+    int            M,
+    cudaStream_t   s
+);
+
 void launch_rmsnorm_f32w_q8_1_batch(
     const uint16_t* x,
     const float*    w,

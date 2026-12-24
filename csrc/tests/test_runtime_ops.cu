@@ -3239,3 +3239,150 @@ void run_wave22_swa_ring_kv_exact_tests(int& pass, int& fail) {
     std::printf("  [wave22 swa_ring_kv] %s\n", ok ? "ALL 20 CROSS-WRAP CHECKS BIT-EXACT (diff=0 vs flat KV)" : "FAILED");
     check_op(ok, "wave22_swa_ring_kv_exact", pass, fail);
 }
+
+namespace {
+__global__ void test_w23_redux_q8_1_kernel(const float* in, BlockQ8_1* out, int n_warps) {
+    const int wid = static_cast<int>(blockIdx.x);
+    const int lid = static_cast<int>(threadIdx.x);
+    if (wid < n_warps) {
+        ult::quant::warp_quantize_q8_1(in[wid * 32 + lid], lid, out + wid);
+    }
+}
+} // namespace
+
+void run_wave23_prefill_v5_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+
+    /* 1. redux.sync warp_quantize_q8_1 bit-exactness on edge cases (0, -0, NaN, Inf, mixed signs) */
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float infp = std::numeric_limits<float>::infinity();
+        const float infn = -std::numeric_limits<float>::infinity();
+        constexpr int kWarps = 4;
+        std::vector<float> h_in(kWarps * 32, 0.0f);
+        /* warp 0: all 0 / -0 */
+        for (int i = 0; i < 32; ++i) h_in[i] = (i & 1) ? -0.0f : 0.0f;
+        /* warp 1: mixed signs with NaN/Inf clamped to 0 */
+        for (int i = 0; i < 32; ++i) h_in[32 + i] = static_cast<float>(i - 16) * 0.25f;
+        h_in[32 + 0] = qnan; h_in[32 + 5] = infp; h_in[32 + 11] = infn;
+        /* warp 2: single negative peak */
+        h_in[64 + 17] = -7.5f;
+        /* warp 3: all identical positives */
+        for (int i = 0; i < 32; ++i) h_in[96 + i] = 3.25f;
+
+        float* d_in = nullptr; BlockQ8_1* d_out = nullptr;
+        cudaMalloc(&d_in, h_in.size() * sizeof(float));
+        cudaMalloc(&d_out, kWarps * sizeof(BlockQ8_1));
+        cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+        test_w23_redux_q8_1_kernel<<<kWarps, 32>>>(d_in, d_out, kWarps);
+        std::vector<BlockQ8_1> h_got(kWarps);
+        cudaMemcpy(h_got.data(), d_out, kWarps * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaFree(d_in); cudaFree(d_out);
+
+        for (int w = 0; w < kWarps; ++w) {
+            float amax = 0.0f;
+            float vals[32];
+            for (int i = 0; i < 32; ++i) {
+                float x = h_in[w * 32 + i];
+                vals[i] = std::isfinite(x) ? x : 0.0f;
+                amax = std::max(amax, std::fabs(vals[i]));
+            }
+            const float d = amax * (1.0f / 127.0f);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int qsum = 0;
+            for (int i = 0; i < 32; ++i) {
+                int q = static_cast<int>(std::rint(vals[i] * inv_d));
+                q = std::max(-127, std::min(127, q));
+                qsum += q;
+                if (static_cast<int>(h_got[w].qs[i]) != q) {
+                    std::fprintf(stderr, "  FAIL wave23 redux_q8 w=%d i=%d got=%d ref=%d\n", w, i, (int)h_got[w].qs[i], q);
+                    ok = false;
+                }
+            }
+            const uint16_t rd = ult::f32_to_f16(d);
+            const uint16_t rs = ult::f32_to_f16(d * static_cast<float>(qsum));
+            if (h_got[w].d_f16 != rd || h_got[w].s_f16 != rs) {
+                std::fprintf(stderr, "  FAIL wave23 redux_q8 hdr w=%d d=(%04x vs %04x) s=(%04x vs %04x)\n",
+                             w, h_got[w].d_f16, rd, h_got[w].s_f16, rs);
+                ok = false;
+            }
+        }
+    }
+
+    /* 2. FlashAttn TC<128, 64, 32> zero-padding 3-bit XOR swizzle (3 CTAs/SM) */
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 16, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 32, 0, false);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 64, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 128, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 0, 256, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 512, 512, 256, true);
+    ok = ok && run_flash_tc_case(16, 4, 128, 1024, 512, 512, 0, false);
+
+    /* 3. Q6_K_SoA BM=32 (2-stage direct-__ldg) & BM=64 */
+    ok = ok && run_wave17_tc_q6k_case(16, 512, 2048, false);
+    ok = ok && run_wave17_tc_q6k_case(32, 512, 2048, false);
+    ok = ok && run_wave17_tc_q6k_case(64, 512, 2048, false);
+    ok = ok && run_wave17_tc_q6k_case(128, 1024, 4608, false);
+    ok = ok && run_wave17_tc_q6k_case(128, 2048, 7680, false);
+    ok = ok && run_wave17_tc_q6k_case(512, 512, 2048, false);
+    ok = ok && run_wave17_tc_q6k_case(512, 1024, 4608, false);
+
+    /* 4. SwiGLU 4-barrier kSwz=4 */
+    ok = ok && run_wave17_tc_swiglu_case(32, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(64, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(128, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(512, 256, 1024, false);
+    ok = ok && run_wave17_tc_swiglu_case(1024, 256, 1024, false);
+
+    /* 5. Fused Layer-0 embed_lookup_q6k_soa_batch_rmsnorm_q8_1 bit-exact vs separate */
+    {
+        constexpr int H = 2048, V = 16, M = 12;
+        const size_t row_stride = ult_quant_q6k_soa_row_stride(H);
+        std::mt19937 rng(23024u);
+        std::vector<uint8_t> h_emb(V * row_stride);
+        for (auto& b : h_emb) b = static_cast<uint8_t>(rng() & 0xFFu);
+        /* keep FP16 d plane finite and small */
+        const int nb = H / 256;
+        for (int r = 0; r < V; ++r) {
+            uint16_t* dp = reinterpret_cast<uint16_t*>(h_emb.data() + r * row_stride + nb * 208);
+            for (int b = 0; b < nb; ++b) dp[b] = ult::f32_to_f16(0.02f + 0.01f * static_cast<float>(b % 5));
+        }
+        std::vector<float> h_w(H);
+        for (int i = 0; i < H; ++i) h_w[i] = 0.5f + 0.0005f * static_cast<float>(i % 100);
+        std::vector<int32_t> h_toks(M);
+        for (int m = 0; m < M; ++m) h_toks[m] = (m * 3 + 1) % V;
+
+        uint8_t* d_emb = nullptr; int32_t* d_toks = nullptr; float* d_w = nullptr;
+        uint16_t *d_bf_ref = nullptr, *d_bf_got = nullptr;
+        BlockQ8_1 *d_q_ref = nullptr, *d_q_got = nullptr;
+        cudaMalloc(&d_emb, h_emb.size()); cudaMalloc(&d_toks, M * 4); cudaMalloc(&d_w, H * 4);
+        cudaMalloc(&d_bf_ref, size_t(M) * H * 2); cudaMalloc(&d_bf_got, size_t(M) * H * 2);
+        cudaMalloc(&d_q_ref, size_t(M) * (H / 32) * sizeof(BlockQ8_1));
+        cudaMalloc(&d_q_got, size_t(M) * (H / 32) * sizeof(BlockQ8_1));
+        cudaMemcpy(d_emb, h_emb.data(), h_emb.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_toks, h_toks.data(), M * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), H * 4, cudaMemcpyHostToDevice);
+
+        ult::runtime::ops::launch_embed_lookup_q6k_soa_batch(d_emb, d_toks, d_bf_ref, H, V, row_stride, M, nullptr);
+        ult::runtime::ops::launch_rmsnorm_f32w_q8_1_batch(d_bf_ref, d_w, d_q_ref, H, 1e-5f, M, nullptr);
+        ult::runtime::ops::launch_embed_lookup_q6k_soa_batch_rmsnorm_q8_1(d_emb, d_toks, d_w, d_bf_got, d_q_got, H, V, row_stride, 1e-5f, M, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> hbf_ref(size_t(M) * H), hbf_got(size_t(M) * H);
+        std::vector<uint8_t> hq_ref(size_t(M) * (H / 32) * sizeof(BlockQ8_1)), hq_got(hq_ref.size());
+        cudaMemcpy(hbf_ref.data(), d_bf_ref, hbf_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hbf_got.data(), d_bf_got, hbf_got.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hq_ref.data(), d_q_ref, hq_ref.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hq_got.data(), d_q_got, hq_got.size(), cudaMemcpyDeviceToHost);
+        cudaFree(d_emb); cudaFree(d_toks); cudaFree(d_w);
+        cudaFree(d_bf_ref); cudaFree(d_bf_got); cudaFree(d_q_ref); cudaFree(d_q_got);
+        if (hbf_ref != hbf_got || hq_ref != hq_got) {
+            std::fprintf(stderr, "  FAIL wave23 fused embed+rmsnorm_q8_1_batch bf_eq=%d q8_eq=%d\n",
+                         (int)(hbf_ref == hbf_got), (int)(hq_ref == hq_got));
+            ok = false;
+        }
+    }
+
+    std::printf("  [wave23 prefill_v5] %s\n", ok ? "ALL 24 CHECKS PASS (redux.sync/fused L0 bit-exact, TC/Flash cos>=0.9999)" : "FAILED");
+    check_op(ok, "wave23_prefill_v5_exact", pass, fail);
+}

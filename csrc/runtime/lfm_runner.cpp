@@ -1113,7 +1113,13 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
     const float eps = cfg_.rms_eps;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    ops::launch_embed_lookup_q6k_soa_batch(d_embd_soa_, d_toks, d_x64_, H, cfg_.vocab_size, embd_stride_, M, st);
+    const bool fused_l0 = (cfg_.n_layers > 0 && layers_[0].attn_norm != nullptr);
+    if (fused_l0) {
+        ops::launch_embed_lookup_q6k_soa_batch_rmsnorm_q8_1(
+            d_embd_soa_, d_toks, layers_[0].attn_norm, d_x64_, d_xq8_64_, H, cfg_.vocab_size, embd_stride_, eps, M, st);
+    } else {
+        ops::launch_embed_lookup_q6k_soa_batch(d_embd_soa_, d_toks, d_x64_, H, cfg_.vocab_size, embd_stride_, M, st);
+    }
 
     bool pending_add = false;
     const float* pending_post_norm = nullptr;
@@ -1128,7 +1134,7 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
             }
             pending_add = false;
             pending_post_norm = nullptr;
-        } else {
+        } else if (!(fused_l0 && l == 0)) {
             ops::launch_rmsnorm_f32w_q8_1_batch(d_x64_, lw.attn_norm, d_xq8_64_, H, eps, M, st);
         }
 
