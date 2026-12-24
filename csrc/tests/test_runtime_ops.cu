@@ -3924,3 +3924,65 @@ void run_wave25_q8_dp4a_exact_tests(int& pass, int& fail) {
                 ok ? "ALL CHECKS PASS" : "FAILED", f32_bad, h16_bad, i32_bad, dp4a_bad);
     check_op(ok, "wave25_q8_dp4a_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 26 (Revised): Prefill V6 (BM=128 Q4_K 128x128 / SwiGLU / QKV+Gate
+ *                    + Q6_K_SoA ql/qh-Reuse + Packed sm_sc4)
+ * ========================================================================= */
+void run_wave26_prefill_v6_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    /* 1. Q4_K 128x128 TC (hit K>=2048 & tiles>=112, edge M/N, aligned & unaligned A) */
+    const struct { int M, N, K; bool ua; } q4_cases[] = {
+        { 1024, 2048, 2048, false },
+        {  513, 4097, 2048, true  },
+        {  255, 2049,  512, false },
+        {  129, 2048,  512, true  },
+    };
+    for (const auto& c : q4_cases) {
+        if (!run_wave17_tc_q4k_case(c.M, c.N, c.K, c.ua)) {
+            std::fprintf(stderr, "  FAIL wave26 q4k M=%d N=%d K=%d ua=%d\n", c.M, c.N, c.K, int(c.ua));
+            ok = false;
+        }
+    }
+    /* 2. Q6_K_SoA TC (BM=32/64, ql/qh reuse + packed sm_sc4, edge M/N, unaligned A) */
+    const struct { int M, N, K; bool ua; } q6_cases[] = {
+        {  32,  256,  512, false },
+        {  64,  512, 1024, true  },
+        { 256, 1024, 1024, false },
+        { 255, 1921,  512, true  },
+        { 129, 2048,  512, false },
+    };
+    for (const auto& c : q6_cases) {
+        if (!run_wave17_tc_q6k_case(c.M, c.N, c.K, c.ua)) {
+            std::fprintf(stderr, "  FAIL wave26 q6k_soa M=%d N=%d K=%d ua=%d\n", c.M, c.N, c.K, int(c.ua));
+            ok = false;
+        }
+    }
+    /* 3. Fused Q4_K SwiGLU 128x128 (tiles>=112, aligned, unaligned A, edge M) */
+    const struct { int M, I, K; bool ua; } sw_cases[] = {
+        { 512, 4096, 1024, false },
+        { 513, 4096,  512, true  },
+        { 255, 2048,  512, true  },
+        { 129, 2048,  768, false },
+    };
+    for (const auto& c : sw_cases) {
+        if (!run_wave17_tc_swiglu_case(c.M, c.I, c.K, c.ua)) {
+            std::fprintf(stderr, "  FAIL wave26 swiglu M=%d I=%d K=%d ua=%d\n", c.M, c.I, c.K, int(c.ua));
+            ok = false;
+        }
+    }
+    /* 4. Fused Q4_K QKV+Gate BM=128 (exact match vs standalone q4k) */
+    const struct { int M, dq, dkv, dg, K; } qkv_cases[] = {
+        { 256, 2048, 512, 16, 1024 },
+        { 255, 2048, 512, 16,  512 },
+        { 129, 2048, 512,  0,  768 },
+    };
+    for (const auto& c : qkv_cases) {
+        if (!run_wave17_tc_qkv_gate_case(c.M, c.dq, c.dkv, c.dg, c.K)) {
+            std::fprintf(stderr, "  FAIL wave26 qkvg M=%d dq=%d dkv=%d dg=%d K=%d\n", c.M, c.dq, c.dkv, c.dg, c.K);
+            ok = false;
+        }
+    }
+    std::printf("  [wave26 prefill_v6] %s\n", ok ? "ALL 16 BM=128/REUSE CASES PASS (cos>=0.9999 / qkvg exact)" : "FAILED");
+    check_op(ok, "wave26_prefill_v6_exact", pass, fail);
+}

@@ -294,3 +294,8 @@ import Formal
 #print axioms Ult.Formal.AttentionAndSpeculative.q8_redux_s32_dot_order_invariant
 #print axioms Ult.Formal.AttentionAndSpeculative.q8_log2_softmax_scale_monotone_and_boundary
 #print axioms Ult.Formal.AttentionAndSpeculative.q8_wave25_smem_occupancy_sm86
+#print axioms Ult.Formal.PrefillTcQuants.q4k_bm128_bn128_smem_and_traffic_halving
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_128x128_smem_two_phase_and_traffic_halving
+#print axioms Ult.Formal.PrefillTcQuants.q6k_ql_qh_reuse_index_equivalence
+#print axioms Ult.Formal.PrefillTcQuants.q6k_sm_sc4_pack_bank_free_and_size
+#print axioms Ult.Formal.PrefillTcQuants.wave26_bm128_dispatch_wave_coverage

@@ -1,0 +1,63 @@
+{
+  "version": "0.2.27",
+  "wave": 26,
+  "date": "2026-12-24",
+  "title": "Prefill V6: Q4_K 128x128 + Two-Phase SwiGLU 128x128 + Q6_K_SoA ql/qh-Reuse & Packed sm_sc4 (2 CTAs/SM)",
+  "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 100 KiB SMEM carveout)",
+  "summary": {
+    "q4k_128x128": "BM=128, BN=128 (256t, 2x4 warps, 1 CTA/SM, 81,920 B dyn SMEM, REG=168, STACK=0) dispatched for K>=2048 & tiles>=112",
+    "swiglu_128x128": "BM=128, BN=128 (256t, 2x4 warps, 1 CTA/SM, 90,112 B dyn SMEM, two-phase sm_out[64][129] epilogue, REG=254, STACK=0) dispatched for tiles>=112",
+    "q6k_soa_reuse": "Compile-time HalfIdx/pair unroll, 4x fewer sm_qh loads, 2x fewer sm_ql loads, packed uint32_t sm_sc4[8][32] (1 LDS.32/col-pair) at full 2 CTAs/SM (BM=64, REG=157) / 3 CTAs/SM (BM=32, REG=137)",
+    "qkvg_kept_bm64": "Reverted BM=128, BN=64 (1 CTA/SM) on QKV+Gate and Q6_K_SoA after ablation showed 1-CTA BN=64 regressed (-6% to -11%); kept BM=32/64 (2 CTAs/SM)",
+    "abandoned_attempt1": "FP16 sm_mn HMMA bias fold caused LFM2 pp512/pp2048 match=DIFF (cos 0.998877/0.996604) and swiglu 0.900x-0.974x regression; reverted cleanly to HEAD before building exact FP32 BM=128/reuse kernels"
+  },
+  "gates": {
+    "zero_spills": "328/328 kernels STACK:0, LOCAL:0 across ult_kernels.dll, ult_run.exe, ult_serve.exe, ult_hot_sm86.cubin",
+    "sass_audit": {
+      "q4k_128x128_true": { "reg": 168, "imma": 128, "ffma": 1536, "imad": 242, "lds": 351, "call": 1, "stl": 0, "ldl": 0, "dyn_smem_bytes": 81920 },
+      "swiglu_128x128_true": { "reg": 254, "imma": 256, "ffma": 3072, "imad": 254, "lds": 639, "call": 16, "stl": 0, "ldl": 0, "dyn_smem_bytes": 90112 },
+      "swiglu_64_true": { "reg": 166, "imma": 128, "ffma": 1536, "imad": 260, "lds": 443, "call": 7, "stl": 0, "ldl": 0, "dyn_smem_bytes": 45056 },
+      "qkvg_64_true": { "reg": 149, "imma": 64, "ffma": 768, "imad": 229, "lds": 255, "call": 1, "stl": 0, "ldl": 0, "dyn_smem_bytes": 40960 },
+      "q6k_64_true": { "reg": 157, "imma": 128, "ffma": 288, "imad": 1116, "lds": 309, "call": 1, "stl": 0, "ldl": 0, "dyn_smem_bytes": 44288 },
+      "q6k_32_true": { "reg": 137, "imma": 64, "ffma": 144, "imad": 812, "lds": 204, "call": 1, "stl": 0, "ldl": 0, "dyn_smem_bytes": 30464 }
+    },
+    "lean_4_34_1": "PASS: 14 modules, 282 theorems (+5 Wave 26), 0 sorry/admit/native_decide/bv_decide/axiom/unsafe/extern/partial/opaque, 0 warnings, 0 custom axioms (41.76s)",
+    "tests": {
+      "ult_tests": "27/27 PASS",
+      "ult_runtime_tests": "88/88 PASS (incl. wave26_prefill_v6_exact: 16/16 BM=128/reuse cases cos>=0.9999 / qkvg exact)",
+      "ult_server_tests": "17/17 PASS",
+      "pytest": "32/32 PASS",
+      "cargo_test": "10/10 PASS",
+      "total": "174/174 PASS"
+    },
+    "live_decode_parity_128": "6/6 EXACT (LFM2 & LFM3: sync, spec, pulse)"
+  },
+  "benchmarks_vs_w25": {
+    "smi_start": "13 %, 2123 MiB, 1777 MHz, 49 C",
+    "smi_end": "13 %, 2215 MiB, 1905 MHz, 64 C",
+    "dll_ab_3pair_interleaved": [
+      { "name": "swiglu_lfm3", "M": 512, "N": 7680, "K": 2048, "w25_us": 1010.69, "w26_us": 989.18, "speedup": 1.0217, "cos_vs_w25": 1.0 },
+      { "name": "swiglu_lfm3", "M": 1024, "N": 7680, "K": 2048, "w25_us": 1887.23, "w26_us": 1837.06, "speedup": 1.0273, "cos_vs_w25": 1.0 },
+      { "name": "q4k_lfm3_ffn_dn", "M": 1024, "N": 2048, "K": 7680, "w25_us": 1047.55, "w26_us": 976.90, "speedup": 1.0723, "cos_vs_w25": 1.0 },
+      { "name": "q4k_lfm3_conv_in", "M": 1024, "N": 6144, "K": 2048, "w25_us": 820.22, "w26_us": 765.95, "speedup": 1.0709, "cos_vs_w25": 1.0 },
+      { "name": "qkvg_lfm3_nov", "M": 1024, "N": 2048, "K": 2048, "w25_us": 363.52, "w26_us": 370.69, "speedup": 0.9807, "cos_vs_w25": 1.0 },
+      { "name": "q4k_lfm3_cout", "M": 1024, "N": 2048, "K": 2048, "w25_us": 281.60, "w26_us": 275.46, "speedup": 1.0223, "cos_vs_w25": 1.0 },
+      { "name": "q6k_lfm3_ffn_dn", "M": 512, "N": 2048, "K": 7680, "w25_us": 794.62, "w26_us": 690.18, "speedup": 1.1513, "cos_vs_w25": 1.0 },
+      { "name": "q6k_lfm3_ffn_dn", "M": 1024, "N": 2048, "K": 7680, "w25_us": 1512.45, "w26_us": 1327.10, "speedup": 1.1397, "cos_vs_w25": 1.0 },
+      { "name": "q6k_lfm3_wv", "M": 1024, "N": 512, "K": 2048, "w25_us": 116.70, "w26_us": 106.50, "speedup": 1.0959, "cos_vs_w25": 1.0 },
+      { "name": "swiglu_lfm2", "M": 1024, "N": 4608, "K": 1024, "w25_us": 629.63, "w26_us": 630.75, "speedup": 0.9982, "cos_vs_w25": 1.0 },
+      { "name": "q4k_lfm2_ffn_dn", "M": 1024, "N": 1024, "K": 4608, "w25_us": 329.66, "w26_us": 332.80, "speedup": 0.9906, "cos_vs_w25": 1.0 },
+      { "name": "q4k_lfm2_conv_in", "M": 1024, "N": 3072, "K": 1024, "w25_us": 227.33, "w26_us": 221.12, "speedup": 1.0281, "cos_vs_w25": 1.0 },
+      { "name": "q6k_lfm2_ffn_dn", "M": 1024, "N": 1024, "K": 4608, "w25_us": 483.33, "w26_us": 419.81, "speedup": 1.1513, "cos_vs_w25": 1.0 }
+    ],
+    "live_prefill_ab_3pair_interleaved": {
+      "lfm2_pp512_f16": { "smi": "13 %, 2214 MiB, 1920 MHz, 59", "w25_med_tps": 40390.97, "w26_med_tps": 35149.87, "delta_pct": -12.98, "pair_wins": "1/3", "cos_tc": 0.999352, "match": "EXACT", "note": "WDDM background contention ramped between 13% and 89% (W25 pairs: 31492, 40616, 40391; W26 pairs: 35150, 37942, 28201)" },
+      "lfm2_pp2048_f16": { "smi": "89 %, 2209 MiB, 1920 MHz, 64", "w25_med_tps": 32577.90, "w26_med_tps": 35398.96, "delta_pct": 8.66, "pair_wins": "3/3", "cos_tc": 0.998782, "match": "EXACT", "w26_peak_tps": 41406.53 },
+      "lfm3_pp512_f16": { "smi": "94 %, 2216 MiB, 1897 MHz, 63", "w25_med_tps": 7271.48, "w26_med_tps": 7628.74, "delta_pct": 4.91, "pair_wins": "3/3", "cos_tc": 0.999646, "match": "EXACT", "w26_peak_tps": 7763.14 },
+      "lfm3_pp2048_f16": { "smi": "96 %, 2215 MiB, 1882 MHz, 66", "w25_med_tps": 7374.47, "w26_med_tps": 7910.16, "delta_pct": 7.26, "pair_wins": "3/3", "cos_tc": 0.999747, "match": "EXACT", "w26_peak_tps": 7936.91 },
+      "lfm3_pp4096_f16": { "smi": "100 %, 2218 MiB, 1882 MHz, 69", "w25_med_tps": 7172.47, "w26_med_tps": 7602.85, "delta_pct": 6.00, "pair_wins": "3/3", "cos_tc": 0.998179, "match": "EXACT", "w26_peak_tps": 7605.48 },
+      "lfm2_pp2048_q8_0": { "smi": "100 %, 2210 MiB, 1875 MHz, 69", "w25_med_tps": 33213.27, "w26_med_tps": 33347.88, "delta_pct": 0.41, "pair_wins": "2/3", "cos_tc": 0.999096, "match": "EXACT", "w26_peak_tps": 40497.60 },
+      "lfm3_pp2048_q8_0": { "smi": "86 %, 2205 MiB, 1905 MHz, 62", "w25_med_tps": 7322.89, "w26_med_tps": 7805.87, "delta_pct": 6.60, "pair_wins": "3/3", "cos_tc": 0.999622, "match": "EXACT", "w26_peak_tps": 7878.28 }
+    }
+  }
+}

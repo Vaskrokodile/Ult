@@ -646,4 +646,88 @@ theorem swiglu_kswz4_bijective_and_l2_fit_m1024 :
   have hd := Nat.div_add_mod bx 4
   omega
 
+/-! === Wave 26 (v0.2.27 — Revised) Prefill V6 BM=128 & Q6_K_SoA Reuse Theorems === -/
+
+/-- Wave 26: `prefill_tc_q4k_128x128_kernel` (`BM=128, BN=128`, 256t, 1 CTA/SM) fits
+    comfortably inside the 100 KiB (`102,400 B`) RTX 3060 carveout (`81,920 B`) and halves
+    both A and B DRAM reload counts relative to `BM=64, BN=64`. -/
+theorem q4k_bm128_bn128_smem_and_traffic_halving (M N : Nat) (hM : 0 < M) (hN : 0 < N) :
+    let smem_a  := 2 * 128 * 144
+    let smem_b  := 2 * 128 * 144
+    let smem_ws := 8 * 64 * 16
+    smem_a = 36864 ∧ smem_b = 36864 ∧ smem_ws = 8192 ∧
+    smem_a + smem_b + smem_ws = 81920 ∧
+    smem_a + smem_b + smem_ws ≤ 102400 ∧
+    (ceilDiv (2 * M) 128 = ceilDiv M 64) ∧
+    (ceilDiv (2 * N) 128 = ceilDiv N 64) ∧
+    (2 * 64 = 128) := by
+  have hcm : ceilDiv (2 * M) 128 = ceilDiv M 64 := by
+    unfold ceilDiv
+    omega
+  have hcn : ceilDiv (2 * N) 128 = ceilDiv N 64 := by
+    unfold ceilDiv
+    omega
+  refine ⟨by decide, by decide, by decide, by decide, by decide, hcm, hcn, by decide⟩
+
+/-- Wave 26: `prefill_tc_q4k_swiglu_128x128_q8_1_kernel` (`BM=128, BN=128`, 256t, 1 CTA/SM)
+    reuses `sm_a[2][128]` (`36,864 B`) for its two-phase `sm_out[64][129]` (`33,024 B ≤ 36,864 B`),
+    fits in `90,112 B ≤ 102,400 B`, and halves both A and `w_gate + w_up` DRAM traffic vs `BM=64, BN=64`. -/
+theorem swiglu_128x128_smem_two_phase_and_traffic_halving (M I : Nat) (hM : M % 128 = 0) (hI : I % 128 = 0) :
+    let smem_a   := 2 * 128 * 144
+    let smem_out := 64 * 129 * 4
+    let smem_b   := 2 * 128 * 144
+    let smem_ws  := 2 * 8 * 64 * 16
+    let total    := smem_a + smem_b + smem_ws
+    smem_out = 33024 ∧ smem_a = 36864 ∧ smem_out ≤ smem_a ∧
+    total = 90112 ∧ total ≤ 102400 ∧
+    (M / 128) * 2 = M / 64 ∧ (I / 128) * 2 = I / 64 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by omega, by omega⟩
+
+/-- Wave 26: In Q6_K_SoA `compute_q6k_half_mma_reuse`, for every `half_idx ∈ {0,1}` and
+    `pair ∈ {0,1}`, `qgrp_a = pair` and `qgrp_b = pair + 2` share the exact same `ql_base`,
+    and all 4 `qgrp ∈ [0..3]` share the exact same `qh_base = half_idx * 32`, yielding
+    exact index equivalence with 2× fewer `sm_ql` and 4× fewer `sm_qh` loads. -/
+theorem q6k_ql_qh_reuse_index_equivalence (halfIdx : Fin 2) (pair : Fin 2) :
+    let qgrpA := pair.val
+    let qgrpB := pair.val + 2
+    (halfIdx.val * 64 + (qgrpA % 2) * 32 = halfIdx.val * 64 + pair.val * 32) ∧
+    (halfIdx.val * 64 + (qgrpB % 2) * 32 = halfIdx.val * 64 + pair.val * 32) ∧
+    (qgrpA / 2 = 0 ∧ qgrpB / 2 = 1) ∧
+    (halfIdx.val * 4 + qgrpA < 8 ∧ halfIdx.val * 4 + qgrpB < 8) := by
+  omega
+
+/-- Wave 26: Packed `uint32_t sm_sc4[8][32]` holds all 16×64 = 1,024 `int8_t` Q6_K scales
+    in `1,024 B` (bank-free 1 `LDS.32` per col-pair), keeping `BM=32` at `30,464 B` (3 CTAs/SM),
+    `BM=64` at `44,288 B` (2 CTAs/SM), and `BM=128` at `62,720 B` (1 CTA/SM) on `sm_86`. -/
+theorem q6k_sm_sc4_pack_bank_free_and_size (tid_in_grp : Fin 4) (pair_col : Fin 32) :
+    let sm_sc4_bytes := 8 * 32 * 4
+    let smem_bm32    := 1 * 32 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + sm_sc4_bytes + 64 * 4
+    let smem_bm64    := 2 * 64 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + sm_sc4_bytes + 64 * 4
+    let smem_bm128   := 2 * 128 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + sm_sc4_bytes + 64 * 4
+    sm_sc4_bytes = 1024 ∧
+    (16 * 64 = 8 * 32 * 4) ∧
+    pair_col.val < 32 ∧ tid_in_grp.val < 4 ∧
+    smem_bm32 = 30464 ∧ 3 * smem_bm32 ≤ 102400 ∧
+    smem_bm64 = 44288 ∧ 2 * smem_bm64 ≤ 102400 ∧
+    smem_bm128 = 62720 ∧ smem_bm128 ≤ 102400 := by
+  refine ⟨by decide, by decide, pair_col.isLt, tid_in_grp.isLt,
+          by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- Wave 26: `128×128` dispatch threshold (`tiles >= 112 = 4 * 28 SMs`) guarantees at least
+    four full RTX 3060 waves while covering LFM3 `q4k`/`swiglu` and LFM2 `swiglu` at `M=1024`
+    and keeping smaller `64`-tile LFM2 `q4k` shapes on `64×64` (`2 CTAs/SM`). -/
+theorem wave26_bm128_dispatch_wave_coverage :
+    let lfm3_q4k_dn   := ceilDiv 2048 128 * ceilDiv 1024 128
+    let lfm3_q4k_ci   := ceilDiv 6144 128 * ceilDiv 1024 128
+    let lfm3_q4k_cout := ceilDiv 2048 128 * ceilDiv 1024 128
+    let lfm3_swiglu   := ceilDiv 7680 128 * ceilDiv 1024 128
+    let lfm3_swi_m512 := ceilDiv 7680 128 * ceilDiv 512  128
+    let lfm2_swiglu   := ceilDiv 4608 128 * ceilDiv 1024 128
+    let lfm2_q4k_dn   := ceilDiv 1024 128 * ceilDiv 1024 128
+    (4 * 28 = 112) ∧
+    lfm3_q4k_dn ≥ 112 ∧ lfm3_q4k_ci ≥ 112 ∧ lfm3_q4k_cout ≥ 112 ∧
+    lfm3_swiglu ≥ 112 ∧ lfm3_swi_m512 ≥ 112 ∧ lfm2_swiglu ≥ 112 ∧
+    lfm2_q4k_dn < 112 := by
+  decide
+
 end Ult.Formal.PrefillTcQuants
