@@ -565,6 +565,97 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
     }
 }
 
+/* Wave 38: SMEM-staged Q6_K_SoA TC-B 4-chunk evaluator (reuses stage_q8_m16_tcb_k32 s_a_qs/s_a_ds).
+ * Identical FP32 math & zero-I2F fused-FMA magic as q6k_tile8_mma_4c => 0-ULP bit-exact vs B=1! */
+template <int kMaxQ8>
+__device__ __forceinline__ void q6k_tile8_mma_4c_smem(
+    const TcbQ6kWarpSmem& sm,
+    const uint4           (&s_a_qs)[kMaxQ8][32],
+    const uint2           (&s_a_ds)[kMaxQ8][8],
+    int                   b,
+    int                   out_features,
+    int                   n_base,
+    int                   group_id,
+    int                   tid_in_grp,
+    int                   lane,
+    bool                  is_first,
+    float                 (&acc)[4][4]
+) {
+    const int c0_loc = tid_in_grp * 2;
+    const int c1_loc = c0_loc + 1;
+    const bool ok0 = (n_base + c0_loc < out_features);
+    const bool ok1 = (n_base + c1_loc < out_features);
+    const float db0 = ok0 ? ult::f16_to_f32(sm.d[c0_loc]) : 0.0f;
+    const float db1 = ok1 ? ult::f16_to_f32(sm.d[c1_loc]) : 0.0f;
+    const uint4 sc0_u4 = ok0 ? sm.sc[c0_loc] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 sc1_u4 = ok1 ? sm.sc[c1_loc] : make_uint4(0u, 0u, 0u, 0u);
+    const int32_t c_zero[4] = {0, 0, 0, 0};
+
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int n   = c >> 1;
+        const int sub = c & 1;
+        const int qb  = (b << 3) + n * 4;
+        const uint32_t ql0_v = reinterpret_cast<const uint32_t*>(&sm.ql[group_id][(n * 4 + sub) ^ group_id])[tid_in_grp];
+        const uint32_t ql1_v = reinterpret_cast<const uint32_t*>(&sm.ql[group_id][(n * 4 + 2 + sub) ^ group_id])[tid_in_grp];
+        const uint32_t qh_v  = reinterpret_cast<const uint32_t*>(&sm.qh[group_id][(n * 2 + sub) ^ (group_id >> 1)])[tid_in_grp];
+        const int sc_off = n * 8 + sub;
+        float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint4 aq = s_a_qs[qb + g][lane];
+            const uint32_t fa[2] = { (sub == 0) ? aq.x : aq.z, (sub == 0) ? aq.y : aq.w };
+            const uint2 dsu = s_a_ds[qb + g][group_id];
+            const float da0 = __low2float(*reinterpret_cast<const __half2*>(&dsu.x));
+            const float da1 = __low2float(*reinterpret_cast<const __half2*>(&dsu.y));
+            uint32_t q6_u;
+            if (g == 0)      q6_u = (ql0_v & 0x0F0F0F0Fu) | ((qh_v & 0x03030303u) << 4);
+            else if (g == 1) q6_u = (ql1_v & 0x0F0F0F0Fu) | (((qh_v >> 2) & 0x03030303u) << 4);
+            else if (g == 2) q6_u = ((ql0_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 4) & 0x03030303u) << 4);
+            else             q6_u = ((ql1_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 6) & 0x03030303u) << 4);
+            const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
+            int32_t d_i32[4];
+            safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
+            const int32_t s0_v = q6k_sc_u4_get(sc0_u4, sc_off + 2 * g);
+            const int32_t s1_v = q6k_sc_u4_get(sc1_u4, sc_off + 2 * g);
+            const float fs0 = q6k_s8_to_f32_magic(s0_v);
+            const float fs1 = q6k_s8_to_f32_magic(s1_v);
+            const float nfs0 = -(fs0 * 12582912.0f);
+            const float nfs1 = -(fs1 * 12582912.0f);
+            const float p0 = q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);
+            const float p1 = q6k_mul_i32_magic(fs1, nfs1, d_i32[1]);
+            const float p2 = q6k_mul_i32_magic(fs0, nfs0, d_i32[2]);
+            const float p3 = q6k_mul_i32_magic(fs1, nfs1, d_i32[3]);
+            if (g == 0) {
+                ss0 = da0 * p0;
+                ss1 = da0 * p1;
+                ss2 = da1 * p2;
+                ss3 = da1 * p3;
+            } else {
+                ss0 = fmaf(da0, p0, ss0);
+                ss1 = fmaf(da0, p1, ss1);
+                ss2 = fmaf(da1, p2, ss2);
+                ss3 = fmaf(da1, p3, ss3);
+            }
+        }
+        if (is_first) {
+            acc[c][0] = ok0 ? (db0 * ss0) : 0.0f;
+            acc[c][1] = ok1 ? (db1 * ss1) : 0.0f;
+            acc[c][2] = ok0 ? (db0 * ss2) : 0.0f;
+            acc[c][3] = ok1 ? (db1 * ss3) : 0.0f;
+        } else {
+            if (ok0) {
+                acc[c][0] = __fadd_rn(acc[c][0], __fmul_rn(db0, ss0));
+                acc[c][2] = __fadd_rn(acc[c][2], __fmul_rn(db0, ss2));
+            }
+            if (ok1) {
+                acc[c][1] = __fadd_rn(acc[c][1], __fmul_rn(db1, ss1));
+                acc[c][3] = __fadd_rn(acc[c][3], __fmul_rn(db1, ss3));
+            }
+        }
+    }
+}
+
 /* Stores all 4 chunks c=0..3 for one 16x8 tile into s_red[wid][4][16][8] (1 barrier total!). */
 __device__ __forceinline__ void store_warp_tile8_4c(
     float        (&s_red_w)[4][16][8],

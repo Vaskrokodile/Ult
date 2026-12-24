@@ -291,12 +291,15 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
         vf[i] = ult::finite_or_zero(v[i]);
         amax = fmaxf(amax, fabsf(vf[i]));
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    amax = fmaxf(amax, ult::ptx::shfl_xor_sync_f32(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, ult::ptx::shfl_xor_sync_f32(0xffffffffu, amax, 1));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
+#else
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     const float d = amax * (1.0f / 127.0f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
-#else
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
 #endif
     int q[8];
@@ -306,8 +309,13 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
         q[i] = clamp_q8(vf[i] * inv_d);
         qsum += q[i];
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    qsum += ult::ptx::shfl_xor_sync_s32(0xffffffffu, qsum, 2);
+    qsum += ult::ptx::shfl_xor_sync_s32(0xffffffffu, qsum, 1);
+#else
     qsum += __shfl_xor_sync(0xffffffffu, qsum, 2);
     qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
+#endif
 
     auto pack_i8x2 = [](int a, int b) -> uint32_t {
         const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(a)));
@@ -318,11 +326,19 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
     const uint32_t p1 = pack_i8x2(q[2], q[3]);
     const uint32_t p2 = pack_i8x2(q[4], q[5]);
     const uint32_t p3 = pack_i8x2(q[6], q[7]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t e0 = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 1) ? p0 : p1, 1);
+    const uint32_t pair01 = (tid_in_grp & 1) ? (e0 | (p1 << 16)) : (p0 | (e0 << 16));
+    const uint32_t e2 = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 1) ? p2 : p3, 1);
+    const uint32_t pair23 = (tid_in_grp & 1) ? (e2 | (p3 << 16)) : (p2 | (e2 << 16));
+    const uint32_t other  = ult::ptx::shfl_xor_sync_u32(0xffffffffu, (tid_in_grp & 2) ? pair01 : pair23, 2);
+#else
     const uint32_t e0 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p0 : p1, 1);
     const uint32_t pair01 = (tid_in_grp & 1) ? (e0 | (p1 << 16)) : (p0 | (e0 << 16));
     const uint32_t e2 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p2 : p3, 1);
     const uint32_t pair23 = (tid_in_grp & 1) ? (e2 | (p3 << 16)) : (p2 | (e2 << 16));
     const uint32_t other  = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 2) ? pair01 : pair23, 2);
+#endif
     const uint32_t lo32   = (tid_in_grp & 2) ? other  : pair01;
     const uint32_t hi32   = (tid_in_grp & 2) ? pair23 : other;
     if (write_ok) {

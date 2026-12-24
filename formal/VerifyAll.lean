@@ -341,3 +341,5 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.kv_only_norm_rope_cta_reduction_and_traffic
 #print axioms Ult.Formal.SpeculativeTreeCascade.mega_fusion_atomic_counter_and_smem_alias_safe
 #print axioms Ult.Formal.SpeculativeTreeCascade.mega_fusion_swa_ring_cur_pos_disjoint
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave38_q8kv_double_buf_disjoint_and_smem_fit
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave38_tcb_qkvg_smem_occupancy
