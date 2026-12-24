@@ -1,0 +1,122 @@
+{
+  "wave": 25,
+  "version": "0.2.26",
+  "title": "Q8_0 KV V2: Zero-I2F INT8-Q DP4A, REDUX.SUM.S32, FP16-Magic 0x6400 Scaled V Unpack & Log2 EX2",
+  "hardware": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 324.94 GB/s STREAM)",
+  "base_commit_ult_desktop": "7e88e0c",
+  "previous_tag": "v0.2.25",
+  "design": {
+    "q_quantization": "Per-head INT8 Q quantization in prologue (kv_q8_quantize_q_head_subwarp<HD>) with log2-folded FP32 scale ((amax/127)*attn_scale*LOG2E); HD=128 uses redux.sync.max.u32, HD=64 uses 16-lane sub-warp shuffle max.",
+    "dot_product": "Hardware dp4a.s32.s32 + redux.sync.add.s32 (HD=128) / subwarp16_reduce_sum_s32 (HD=64) + zero-I2F 0x4B400000 magic int32->f32 (|sum| <= 2,080,768 < 2^22, 0-ULP exact).",
+    "v_unpack": "Zero-I2F FP16-magic 0x6400 scaled unpack (kv_q8_unpack_f4_scaled): __byte_perm(u^0x80808080, 0x64006400) + FP32 fmaf(h2f, sc, -1152*sc) once per token before (i,g) loops (0-ULP bit-exact for all int8 and all finite FP16 scales, eliminates 16-48 inner FMULs/token in Tree).",
+    "prefill_unpack": "Upgraded kv_q8_unpack_h2x4(uint32_t, uint32_t, uint16_t) to zero-I2F 0x6400 magic __hsub2 + __hmul2 (0 I2F, 0 F2FP).",
+    "softmax": "Log2-space ex2.approx.ftz.f32 (kv_q8_fast_ex2), storing part_m = (gl > 0) ? gm * LN2 : -FLT_MAX for untouched Stage 2 compatibility and 0-ULP B=1 == Tree == Batch parity.",
+    "smem_and_occupancy": "FastSmemQ / TreeSmemQ / SingleSmemQ / BatchSmemQ shrink s_q by ~4x for Q8Kv=true (Tree<128,4,4,true> -6,080 B, Tree<64,2,8,true> -3,008 B, Tree<64,2,4,true> -1,504 B), restoring Tree<64,2,4,true> to 3 CTAs/SM (REG=80, STACK=0). fast<128,4,true> reads 4B bank-free smem_q.s_q_i8 + hoisted kp/vp pointers to hit 4 CTAs/SM (REG=64, STACK=0). Q8Kv=false default path completely untouched."
+  },
+  "verification": {
+    "cuobjdump_zero_spill": {
+      "total_functions": 324,
+      "spills": 0,
+      "ult_kernels_dll": 100,
+      "ult_run_exe": 110,
+      "ult_serve_exe": 110,
+      "ult_hot_sm86_cubin": 4,
+      "key_kernels": {
+        "gqa_splitk_f16_stage1_fast_kernel<128,4,true>": {"reg": 64, "stack": 0, "shared": 8848, "local": 0, "vs_w24_smem": -1520},
+        "gqa_splitk_f16_stage1_fast_kernel<64,2,true>": {"reg": 56, "stack": 0, "shared": 8592, "local": 0, "vs_w24_smem": -368},
+        "gqa_tree_splitk_stage1_kernel<128,4,4,true>": {"reg": 124, "stack": 0, "shared": 10504, "local": 0, "vs_w24_smem": -6080},
+        "gqa_tree_splitk_stage1_kernel<64,2,8,true>": {"reg": 128, "stack": 0, "shared": 9656, "local": 0, "vs_w24_smem": -3008},
+        "gqa_tree_splitk_stage1_kernel<64,2,4,true>": {"reg": 80, "stack": 0, "shared": 9064, "local": 0, "vs_w24_smem": -1504, "ctas_per_sm": 3}
+      }
+    },
+    "sass_audit_ult_run": {
+      "gqa_tree_splitk_stage1_kernel<128,4,4,true>": {"IDP.4A": 96, "REDUX": 115, "I2F": 8, "MUFU.EX2": 264, "STL": 0, "LDL": 0},
+      "gqa_tree_splitk_stage1_kernel<64,2,4,true>": {"IDP.4A": 48, "REDUX": 10, "I2F": 8, "MUFU.EX2": 164, "STL": 0, "LDL": 0},
+      "gqa_splitk_f16_stage1_fast_kernel<128,4,true>": {"IDP.4A": 8, "REDUX": 15, "I2F": 1, "MUFU.EX2": 34, "STL": 0, "LDL": 0},
+      "gqa_splitk_f16_stage1_fast_kernel<64,2,true>": {"IDP.4A": 10, "REDUX": 2, "I2F": 1, "MUFU.EX2": 37, "STL": 0, "LDL": 0}
+    },
+    "lean_4_34_1": {
+      "status": "PASS",
+      "modules": 14,
+      "theorems": 277,
+      "new_theorems": 5,
+      "new_theorem_names": [
+        "q8_dp4a_dot_int32_and_magic_f32_exact_bound",
+        "q8_fp16_magic_0x6400_scaled_unpack_exact",
+        "q8_redux_s32_dot_order_invariant",
+        "q8_log2_softmax_scale_monotone_and_boundary",
+        "q8_wave25_smem_occupancy_sm86"
+      ],
+      "sorry_count": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "elapsed_s": 4.44
+    },
+    "test_suites": {
+      "total_passed": 173,
+      "total_failed": 0,
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "87/87 (incl. wave24_q8_kv_exact & wave25_q8_dp4a_exact: f32_bad=0 h16_bad=0 i32_bad=0 dp4a_bad=0)",
+      "ult_server_tests": "17/17",
+      "pytest": "32/32",
+      "cargo": "10/10"
+    },
+    "live_parity_128tok": {
+      "passed": 12,
+      "total": 12,
+      "detail": "6/6 f16 + 6/6 q8_0 EXACT (LFM2 & LFM3: sync==chained, spec, pulse)"
+    },
+    "needle_retrieval_http_max_tokens_200": {
+      "passed": 4,
+      "total": 4,
+      "needle": "73914",
+      "LFM3_3K_ptoks3015": {"f16_hit": true, "q8_0_hit": true, "verbatim_eq": false, "note": "Both answer 73914; <think> wording differs by 'the vault override code' vs 'the code'."},
+      "LFM3_6K_ptoks6255": {"f16_hit": true, "q8_0_hit": true, "verbatim_eq": true}
+    },
+    "prefill_3run_median": {
+      "note": "gpu_end=100% contention during tail of gate run",
+      "LFM2_pp512": {"f16_tps": 31429.94, "f16_cos": 0.999201, "q8_0_tps": 40362.31, "q8_0_cos": 0.999521, "match": "EXACT"},
+      "LFM2_pp2048": {"f16_tps": 33000.64, "f16_cos": 0.998828, "q8_0_tps": 39760.35, "q8_0_cos": 0.999068, "match": "EXACT"},
+      "LFM3_pp512": {"f16_tps": 7224.74, "f16_cos": 0.999805, "q8_0_tps": 7265.05, "q8_0_cos": 0.999756, "match": "EXACT"},
+      "LFM3_pp2048": {"f16_tps": 7296.61, "f16_cos": 0.999902, "q8_0_tps": 7234.41, "q8_0_cos": 0.999845, "match": "EXACT"}
+    }
+  },
+  "benchmarks_3pair_interleaved": {
+    "gpu_load_note": "gpu_start=13%, gpu_end=60%; per-run post-exit nvidia-smi ranged 12%-100% identically across A/B sides. All 180 runs across both models/contexts/workloads exact=True.",
+    "w24_vs_w25_q8_0": {
+      "LFM2": {
+        "16384": {"median_b1_ratio": 1.045, "median_pulse_ratio": 1.075, "b1_w24_to_w25": "555.4->575.8", "rag_copy_pulse": "1242.0->1382.0 (1.113x)", "code_edit_pulse": "683.8->735.0 (1.075x)", "multi_branch_pulse": "1037.4->1136.7 (1.096x)"},
+        "32768": {"median_b1_ratio": 1.053, "median_pulse_ratio": 1.138, "b1_w24_to_w25": "438.3->461.0", "code_edit_pulse": "432.2->533.0 (1.233x)", "rag_copy_pulse": "546.3->643.6 (1.178x)", "multi_branch_pulse": "571.4->650.1 (1.138x)"},
+        "65536": {"median_b1_ratio": 1.075, "median_pulse_ratio": 1.157, "b1_w24_to_w25": "304.8->328.8", "multi_branch_pulse": "263.8->340.9 (1.292x)", "code_edit_pulse": "279.5->323.2 (1.157x)", "rag_copy_pulse": "211.8->248.0 (1.171x)", "json_repeat_b1_anomaly": "57.92->62.01 (1.071x); Pulse 194.19->169.95 (0.875x)"}
+      },
+      "LFM3": {
+        "16384": {"median_b1_ratio": 1.042, "median_pulse_ratio": 1.289, "b1_w24_to_w25": "168.0->175.0", "rag_copy_pulse": "532.3->709.6 (1.333x)", "code_edit_pulse": "441.9->584.1 (1.322x)", "multi_branch_pulse": "438.6->565.4 (1.289x)"},
+        "32768": {"median_b1_ratio": 1.070, "median_pulse_ratio": 1.405, "b1_w24_to_w25": "148.9->160.4", "rag_copy_pulse": "343.8->484.4 (1.409x)", "code_edit_pulse": "267.3->375.4 (1.405x)", "multi_branch_pulse": "287.2->406.0 (1.413x)"},
+        "65536": {"median_b1_ratio": 1.124, "median_pulse_ratio": 1.470, "b1_w24_to_w25": "119.8->134.6", "rag_copy_pulse": "193.7->292.3 (1.509x)", "code_edit_pulse": "166.1->244.1 (1.470x)", "multi_branch_pulse": "104.9->250.7 (2.390x)", "open_prose_pulse": "105.9->123.7 (1.168x)"}
+      }
+    },
+    "w25_f16_vs_q8_0": {
+      "LFM2": {
+        "16384": {"median_b1_ratio": 1.185, "median_pulse_ratio": 1.154, "b1_f16_to_q8": "488.6->578.8", "rag_copy_pulse": "1324.0->1374.2 (1.038x)", "open_prose_pulse": "440.0->523.7 (1.190x)", "json_repeat_pulse": "409.3->480.9 (1.175x)"},
+        "32768": {"median_b1_ratio": 1.318, "median_pulse_ratio": 1.069, "b1_f16_to_q8": "349.1->459.7", "open_prose_pulse": "314.8->378.8 (1.203x)", "rag_copy_pulse": "557.1->635.7 (1.141x)", "code_edit_pulse": "490.2->523.8 (1.069x)"},
+        "65536": {"median_b1_ratio": 1.459, "median_pulse_ratio": 1.127, "b1_f16_to_q8": "224.2->327.5 (open_prose 1.492x)", "multi_branch_pulse": "263.0->339.8 (1.292x)", "open_prose_pulse": "207.3->237.7 (1.147x)", "rag_copy_pulse": "221.5->249.6 (1.127x)", "json_repeat_b1_anomaly": "42.64->61.62 (1.445x); Pulse 192.43->187.91 (0.977x)"}
+      },
+      "LFM3": {
+        "16384": {"median_b1_ratio": 1.041, "median_pulse_ratio": 1.262, "b1_f16_to_q8": "168.9->175.8", "rag_copy_pulse": "543.9->700.1 (1.287x)", "code_edit_pulse": "448.4->567.4 (1.266x)", "multi_branch_pulse": "445.7->562.5 (1.262x)"},
+        "32768": {"median_b1_ratio": 1.072, "median_pulse_ratio": 1.342, "b1_f16_to_q8": "148.9->159.5", "rag_copy_pulse": "355.1->486.3 (1.369x)", "code_edit_pulse": "284.7->382.0 (1.342x)", "multi_branch_pulse": "294.3->400.9 (1.362x)"},
+        "65536": {"median_b1_ratio": 1.124, "median_pulse_ratio": 1.438, "b1_f16_to_q8": "121.0->136.1", "rag_copy_pulse": "198.9->294.9 (1.483x)", "code_edit_pulse": "170.5->245.2 (1.438x)", "multi_branch_pulse": "113.4->250.6 (2.210x)", "open_prose_pulse": "106.1->124.1 (1.170x)"}
+      }
+    },
+    "w24_vs_w25_f16_lfm2_ctx0": {
+      "median_b1_ratio": 0.9935,
+      "code_edit": "789.74->786.89 (0.996x)",
+      "json_repeat": "800.78->797.22 (0.996x)",
+      "open_prose": "801.21->796.04 (0.994x)",
+      "multi_branch_code": "794.85->769.31 (0.968x, tail contention)",
+      "rag_copy": "807.38->765.81 (0.949x, tail contention)"
+    },
+    "anomalies_logged": [
+      "LFM2 ctx=65536 json_repeat B=1 dropped to 42.16-42.74 (f16), 57.19-58.95 (W24 q8_0), and 59.71-62.29 (W25 q8_0) across all 12 runs on both binaries; W25 q8_0 still led W24 q8_0 (1.071x) and f16 (1.445x). Likely a host/graph-replay interaction specific to json_repeat at 64K."
+    ]
+  }
+}

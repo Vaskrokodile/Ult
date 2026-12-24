@@ -3760,3 +3760,167 @@ void run_wave24_q8_kv_exact_tests(int& pass, int& fail) {
     std::printf("  [wave24 q8_0_kv] %s\n", ok ? "ALL CHECKS PASS (floor/zero/no-clip, ring==flat diff=0, B1==tree diff=0, commit payload+scale diff=0, cos>=0.999)" : "FAILED");
     check_op(ok, "wave24_q8_kv_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 25: Q8_0 KV V2 (Zero-I2F DP4A + 0x4B400000 Magic + 0x6400 FP16 Magic)
+ * ========================================================================= */
+__global__ void test_w25_unpack_f4_scaled_kernel(
+    const uint32_t* __restrict__ packed,
+    const uint16_t* __restrict__ scales,
+    float*          __restrict__ out_f32,
+    int                          n_scales
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = 64 * n_scales; /* 64 uint32_t = all 256 int8_t values */
+    if (idx >= total) return;
+    const int s_idx = idx >> 6;
+    const int p_idx = idx & 63;
+    const float4 v = ult::runtime::ops::kv_q8_unpack_f4_scaled(packed[p_idx], scales[s_idx]);
+    float* dst = out_f32 + static_cast<size_t>(idx) * 4u;
+    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+
+__global__ void test_w25_unpack_h2x4_kernel(
+    const uint32_t* __restrict__ packed,
+    const uint16_t* __restrict__ scales,
+    uint16_t*       __restrict__ out_h16,
+    int                          n_scales
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = 32 * n_scales; /* 32 uint2 = all 256 int8_t values */
+    if (idx >= total) return;
+    const int s_idx = idx >> 5;
+    const int p_idx = idx & 31;
+    const uint4 h4 = ult::runtime::ops::kv_q8_unpack_h2x4(
+        packed[p_idx * 2], packed[p_idx * 2 + 1], scales[s_idx]);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(out_h16 + static_cast<size_t>(idx) * 8u);
+    dst[0] = h4.x; dst[1] = h4.y; dst[2] = h4.z; dst[3] = h4.w;
+}
+
+__global__ void test_w25_magic_i32_and_dp4a_kernel(
+    const int32_t* __restrict__ i32_in,
+    float*         __restrict__ f32_out,
+    int                         n_i32,
+    const int32_t* __restrict__ a_i8,
+    const int32_t* __restrict__ b_i8,
+    int32_t*       __restrict__ dot_out,
+    int                         n_dot
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_i32) {
+        f32_out[i] = ult::runtime::ops::kv_q8_i32_dot_to_f32(i32_in[i]);
+    }
+    if (i < n_dot) {
+        dot_out[i] = ult::runtime::ops::kv_q8_dp4a_s32(a_i8[i], b_i8[i], 0);
+    }
+}
+
+void run_wave25_q8_dp4a_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    /* All 256 signed int8_t values packed as 64 uint32_t */
+    std::vector<uint32_t> h_packed(64);
+    for (int i = 0; i < 64; ++i) {
+        uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(i * 4 + 0 - 128)));
+        uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(i * 4 + 1 - 128)));
+        uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(i * 4 + 2 - 128)));
+        uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(i * 4 + 3 - 128)));
+        h_packed[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    const std::vector<uint16_t> h_scales = {
+        0x0000u, /* 0.0 */
+        0x0400u, /* 2^-14 min normal FP16 */
+        0x1400u, /* 2^-10 */
+        0x2200u, /* ~0.0117 */
+        0x3400u, /* 0.25 */
+        0x3C00u, /* 1.0 */
+        0x4380u, /* 3.75 */
+        0x5FD0u, /* 500.0 (127 * 500 = 63500 < 65504) */
+    };
+    const int n_scales = static_cast<int>(h_scales.size());
+    uint32_t* d_packed = nullptr; uint16_t* d_scales = nullptr;
+    float* d_f32 = nullptr; uint16_t* d_h16 = nullptr;
+    cudaMalloc(&d_packed, h_packed.size() * 4);
+    cudaMalloc(&d_scales, h_scales.size() * 2);
+    cudaMalloc(&d_f32, size_t(256) * n_scales * 4);
+    cudaMalloc(&d_h16, size_t(256) * n_scales * 2);
+    cudaMemcpy(d_packed, h_packed.data(), h_packed.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_scales, h_scales.data(), h_scales.size() * 2, cudaMemcpyHostToDevice);
+    test_w25_unpack_f4_scaled_kernel<<<(64 * n_scales + 127) / 128, 128>>>(d_packed, d_scales, d_f32, n_scales);
+    test_w25_unpack_h2x4_kernel<<<(32 * n_scales + 127) / 128, 128>>>(d_packed, d_scales, d_h16, n_scales);
+    cudaDeviceSynchronize();
+    std::vector<float> h_f32(size_t(256) * n_scales);
+    std::vector<uint16_t> h_h16(size_t(256) * n_scales);
+    cudaMemcpy(h_f32.data(), d_f32, h_f32.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_h16.data(), d_h16, h_h16.size() * 2, cudaMemcpyDeviceToHost);
+    cudaFree(d_packed); cudaFree(d_scales); cudaFree(d_f32); cudaFree(d_h16);
+
+    int f32_bad = 0, h16_bad = 0;
+    for (int s = 0; s < n_scales; ++s) {
+        const float sc = ult::f16_to_f32(h_scales[s]);
+        for (int b = -128; b <= 127; ++b) {
+            const size_t idx = static_cast<size_t>(s) * 256u + static_cast<size_t>(b + 128);
+            const float ref_f = static_cast<float>(b) * sc;
+            if (h_f32[idx] != ref_f) ++f32_bad;
+            const uint16_t ref_h = ult::f32_to_f16(ref_f);
+            if (h_h16[idx] != ref_h) ++h16_bad;
+        }
+    }
+    if (f32_bad != 0 || h16_bad != 0) {
+        std::fprintf(stderr, "  FAIL wave25 magic unpack f32_bad=%d h16_bad=%d\n", f32_bad, h16_bad);
+        ok = false;
+    }
+
+    /* Magic 0x4B400000 int32 -> f32 extremes + dp4a.s32.s32 spot checks */
+    const std::vector<int32_t> h_i32 = {
+        0, 1, -1, 127, -127, -128, 16384, -16384,
+        2064512, -2064512, 2080768, -2080768, 4194303, -4194304
+    };
+    const std::vector<int32_t> h_a = {
+        static_cast<int32_t>(0x7F7F7F7Fu),
+        static_cast<int32_t>(0x80808080u),
+        static_cast<int32_t>(0xFF01FE02u),
+        static_cast<int32_t>(0x7F807F80u),
+    };
+    const std::vector<int32_t> h_b = {
+        static_cast<int32_t>(0x7F7F7F7Fu),
+        static_cast<int32_t>(0x7F7F7F7Fu),
+        static_cast<int32_t>(0x03FD04FCu),
+        static_cast<int32_t>(0x807F807Fu),
+    };
+    const int n_i32 = static_cast<int>(h_i32.size());
+    const int n_dot = static_cast<int>(h_a.size());
+    int32_t *d_i32 = nullptr, *d_a = nullptr, *d_b = nullptr, *d_dot = nullptr;
+    float* d_f32_out = nullptr;
+    cudaMalloc(&d_i32, n_i32 * 4); cudaMalloc(&d_f32_out, n_i32 * 4);
+    cudaMalloc(&d_a, n_dot * 4); cudaMalloc(&d_b, n_dot * 4); cudaMalloc(&d_dot, n_dot * 4);
+    cudaMemcpy(d_i32, h_i32.data(), n_i32 * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_a, h_a.data(), n_dot * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_b, h_b.data(), n_dot * 4, cudaMemcpyHostToDevice);
+    test_w25_magic_i32_and_dp4a_kernel<<<1, 32>>>(d_i32, d_f32_out, n_i32, d_a, d_b, d_dot, n_dot);
+    cudaDeviceSynchronize();
+    std::vector<float> h_f32_out(n_i32); std::vector<int32_t> h_dot_out(n_dot);
+    cudaMemcpy(h_f32_out.data(), d_f32_out, n_i32 * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_dot_out.data(), d_dot, n_dot * 4, cudaMemcpyDeviceToHost);
+    cudaFree(d_i32); cudaFree(d_f32_out); cudaFree(d_a); cudaFree(d_b); cudaFree(d_dot);
+
+    int i32_bad = 0, dp4a_bad = 0;
+    for (int i = 0; i < n_i32; ++i) {
+        if (h_f32_out[i] != static_cast<float>(h_i32[i])) ++i32_bad;
+    }
+    for (int i = 0; i < n_dot; ++i) {
+        int32_t ref = 0;
+        for (int k = 0; k < 4; ++k) {
+            const int32_t av = static_cast<int8_t>((static_cast<uint32_t>(h_a[i]) >> (k * 8)) & 0xFFu);
+            const int32_t bv = static_cast<int8_t>((static_cast<uint32_t>(h_b[i]) >> (k * 8)) & 0xFFu);
+            ref += av * bv;
+        }
+        if (h_dot_out[i] != ref) ++dp4a_bad;
+    }
+    if (i32_bad != 0 || dp4a_bad != 0) {
+        std::fprintf(stderr, "  FAIL wave25 i32_bad=%d dp4a_bad=%d\n", i32_bad, dp4a_bad);
+        ok = false;
+    }
+    std::printf("  [wave25 q8_dp4a] %s (f32_bad=%d h16_bad=%d i32_bad=%d dp4a_bad=%d)\n",
+                ok ? "ALL CHECKS PASS" : "FAILED", f32_bad, h16_bad, i32_bad, dp4a_bad);
+    check_op(ok, "wave25_q8_dp4a_exact", pass, fail);
+}

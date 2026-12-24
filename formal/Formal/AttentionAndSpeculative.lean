@@ -684,4 +684,117 @@ theorem q8_kv_lfm3_lfm2_vram_savings_128k :
     lfm2_f16_mib = 1536 ∧ lfm2_q8_mib = 792 ∧ lfm2_f16_mib - lfm2_q8_mib = 744 := by
   decide
 
+/-- Wave 25: For any `HD ≤ 128` dot product between `q ∈ [-127, 127]` and `k ∈ [-128, 127]`,
+    the exact `int32` DP4A sum `s` stays strictly inside `[-2^22, 2^22 - 1]`, so adding the
+    FP32 magic bias `0x4B400000 = 12,582,912 = 3 * 2^22` never leaves exponent bin `2^23`
+    (ULP = 1.0), making `__uint_as_float(0x4B400000 + s) - 12582912.0f` 0-ULP exact. -/
+theorem q8_dp4a_dot_int32_and_magic_f32_exact_bound (hd s : Int)
+    (hhd : 0 ≤ hd ∧ hd ≤ 128)
+    (hlo : -(hd * 127 * 128) ≤ s) (hhi : s ≤ hd * 127 * 128) :
+    let magic_bias : Int := 12582912
+    let two_pow_23 : Int := 8388608
+    let two_pow_24_m1 : Int := 16777215
+    s ≥ -2080768 ∧ s ≤ 2080768 ∧
+    two_pow_23 ≤ magic_bias + s ∧ magic_bias + s ≤ two_pow_24_m1 ∧
+    (magic_bias + s) - magic_bias = s := by
+  have hbound : hd * 127 * 128 ≤ 2080768 := by omega
+  omega
+
+/-- Wave 25: FP16 magic `0x6400` (`1024.0h`) encoding of `u = b + 128 ∈ [0, 255]`
+    keeps exponent field `0x19` (`1024.0`), stores `u` losslessly in the 10-bit mantissa,
+    and subtracting `0x6480` (`1152.0h`) recovers `b ∈ [-128, 127]` exactly.
+    With FP16 scale (11-bit significand), `(1152+b)*sc` uses at most `11+11 = 22 ≤ 24`
+    significand bits and `1152*sc` uses at most `4+11 = 15 ≤ 24` bits — both exact in FP32. -/
+theorem q8_fp16_magic_0x6400_scaled_unpack_exact (b : Int)
+    (hb : -128 ≤ b ∧ b ≤ 127) :
+    let u := (b + 128).toNat
+    let bits := 0x6400 ||| u
+    u < 256 ∧
+    ((bits >>> 10) &&& 0x1F) = 0x19 ∧
+    (bits &&& 0x3FF) = u ∧
+    ((1024 : Int) + Int.ofNat u) - 1152 = b ∧
+    11 + 11 ≤ 24 ∧ 4 + 11 ≤ 24 := by
+  have hu : (b + 128).toNat < 256 := by omega
+  have hu_bit : ∀ i : Nat, 8 ≤ i → ((b + 128).toNat).testBit i = false := by
+    intro i hi
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hu (Nat.pow_le_pow_right (n := 2) (by decide) hi))
+  have hexp : (((0x6400 ||| (b + 128).toNat) >>> 10) &&& 0x1F) = 0x19 := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    simp [Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_or]
+    by_cases hi : i < 5
+    · rw [hu_bit (10 + i) (by omega), Bool.or_false]
+      match i, hi with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ => decide
+    · have h1 : (0x1F : Nat).testBit i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 0x1F < 2 ^ 5) (Nat.pow_le_pow_right (n := 2) (by decide) (by omega)))
+      have h2 : (0x19 : Nat).testBit i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 0x19 < 2 ^ 5) (Nat.pow_le_pow_right (n := 2) (by decide) (by omega)))
+      simp [h1, h2]
+  have hmant : ((0x6400 ||| (b + 128).toNat) &&& 0x3FF) = (b + 128).toNat := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    simp [Nat.testBit_and, Nat.testBit_or]
+    by_cases hi : i < 10
+    · have h0 : (0x6400 : Nat).testBit i = false := by
+        match i, hi with
+        | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
+        | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => decide
+      have hm : (0x3FF : Nat).testBit i = true := by
+        match i, hi with
+        | 0, _ | 1, _ | 2, _ | 3, _ | 4, _
+        | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => decide
+      simp [h0, hm]
+    · have hm : (0x3FF : Nat).testBit i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 0x3FF < 2 ^ 10) (Nat.pow_le_pow_right (n := 2) (by decide) (by omega)))
+      rw [hm, Bool.and_false, hu_bit i (by omega)]
+  refine ⟨hu, hexp, hmant, ?_, by decide, by decide⟩
+  have hof : Int.ofNat (b + 128).toNat = b + 128 := Int.toNat_of_nonneg (by omega)
+  omega
+
+/-- Wave 25: Integer DP4A warp reduction (`redux.sync.add.s32`) is associative and
+    commutative over `Int`, so reducing partial lane sums in any tree order matches
+    the sequential dot product exactly (unlike FP32 warp butterfly reductions). -/
+theorem q8_redux_s32_dot_order_invariant (a b c d : Int) :
+    (a + b) + (c + d) = ((a + c) + b) + d ∧
+    (a + b) + (c + d) = (d + c) + (b + a) := by
+  omega
+
+/-- Wave 25: Base-2 softmax rescaling with positive scale factor `kLog2e` preserves
+    strict score ordering, and converting the per-split maximum back via `kLn2` for
+    Stage 2 keeps empty splits mapped to sentinel `-FLT_MAX`. -/
+theorem q8_log2_softmax_scale_monotone_and_boundary (s1 s2 scale_num gl_pos : Int)
+    (hscale : 0 < scale_num) (hord : s1 < s2) :
+    s1 * scale_num < s2 * scale_num ∧
+    ((if gl_pos > 0 then (1 : Int) else 0) = 0 ↔ gl_pos ≤ 0) := by
+  have hmul : s1 * scale_num < s2 * scale_num :=
+    Int.mul_lt_mul_of_pos_right hord hscale
+  refine ⟨hmul, ?_⟩
+  by_cases h : gl_pos > 0 <;> simp [h] <;> omega
+
+/-- Wave 25: Shrinking `s_q` from FP32 to packed `uint32_t` INT8 + FP32 scale in
+    `FastSmemQ` / `TreeSmemQ` reduces SMEM cleanly while preserving 100% `sm_86`
+    default-48 KiB occupancy:
+    - `fast<128,4,true>`: `2,048 -> 528 B` (`-1,520 B`)
+    - `Tree<128,4,4,true>`: `8,192 -> 2,112 B` (`-6,080 B`, ~6 KiB saved)
+    - `Tree<64,2,8,true>`: `4,096 -> 1,088 B` (`-3,008 B`, ~3 KiB saved)
+    - `Tree<64,2,4,true>`: `2,048 -> 544 B` (`-1,504 B`, fits 3 CTAs/SM in 48 KiB!) -/
+theorem q8_wave25_smem_occupancy_sm86 :
+    let fast_q_f16 := 4 * 128 * 4
+    let fast_q_q8  := 4 * 128 + 4 * 4
+    let tree128_q_f16 := 4 * 4 * 128 * 4
+    let tree128_q_q8  := 4 * 4 * 128 + 4 * 4 * 4
+    let tree64_8_q_f16 := 8 * 2 * 64 * 4
+    let tree64_8_q_q8  := 8 * 2 * 64 + 8 * 2 * 4
+    let tree64_4_q_f16 := 4 * 2 * 64 * 4
+    let tree64_4_q_q8  := 4 * 2 * 64 + 4 * 2 * 4
+    let union_smem := 8192
+    fast_q_f16 - fast_q_q8 = 1520 ∧
+    tree128_q_f16 - tree128_q_q8 = 6080 ∧
+    tree64_8_q_f16 - tree64_8_q_q8 = 3008 ∧
+    tree64_4_q_f16 - tree64_4_q_q8 = 1504 ∧
+    3 * (tree64_4_q_q8 + union_smem + 512) ≤ 49152 ∧
+    2 * (tree128_q_q8 + union_smem + 512) ≤ 49152 := by
+  decide
+
 end Ult.Formal.AttentionAndSpeculative

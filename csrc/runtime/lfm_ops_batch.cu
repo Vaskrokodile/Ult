@@ -1341,6 +1341,16 @@ __device__ __forceinline__ float subwarp16_reduce_sum_batch(float v) {
     return v;
 }
 
+template <int HD, bool Q8Kv>
+struct BatchSmemQ {
+    alignas(16) float s_q[HD];
+};
+template <int HD>
+struct BatchSmemQ<HD, true> {
+    alignas(16) uint32_t s_q_i8[(HD == 64) ? 2 : 1][HD / 4];
+    float s_q_sc[(HD == 64) ? 2 : 1];
+};
+
 template <int HD, bool Q8Kv = false>
 __global__ __launch_bounds__(256, (HD == 128) ? 2 : 4)
 void gqa_causal_batch_f16_exact_q8_1_kernel(
@@ -1368,7 +1378,7 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
     constexpr int kParts = (HD == 64) ? 16 : 8;
     constexpr int kU2Row = HD / 4;
 
-    __shared__ alignas(16) float s_q[HD];
+    __shared__ BatchSmemQ<HD, Q8Kv> smem_q;
     __shared__ alignas(16) float s_acc[kParts][HD];
     __shared__ float s_m[kParts];
     __shared__ float s_l[kParts];
@@ -1384,8 +1394,20 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
     const int wid = tid >> 5;
     const int lid = tid & 31;
 
-    if (tid < HD) {
-        s_q[tid] = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(m) * n_q + qh) * HD + tid)) * scale;
+    if constexpr (!Q8Kv) {
+        if (tid < HD) {
+            smem_q.s_q[tid] = ult::bf16_to_f32(__ldg(q_bf16 + (static_cast<size_t>(m) * n_q + qh) * HD + tid)) * scale;
+        }
+    } else {
+        if (wid == 0) {
+            const uint16_t* q_row = q_bf16 + (static_cast<size_t>(m) * n_q + qh) * HD;
+            if constexpr (HD == 128) {
+                kv_q8_quantize_q_head_subwarp<128>(q_row, scale, lid, smem_q.s_q_i8[0], &smem_q.s_q_sc[0]);
+            } else {
+                const int sub = lid >> 4;
+                kv_q8_quantize_q_head_subwarp<64>(q_row, scale, lid & 15, smem_q.s_q_i8[sub], &smem_q.s_q_sc[sub]);
+            }
+        }
     }
     __syncthreads();
 
@@ -1414,53 +1436,71 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
             continue;
         }
         if constexpr (HD == 128) {
-            const float4 qv = *reinterpret_cast<const float4*>(&s_q[lid * 4]);
             float m_val = -FLT_MAX, l_val = 0.0f;
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-            for (int t = lo + wid; t < hi; t += 8) {
-                const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-                const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
-                float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
-                float k_sc = 1.0f, v_sc = 1.0f;
-                if constexpr (!Q8Kv) {
+            if constexpr (!Q8Kv) {
+                const float4 qv = *reinterpret_cast<const float4*>(&smem_q.s_q[lid * 4]);
+                for (int t = lo + wid; t < hi; t += 8) {
+                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                    const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
                     const uint2 ku = __ldg(k_u2 + u2_off);
                     const uint2 vu = __ldg(v_u2 + u2_off);
                     const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                     const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
-                    kx0 = __low2float(kh0); ky0 = __high2float(kh0);
-                    kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+                    const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                    const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
                     const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
                     const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
-                    vx0 = __low2float(vh0); vy0 = __high2float(vh0);
-                    vx1 = __low2float(vh1); vy1 = __high2float(vh1);
-                } else {
-                    k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
-                    v_sc = ult::f16_to_f32(__ldg(v_sc_head + ts));
-                    const float4 kf = kv_q8_unpack_f4_raw(__ldg(k_u1 + u2_off));
-                    const float4 vf = kv_q8_unpack_f4_raw(__ldg(v_u1 + u2_off));
-                    kx0 = kf.x; ky0 = kf.y; kx1 = kf.z; ky1 = kf.w;
-                    vx0 = vf.x; vy0 = vf.y; vx1 = vf.z; vy1 = vf.w;
-                }
+                    const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                    const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
 
-                float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-                dot = ult::finite_or_zero(Q8Kv ? (ult::warp_reduce_sum(dot) * k_sc) : ult::warp_reduce_sum(dot));
-                if (dot > m_val) {
-                    const float a = __expf(m_val - dot);
-                    l_val = fmaf(l_val, a, 1.0f);
-                    m_val = dot;
-                    const float sv = Q8Kv ? v_sc : 1.0f;
-                    o0 = fmaf(o0, a, sv * vx0);
-                    o1 = fmaf(o1, a, sv * vy0);
-                    o2 = fmaf(o2, a, sv * vx1);
-                    o3 = fmaf(o3, a, sv * vy1);
-                } else {
-                    const float p = __expf(dot - m_val);
-                    l_val += p;
-                    const float pv = Q8Kv ? (p * v_sc) : p;
-                    o0 = fmaf(pv, vx0, o0);
-                    o1 = fmaf(pv, vy0, o1);
-                    o2 = fmaf(pv, vx1, o2);
-                    o3 = fmaf(pv, vy1, o3);
+                    float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                    dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+                    if (dot > m_val) {
+                        const float a = __expf(m_val - dot);
+                        l_val = fmaf(l_val, a, 1.0f);
+                        m_val = dot;
+                        o0 = fmaf(o0, a, vx0);
+                        o1 = fmaf(o1, a, vy0);
+                        o2 = fmaf(o2, a, vx1);
+                        o3 = fmaf(o3, a, vy1);
+                    } else {
+                        const float p = __expf(dot - m_val);
+                        l_val += p;
+                        o0 = fmaf(p, vx0, o0);
+                        o1 = fmaf(p, vy0, o1);
+                        o2 = fmaf(p, vx1, o2);
+                        o3 = fmaf(p, vy1, o3);
+                    }
+                }
+            } else {
+                const uint32_t q_i8 = smem_q.s_q_i8[0][lid];
+                const float    q_sc = smem_q.s_q_sc[0];
+                for (int t = lo + wid; t < hi; t += 8) {
+                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                    const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
+                    const uint32_t ku = __ldg(k_u1 + u2_off);
+                    const uint32_t vu = __ldg(v_u1 + u2_off);
+                    const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
+                    const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(q_i8), static_cast<int32_t>(ku), 0);
+                    const float dot  = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_warp_reduce_sum_s32(dp)) * (q_sc * k_sc));
+                    if (dot > m_val) {
+                        const float a = kv_q8_fast_ex2(m_val - dot);
+                        l_val = fmaf(l_val, a, 1.0f);
+                        m_val = dot;
+                        o0 = fmaf(o0, a, vf.x);
+                        o1 = fmaf(o1, a, vf.y);
+                        o2 = fmaf(o2, a, vf.z);
+                        o3 = fmaf(o3, a, vf.w);
+                    } else {
+                        const float p = kv_q8_fast_ex2(dot - m_val);
+                        l_val += p;
+                        o0 = fmaf(p, vf.x, o0);
+                        o1 = fmaf(p, vf.y, o1);
+                        o2 = fmaf(p, vf.z, o2);
+                        o3 = fmaf(p, vf.w, o3);
+                    }
                 }
             }
             reinterpret_cast<float4*>(s_acc[wid])[lid] = make_float4(o0, o1, o2, o3);
@@ -1473,10 +1513,15 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                 float gl = 0.0f, sc[8];
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
-                    sc[w] = (s_l[w] > 0.0f) ? __expf(s_m[w] - gm) : 0.0f;
+                    sc[w] = (s_l[w] > 0.0f)
+                        ? (Q8Kv ? kv_q8_fast_ex2(s_m[w] - gm) : __expf(s_m[w] - gm))
+                        : 0.0f;
                     gl += s_l[w] * sc[w];
                 }
-                if (lid == 0) { s_sm[sid] = gm; s_sl[sid] = gl; }
+                if (lid == 0) {
+                    s_sm[sid] = Q8Kv ? ((gl > 0.0f) ? (gm * kKvQ8Ln2) : -FLT_MAX) : gm;
+                    s_sl[sid] = gl;
+                }
                 for (int d = lid; d < 128; d += 32) {
                     float v = 0.0f;
 #pragma unroll
@@ -1489,19 +1534,18 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
             const int sub   = lid >> 4;
             const int sl    = lid & 15;
             const int sw_id = wid * 2 + sub;
-            const float4 qv = *reinterpret_cast<const float4*>(&s_q[sl * 4]);
             float m_val = -FLT_MAX, l_val = 0.0f;
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-            for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
-                const int t = t_base + sub;
-                const bool valid = (t < hi);
-                float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
-                float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
-                float k_sc = 1.0f, v_sc = 1.0f;
-                if (valid) {
-                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-                    const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
-                    if constexpr (!Q8Kv) {
+            if constexpr (!Q8Kv) {
+                const float4 qv = *reinterpret_cast<const float4*>(&smem_q.s_q[sl * 4]);
+                for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
+                    const int t = t_base + sub;
+                    const bool valid = (t < hi);
+                    float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
+                    float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
+                    if (valid) {
+                        const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
                         const uint2 ku = __ldg(k_u2 + u2_off);
                         const uint2 vu = __ldg(v_u2 + u2_off);
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -1512,35 +1556,65 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                         const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
                         vx0 = __low2float(vh0); vy0 = __high2float(vh0);
                         vx1 = __low2float(vh1); vy1 = __high2float(vh1);
-                    } else {
-                        k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
-                        v_sc = ult::f16_to_f32(__ldg(v_sc_head + ts));
-                        const float4 kf = kv_q8_unpack_f4_raw(__ldg(k_u1 + u2_off));
-                        const float4 vf = kv_q8_unpack_f4_raw(__ldg(v_u1 + u2_off));
-                        kx0 = kf.x; ky0 = kf.y; kx1 = kf.z; ky1 = kf.w;
-                        vx0 = vf.x; vy0 = vf.y; vx1 = vf.z; vy1 = vf.w;
+                    }
+                    float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                    dot = ult::finite_or_zero(subwarp16_reduce_sum_batch(dot));
+                    if (valid) {
+                        if (dot > m_val) {
+                            const float a = __expf(m_val - dot);
+                            l_val = fmaf(l_val, a, 1.0f);
+                            m_val = dot;
+                            o0 = fmaf(o0, a, vx0);
+                            o1 = fmaf(o1, a, vy0);
+                            o2 = fmaf(o2, a, vx1);
+                            o3 = fmaf(o3, a, vy1);
+                        } else {
+                            const float p = __expf(dot - m_val);
+                            l_val += p;
+                            o0 = fmaf(p, vx0, o0);
+                            o1 = fmaf(p, vy0, o1);
+                            o2 = fmaf(p, vx1, o2);
+                            o3 = fmaf(p, vy1, o3);
+                        }
                     }
                 }
-                float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-                dot = ult::finite_or_zero(Q8Kv ? (subwarp16_reduce_sum_batch(dot) * k_sc) : subwarp16_reduce_sum_batch(dot));
-                if (valid) {
-                    if (dot > m_val) {
-                        const float a = __expf(m_val - dot);
-                        l_val = fmaf(l_val, a, 1.0f);
-                        m_val = dot;
-                        const float sv = Q8Kv ? v_sc : 1.0f;
-                        o0 = fmaf(o0, a, sv * vx0);
-                        o1 = fmaf(o1, a, sv * vy0);
-                        o2 = fmaf(o2, a, sv * vx1);
-                        o3 = fmaf(o3, a, sv * vy1);
-                    } else {
-                        const float p = __expf(dot - m_val);
-                        l_val += p;
-                        const float pv = Q8Kv ? (p * v_sc) : p;
-                        o0 = fmaf(pv, vx0, o0);
-                        o1 = fmaf(pv, vy0, o1);
-                        o2 = fmaf(pv, vx1, o2);
-                        o3 = fmaf(pv, vy1, o3);
+            } else {
+                const uint32_t q_i8 = smem_q.s_q_i8[0][sl];
+                const float    q_sc = smem_q.s_q_sc[0];
+                for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
+                    const int t = t_base + sub;
+                    const bool valid = (t < hi);
+                    uint32_t ku = 0u, vu = 0u;
+                    uint16_t k_sc_u = 0u, v_sc_u = 0u;
+                    if (valid) {
+                        const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
+                        ku = __ldg(k_u1 + u2_off);
+                        vu = __ldg(v_u1 + u2_off);
+                        k_sc_u = __ldg(k_sc_head + ts);
+                        v_sc_u = __ldg(v_sc_head + ts);
+                    }
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
+                    const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(q_i8), static_cast<int32_t>(ku), 0);
+                    const float dot  = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp)) * (q_sc * k_sc));
+                    if (valid) {
+                        if (dot > m_val) {
+                            const float a = kv_q8_fast_ex2(m_val - dot);
+                            l_val = fmaf(l_val, a, 1.0f);
+                            m_val = dot;
+                            o0 = fmaf(o0, a, vf.x);
+                            o1 = fmaf(o1, a, vf.y);
+                            o2 = fmaf(o2, a, vf.z);
+                            o3 = fmaf(o3, a, vf.w);
+                        } else {
+                            const float p = kv_q8_fast_ex2(dot - m_val);
+                            l_val += p;
+                            o0 = fmaf(p, vf.x, o0);
+                            o1 = fmaf(p, vf.y, o1);
+                            o2 = fmaf(p, vf.z, o2);
+                            o3 = fmaf(p, vf.w, o3);
+                        }
                     }
                 }
             }
@@ -1554,10 +1628,15 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                 float gl = 0.0f, sc[16];
 #pragma unroll
                 for (int w = 0; w < 16; ++w) {
-                    sc[w] = (s_l[w] > 0.0f) ? __expf(s_m[w] - gm) : 0.0f;
+                    sc[w] = (s_l[w] > 0.0f)
+                        ? (Q8Kv ? kv_q8_fast_ex2(s_m[w] - gm) : __expf(s_m[w] - gm))
+                        : 0.0f;
                     gl += s_l[w] * sc[w];
                 }
-                if (lid == 0) { s_sm[sid] = gm; s_sl[sid] = gl; }
+                if (lid == 0) {
+                    s_sm[sid] = Q8Kv ? ((gl > 0.0f) ? (gm * kKvQ8Ln2) : -FLT_MAX) : gm;
+                    s_sl[sid] = gl;
+                }
                 for (int d = lid; d < 64; d += 32) {
                     float v = 0.0f;
 #pragma unroll

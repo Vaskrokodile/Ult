@@ -64,6 +64,69 @@ __device__ __forceinline__ int8_t kv_q8_pack_i8(float x, float inv_s) {
     return static_cast<int8_t>(ult::quant::clamp_q8(ult::finite_or_zero(x) * inv_s));
 }
 
+/* Wave 25: Constants for log2-space Q8_0 attention and FP16/FP32 magic conversions. */
+inline constexpr float kKvQ8Log2e = 1.4426950408889634074f;
+inline constexpr float kKvQ8Ln2   = 0.6931471805599453094f;
+
+__device__ __forceinline__ float kv_q8_fast_ex2(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return ult::ptx::ex2_approx_ftz_f32(x);
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ int32_t kv_q8_dp4a_s32(int32_t a, int32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return ult::ptx::dp4a_s32(a, b, c);
+#else
+    int32_t acc = c;
+    acc += static_cast<int32_t>(static_cast<int8_t>(a & 0xFF)) * static_cast<int32_t>(static_cast<int8_t>(b & 0xFF));
+    acc += static_cast<int32_t>(static_cast<int8_t>((a >> 8) & 0xFF)) * static_cast<int32_t>(static_cast<int8_t>((b >> 8) & 0xFF));
+    acc += static_cast<int32_t>(static_cast<int8_t>((a >> 16) & 0xFF)) * static_cast<int32_t>(static_cast<int8_t>((b >> 16) & 0xFF));
+    acc += static_cast<int32_t>(static_cast<int8_t>((a >> 24) & 0xFF)) * static_cast<int32_t>(static_cast<int8_t>((b >> 24) & 0xFF));
+    return acc;
+#endif
+}
+
+__device__ __forceinline__ int32_t kv_q8_warp_reduce_sum_s32(int32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return ult::ptx::redux_sync_add_s32(v);
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int32_t kv_q8_subwarp16_reduce_sum_s32(int32_t v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ float kv_q8_subwarp16_max_abs(float v) {
+    float a = fabsf(ult::finite_or_zero(v));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    return a;
+}
+
+/* Wave 25: Zero-I2F magic int32 -> float32 conversion.
+ * 0x4B400000 = 12,582,912.0f (1.5 * 2^23). Exact 0-ULP for all |s| <= 2^22 (4,194,303),
+ * and max |Q_i8 . K_i8| for HD<=128 is 128 * 127 * 128 = 2,080,768 < 2^22. */
+__device__ __forceinline__ float kv_q8_i32_dot_to_f32(int32_t s) {
+    constexpr float kMagicBias = 12582912.0f;
+    return __uint_as_float(0x4B400000u + static_cast<uint32_t>(s)) - kMagicBias;
+}
+
 /* Extract 4 signed int8_t values from a packed uint32_t without multiplying by scale. */
 __device__ __forceinline__ float4 kv_q8_unpack_f4_raw(uint32_t u) {
     return make_float4(
@@ -74,20 +137,86 @@ __device__ __forceinline__ float4 kv_q8_unpack_f4_raw(uint32_t u) {
     );
 }
 
-/* Unpack 8 signed int8_t values (from uint2) * sc into 4 packed half2 values (uint4) for FlashAttn TC. */
-__device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, float sc) {
-    auto pk = [sc](uint32_t lo_b, uint32_t hi_b) -> uint32_t {
-        const float f0 = static_cast<float>(static_cast<int8_t>(lo_b & 0xFFu)) * sc;
-        const float f1 = static_cast<float>(static_cast<int8_t>(hi_b & 0xFFu)) * sc;
-        const __half2 h2 = __floats2half2_rn(f0, f1);
-        return *reinterpret_cast<const uint32_t*>(&h2);
-    };
-    return make_uint4(
-        pk(u0,       u0 >> 8),
-        pk(u0 >> 16, u0 >> 24),
-        pk(u1,       u1 >> 8),
-        pk(u1 >> 16, u1 >> 24)
+/* Wave 25: Zero-I2F FP16-magic (0x6400) scaled int8x4 -> float4 unpack.
+ * Flipping sign bit (u ^ 0x80808080) maps b in [-128,127] -> [0,255]; placing byte into
+ * FP16 0x6400|byte gives exact value 1024 + (b + 128) = 1152 + b (11-bit exact).
+ * With FP16 scale sc (11-bit exact), both (1152+b)*sc (<=22 bits) and -1152*sc (<=15 bits)
+ * are exact in IEEE 754 FP32 (24 bits), so fmaf(h2f(0x6400|u), sc, -1152*sc) is 0-ULP
+ * bit-exact to float(b)*sc for ALL b in [-128,127] and ALL finite FP16 sc, with 0 I2F. */
+__device__ __forceinline__ float4 kv_q8_unpack_f4_scaled(uint32_t u, uint16_t sc_u16) {
+    const float sc   = ult::f16_to_f32(sc_u16);
+    const float bias = -1152.0f * sc;
+    const uint32_t u_off = u ^ 0x80808080u;
+    const uint32_t h01_bits = __byte_perm(u_off, 0x64006400u, 0x5150u);
+    const uint32_t h23_bits = __byte_perm(u_off, 0x64006400u, 0x5352u);
+    const __half2 h01 = *reinterpret_cast<const __half2*>(&h01_bits);
+    const __half2 h23 = *reinterpret_cast<const __half2*>(&h23_bits);
+    const float2 f01 = __half22float2(h01);
+    const float2 f23 = __half22float2(h23);
+    return make_float4(
+        fmaf(f01.x, sc, bias),
+        fmaf(f01.y, sc, bias),
+        fmaf(f23.x, sc, bias),
+        fmaf(f23.y, sc, bias)
     );
+}
+
+/* Wave 25: Zero-I2F FP16-magic (0x6400) unpack of 8 signed int8_t (uint2) * raw FP16 scale
+ * into 4 packed half2 values (uint4) for FlashAttn TC. Uses __hsub2 + __hmul2 (0 I2F, 0 F2FP). */
+__device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, uint16_t sc_u16) {
+    const uint32_t h1152_bits = 0x64806480u; /* (1152.0h, 1152.0h) */
+    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
+    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
+    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
+    const uint32_t u0_off = u0 ^ 0x80808080u;
+    const uint32_t u1_off = u1 ^ 0x80808080u;
+    const uint32_t p0_bits = __byte_perm(u0_off, 0x64006400u, 0x5150u);
+    const uint32_t p1_bits = __byte_perm(u0_off, 0x64006400u, 0x5352u);
+    const uint32_t p2_bits = __byte_perm(u1_off, 0x64006400u, 0x5150u);
+    const uint32_t p3_bits = __byte_perm(u1_off, 0x64006400u, 0x5352u);
+    const __half2 o0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p0_bits), h1152), sc_h2);
+    const __half2 o1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p1_bits), h1152), sc_h2);
+    const __half2 o2 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p2_bits), h1152), sc_h2);
+    const __half2 o3 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p3_bits), h1152), sc_h2);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t*>(&o0),
+        *reinterpret_cast<const uint32_t*>(&o1),
+        *reinterpret_cast<const uint32_t*>(&o2),
+        *reinterpret_cast<const uint32_t*>(&o3)
+    );
+}
+
+/* Wave 25: Per-head INT8 Q quantization in prologue with log2-folded FP32 scale.
+ * HD==128 uses 32-lane warp (redux.sync.max.u32); HD==64 uses 16-lane sub-warp. */
+template <int HD>
+__device__ __forceinline__ void kv_q8_quantize_q_head_subwarp(
+    const uint16_t* q_row_bf16,
+    float           attn_scale,
+    int             lane_grp,
+    uint32_t*       out_q_i8_u32,
+    float*          out_q_sc_log2
+) {
+    static_assert(HD == 64 || HD == 128, "kv_q8_quantize_q_head_subwarp supports HD in {64, 128}");
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (q_row_bf16 != nullptr) {
+        const uint2 qb = __ldg(reinterpret_cast<const uint2*>(q_row_bf16) + lane_grp);
+        q0 = ult::bf16_to_f32(static_cast<uint16_t>(qb.x & 0xFFFFu));
+        q1 = ult::bf16_to_f32(static_cast<uint16_t>(qb.x >> 16));
+        q2 = ult::bf16_to_f32(static_cast<uint16_t>(qb.y & 0xFFFFu));
+        q3 = ult::bf16_to_f32(static_cast<uint16_t>(qb.y >> 16));
+    }
+    const float loc = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+    const float amax = (HD == 128) ? kv_q8_warp_max_abs(loc) : kv_q8_subwarp16_max_abs(loc);
+    const float inv_q = (amax > 0.0f) ? (127.0f / fmaxf(amax, 1e-30f)) : 0.0f;
+    const float sc_log2 = (amax > 0.0f) ? ((amax * (1.0f / 127.0f)) * attn_scale * kKvQ8Log2e) : 0.0f;
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(kv_q8_pack_i8(q0, inv_q)));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(kv_q8_pack_i8(q1, inv_q)));
+    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(kv_q8_pack_i8(q2, inv_q)));
+    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(kv_q8_pack_i8(q3, inv_q)));
+    out_q_i8_u32[lane_grp] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if (lane_grp == 0) {
+        *out_q_sc_log2 = sc_log2;
+    }
 }
 
 } /* namespace ops */
