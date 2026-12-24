@@ -255,6 +255,28 @@ __device__ __forceinline__ uint32_t atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint
     return old;
 }
 
+/* Wave 38: Inline PTX warp-butterfly shuffles (avoids __shfl_xor_sync CALL trampolines). */
+__device__ __forceinline__ float shfl_xor_sync_f32(uint32_t mask, float val, int lane_mask) {
+    float out;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, %3;"
+                 : "=f"(out) : "f"(val), "r"(lane_mask), "r"(mask));
+    return out;
+}
+
+__device__ __forceinline__ int32_t shfl_xor_sync_s32(uint32_t mask, int32_t val, int lane_mask) {
+    int32_t out;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, %3;"
+                 : "=r"(out) : "r"(val), "r"(lane_mask), "r"(mask));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t shfl_xor_sync_u32(uint32_t mask, uint32_t val, int lane_mask) {
+    uint32_t out;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, %3;"
+                 : "=r"(out) : "r"(val), "r"(lane_mask), "r"(mask));
+    return out;
+}
+
 #endif /* defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 */
 
 } /* namespace ptx */

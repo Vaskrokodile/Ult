@@ -1187,4 +1187,32 @@ theorem mega_fusion_swa_ring_cur_pos_disjoint
       Nat.mul_le_mul_left kv_cap hqle
     omega
 
+/-- Wave 38: FlashAttn TC Q8Kv double-buffered raw + separate fp16_k/fp16_v SMEM fit
+    on sm_86 (101,376 B carveout) and 4-buffer phase disjointness. -/
+theorem wave38_q8kv_double_buf_disjoint_and_smem_fit :
+    let fp16_128 := 64 * 128 * 2
+    let raw_128  := 64 * 128
+    let sc_64    := 64 * 2
+    let tot_128  := fp16_128 + fp16_128 + 2 * raw_128 + 2 * sc_64
+    let fp16_64  := 64 * 72 * 2
+    let raw_64   := 64 * 64
+    let tot_64   := fp16_64 + fp16_64 + 2 * raw_64 + 2 * sc_64
+    tot_128 = 49408 ∧ tot_128 * 2 ≤ 101376 ∧
+    tot_64 = 26880 ∧ tot_64 * 3 ≤ 101376 ∧
+    -- 4-buffer disjoint offsets in Q8Kv layout (HD=128)
+    (0 + fp16_128 ≤ fp16_128) ∧
+    (fp16_128 + fp16_128 ≤ 2 * fp16_128) ∧
+    (2 * fp16_128 + raw_128 ≤ 2 * fp16_128 + raw_128) ∧
+    (2 * fp16_128 + 2 * raw_128 ≤ tot_128) := by
+  decide
+
+/-- Wave 38: TC-B fused QKV+Gate M=16 dynamic SMEM occupancy on sm_86 (101,376 B carveout). -/
+theorem wave38_tcb_qkvg_smem_occupancy :
+    let warp_u := 1680 -- max(sizeof(TcbQ4kWarpSmem)=1152, sizeof(TcbQ6kWarpSmem)=1680)
+    let sm_small := 32 * 32 * 16 + 32 * 8 * 8 + 4 * warp_u
+    let sm_large := 64 * 32 * 16 + 64 * 8 * 8 + 8 * warp_u
+    sm_small = 25152 ∧ sm_small * 4 ≤ 101376 ∧
+    sm_large = 50304 ∧ sm_large * 2 ≤ 101376 := by
+  decide
+
 end Ult.Formal.SpeculativeTreeCascade

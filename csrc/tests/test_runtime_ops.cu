@@ -6073,3 +6073,28 @@ void run_wave37_mega_fusion_exact_tests(int& pass, int& fail) {
     check_op(ok_b, "wave37b_lm_head_fused_argmax_exact_and_counter_reset", pass, fail);
 
 }
+
+void run_wave38_exact_tests(int& pass, int& fail) {
+    /* 1. TC-B Fused QKV+Gate M=16 (0-ULP bit-exact vs B=1; Q4_K V and Q6_K_SoA V). */
+    bool ok_qkvg = true;
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256,  9, false);
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 13, true);
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 256, 16, true);
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256,  9, false);
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 13, true);
+    ok_qkvg = ok_qkvg && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 256, 16, true);
+    check_op(ok_qkvg, "wave38_fused_qkvg_m16_tcb_exact", pass, fail);
+
+    /* 2. 512t Q4_K/QKVG 128x128 + Q6_K_SoA 128x128 raw cp.async scales + FlashAttn Q8Kv double-buf. */
+    bool ok_pf = true;
+    ok_pf = ok_pf && run_wave17_tc_q4k_case(2048, 1024, 1024, false);
+    ok_pf = ok_pf && run_wave17_tc_q4k_case(2048, 1024, 1024, true);
+    ok_pf = ok_pf && run_wave17_tc_qkv_gate_case(2048, 1024, 512, 0, 1024);
+    ok_pf = ok_pf && run_wave17_tc_qkv_gate_case(2048, 2048, 512, 16, 2048);
+    ok_pf = ok_pf && run_wave17_tc_q6k_case(2048, 1024, 2048, false);
+    ok_pf = ok_pf && run_wave17_tc_q6k_case(2048, 1024, 2048, true);
+    ok_pf = ok_pf && run_wave28_flash_q8_case(16, 8,  64, 512,   0, 256,   0, false,   0);
+    ok_pf = ok_pf && run_wave28_flash_q8_case(16, 4, 128, 512,   0, 256,   0, true,    0);
+    ok_pf = ok_pf && run_wave28_flash_q8_case(16, 4, 128, 768, 128, 512, 256, true,  512);
+    check_op(ok_pf, "wave38_prefill_tc_512t_and_q8_flash_exact", pass, fail);
+}
