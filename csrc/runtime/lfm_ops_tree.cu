@@ -905,9 +905,9 @@ void gqa_tree_splitk_stage1_kernel(
     __shared__ int   s_meta_scalars[5]; /* [0]=lo_min, [1]=lo_max, [2]=hi_max, [3]=first_lo, [4]=shared_end_max */
     __shared__ int   s_all_same_lo;
 
-    const int kvh    = static_cast<int>(blockIdx.x);
-    const int sid    = static_cast<int>(blockIdx.y);
-    const int m_base = static_cast<int>(blockIdx.z) * MT;
+    const int m_base = static_cast<int>(blockIdx.x) * MT;
+    const int kvh    = static_cast<int>(blockIdx.y);
+    const int sid    = static_cast<int>(blockIdx.z);
     if (kvh >= n_kv || sid >= max_splits || m_base >= M) return;
 
     const int base_pos = d_meta->base_pos;
@@ -1419,12 +1419,12 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
     if (hd == 64 && n_q == 16 && n_kv == 8) {
         if (M <= 4) {
-            gqa_tree_splitk_stage1_kernel<64, 2, 4><<<dim3(n_kv, launch_splits, 1), 256, 0, s>>>(
+            gqa_tree_splitk_stage1_kernel<64, 2, 4><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
                 q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
         } else {
             const int mz = (M + 7) / 8;
-            gqa_tree_splitk_stage1_kernel<64, 2, 8><<<dim3(n_kv, launch_splits, mz), 256, 0, s>>>(
+            gqa_tree_splitk_stage1_kernel<64, 2, 8><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
                 q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
         }
@@ -1434,7 +1434,7 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     }
     if (hd == 128 && n_q == 16 && n_kv == 4) {
         const int mz = (M + 3) / 4;
-        gqa_tree_splitk_stage1_kernel<128, 4, 4><<<dim3(n_kv, launch_splits, mz), 256, 0, s>>>(
+        gqa_tree_splitk_stage1_kernel<128, 4, 4><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
             q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
             max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
         gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(

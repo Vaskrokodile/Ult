@@ -776,4 +776,77 @@ theorem tcb_epilogue_bank_free_read_and_bijection :
        ((base_m.val * 4 + l2.val / 8) * 8 + (l2.val % 8)) % 32) → l1 = l2) := by
   decide
 
+/-! === Wave 20 (v0.2.21) L2-Aware Streaming M=4/M=16, 1x LDG.128 Q4_K Header & GQA L2 Swizzle Theorems === -/
+
+/-- Wave 20: On RTX 3060 (3 MiB L2), LFM3 Q6_K_SoA ffn_down (2048x7680, 12.90 MB) exceeds L2
+    (`StreamW = true`), and `q6k_soa_load_sc4_u2_shared` offset `b * 16 + n * 8 + sub * 4`
+    is always 4-byte aligned and strictly in-bounds (`+ 4 <= n_blocks * 16`). -/
+theorem q6k_soa_m4_stream_threshold_sm86 (n_blocks b : Nat) (n sub : Nat)
+    (hb : b < n_blocks) (hn : n < 2) (hs : sub < 2) :
+    let l2_bytes    := 3 * 1024 * 1024
+    let lfm3_q6k_b  := 2048 * (7680 / 256) * 210
+    let off         := b * 16 + n * 8 + sub * 4
+    lfm3_q6k_b > l2_bytes ∧ off % 4 = 0 ∧ off + 4 ≤ n_blocks * 16 := by
+  dsimp only
+  refine ⟨by decide, by omega, by omega⟩
+
+/-- Wave 20: Every `BlockQ4_K` superblock (144 B = 9 * 16 B) starts on a 16-byte boundary, and
+    `d (2 B) + dmin (2 B) + scales (12 B) = 16 B`, proving `1x LDG.128` `q4k_load_header_u4(_cs)`
+    is always 16-byte aligned and covers the entire header in one instruction. -/
+theorem q4k_header_u4_144b_alignment (row n_blocks b : Nat) :
+    let addr_off := (row * n_blocks + b) * 144
+    addr_off % 16 = 0 ∧ 2 + 2 + 12 = 16 := by
+  dsimp only
+  omega
+
+/-- Wave 20: L2-aware `.cs` streaming threshold on RTX 3060 (3 MiB = 3,145,728 B L2):
+    LFM2 ffn_down (2.65 MB) and QKV (1.18 MB) fit in L2 (keep cached `ld.global`), whereas
+    LFM3 ffn_down (8.85 MB), LFM3 QKV (3.54 MB), and both SwiGLU Gate+Up pairs (5.31 MB, 17.69 MB)
+    exceed L2 (use `.cs` streaming). -/
+theorem m4_ktiled_l2_threshold_sm86 :
+    let l2_bytes      := 3 * 1024 * 1024
+    let lfm2_down_b   := 1024 * (4608 / 256) * 144
+    let lfm2_qkv_b    := 2048 * (1024 / 256) * 144
+    let lfm3_down_b   := 2048 * (7680 / 256) * 144
+    let lfm3_qkv_b    := 3072 * (2048 / 256) * 144
+    let lfm2_swiglu_b := 2 * 4608 * (1024 / 256) * 144
+    let lfm3_swiglu_b := 2 * 7680 * (2048 / 256) * 144
+    lfm2_down_b < l2_bytes ∧ lfm2_qkv_b < l2_bytes ∧
+    lfm3_down_b > l2_bytes ∧ lfm3_qkv_b > l2_bytes ∧
+    lfm2_swiglu_b > l2_bytes ∧ lfm3_swiglu_b > l2_bytes := by
+  decide
+
+/-- Wave 20: CTA swizzle `(kvh, sid, mt) <-> (mt, kvh, sid)` in `gqa_tree_splitk_stage1_kernel`
+    is a bijection on `Fin mz × Fin n_kv × Fin n_splits`. -/
+theorem gqa_tree_cta_swizzle_bijection (mz n_kv n_splits : Nat)
+    (a b : Fin mz × Fin n_kv × Fin n_splits) :
+    let swz := fun (p : Fin mz × Fin n_kv × Fin n_splits) => (p.2.1, p.2.2, p.1)
+    (swz a = swz b → a = b) ∧
+    (∀ y : Fin n_kv × Fin n_splits × Fin mz, ∃ x, swz x = y) := by
+  dsimp only
+  refine ⟨?_, ?_⟩
+  · intro h
+    cases a with | mk a1 a2 =>
+    cases a2 with | mk a21 a22 =>
+    cases b with | mk b1 b2 =>
+    cases b2 with | mk b21 b22 =>
+    simp only [Prod.mk.injEq] at h
+    rcases h with ⟨h2, h3, h1⟩
+    subst h1; subst h2; subst h3; rfl
+  · intro y
+    cases y with | mk y1 y2 =>
+    cases y2 with | mk y21 y22 =>
+    exact ⟨(y22, y1, y21), rfl⟩
+
+/-- Wave 20: Co-scheduling all `mz` M-tiles for the same `(kvh, sid)` keeps the active KV
+    slice working set strictly inside RTX 3060's 3 MiB L2 cache at both ctx=4096 and ctx=8192. -/
+theorem gqa_tree_l2_slice_fits_3mb_sm86 :
+    let l2_bytes     := 3 * 1024 * 1024
+    let slice_4k_b   := (4096 * 2048) / 112
+    let slice_8k_b   := (8192 * 2048) / 112
+    14 * slice_4k_b ≤ l2_bytes ∧
+    14 * slice_8k_b ≤ l2_bytes ∧
+    28 * slice_4k_b ≤ l2_bytes := by
+  decide
+
 end Ult.Formal.SpeculativeTreeCascade

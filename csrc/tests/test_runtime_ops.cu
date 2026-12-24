@@ -2930,3 +2930,118 @@ void run_wave19_prefill_v4_exact_tests(int& pass, int& fail) {
     std::printf("  [wave19 prefill_v4] %s\n", ok ? "ALL 25 CHECKS PASS (cvt_bf16x2 bit-exact, TC/Flash cos>=0.9999)" : "FAILED");
     check_op(ok, "wave19_prefill_v4_exact", pass, fail);
 }
+
+void run_wave20_m16_streaming_swiglu_and_gqa_swizzle_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    /* 1. Streaming / L2-aware hoisted-nibble Q4_K M=16 (K=1024, 2048; diff==0 vs B=1!) */
+    ok = ok && run_wave13_q4k_m16_case(1024, 1024, 9);
+    ok = ok && run_wave13_q4k_m16_case(3072, 1024, 13);
+    ok = ok && run_wave13_q4k_m16_case(3072, 1024, 16);
+    ok = ok && run_wave13_q4k_m16_case(2048, 2048, 9);
+    ok = ok && run_wave13_q4k_m16_case(6144, 2048, 13);
+    ok = ok && run_wave13_q4k_m16_case(6144, 2048, 16);
+
+    /* 2. Gate-then-Up hoisted-nibble streaming SwiGLU M=16 (K=1024 I=4608, K=2048 I=7680; diff==0 vs B=1!) */
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(1024, 512, 0, 4608, 9, false);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(1024, 512, 0, 4608, 14, true);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(1024, 512, 0, 4608, 16, false);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 9, false);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 14, true);
+    ok = ok && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 16, true);
+
+    /* 3. M=4 streaming Q4_K, Q6_K_SoA, SwiGLU vs B=1 (diff==0!) */
+    {
+        std::mt19937 rng(20021u);
+        for (int idx = 0; idx < 2; ++idx) {
+            const int N = (idx == 0) ? 1024 : 2048;
+            const int K = (idx == 0) ? 4608 : 7680;
+            const int nb = K / 256, nq8 = K / 32;
+            std::vector<BlockQ4_K> hq4(static_cast<size_t>(N) * nb);
+            fill_rand_q4k(hq4, rng, 0.4f);
+            const size_t q6_stride = ult_quant_q6k_soa_row_stride(K);
+            std::vector<uint8_t> hq6(static_cast<size_t>(N) * q6_stride);
+            fill_rand_q6k_soa(hq6, N, nb, q6_stride, rng);
+            std::vector<BlockQ8_1> hx(static_cast<size_t>(4) * nq8);
+            std::uniform_int_distribution<int> i8(-28, 28);
+            for (auto& blk : hx) {
+                float s = 0.0f;
+                for (int i = 0; i < 32; ++i) { const int v = i8(rng); blk.qs[i] = static_cast<int8_t>(v); s += float(v); }
+                blk.d_f16 = ult::f32_to_f16(0.025f);
+                blk.s_f16 = ult::f32_to_f16(0.025f * s);
+            }
+            BlockQ4_K* dq4 = nullptr; uint8_t* dq6 = nullptr; BlockQ8_1* dx = nullptr;
+            uint16_t *dy_m4 = nullptr, *dy_b1 = nullptr;
+            cudaMalloc(&dq4, hq4.size() * sizeof(BlockQ4_K));
+            cudaMalloc(&dq6, hq6.size());
+            cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+            cudaMalloc(&dy_m4, size_t(4) * N * 2);
+            cudaMalloc(&dy_b1, size_t(4) * N * 2);
+            cudaMemcpy(dq4, hq4.data(), hq4.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+            cudaMemcpy(dq6, hq6.data(), hq6.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+
+            ult_quant_gemv_q4k_m4(dq4, dx, dy_m4, N, K, 4, nullptr);
+            for (int m = 0; m < 4; ++m) ult_quant_gemv_q4k(dq4, dx + m * nq8, dy_b1 + m * N, N, K, nullptr);
+            std::vector<uint16_t> h4(size_t(4) * N), h1(size_t(4) * N);
+            cudaMemcpy(h4.data(), dy_m4, h4.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), dy_b1, h1.size() * 2, cudaMemcpyDeviceToHost);
+            if (h4 != h1) { std::fprintf(stderr, "  FAIL wave20 q4k_m4 %dx%d\n", N, K); ok = false; }
+
+            ult_quant_gemv_q6k_soa_m4(dq6, dx, dy_m4, N, K, 4, nullptr);
+            for (int m = 0; m < 4; ++m) ult_quant_gemv_q6k_soa(dq6, dx + m * nq8, dy_b1 + m * N, N, K, nullptr);
+            cudaMemcpy(h4.data(), dy_m4, h4.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), dy_b1, h1.size() * 2, cudaMemcpyDeviceToHost);
+            if (h4 != h1) { std::fprintf(stderr, "  FAIL wave20 q6k_m4 %dx%d\n", N, K); ok = false; }
+
+            cudaFree(dq4); cudaFree(dq6); cudaFree(dx); cudaFree(dy_m4); cudaFree(dy_b1);
+        }
+        /* M=4 SwiGLU (SmallK=1024 and !SmallK=2048) */
+        for (int idx = 0; idx < 2; ++idx) {
+            const int I = (idx == 0) ? 1024 : 2048;
+            const int K = (idx == 0) ? 1024 : 2048;
+            const int nb = K / 256, nq8 = K / 32, nq8_i = I / 32;
+            std::vector<BlockQ4_K> hg(static_cast<size_t>(I) * nb), hu(static_cast<size_t>(I) * nb);
+            fill_rand_q4k(hg, rng, 0.35f); fill_rand_q4k(hu, rng, 0.35f);
+            std::vector<BlockQ8_1> hx(static_cast<size_t>(4) * nq8);
+            std::uniform_int_distribution<int> i8(-24, 24);
+            for (auto& blk : hx) {
+                float s = 0.0f;
+                for (int i = 0; i < 32; ++i) { const int v = i8(rng); blk.qs[i] = static_cast<int8_t>(v); s += float(v); }
+                blk.d_f16 = ult::f32_to_f16(0.02f);
+                blk.s_f16 = ult::f32_to_f16(0.02f * s);
+            }
+            BlockQ4_K *dg = nullptr, *du = nullptr; BlockQ8_1 *dx = nullptr, *do4 = nullptr, *do1 = nullptr;
+            cudaMalloc(&dg, hg.size() * sizeof(BlockQ4_K)); cudaMalloc(&du, hu.size() * sizeof(BlockQ4_K));
+            cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+            cudaMalloc(&do4, size_t(4) * nq8_i * sizeof(BlockQ8_1));
+            cudaMalloc(&do1, size_t(4) * nq8_i * sizeof(BlockQ8_1));
+            cudaMemcpy(dg, hg.data(), hg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+            cudaMemcpy(du, hu.data(), hu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+            ult::runtime::ops::launch_q4k_swiglu_q8_1_m4(dg, du, dx, do4, I, K, 4, nullptr);
+            for (int m = 0; m < 4; ++m) {
+                ult::runtime::ops::launch_q4k_swiglu_q8_1(dg, du, dx + m * nq8, do1 + m * nq8_i, I, K, nullptr);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint8_t> h4(size_t(4) * nq8_i * sizeof(BlockQ8_1)), h1(h4.size());
+            cudaMemcpy(h4.data(), do4, h4.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), do1, h1.size(), cudaMemcpyDeviceToHost);
+            if (h4 != h1) { std::fprintf(stderr, "  FAIL wave20 swiglu_m4 %dx%d\n", I, K); ok = false; }
+            cudaFree(dg); cudaFree(du); cudaFree(dx); cudaFree(do4); cudaFree(do1);
+        }
+    }
+
+    /* 4. LM-Head M=16 streaming .cs bit-exact */
+    ok = ok && run_wave8_argmax_batch_case(8192, 1024, 16);
+    ok = ok && run_wave8_argmax_batch_case(8192, 2048, 16);
+
+    /* 5. GQA Tree Split-KV L2-sharing swizzle + StreamKv (.cs on mz=1, L2 on mz>1) */
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 4, 250, 0, false, false);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 8, 64, 16, 4000, 0, false, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 4, 250, 0, true, false);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 4000, 0, true, true);
+    ok = ok && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 4000, 256, true, true);
+
+    std::printf("  [wave20 m16_streaming_swiglu+gqa_swizzle] %s\n", ok ? "ALL 25 CASES BIT-EXACT (diff=0 vs B=1)" : "FAILED");
+    check_op(ok, "wave20_m16_streaming_swiglu_and_gqa_swizzle_exact", pass, fail);
+}
