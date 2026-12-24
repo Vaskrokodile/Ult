@@ -339,3 +339,5 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.q4k_tcb_m16_butterfly_block_perm
 #print axioms Ult.Formal.PrefillTcQuants.flash_tc_v11_fused_q_prologue_bank_free
 #print axioms Ult.Formal.PrefillTcQuants.kv_only_norm_rope_cta_reduction_and_traffic
+#print axioms Ult.Formal.SpeculativeTreeCascade.mega_fusion_atomic_counter_and_smem_alias_safe
+#print axioms Ult.Formal.SpeculativeTreeCascade.mega_fusion_swa_ring_cur_pos_disjoint

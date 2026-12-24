@@ -125,6 +125,26 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_stage1(
     void*            stream
 );
 
+/* Wave 37B: Single-launch fused Q6_K_SoA LM-Head + Argmax Stage 1 & Atomic-Last-CTA Stage 2.
+ * d_lm_done MUST be zero-initialized once and is self-reset to 0u by the last CTA. */
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_fused(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    uint16_t*        out_bf16,
+    float*           part_val,
+    int32_t*         part_idx,
+    uint32_t*        d_lm_done,
+    int32_t*         out_tok,
+    int32_t*         d_pos,
+    int32_t*         d_tok_in_chain,
+    int32_t*         d_gen_ring,
+    int32_t*         d_gen_idx,
+    int              gen_ring_cap,
+    int              vocab_size,
+    int              in_features,
+    void*            stream
+);
+
 /* Multi-token (M in [1..8]) Q4_K / Q6_K_SoA GEMV reading each weight row once (2-tile register-safe). */
 ULT_API ult_status_t ult_quant_gemv_q4k_m8(
     const BlockQ4_K* weights,

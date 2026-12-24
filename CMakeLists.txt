@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(ult VERSION 0.2.37 LANGUAGES CXX CUDA)
+project(ult VERSION 0.2.38 LANGUAGES CXX CUDA)
 
 # =============================================================================
 # Standards & Target Architectures (NO global --use_fast_math)
