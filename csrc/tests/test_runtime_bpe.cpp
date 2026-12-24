@@ -444,6 +444,8 @@ int main(int argc, char** argv) {
     run_wave35_tcb_m16_and_wg2_exact_tests(g_pass, g_fail);
     extern void run_wave36_fused_q_prologue_and_swiglu_m8_exact_tests(int& pass, int& fail);
     run_wave36_fused_q_prologue_and_swiglu_m8_exact_tests(g_pass, g_fail);
+    extern void run_wave37_mega_fusion_exact_tests(int& pass, int& fail);
+    run_wave37_mega_fusion_exact_tests(g_pass, g_fail);
 
     /* Wave 32 (v0.2.33): Zero-alloc Sampler::sample_bf16 exact parity & Ult-Pulse v5 backoff/n1 gate */
     {

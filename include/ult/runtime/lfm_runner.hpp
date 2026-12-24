@@ -193,8 +193,10 @@ private:
     int32_t*   d_pos_        = nullptr;
     int32_t*   d_tok_in_     = nullptr;
     int32_t*   d_tok_out_    = nullptr;
-    float*     d_argmax_val_ = nullptr; /* [128] */
-    int32_t*   d_argmax_idx_ = nullptr; /* [128] */
+    float*     d_argmax_val_     = nullptr; /* [128] */
+    int32_t*   d_argmax_idx_     = nullptr; /* [128] */
+    uint32_t*  d_attn_done_      = nullptr; /* [8]   L2 hot atomic counters (n_kv <= 8), self-reset by last CTA */
+    uint32_t*  d_lm_done_        = nullptr; /* [1]   LM-head fused argmax_stage2 counter, self-reset */
     int32_t*   d_gen_ring_   = nullptr; /* [kGenRingCap] */
     int32_t*   d_gen_idx_    = nullptr; /* [1] */
     /* M=8 Ult-Pulse tree verify scratch buffers + M=256 TC chunked prefill scratch buffers */

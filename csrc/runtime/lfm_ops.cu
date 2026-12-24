@@ -1524,6 +1524,888 @@ void gqa_splitk_f16_stage1_fast_kernel(
     }
 }
 
+/* =========================================================================
+ * Wave 37A: B=1 Single-Launch Attention Mega-Fusion
+ *   Fuses QK-RMSNorm + NEOX RoPE + KV Cache Write + Split-KV Stage 1 +
+ *   Atomic-Last-CTA Stage 2 -> Q8_1 into ONE kernel launch (-12 LFM2 / -22 LFM3
+ *   CUDA Graph nodes per B=1 decode step).
+ *   - Union-aliased SMEM: s_cur_kv & s_s2 alias over s_acc (0 extra B + 4 B s_is_last).
+ *   - Race-free SWA ring: kv_cap > swa_window guarantees slot(pos) != slot(t) for
+ *     all t in [lo, min(hi, pos)); t==pos is folded directly from u_smem.s_cur_kv.
+ *   - Coherence: atom.global.acq_rel.gpu.add.u32 + __ldcg() in Stage 2.
+ * ========================================================================= */
+template <int HD, int G, bool Q8Kv>
+__global__ __launch_bounds__(256, 4)
+void gqa_splitk_fused_fast_kernel(
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ k_bf16,
+    const uint16_t* __restrict__ v_bf16,
+    const float*    __restrict__ q_norm_w,
+    const float*    __restrict__ k_norm_w,
+    const float2*   __restrict__ rope_lut,
+    void*                        k_cache_v,
+    void*                        v_cache_v,
+    uint16_t*                    k_scale_f16,
+    uint16_t*                    v_scale_f16,
+    const uint16_t* __restrict__ attn_gate_bf16,
+    BlockQ8_1*      __restrict__ out_q8,
+    float*                       part_acc,
+    float*                       part_m,
+    float*                       part_l,
+    uint32_t*                    d_attn_done,
+    const int32_t*  __restrict__ d_pos,
+    int                          max_ctx,
+    int                          n_q,
+    int                          n_kv,
+    int                          swa_window,
+    float                        eps,
+    float                        scale,
+    int                          kv_cap,
+    int                          kv_ring_mask
+) {
+    static_assert((HD == 64 && G == 2) || (HD == 128 && G == 4), "Unsupported B=1 fused GQA template");
+    constexpr int kParts    = (HD == 64) ? 16 : 8;
+    constexpr int kOutWarps = HD >> 5;
+
+    __shared__ FastSmemQ<HD, G, Q8Kv> smem_q;
+    __shared__ union {
+        alignas(16) float s_acc[2][kParts][HD]; /* 8,192 B */
+        struct {
+            alignas(16) uint16_t k_f16[HD];
+            alignas(16) uint16_t v_f16[HD];
+            alignas(16) int8_t   k_q8[HD];
+            alignas(16) int8_t   v_q8[HD];
+            alignas(16) uint16_t q_tmp[G][HD];
+            uint16_t k_sc;
+            uint16_t v_sc;
+        } s_cur_kv; /* <= 2,052 B << 8,192 B */
+        struct {
+            float s_sc[2][kMaxAttnSplits];    /* 224 B */
+            float s_l_buf[2][kMaxAttnSplits]; /* 224 B */
+            float s_mult[2];                  /* 8 B */
+        } s_s2; /* 456 B << 8,192 B */
+    } u_smem;
+    __shared__ float s_m[2][kParts];
+    __shared__ float s_l[2][kParts];
+    __shared__ int   s_is_last;
+    __shared__ int   s_meta[4]; /* [0]=pos, [1]=lo, [2]=hi, [3]=active */
+    __shared__ BlockQ8_1* s_out_base; /* CTA-uniform out_q8 + qh0 * kOutWarps (avoids nvcc CSE STL.64) */
+
+    const int kvh = static_cast<int>(blockIdx.x);
+    const int sid = static_cast<int>(blockIdx.y);
+    if (kvh >= n_kv || sid >= kMaxAttnSplits || n_kv <= 0 || n_q < n_kv) return;
+
+    const int qh0 = kvh * G;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5; /* 0..7 */
+    const int lid = tid & 31;
+
+    const int pos = *d_pos;
+    if (pos < 0 || pos >= max_ctx) {
+        if (sid == 0 && wid < G * kOutWarps) {
+            const int g = wid / kOutWarps;
+            const int w = wid - g * kOutWarps;
+            ult::quant::warp_quantize_q8_1(0.0f, lid, out_q8 + (qh0 + g) * kOutWarps + w);
+        }
+        return;
+    }
+
+    const int seq_len = pos + 1;
+    const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+    const int span    = seq_len - t_start;
+    const int active  = choose_active_splits(span, n_kv);
+    if (sid >= active) return;
+
+    const int chunk = (span + active - 1) / active;
+    const int lo    = t_start + sid * chunk;
+    const int hi    = min(lo + chunk, seq_len);
+    const bool skip_compute = (lo >= hi);
+    if (tid == 0) {
+        s_meta[0] = pos;
+        s_meta[1] = lo;
+        s_meta[2] = hi;
+        s_meta[3] = active;
+        s_out_base = out_q8 + qh0 * kOutWarps;
+    }
+    __syncthreads();
+
+    if (skip_compute) {
+        if (tid == 0) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                part_m[(qh0 + g) * kMaxAttnSplits + sid] = -FLT_MAX;
+                part_l[(qh0 + g) * kMaxAttnSplits + sid] = 0.0f;
+            }
+        }
+    } else {
+        const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+        const size_t kv_tok_base  = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
+
+        /* ---- Scoped Fused QK-RMSNorm + NEOX RoPE + KV Write Prologue ---- */
+        {
+            const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(HD >> 1);
+            auto pack_bf16x2 = [](float lo_f, float hi_f) -> uint32_t {
+                return static_cast<uint32_t>(ult::f32_to_bf16(lo_f)) |
+                       (static_cast<uint32_t>(ult::f32_to_bf16(hi_f)) << 16);
+            };
+            auto pack_f16x2 = [](float lo_f, float hi_f) -> uint32_t {
+                const __half2 h2 = __floats2half2_rn(lo_f, hi_f);
+                return *reinterpret_cast<const uint32_t*>(&h2);
+            };
+            auto pack_i8x2 = [](int8_t a, int8_t b) -> uint16_t {
+                return static_cast<uint16_t>(static_cast<uint8_t>(a)) |
+                       (static_cast<uint16_t>(static_cast<uint8_t>(b)) << 8);
+            };
+            if constexpr (HD == 128 && G == 4) {
+                const int i0 = lid * 2;
+                if (wid < 4) {
+                    const uint16_t* qh = q_bf16 + static_cast<size_t>(qh0 + wid) * 128u;
+                    const uint32_t q_lo = __ldg(reinterpret_cast<const uint32_t*>(qh + i0));
+                    const uint32_t q_hi = __ldg(reinterpret_cast<const uint32_t*>(qh + 64 + i0));
+                    const float q0 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo & 0xFFFFu));
+                    const float q1 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo >> 16));
+                    const float q2 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi & 0xFFFFu));
+                    const float q3 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi >> 16));
+                    float sq = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, eps));
+                    const float2 w_lo = __ldg(reinterpret_cast<const float2*>(q_norm_w + i0));
+                    const float2 w_hi = __ldg(reinterpret_cast<const float2*>(q_norm_w + 64 + i0));
+                    const float4 cs   = __ldg(reinterpret_cast<const float4*>(cs_row) + lid);
+                    const float x0 = q0 * inv * w_lo.x;
+                    const float x2 = q2 * inv * w_hi.x;
+                    const float x1 = q1 * inv * w_lo.y;
+                    const float x3 = q3 * inv * w_hi.y;
+                    const float r0 = fmaf(x0, cs.x, -x2 * cs.y);
+                    const float r2 = fmaf(x0, cs.y,  x2 * cs.x);
+                    const float r1 = fmaf(x1, cs.z, -x3 * cs.w);
+                    const float r3 = fmaf(x1, cs.w,  x3 * cs.z);
+                    if constexpr (!Q8Kv) {
+                        const uint16_t b0 = ult::f32_to_bf16(r0);
+                        const uint16_t b1 = ult::f32_to_bf16(r1);
+                        const uint16_t b2 = ult::f32_to_bf16(r2);
+                        const uint16_t b3 = ult::f32_to_bf16(r3);
+                        smem_q.s_q[wid][i0]      = ult::bf16_to_f32(b0) * scale;
+                        smem_q.s_q[wid][i0 + 1]  = ult::bf16_to_f32(b1) * scale;
+                        smem_q.s_q[wid][64 + i0] = ult::bf16_to_f32(b2) * scale;
+                        smem_q.s_q[wid][65 + i0] = ult::bf16_to_f32(b3) * scale;
+                    } else {
+                        *reinterpret_cast<uint32_t*>(&u_smem.s_cur_kv.q_tmp[wid][i0])      = pack_bf16x2(r0, r1);
+                        *reinterpret_cast<uint32_t*>(&u_smem.s_cur_kv.q_tmp[wid][64 + i0]) = pack_bf16x2(r2, r3);
+                        __syncwarp();
+                        kv_q8_quantize_q_head_subwarp<128, false>(
+                            u_smem.s_cur_kv.q_tmp[wid], scale, lid,
+                            smem_q.s_q_i8[wid], &smem_q.s_q_sc[wid]);
+                    }
+                } else if (wid == 4) {
+                    const uint16_t* kh = k_bf16 + static_cast<size_t>(kvh) * 128u;
+                    const uint16_t* vh = v_bf16 + static_cast<size_t>(kvh) * 128u;
+                    const uint32_t k_lo = __ldg(reinterpret_cast<const uint32_t*>(kh + i0));
+                    const uint32_t k_hi = __ldg(reinterpret_cast<const uint32_t*>(kh + 64 + i0));
+                    const float k0 = ult::bf16_to_f32(static_cast<uint16_t>(k_lo & 0xFFFFu));
+                    const float k1 = ult::bf16_to_f32(static_cast<uint16_t>(k_lo >> 16));
+                    const float k2 = ult::bf16_to_f32(static_cast<uint16_t>(k_hi & 0xFFFFu));
+                    const float k3 = ult::bf16_to_f32(static_cast<uint16_t>(k_hi >> 16));
+                    float sq = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, k3 * k3)));
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, eps));
+                    const float2 w_lo = __ldg(reinterpret_cast<const float2*>(k_norm_w + i0));
+                    const float2 w_hi = __ldg(reinterpret_cast<const float2*>(k_norm_w + 64 + i0));
+                    const float4 cs   = __ldg(reinterpret_cast<const float4*>(cs_row) + lid);
+                    const float x0 = k0 * inv * w_lo.x;
+                    const float x2 = k2 * inv * w_hi.x;
+                    const float x1 = k1 * inv * w_lo.y;
+                    const float x3 = k3 * inv * w_hi.y;
+                    const float rk0 = fmaf(x0, cs.x, -x2 * cs.y);
+                    const float rk2 = fmaf(x0, cs.y,  x2 * cs.x);
+                    const float rk1 = fmaf(x1, cs.z, -x3 * cs.w);
+                    const float rk3 = fmaf(x1, cs.w,  x3 * cs.z);
+                    const uint32_t v_lo = __ldg(reinterpret_cast<const uint32_t*>(vh + i0));
+                    const uint32_t v_hi = __ldg(reinterpret_cast<const uint32_t*>(vh + 64 + i0));
+                    const float rv0 = ult::bf16_to_f32(static_cast<uint16_t>(v_lo & 0xFFFFu));
+                    const float rv1 = ult::bf16_to_f32(static_cast<uint16_t>(v_lo >> 16));
+                    const float rv2 = ult::bf16_to_f32(static_cast<uint16_t>(v_hi & 0xFFFFu));
+                    const float rv3 = ult::bf16_to_f32(static_cast<uint16_t>(v_hi >> 16));
+                    const int slot_pos = kv_ring_slot(pos, kv_ring_mask);
+                    const size_t kv_tok_idx = kv_tok_base + static_cast<size_t>(slot_pos);
+                    if constexpr (!Q8Kv) {
+                        const uint32_t kp0 = pack_f16x2(rk0, rk1);
+                        const uint32_t kp1 = pack_f16x2(rk2, rk3);
+                        const uint32_t vp0 = pack_f16x2(rv0, rv1);
+                        const uint32_t vp1 = pack_f16x2(rv2, rv3);
+                        *reinterpret_cast<uint32_t*>(u_smem.s_cur_kv.k_f16 + i0)      = kp0;
+                        *reinterpret_cast<uint32_t*>(u_smem.s_cur_kv.k_f16 + 64 + i0) = kp1;
+                        *reinterpret_cast<uint32_t*>(u_smem.s_cur_kv.v_f16 + i0)      = vp0;
+                        *reinterpret_cast<uint32_t*>(u_smem.s_cur_kv.v_f16 + 64 + i0) = vp1;
+                        if (sid == 0) {
+                            uint16_t* kd = static_cast<uint16_t*>(k_cache_v) + kv_tok_idx * 128u;
+                            uint16_t* vd = static_cast<uint16_t*>(v_cache_v) + kv_tok_idx * 128u;
+                            *reinterpret_cast<uint32_t*>(kd + i0)      = kp0;
+                            *reinterpret_cast<uint32_t*>(kd + 64 + i0) = kp1;
+                            *reinterpret_cast<uint32_t*>(vd + i0)      = vp0;
+                            *reinterpret_cast<uint32_t*>(vd + 64 + i0) = vp1;
+                        }
+                    } else {
+                        const float k_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1))),
+                                                  fmaxf(fabsf(ult::finite_or_zero(rk2)), fabsf(ult::finite_or_zero(rk3))));
+                        const float v_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1))),
+                                                  fmaxf(fabsf(ult::finite_or_zero(rv2)), fabsf(ult::finite_or_zero(rv3))));
+                        float inv_k = 0.0f, inv_v = 0.0f;
+                        const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                        const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                        const uint16_t kp0 = pack_i8x2(kv_q8_pack_i8(rk0, inv_k), kv_q8_pack_i8(rk1, inv_k));
+                        const uint16_t kp1 = pack_i8x2(kv_q8_pack_i8(rk2, inv_k), kv_q8_pack_i8(rk3, inv_k));
+                        const uint16_t vp0 = pack_i8x2(kv_q8_pack_i8(rv0, inv_v), kv_q8_pack_i8(rv1, inv_v));
+                        const uint16_t vp1 = pack_i8x2(kv_q8_pack_i8(rv2, inv_v), kv_q8_pack_i8(rv3, inv_v));
+                        *reinterpret_cast<uint16_t*>(u_smem.s_cur_kv.k_q8 + i0)      = kp0;
+                        *reinterpret_cast<uint16_t*>(u_smem.s_cur_kv.k_q8 + 64 + i0) = kp1;
+                        *reinterpret_cast<uint16_t*>(u_smem.s_cur_kv.v_q8 + i0)      = vp0;
+                        *reinterpret_cast<uint16_t*>(u_smem.s_cur_kv.v_q8 + 64 + i0) = vp1;
+                        if (lid == 0) {
+                            u_smem.s_cur_kv.k_sc = ks_u;
+                            u_smem.s_cur_kv.v_sc = vs_u;
+                        }
+                        if (sid == 0) {
+                            int8_t* kdq = static_cast<int8_t*>(k_cache_v) + kv_tok_idx * 128u;
+                            int8_t* vdq = static_cast<int8_t*>(v_cache_v) + kv_tok_idx * 128u;
+                            *reinterpret_cast<uint16_t*>(kdq + i0)      = kp0;
+                            *reinterpret_cast<uint16_t*>(kdq + 64 + i0) = kp1;
+                            *reinterpret_cast<uint16_t*>(vdq + i0)      = vp0;
+                            *reinterpret_cast<uint16_t*>(vdq + 64 + i0) = vp1;
+                            if (lid == 0) {
+                                k_scale_f16[kv_tok_idx] = ks_u;
+                                v_scale_f16[kv_tok_idx] = vs_u;
+                            }
+                        }
+                    }
+                }
+            } else {
+                /* HD == 64, G == 2 */
+                if (wid < 2) {
+                    const uint16_t* qh = q_bf16 + static_cast<size_t>(qh0 + wid) * 64u;
+                    const float q0 = ult::bf16_to_f32(__ldg(qh + lid));
+                    const float q1 = ult::bf16_to_f32(__ldg(qh + lid + 32));
+                    float sq = fmaf(q0, q0, q1 * q1);
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv = rsqrtf(fmaf(sq, 1.0f / 64.0f, eps));
+                    const float x0 = q0 * inv * __ldg(q_norm_w + lid);
+                    const float x1 = q1 * inv * __ldg(q_norm_w + lid + 32);
+                    const float2 cs = __ldg(cs_row + lid);
+                    const uint16_t b0 = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+                    const uint16_t b1 = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+                    if constexpr (!Q8Kv) {
+                        smem_q.s_q[wid][lid]      = ult::bf16_to_f32(b0) * scale;
+                        smem_q.s_q[wid][lid + 32] = ult::bf16_to_f32(b1) * scale;
+                    } else {
+                        u_smem.s_cur_kv.q_tmp[wid][lid]      = b0;
+                        u_smem.s_cur_kv.q_tmp[wid][lid + 32] = b1;
+                        __syncwarp();
+                        const int sub = lid >> 4;
+                        const int sl  = lid & 15;
+                        /* Only wid==0 quantizes after sync below so both heads read q_tmp[0/1]. */
+                        (void)sub; (void)sl;
+                    }
+                } else if (wid == 2) {
+                    const uint16_t* kh = k_bf16 + static_cast<size_t>(kvh) * 64u;
+                    const uint16_t* vh = v_bf16 + static_cast<size_t>(kvh) * 64u;
+                    const float k0 = ult::bf16_to_f32(__ldg(kh + lid));
+                    const float k1 = ult::bf16_to_f32(__ldg(kh + lid + 32));
+                    float sq = fmaf(k0, k0, k1 * k1);
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv = rsqrtf(fmaf(sq, 1.0f / 64.0f, eps));
+                    const float x0 = k0 * inv * __ldg(k_norm_w + lid);
+                    const float x1 = k1 * inv * __ldg(k_norm_w + lid + 32);
+                    const float2 cs = __ldg(cs_row + lid);
+                    const float rk0 = fmaf(x0, cs.x, -x1 * cs.y);
+                    const float rk1 = fmaf(x0, cs.y,  x1 * cs.x);
+                    const float rv0 = ult::bf16_to_f32(__ldg(vh + lid));
+                    const float rv1 = ult::bf16_to_f32(__ldg(vh + lid + 32));
+                    const int slot_pos = kv_ring_slot(pos, kv_ring_mask);
+                    const size_t kv_tok_idx = kv_tok_base + static_cast<size_t>(slot_pos);
+                    if constexpr (!Q8Kv) {
+                        const uint16_t hk0 = ult::f32_to_f16(rk0);
+                        const uint16_t hk1 = ult::f32_to_f16(rk1);
+                        const uint16_t hv0 = ult::f32_to_f16(rv0);
+                        const uint16_t hv1 = ult::f32_to_f16(rv1);
+                        u_smem.s_cur_kv.k_f16[lid]      = hk0;
+                        u_smem.s_cur_kv.k_f16[lid + 32] = hk1;
+                        u_smem.s_cur_kv.v_f16[lid]      = hv0;
+                        u_smem.s_cur_kv.v_f16[lid + 32] = hv1;
+                        if (sid == 0) {
+                            uint16_t* kd = static_cast<uint16_t*>(k_cache_v) + kv_tok_idx * 64u;
+                            uint16_t* vd = static_cast<uint16_t*>(v_cache_v) + kv_tok_idx * 64u;
+                            kd[lid]      = hk0;
+                            kd[lid + 32] = hk1;
+                            vd[lid]      = hv0;
+                            vd[lid + 32] = hv1;
+                        }
+                    } else {
+                        const float k_loc = fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1)));
+                        const float v_loc = fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1)));
+                        float inv_k = 0.0f, inv_v = 0.0f;
+                        const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                        const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                        const int8_t qk0 = kv_q8_pack_i8(rk0, inv_k);
+                        const int8_t qk1 = kv_q8_pack_i8(rk1, inv_k);
+                        const int8_t qv0 = kv_q8_pack_i8(rv0, inv_v);
+                        const int8_t qv1 = kv_q8_pack_i8(rv1, inv_v);
+                        u_smem.s_cur_kv.k_q8[lid]      = qk0;
+                        u_smem.s_cur_kv.k_q8[lid + 32] = qk1;
+                        u_smem.s_cur_kv.v_q8[lid]      = qv0;
+                        u_smem.s_cur_kv.v_q8[lid + 32] = qv1;
+                        if (lid == 0) {
+                            u_smem.s_cur_kv.k_sc = ks_u;
+                            u_smem.s_cur_kv.v_sc = vs_u;
+                        }
+                        if (sid == 0) {
+                            int8_t* kdq = static_cast<int8_t*>(k_cache_v) + kv_tok_idx * 64u;
+                            int8_t* vdq = static_cast<int8_t*>(v_cache_v) + kv_tok_idx * 64u;
+                            kdq[lid]      = qk0;
+                            kdq[lid + 32] = qk1;
+                            vdq[lid]      = qv0;
+                            vdq[lid + 32] = qv1;
+                            if (lid == 0) {
+                                k_scale_f16[kv_tok_idx] = ks_u;
+                                v_scale_f16[kv_tok_idx] = vs_u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if constexpr (HD == 64 && Q8Kv) {
+            if (wid == 0) {
+                const int sub = lid >> 4;
+                const int sl  = lid & 15;
+                kv_q8_quantize_q_head_subwarp<64, false>(
+                    u_smem.s_cur_kv.q_tmp[sub], scale, sl,
+                    smem_q.s_q_i8[sub], &smem_q.s_q_sc[sub]);
+            }
+            __syncthreads();
+        }
+
+        const size_t kv_head_base = kv_tok_base * static_cast<size_t>(HD);
+        if constexpr (HD == 128 && G == 4) {
+            float m_g[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+            float l_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float o0[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+            float o1[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+            float o2[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+            float o3[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            if constexpr (!Q8Kv) {
+                const int hi_old = min(s_meta[2], s_meta[0]);
+                const bool has_cur = (s_meta[1] <= s_meta[0] && s_meta[0] < s_meta[2]);
+                const uint2* k_u2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(k_cache_v) + kv_head_base);
+                const uint2* v_u2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(v_cache_v) + kv_head_base);
+                auto step_tok_f16 = [&](uint2 ku, uint2 vu) {
+                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                    const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                    const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                    const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                    const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float4 qv = *reinterpret_cast<const float4*>(&smem_q.s_q[g][lid * 4]);
+                        float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                        dot = ult::finite_or_zero(ult::warp_reduce_sum(dot));
+                        if (dot > m_g[g]) {
+                            const float a = __expf(m_g[g] - dot);
+                            l_g[g] = fmaf(l_g[g], a, 1.0f);
+                            m_g[g] = dot;
+                            o0[g] = fmaf(o0[g], a, vx0);
+                            o1[g] = fmaf(o1[g], a, vy0);
+                            o2[g] = fmaf(o2[g], a, vx1);
+                            o3[g] = fmaf(o3[g], a, vy1);
+                        } else {
+                            const float p = __expf(dot - m_g[g]);
+                            l_g[g] += p;
+                            o0[g] = fmaf(p, vx0, o0[g]);
+                            o1[g] = fmaf(p, vy0, o1[g]);
+                            o2[g] = fmaf(p, vx1, o2[g]);
+                            o3[g] = fmaf(p, vy1, o3[g]);
+                        }
+                    }
+                };
+                for (int t = lo + wid; t < hi_old; t += 8) {
+                    const int slot = kv_ring_slot(t, kv_ring_mask);
+                    const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
+                    step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+                }
+                if (has_cur && ((pos - lo) & 7) == wid) {
+                    const uint2 ku = reinterpret_cast<const uint2*>(u_smem.s_cur_kv.k_f16)[lid];
+                    const uint2 vu = reinterpret_cast<const uint2*>(u_smem.s_cur_kv.v_f16)[lid];
+                    step_tok_f16(ku, vu);
+                }
+            } else {
+                auto step_tok_q8 = [&](uint32_t ku, uint32_t vu, uint16_t k_sc_u, uint16_t v_sc_u) {
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const uint32_t qi = smem_q.s_q_i8[g][lid];
+                        const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(qi), static_cast<int32_t>(ku), 0);
+                        const int32_t ds = kv_q8_warp_reduce_sum_s32(dp);
+                        const float dot  = ult::finite_or_zero(kv_q8_i32_dot_to_f32(ds) * (smem_q.s_q_sc[g] * k_sc));
+                        if (dot > m_g[g]) {
+                            const float a = kv_q8_fast_ex2(m_g[g] - dot);
+                            l_g[g] = fmaf(l_g[g], a, 1.0f);
+                            m_g[g] = dot;
+                            o0[g] = fmaf(o0[g], a, vf.x);
+                            o1[g] = fmaf(o1[g], a, vf.y);
+                            o2[g] = fmaf(o2[g], a, vf.z);
+                            o3[g] = fmaf(o3[g], a, vf.w);
+                        } else {
+                            const float p = kv_q8_fast_ex2(dot - m_g[g]);
+                            l_g[g] += p;
+                            o0[g] = fmaf(p, vf.x, o0[g]);
+                            o1[g] = fmaf(p, vf.y, o1[g]);
+                            o2[g] = fmaf(p, vf.z, o2[g]);
+                            o3[g] = fmaf(p, vf.w, o3[g]);
+                        }
+                    }
+                };
+                if (kv_ring_mask == 0) {
+                    for (int t = s_meta[1] + (static_cast<int>(threadIdx.x) >> 5); t < min(s_meta[2], s_meta[0]); t += 8) {
+                        const size_t tok_i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx) + static_cast<size_t>(t);
+                        const size_t u1_i  = tok_i * 32u + (static_cast<int>(threadIdx.x) & 31);
+                        step_tok_q8(__ldg(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
+                                    __ldg(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
+                                    __ldg(k_scale_f16 + tok_i),
+                                    __ldg(v_scale_f16 + tok_i));
+                    }
+                } else {
+                    for (int t = s_meta[1] + (static_cast<int>(threadIdx.x) >> 5); t < min(s_meta[2], s_meta[0]); t += 8) {
+                        const int slot = kv_ring_slot(t, kv_ring_mask);
+                        const size_t tok_i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx) + static_cast<size_t>(slot);
+                        const size_t u1_i  = tok_i * 32u + (static_cast<int>(threadIdx.x) & 31);
+                        step_tok_q8(__ldg(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
+                                    __ldg(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
+                                    __ldg(k_scale_f16 + tok_i),
+                                    __ldg(v_scale_f16 + tok_i));
+                    }
+                }
+                if (s_meta[1] <= s_meta[0] && s_meta[0] < s_meta[2] && ((s_meta[0] - s_meta[1]) & 7) == (static_cast<int>(threadIdx.x) >> 5)) {
+                    const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.s_cur_kv.k_q8)[static_cast<int>(threadIdx.x) & 31];
+                    const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.s_cur_kv.v_q8)[static_cast<int>(threadIdx.x) & 31];
+                    step_tok_q8(ku, vu, u_smem.s_cur_kv.k_sc, u_smem.s_cur_kv.v_sc);
+                }
+            }
+            /* Ensure every warp finished reading u_smem.s_cur_kv before writing u_smem.s_acc! */
+            __syncthreads();
+
+#pragma unroll
+            for (int g = 0; g < 4; g += 2) {
+                reinterpret_cast<float4*>(u_smem.s_acc[0][wid])[lid] = make_float4(o0[g], o1[g], o2[g], o3[g]);
+                reinterpret_cast<float4*>(u_smem.s_acc[1][wid])[lid] = make_float4(o0[g + 1], o1[g + 1], o2[g + 1], o3[g + 1]);
+                if (lid == 0) {
+                    s_m[0][wid] = m_g[g];
+                    s_l[0][wid] = l_g[g];
+                    s_m[1][wid] = m_g[g + 1];
+                    s_l[1][wid] = l_g[g + 1];
+                }
+                __syncthreads();
+                const int ep_slot = wid >> 2;
+                const int ep_w    = wid & 3;
+                float gm = -FLT_MAX;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (s_l[ep_slot][w] > 0.0f) gm = fmaxf(gm, s_m[ep_slot][w]);
+                }
+                float gl = 0.0f, sc[8];
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    sc[w] = (s_l[ep_slot][w] > 0.0f)
+                        ? (Q8Kv ? kv_q8_fast_ex2(s_m[ep_slot][w] - gm) : __expf(s_m[ep_slot][w] - gm))
+                        : 0.0f;
+                    gl += s_l[ep_slot][w] * sc[w];
+                }
+                const int qh = qh0 + g + ep_slot;
+                const int d  = (ep_w << 5) + lid;
+                float v = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) v = fmaf(u_smem.s_acc[ep_slot][w][d], sc[w], v);
+                if (s_meta[3] == 1) {
+                    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+                    float gate = 1.0f;
+                    if (attn_gate_bf16 != nullptr) {
+                        const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
+                        gate = 1.0f / (1.0f + __expf(-gv));
+                    }
+                    ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, s_out_base + (g + ep_slot) * kOutWarps + ep_w);
+                } else {
+                    const int meta_idx = qh * kMaxAttnSplits + sid;
+                    if (ep_w == 0 && lid == 0) {
+                        part_m[meta_idx] = Q8Kv ? ((gl > 0.0f) ? (gm * kKvQ8Ln2) : -FLT_MAX) : gm;
+                        part_l[meta_idx] = gl;
+                    }
+                    part_acc[static_cast<size_t>(meta_idx) * 128u + d] = v;
+                }
+                if (g == 0) __syncthreads();
+            }
+        } else {
+            /* HD == 64 && G == 2 */
+            const int hi_old = min(s_meta[2], s_meta[0]);
+            const bool has_cur = (s_meta[1] <= s_meta[0] && s_meta[0] < s_meta[2]);
+            const int sub   = lid >> 4;
+            const int sl    = lid & 15;
+            const int sw_id = wid * 2 + sub;
+
+            float m0 = -FLT_MAX, l0 = 0.0f, m1 = -FLT_MAX, l1 = 0.0f;
+            float o0x = 0.0f, o0y = 0.0f, o0z = 0.0f, o0w = 0.0f;
+            float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
+
+            if constexpr (!Q8Kv) {
+                const uint2* k_u2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(k_cache_v) + kv_head_base);
+                const uint2* v_u2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(v_cache_v) + kv_head_base);
+                const float4 q0v = *reinterpret_cast<const float4*>(&smem_q.s_q[0][sl * 4]);
+                const float4 q1v = *reinterpret_cast<const float4*>(&smem_q.s_q[1][sl * 4]);
+                int t_base = lo + wid * 2;
+#pragma unroll 2
+                for (; t_base + 1 < hi_old; t_base += 16) {
+                    const int t = t_base + sub;
+                    const int slot = kv_ring_slot(t, kv_ring_mask);
+                    const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+                    const uint2 ku = __ldg(k_u2 + u2_off);
+                    const uint2 vu = __ldg(v_u2 + u2_off);
+                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                    const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                    const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                    const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                    const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+                    float d0 = fmaf(q0v.w, ky1, fmaf(q0v.z, kx1, fmaf(q0v.y, ky0, q0v.x * kx0)));
+                    float d1 = fmaf(q1v.w, ky1, fmaf(q1v.z, kx1, fmaf(q1v.y, ky0, q1v.x * kx0)));
+                    d0 = ult::finite_or_zero(subwarp16_reduce_sum(d0));
+                    d1 = ult::finite_or_zero(subwarp16_reduce_sum(d1));
+                    if (d0 > m0) {
+                        const float a = __expf(m0 - d0);
+                        l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                        o0x = fmaf(o0x, a, vx0); o0y = fmaf(o0y, a, vy0);
+                        o0z = fmaf(o0z, a, vx1); o0w = fmaf(o0w, a, vy1);
+                    } else {
+                        const float p = __expf(d0 - m0);
+                        l0 += p;
+                        o0x = fmaf(p, vx0, o0x); o0y = fmaf(p, vy0, o0y);
+                        o0z = fmaf(p, vx1, o0z); o0w = fmaf(p, vy1, o0w);
+                    }
+                    if (d1 > m1) {
+                        const float a = __expf(m1 - d1);
+                        l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                        o1x = fmaf(o1x, a, vx0); o1y = fmaf(o1y, a, vy0);
+                        o1z = fmaf(o1z, a, vx1); o1w = fmaf(o1w, a, vy1);
+                    } else {
+                        const float p = __expf(d1 - m1);
+                        l1 += p;
+                        o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
+                        o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                    }
+                }
+                if (t_base < hi) {
+                    const int t = t_base + sub;
+                    const bool valid = (t < hi);
+                    float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
+                    float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
+                    if (valid) {
+                        uint2 ku, vu;
+                        if (t == pos) {
+                            ku = reinterpret_cast<const uint2*>(u_smem.s_cur_kv.k_f16)[sl];
+                            vu = reinterpret_cast<const uint2*>(u_smem.s_cur_kv.v_f16)[sl];
+                        } else {
+                            const int slot = kv_ring_slot(t, kv_ring_mask);
+                            const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+                            ku = __ldg(k_u2 + u2_off);
+                            vu = __ldg(v_u2 + u2_off);
+                        }
+                        const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                        const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                        kx0 = __low2float(kh0); ky0 = __high2float(kh0);
+                        kx1 = __low2float(kh1); ky1 = __high2float(kh1);
+                        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                        vx0 = __low2float(vh0); vy0 = __high2float(vh0);
+                        vx1 = __low2float(vh1); vy1 = __high2float(vh1);
+                    }
+                    float d0 = fmaf(q0v.w, ky1, fmaf(q0v.z, kx1, fmaf(q0v.y, ky0, q0v.x * kx0)));
+                    float d1 = fmaf(q1v.w, ky1, fmaf(q1v.z, kx1, fmaf(q1v.y, ky0, q1v.x * kx0)));
+                    d0 = ult::finite_or_zero(subwarp16_reduce_sum(d0));
+                    d1 = ult::finite_or_zero(subwarp16_reduce_sum(d1));
+                    if (valid) {
+                        if (d0 > m0) {
+                            const float a = __expf(m0 - d0);
+                            l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                            o0x = fmaf(o0x, a, vx0); o0y = fmaf(o0y, a, vy0);
+                            o0z = fmaf(o0z, a, vx1); o0w = fmaf(o0w, a, vy1);
+                        } else {
+                            const float p = __expf(d0 - m0);
+                            l0 += p;
+                            o0x = fmaf(p, vx0, o0x); o0y = fmaf(p, vy0, o0y);
+                            o0z = fmaf(p, vx1, o0z); o0w = fmaf(p, vy1, o0w);
+                        }
+                        if (d1 > m1) {
+                            const float a = __expf(m1 - d1);
+                            l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                            o1x = fmaf(o1x, a, vx0); o1y = fmaf(o1y, a, vy0);
+                            o1z = fmaf(o1z, a, vx1); o1w = fmaf(o1w, a, vy1);
+                        } else {
+                            const float p = __expf(d1 - m1);
+                            l1 += p;
+                            o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
+                            o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t* k_u1 = reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(k_cache_v) + kv_head_base);
+                const uint32_t* v_u1 = reinterpret_cast<const uint32_t*>(static_cast<const int8_t*>(v_cache_v) + kv_head_base);
+                const uint16_t* k_sc_head = k_scale_f16 + kv_tok_base;
+                const uint16_t* v_sc_head = v_scale_f16 + kv_tok_base;
+                const uint32_t q0_i8 = smem_q.s_q_i8[0][sl];
+                const uint32_t q1_i8 = smem_q.s_q_i8[1][sl];
+                const float q0_sc = smem_q.s_q_sc[0];
+                const float q1_sc = smem_q.s_q_sc[1];
+                auto step_tok_q8 = [&](uint32_t ku, uint32_t vu, uint16_t k_sc_u, uint16_t v_sc_u) {
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
+                    const int32_t dp0 = kv_q8_dp4a_s32(static_cast<int32_t>(q0_i8), static_cast<int32_t>(ku), 0);
+                    const int32_t dp1 = kv_q8_dp4a_s32(static_cast<int32_t>(q1_i8), static_cast<int32_t>(ku), 0);
+                    const float d0 = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp0)) * (q0_sc * k_sc));
+                    const float d1 = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp1)) * (q1_sc * k_sc));
+                    if (d0 > m0) {
+                        const float a = kv_q8_fast_ex2(m0 - d0);
+                        l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                        o0x = fmaf(o0x, a, vf.x); o0y = fmaf(o0y, a, vf.y);
+                        o0z = fmaf(o0z, a, vf.z); o0w = fmaf(o0w, a, vf.w);
+                    } else {
+                        const float p = kv_q8_fast_ex2(d0 - m0);
+                        l0 += p;
+                        o0x = fmaf(p, vf.x, o0x); o0y = fmaf(p, vf.y, o0y);
+                        o0z = fmaf(p, vf.z, o0z); o0w = fmaf(p, vf.w, o0w);
+                    }
+                    if (d1 > m1) {
+                        const float a = kv_q8_fast_ex2(m1 - d1);
+                        l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                        o1x = fmaf(o1x, a, vf.x); o1y = fmaf(o1y, a, vf.y);
+                        o1z = fmaf(o1z, a, vf.z); o1w = fmaf(o1w, a, vf.w);
+                    } else {
+                        const float p = kv_q8_fast_ex2(d1 - m1);
+                        l1 += p;
+                        o1x = fmaf(p, vf.x, o1x); o1y = fmaf(p, vf.y, o1y);
+                        o1z = fmaf(p, vf.z, o1z); o1w = fmaf(p, vf.w, o1w);
+                    }
+                };
+                int t_base = lo + wid * 2;
+                if (kv_ring_mask == 0) {
+                    const int t0 = t_base + sub;
+                    const uint32_t* kp  = k_u1 + static_cast<size_t>(t0) * 16u + sl;
+                    const uint32_t* vp  = v_u1 + static_cast<size_t>(t0) * 16u + sl;
+                    const uint16_t* ksp = k_sc_head + t0;
+                    const uint16_t* vsp = v_sc_head + t0;
+#pragma unroll 2
+                    for (; t_base + 1 < hi_old; t_base += 16, kp += 256, vp += 256, ksp += 16, vsp += 16) {
+                        step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
+                    }
+                } else {
+#pragma unroll 2
+                    for (; t_base + 1 < hi_old; t_base += 16) {
+                        const int slot = kv_ring_slot(t_base + sub, kv_ring_mask);
+                        const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+                        step_tok_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + slot), __ldg(v_sc_head + slot));
+                    }
+                }
+                if (t_base < hi) {
+                    const int t = t_base + sub;
+                    const bool valid = (t < hi);
+                    uint32_t ku = 0u, vu = 0u;
+                    uint16_t k_sc_u = 0u, v_sc_u = 0u;
+                    if (valid) {
+                        if (t == pos) {
+                            ku = reinterpret_cast<const uint32_t*>(u_smem.s_cur_kv.k_q8)[sl];
+                            vu = reinterpret_cast<const uint32_t*>(u_smem.s_cur_kv.v_q8)[sl];
+                            k_sc_u = u_smem.s_cur_kv.k_sc;
+                            v_sc_u = u_smem.s_cur_kv.v_sc;
+                        } else {
+                            const int slot = kv_ring_slot(t, kv_ring_mask);
+                            const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+                            ku = __ldg(k_u1 + u2_off);
+                            vu = __ldg(v_u1 + u2_off);
+                            k_sc_u = __ldg(k_sc_head + slot);
+                            v_sc_u = __ldg(v_sc_head + slot);
+                        }
+                    }
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
+                    const int32_t dp0 = kv_q8_dp4a_s32(static_cast<int32_t>(q0_i8), static_cast<int32_t>(ku), 0);
+                    const int32_t dp1 = kv_q8_dp4a_s32(static_cast<int32_t>(q1_i8), static_cast<int32_t>(ku), 0);
+                    const float d0 = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp0)) * (q0_sc * k_sc));
+                    const float d1 = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp1)) * (q1_sc * k_sc));
+                    if (valid) {
+                        if (d0 > m0) {
+                            const float a = kv_q8_fast_ex2(m0 - d0);
+                            l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                            o0x = fmaf(o0x, a, vf.x); o0y = fmaf(o0y, a, vf.y);
+                            o0z = fmaf(o0z, a, vf.z); o0w = fmaf(o0w, a, vf.w);
+                        } else {
+                            const float p = kv_q8_fast_ex2(d0 - m0);
+                            l0 += p;
+                            o0x = fmaf(p, vf.x, o0x); o0y = fmaf(p, vf.y, o0y);
+                            o0z = fmaf(p, vf.z, o0z); o0w = fmaf(p, vf.w, o0w);
+                        }
+                        if (d1 > m1) {
+                            const float a = kv_q8_fast_ex2(m1 - d1);
+                            l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                            o1x = fmaf(o1x, a, vf.x); o1y = fmaf(o1y, a, vf.y);
+                            o1z = fmaf(o1z, a, vf.z); o1w = fmaf(o1w, a, vf.w);
+                        } else {
+                            const float p = kv_q8_fast_ex2(d1 - m1);
+                            l1 += p;
+                            o1x = fmaf(p, vf.x, o1x); o1y = fmaf(p, vf.y, o1y);
+                            o1z = fmaf(p, vf.z, o1z); o1w = fmaf(p, vf.w, o1w);
+                        }
+                    }
+                }
+                (void)has_cur;
+            }
+            /* Note: for HD=64, if has_cur and t_base+1 >= hi_old, loop above already handles t==pos in tail
+             * ONLY when (pos - lo) >= 16*k; wait — if (hi_old + 1 == hi && t_base + 1 == pos), handle cleanly:
+             * we guaranteed t_base + 1 < hi_old stops strictly before pos, so pos is always >= t_base when has_cur! */
+            __syncthreads();
+            if (sl == 0) {
+                s_m[0][sw_id] = m0; s_l[0][sw_id] = l0;
+                s_m[1][sw_id] = m1; s_l[1][sw_id] = l1;
+            }
+            reinterpret_cast<float4*>(u_smem.s_acc[0][sw_id])[sl] = make_float4(o0x, o0y, o0z, o0w);
+            reinterpret_cast<float4*>(u_smem.s_acc[1][sw_id])[sl] = make_float4(o1x, o1y, o1z, o1w);
+            __syncthreads();
+            if (wid < 4) {
+                const int ep_slot = wid >> 1;
+                const int ep_w    = wid & 1;
+                float gm = -FLT_MAX;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) {
+                    if (s_l[ep_slot][w] > 0.0f) gm = fmaxf(gm, s_m[ep_slot][w]);
+                }
+                float gl = 0.0f, sc[16];
+#pragma unroll
+                for (int w = 0; w < 16; ++w) {
+                    sc[w] = (s_l[ep_slot][w] > 0.0f)
+                        ? (Q8Kv ? kv_q8_fast_ex2(s_m[ep_slot][w] - gm) : __expf(s_m[ep_slot][w] - gm))
+                        : 0.0f;
+                    gl += s_l[ep_slot][w] * sc[w];
+                }
+                const int qh = qh0 + ep_slot;
+                const int d  = (ep_w << 5) + lid;
+                float v = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) v = fmaf(u_smem.s_acc[ep_slot][w][d], sc[w], v);
+                if (s_meta[3] == 1) {
+                    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+                    float gate = 1.0f;
+                    if (attn_gate_bf16 != nullptr) {
+                        const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
+                        gate = 1.0f / (1.0f + __expf(-gv));
+                    }
+                    ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid, s_out_base + ep_slot * kOutWarps + ep_w);
+                } else {
+                    const int meta_idx = qh * kMaxAttnSplits + sid;
+                    if (ep_w == 0 && lid == 0) {
+                        part_m[meta_idx] = Q8Kv ? ((gl > 0.0f) ? (gm * kKvQ8Ln2) : -FLT_MAX) : gm;
+                        part_l[meta_idx] = gl;
+                    }
+                    part_acc[static_cast<size_t>(meta_idx) * 64u + d] = v;
+                }
+            }
+        }
+    }
+
+    if (s_meta[3] == 1) return;
+
+    /* ---- Atomic-Last-CTA Stage 2 (self-resetting, zero extra graph node!) ---- */
+    __syncthreads();
+    {
+        const int s2_tid = static_cast<int>(threadIdx.x);
+        const int s2_wid = s2_tid >> 5;
+        const int s2_lid = s2_tid & 31;
+        const int s2_kvh = static_cast<int>(blockIdx.x);
+        const int s2_qh0 = s2_kvh * G;
+        const int s2_act = s_meta[3];
+        if (s2_tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const uint32_t old = ult::ptx::atom_add_acq_rel_gpu_u32(d_attn_done + s2_kvh, 1u);
+#else
+            __threadfence();
+            const uint32_t old = atomicAdd(d_attn_done + s2_kvh, 1u);
+#endif
+            const bool last = (old == static_cast<uint32_t>(s2_act - 1));
+            s_is_last = last ? 1 : 0;
+            if (last) d_attn_done[s2_kvh] = 0u;
+        }
+        __syncthreads();
+        if (!s_is_last) return;
+
+#pragma unroll
+        for (int g = 0; g < G; g += 2) {
+            if (s2_wid < 2) {
+                const int qh = s2_qh0 + g + s2_wid;
+                const int base = qh * kMaxAttnSplits;
+                const float ls = (s2_lid < s2_act) ? __ldcg(&part_l[base + s2_lid]) : 0.0f;
+                const float ms = (s2_lid < s2_act) ? __ldcg(&part_m[base + s2_lid]) : -FLT_MAX;
+                if (s2_lid < s2_act) u_smem.s_s2.s_l_buf[s2_wid][s2_lid] = ls;
+                float gm = (ls > 0.0f) ? ms : -FLT_MAX;
+                gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 16));
+                gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 8));
+                gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 4));
+                gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+                gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
+                if (s2_lid < s2_act) {
+                    u_smem.s_s2.s_sc[s2_wid][s2_lid] = (ls > 0.0f) ? __expf(ms - gm) : 0.0f;
+                }
+                __syncwarp();
+                if (s2_lid == 0) {
+                    float gl = 0.0f;
+                    for (int s = 0; s < s2_act; ++s) {
+                        const float slv = u_smem.s_s2.s_l_buf[s2_wid][s];
+                        if (slv > 0.0f) gl += slv * u_smem.s_s2.s_sc[s2_wid][s];
+                    }
+                    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+                    float gate = 1.0f;
+                    if (attn_gate_bf16 != nullptr) {
+                        const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + qh));
+                        gate = 1.0f / (1.0f + __expf(-gv));
+                    }
+                    u_smem.s_s2.s_mult[s2_wid] = inv_l * gate;
+                }
+            }
+            __syncthreads();
+            if (s2_wid < 2 * kOutWarps) {
+                const int ep_slot = s2_wid / kOutWarps;
+                const int ep_w    = s2_wid - ep_slot * kOutWarps;
+                const int qh = s2_qh0 + g + ep_slot;
+                const int base = qh * kMaxAttnSplits;
+                const int d = (ep_w << 5) + s2_lid;
+                const float mult = u_smem.s_s2.s_mult[ep_slot];
+                float v = 0.0f;
+                for (int s = 0; s < s2_act; ++s) {
+                    if (u_smem.s_s2.s_l_buf[ep_slot][s] > 0.0f) {
+                        v = fmaf(__ldcg(&part_acc[static_cast<size_t>(base + s) * HD + d]),
+                                 u_smem.s_s2.s_sc[ep_slot][s], v);
+                    }
+                }
+                ult::quant::warp_quantize_q8_1(v * mult, s2_lid, s_out_base + (g + ep_slot) * kOutWarps + ep_w);
+            }
+            if constexpr (G == 4) {
+                if (g == 0) __syncthreads();
+            }
+        }
+    }
+}
+
 template <bool Q8Kv = false>
 __global__ __launch_bounds__(256, 4)
 void gqa_splitk_f16_shared_stage1_kernel(
@@ -2623,6 +3505,58 @@ void launch_qk_norm_rope_lut_kv_q8(uint16_t* q, const uint16_t* k, const uint16_
         return;
     }
     qk_norm_rope_lut_kv_write_kernel<true><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, d_pos, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
+}
+void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap = 0, int kv_ring_mask = 0);
+void launch_gqa_splitk_q8_q8_1(const uint16_t* q, const int8_t* kc_q8, const int8_t* vc_q8, const uint16_t* k_scale, const uint16_t* v_scale, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap = 0, int kv_ring_mask = 0);
+void launch_gqa_splitk_fused_f16_q8_1(const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, float* part_acc, float* part_m, float* part_l, uint32_t* d_attn_done, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float eps, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
+    if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || !d_attn_done) return;
+    const uintptr_t align = (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+                             reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(qn) |
+                             reinterpret_cast<uintptr_t>(kn) | reinterpret_cast<uintptr_t>(kc) |
+                             reinterpret_cast<uintptr_t>(vc));
+    const bool ring_safe = (kv_ring_mask == 0) || (swa_window > 0 && kv_cap > swa_window);
+    const int G = n_q / n_kv;
+    if (ring_safe && (align & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u &&
+        ((hd == 64 && G == 2) || (hd == 128 && G == 4))) {
+        const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+        if (hd == 64 && G == 2) {
+            gqa_splitk_fused_fast_kernel<64, 2, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
+                q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, gate, out_q8,
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+        } else {
+            gqa_splitk_fused_fast_kernel<128, 4, false><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
+                q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, gate, out_q8,
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+        }
+        return;
+    }
+    launch_qk_norm_rope_lut_kv(const_cast<uint16_t*>(q), k, v, qn, kn, rope_lut, kc, vc, d_pos, max_ctx, n_q, n_kv, hd, eps, s, kv_cap, kv_ring_mask);
+    launch_gqa_splitk_f16_q8_1(q, kc, vc, part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, s, kv_cap, kv_ring_mask);
+}
+void launch_gqa_splitk_fused_q8_q8_1(const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, int8_t* kc_q8, int8_t* vc_q8, uint16_t* k_scale, uint16_t* v_scale, float* part_acc, float* part_m, float* part_l, uint32_t* d_attn_done, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float eps, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
+    if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || !d_attn_done) return;
+    const uintptr_t align = (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+                             reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(qn) |
+                             reinterpret_cast<uintptr_t>(kn) | reinterpret_cast<uintptr_t>(kc_q8) |
+                             reinterpret_cast<uintptr_t>(vc_q8));
+    const bool ring_safe = (kv_ring_mask == 0) || (swa_window > 0 && kv_cap > swa_window);
+    const int G = n_q / n_kv;
+    if (ring_safe && (align & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u &&
+        ((hd == 64 && G == 2) || (hd == 128 && G == 4))) {
+        const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
+        if (hd == 64 && G == 2) {
+            gqa_splitk_fused_fast_kernel<64, 2, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
+                q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8,
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+        } else {
+            gqa_splitk_fused_fast_kernel<128, 4, true><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
+                q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, gate, out_q8,
+                part_acc, part_m, part_l, d_attn_done, d_pos, max_ctx, n_q, n_kv, swa_window, eps, scale, kv_cap, kv_ring_mask);
+        }
+        return;
+    }
+    launch_qk_norm_rope_lut_kv_q8(const_cast<uint16_t*>(q), k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, d_pos, max_ctx, n_q, n_kv, hd, eps, s, kv_cap, kv_ring_mask);
+    launch_gqa_splitk_q8_q8_1(q, kc_q8, vc_q8, k_scale, v_scale, part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, s, kv_cap, kv_ring_mask);
 }
 void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
     if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || hd <= 0 || hd > 128 || (hd & 31) != 0) return;

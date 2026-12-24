@@ -32,6 +32,22 @@ void launch_gqa_splitk_q8_q8_1(
     const uint16_t* gate, BlockQ8_1* out_q8,
     const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s,
     int kv_cap = 0, int kv_ring_mask = 0);
+void launch_gqa_splitk_fused_f16_q8_1(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const float* qn, const float* kn, const float2* rope_lut,
+    uint16_t* kc, uint16_t* vc,
+    float* part_acc, float* part_m, float* part_l, uint32_t* d_attn_done,
+    const uint16_t* gate, BlockQ8_1* out_q8,
+    const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float eps, float scale, cudaStream_t s,
+    int kv_cap = 0, int kv_ring_mask = 0);
+void launch_gqa_splitk_fused_q8_q8_1(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const float* qn, const float* kn, const float2* rope_lut,
+    int8_t* kc_q8, int8_t* vc_q8, uint16_t* k_sc, uint16_t* v_sc,
+    float* part_acc, float* part_m, float* part_l, uint32_t* d_attn_done,
+    const uint16_t* gate, BlockQ8_1* out_q8,
+    const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float eps, float scale, cudaStream_t s,
+    int kv_cap = 0, int kv_ring_mask = 0);
 void launch_q4k_swiglu_q8_1(
     const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq,
     BlockQ8_1* out_q8, int M, int K, cudaStream_t s);
@@ -5853,4 +5869,207 @@ void run_wave36_fused_q_prologue_and_swiglu_m8_exact_tests(int& pass, int& fail)
     ok = ok && run_w36_fused_q_prologue_case(16, 4, 128, 193, 128, 256, true);
     ok = ok && run_w36_fused_q_prologue_case(16, 4, 128, 256,  0,   0, true);
     check_op(ok, "wave36_fused_q_prologue_and_kv_only_exact", pass, fail);
+}
+
+/* =========================================================================
+ * Wave 37: Mega-Fusion Exactness & Self-Resetting Atomic Counter Tests
+ *   - 37A: B=1 single-launch attention (F16 & Q8_0, HD=64/128, SWA ring wrap, pos=-1, 20x replay)
+ *   - 37B: Q6_K_SoA LM-head + argmax_stage2 atomic-last-CTA (Modes 0/1/2, 20x replay)
+ * ========================================================================= */
+static bool run_w37a_b1_fused_attn_case(int n_q, int n_kv, int hd, int pos, int max_ctx, int swa, int kv_cap, bool q8_kv, bool with_gate) {
+    const int ring_mask = (kv_cap > 0) ? (kv_cap - 1) : 0;
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    std::mt19937 rng(37000 + n_q * 13 + n_kv * 7 + hd + pos + (q8_kv ? 1000 : 0) + swa);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<uint16_t> hq(n_q * hd), hk(n_kv * hd), hv(n_kv * hd), hgate(n_q);
+    std::vector<float> hqn(hd), hkn(hd);
+    std::vector<float2> hrope(std::max(1, max_ctx) * (hd / 2));
+    for (auto& x : hq) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hk) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hv) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hgate) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hqn) x = 0.8f + 0.4f * (dist(rng) + 0.6f);
+    for (auto& x : hkn) x = 0.8f + 0.4f * (dist(rng) + 0.6f);
+    for (int p = 0; p < std::max(1, max_ctx); ++p) {
+        for (int i = 0; i < hd / 2; ++i) {
+            float a = float(p) * 0.013f / float(i + 1);
+            hrope[size_t(p) * (hd / 2) + i] = make_float2(std::cos(a), std::sin(a));
+        }
+    }
+    const size_t kv_toks = size_t(n_kv) * stride_kv;
+    const size_t kv_elems = kv_toks * hd;
+    const size_t out_blks = size_t(n_q) * (hd / 32);
+    const float eps = 1e-5f;
+    const float scale = 1.0f / std::sqrt(float(hd));
+
+    uint16_t *dq_ref = nullptr, *dq_fus = nullptr, *dk = nullptr, *dv = nullptr, *dgate = nullptr;
+    float *dqn = nullptr, *dkn = nullptr; float2* drope = nullptr;
+    uint16_t *dkc_r = nullptr, *dvc_r = nullptr, *dkc_f = nullptr, *dvc_f = nullptr;
+    int8_t *dkq_r = nullptr, *dvq_r = nullptr, *dkq_f = nullptr, *dvq_f = nullptr;
+    uint16_t *dks_r = nullptr, *dvs_r = nullptr, *dks_f = nullptr, *dvs_f = nullptr;
+    float *dacc = nullptr, *dm = nullptr, *dl = nullptr;
+    uint32_t *ddone = nullptr;
+    int32_t *dpos = nullptr;
+    BlockQ8_1 *do_ref = nullptr, *do_fus = nullptr;
+
+    cudaMalloc(&dq_ref, hq.size() * 2); cudaMalloc(&dq_fus, hq.size() * 2);
+    cudaMalloc(&dk, hk.size() * 2);     cudaMalloc(&dv, hv.size() * 2);
+    if (with_gate) cudaMalloc(&dgate, hgate.size() * 2);
+    cudaMalloc(&dqn, hqn.size() * 4);   cudaMalloc(&dkn, hkn.size() * 4);
+    cudaMalloc(&drope, hrope.size() * sizeof(float2));
+    cudaMalloc(&dacc, size_t(n_q) * 28 * hd * 4);
+    cudaMalloc(&dm, size_t(n_q) * 28 * 4);
+    cudaMalloc(&dl, size_t(n_q) * 28 * 4);
+    cudaMalloc(&ddone, 8 * sizeof(uint32_t));
+    cudaMalloc(&dpos, sizeof(int32_t));
+    cudaMalloc(&do_ref, out_blks * sizeof(BlockQ8_1));
+    cudaMalloc(&do_fus, out_blks * sizeof(BlockQ8_1));
+
+    cudaMemcpy(dq_ref, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dq_fus, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    if (with_gate) cudaMemcpy(dgate, hgate.data(), hgate.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dqn, hqn.data(), hqn.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkn, hkn.data(), hkn.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(drope, hrope.data(), hrope.size() * sizeof(float2), cudaMemcpyHostToDevice);
+    cudaMemcpy(dpos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemset(ddone, 0, 8 * sizeof(uint32_t));
+
+    if (!q8_kv) {
+        std::vector<uint16_t> hkc(kv_elems), hvc(kv_elems);
+        for (size_t i = 0; i < kv_elems; ++i) { hkc[i] = ult::f32_to_f16(dist(rng)); hvc[i] = ult::f32_to_f16(dist(rng)); }
+        cudaMalloc(&dkc_r, kv_elems * 2); cudaMalloc(&dvc_r, kv_elems * 2);
+        cudaMalloc(&dkc_f, kv_elems * 2); cudaMalloc(&dvc_f, kv_elems * 2);
+        cudaMemcpy(dkc_r, hkc.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvc_r, hvc.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkc_f, hkc.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvc_f, hvc.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv(dq_ref, dk, dv, dqn, dkn, drope, dkc_r, dvc_r, dpos, max_ctx, n_q, n_kv, hd, eps, nullptr, kv_cap, ring_mask);
+        ult::runtime::ops::launch_gqa_splitk_f16_q8_1(dq_ref, dkc_r, dvc_r, dacc, dm, dl, dgate, do_ref, dpos, max_ctx, n_q, n_kv, hd, swa, scale, nullptr, kv_cap, ring_mask);
+        for (int rep = 0; rep < 20; ++rep) {
+            ult::runtime::ops::launch_gqa_splitk_fused_f16_q8_1(dq_fus, dk, dv, dqn, dkn, drope, dkc_f, dvc_f, dacc, dm, dl, ddone, dgate, do_fus, dpos, max_ctx, n_q, n_kv, hd, swa, eps, scale, nullptr, kv_cap, ring_mask);
+        }
+    } else {
+        std::vector<int8_t> hkq(kv_elems), hvq(kv_elems);
+        std::vector<uint16_t> hks(kv_toks), hvs(kv_toks);
+        for (size_t i = 0; i < kv_elems; ++i) { hkq[i] = int8_t((i * 37) % 127 - 63); hvq[i] = int8_t((i * 53) % 127 - 63); }
+        for (size_t i = 0; i < kv_toks; ++i) { hks[i] = ult::f32_to_f16(0.01f); hvs[i] = ult::f32_to_f16(0.01f); }
+        cudaMalloc(&dkq_r, kv_elems); cudaMalloc(&dvq_r, kv_elems); cudaMalloc(&dks_r, kv_toks * 2); cudaMalloc(&dvs_r, kv_toks * 2);
+        cudaMalloc(&dkq_f, kv_elems); cudaMalloc(&dvq_f, kv_elems); cudaMalloc(&dks_f, kv_toks * 2); cudaMalloc(&dvs_f, kv_toks * 2);
+        cudaMemcpy(dkq_r, hkq.data(), kv_elems, cudaMemcpyHostToDevice); cudaMemcpy(dvq_r, hvq.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dks_r, hks.data(), kv_toks * 2, cudaMemcpyHostToDevice); cudaMemcpy(dvs_r, hvs.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkq_f, hkq.data(), kv_elems, cudaMemcpyHostToDevice); cudaMemcpy(dvq_f, hvq.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dks_f, hks.data(), kv_toks * 2, cudaMemcpyHostToDevice); cudaMemcpy(dvs_f, hvs.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv_q8(dq_ref, dk, dv, dqn, dkn, drope, dkq_r, dvq_r, dks_r, dvs_r, dpos, max_ctx, n_q, n_kv, hd, eps, nullptr, kv_cap, ring_mask);
+        ult::runtime::ops::launch_gqa_splitk_q8_q8_1(dq_ref, dkq_r, dvq_r, dks_r, dvs_r, dacc, dm, dl, dgate, do_ref, dpos, max_ctx, n_q, n_kv, hd, swa, scale, nullptr, kv_cap, ring_mask);
+        for (int rep = 0; rep < 20; ++rep) {
+            ult::runtime::ops::launch_gqa_splitk_fused_q8_q8_1(dq_fus, dk, dv, dqn, dkn, drope, dkq_f, dvq_f, dks_f, dvs_f, dacc, dm, dl, ddone, dgate, do_fus, dpos, max_ctx, n_q, n_kv, hd, swa, eps, scale, nullptr, kv_cap, ring_mask);
+        }
+    }
+    const cudaError_t sync_err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> hr(out_blks), hf(out_blks);
+    std::vector<uint32_t> hdone(8, 99u);
+    cudaMemcpy(hr.data(), do_ref, out_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hf.data(), do_fus, out_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hdone.data(), ddone, 8 * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    int diffs = std::memcmp(hr.data(), hf.data(), out_blks * sizeof(BlockQ8_1)) != 0 ? 1 : 0;
+    bool cnt_ok = true;
+    for (int i = 0; i < 8; ++i) if (hdone[i] != 0u) cnt_ok = false;
+    bool ok = (sync_err == cudaSuccess) && (diffs == 0) && cnt_ok;
+    if (!ok) {
+        std::fprintf(stderr, "  FAIL w37a nq=%d nkv=%d hd=%d pos=%d swa=%d q8=%d diffs=%d cnt_ok=%d err=%s\n",
+                     n_q, n_kv, hd, pos, swa, q8_kv ? 1 : 0, diffs, cnt_ok ? 1 : 0, cudaGetErrorString(sync_err));
+    }
+    cudaFree(dq_ref); cudaFree(dq_fus); cudaFree(dk); cudaFree(dv); cudaFree(dgate);
+    cudaFree(dqn); cudaFree(dkn); cudaFree(drope);
+    cudaFree(dkc_r); cudaFree(dvc_r); cudaFree(dkc_f); cudaFree(dvc_f);
+    cudaFree(dkq_r); cudaFree(dvq_r); cudaFree(dkq_f); cudaFree(dvq_f);
+    cudaFree(dks_r); cudaFree(dvs_r); cudaFree(dks_f); cudaFree(dvs_f);
+    cudaFree(dacc); cudaFree(dm); cudaFree(dl); cudaFree(ddone); cudaFree(dpos);
+    cudaFree(do_ref); cudaFree(do_fus);
+    return ok;
+}
+
+static bool run_w37b_lm_fused_case(int vocab, int K) {
+    std::mt19937 rng(37100 + K);
+    const int nb = K / 256;
+    std::vector<BlockQ6_K> hw(size_t(vocab) * nb);
+    for (auto& b : hw) {
+        b.d = ult::f32_to_f16(0.02f);
+        for (int i = 0; i < 16; ++i) b.scales[i] = int8_t((i * 7 + int(rng() % 5)) % 11 - 5);
+        for (int i = 0; i < 128; ++i) b.ql[i] = uint8_t(rng() & 0xFFu);
+        for (int i = 0; i < 64; ++i) b.qh[i] = uint8_t(rng() & 0xFFu);
+    }
+    const size_t stride = ult_quant_q6k_soa_row_stride(K);
+    std::vector<uint8_t> hsoa(size_t(vocab) * stride);
+    if (ult_quant_repack_q6k_to_soa(hw.data(), hsoa.data(), vocab, K) != ULT_OK) return false;
+    std::vector<uint16_t> hx(K);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    for (auto& v : hx) v = ult::f32_to_bf16(dist(rng));
+
+    uint8_t* dsoa = nullptr; uint16_t* dx = nullptr; BlockQ8_1* dxq = nullptr;
+    float* dpv = nullptr; int32_t* dpi = nullptr; uint32_t* ddone = nullptr;
+    int32_t *dout_r = nullptr, *dout_f = nullptr, *dpos_r = nullptr, *dpos_f = nullptr;
+    int32_t *dch_r = nullptr, *dch_f = nullptr, *dring_r = nullptr, *dring_f = nullptr, *dgi_r = nullptr, *dgi_f = nullptr;
+    cudaMalloc(&dsoa, hsoa.size()); cudaMalloc(&dx, K * 2); cudaMalloc(&dxq, (K / 32) * sizeof(BlockQ8_1));
+    cudaMalloc(&dpv, 256 * sizeof(float)); cudaMalloc(&dpi, 256 * sizeof(int32_t)); cudaMalloc(&ddone, sizeof(uint32_t));
+    cudaMalloc(&dout_r, 4); cudaMalloc(&dout_f, 4); cudaMalloc(&dpos_r, 4); cudaMalloc(&dpos_f, 4);
+    cudaMalloc(&dch_r, 4); cudaMalloc(&dch_f, 4); cudaMalloc(&dring_r, 64 * 4); cudaMalloc(&dring_f, 64 * 4);
+    cudaMalloc(&dgi_r, 4); cudaMalloc(&dgi_f, 4);
+    cudaMemcpy(dsoa, hsoa.data(), hsoa.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), K * 2, cudaMemcpyHostToDevice);
+    ult_quantize_bf16_to_q8_1(dx, dxq, 1, K, nullptr);
+    cudaMemset(ddone, 0, 4); cudaMemset(dpos_r, 0, 4); cudaMemset(dpos_f, 0, 4);
+    cudaMemset(dgi_r, 0, 4); cudaMemset(dgi_f, 0, 4);
+    const int n_ctas = ult_quant_lm_head_ctas();
+    for (int i = 0; i < 20; ++i) {
+        ult_quant_gemv_q6k_soa_argmax_stage1(dsoa, dxq, nullptr, dpv, dpi, vocab, K, nullptr);
+        ult::runtime::ops::launch_argmax_stage2(dpv, dpi, dout_r, dpos_r, dch_r, dring_r, dgi_r, 64, n_ctas, nullptr);
+        ult_quant_gemv_q6k_soa_argmax_fused(dsoa, dxq, nullptr, dpv, dpi, ddone, dout_f, dpos_f, dch_f, dring_f, dgi_f, 64, vocab, K, nullptr);
+    }
+    cudaDeviceSynchronize();
+    int32_t tr = -1, tf = -2, pr = -1, pf = -2, cr = -1, cf = -2, gr = -1, gf = -2;
+    uint32_t hd = 99u;
+    std::vector<int32_t> hrr(20), hrf(20);
+    cudaMemcpy(&tr, dout_r, 4, cudaMemcpyDeviceToHost); cudaMemcpy(&tf, dout_f, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&pr, dpos_r, 4, cudaMemcpyDeviceToHost); cudaMemcpy(&pf, dpos_f, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&cr, dch_r, 4, cudaMemcpyDeviceToHost);  cudaMemcpy(&cf, dch_f, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&gr, dgi_r, 4, cudaMemcpyDeviceToHost);  cudaMemcpy(&gf, dgi_f, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&hd, ddone, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hrr.data(), dring_r, 20 * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hrf.data(), dring_f, 20 * 4, cudaMemcpyDeviceToHost);
+    const bool ok = (tr == tf) && (pr == 20 && pf == 20) && (cr == cf) && (gr == 20 && gf == 20) && (hd == 0u) && (hrr == hrf);
+    if (!ok) {
+        std::fprintf(stderr, "  FAIL w37b K=%d tok=%d/%d pos=%d/%d gi=%d/%d done=%u\n", K, tr, tf, pr, pf, gr, gf, hd);
+    }
+    cudaFree(dsoa); cudaFree(dx); cudaFree(dxq); cudaFree(dpv); cudaFree(dpi); cudaFree(ddone);
+    cudaFree(dout_r); cudaFree(dout_f); cudaFree(dpos_r); cudaFree(dpos_f);
+    cudaFree(dch_r); cudaFree(dch_f); cudaFree(dring_r); cudaFree(dring_f); cudaFree(dgi_r); cudaFree(dgi_f);
+    return ok;
+}
+
+void run_wave37_mega_fusion_exact_tests(int& pass, int& fail) {
+    bool ok_a = true;
+    for (bool q8 : {false, true}) {
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64,   -1,  256,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64,    0, 1024,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64,   17, 1024,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64,  128, 1024,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64,  300, 1024,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 8,  64, 1024, 1536,   0,    0, q8, false);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 4, 128,   -1,  256,   0,    0, q8, true);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 4, 128,    0, 1024,   0,    0, q8, true);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 4, 128,  128, 1024,   0,    0, q8, true);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 4, 128,  300, 1024,   0,    0, q8, true);
+        ok_a = ok_a && run_w37a_b1_fused_attn_case(16, 4, 128, 2500, 4096, 256, 2048, q8, true);
+    }
+    check_op(ok_a, "wave37a_b1_fused_attn_exact_and_counter_reset", pass, fail);
+
+    bool ok_b = true;
+    ok_b = ok_b && run_w37b_lm_fused_case(1024, 1024);
+    ok_b = ok_b && run_w37b_lm_fused_case(1024, 2048);
+    ok_b = ok_b && run_w37b_lm_fused_case(1024, 4096);
+    check_op(ok_b, "wave37b_lm_head_fused_argmax_exact_and_counter_reset", pass, fail);
+
 }

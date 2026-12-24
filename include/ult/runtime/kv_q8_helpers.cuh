@@ -188,7 +188,7 @@ __device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, uin
 
 /* Wave 25: Per-head INT8 Q quantization in prologue with log2-folded FP32 scale.
  * HD==128 uses 32-lane warp (redux.sync.max.u32); HD==64 uses 16-lane sub-warp. */
-template <int HD>
+template <int HD, bool UseLdg = true>
 __device__ __forceinline__ void kv_q8_quantize_q_head_subwarp(
     const uint16_t* q_row_bf16,
     float           attn_scale,
@@ -199,7 +199,8 @@ __device__ __forceinline__ void kv_q8_quantize_q_head_subwarp(
     static_assert(HD == 64 || HD == 128, "kv_q8_quantize_q_head_subwarp supports HD in {64, 128}");
     float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
     if (q_row_bf16 != nullptr) {
-        const uint2 qb = __ldg(reinterpret_cast<const uint2*>(q_row_bf16) + lane_grp);
+        const uint2* qp = reinterpret_cast<const uint2*>(q_row_bf16) + lane_grp;
+        const uint2 qb = UseLdg ? __ldg(qp) : *qp;
         q0 = ult::bf16_to_f32(static_cast<uint16_t>(qb.x & 0xFFFFu));
         q1 = ult::bf16_to_f32(static_cast<uint16_t>(qb.x >> 16));
         q2 = ult::bf16_to_f32(static_cast<uint16_t>(qb.y & 0xFFFFu));

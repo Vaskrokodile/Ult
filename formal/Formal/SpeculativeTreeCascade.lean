@@ -1144,4 +1144,47 @@ theorem q4k_tcb_m16_butterfly_block_perm :
     (p8 ⟨6, by omega⟩ ^^^ p8 ⟨7, by omega⟩ = 4) := by
   decide
 
+/-- Wave 37: Atomic-last-CTA counter bounds (`kvh < n_kv <= 8`),
+    `d_hot_arena_` 256B cache-line disjointness for `d_attn_done[8]` and
+    `d_lm_done[1]` (`256 + 256 = 512 B`), and SMEM union-aliasing bounds
+    (`s_cur_kv <= 8,192 B` and `s_s2 <= 8,192 B`). -/
+theorem mega_fusion_atomic_counter_and_smem_alias_safe
+    (n_kv kvh base_arena : Nat)
+    (hnkv : 0 < n_kv ∧ n_kv ≤ 8) (hkvh : kvh < n_kv) :
+    let align256 := fun (x : Nat) => ((x + 255) / 256) * 256
+    let sz_adn   := align256 (8 * 4)
+    let sz_lmdn  := align256 4
+    let o_adn    := base_arena
+    let o_lmdn   := o_adn + sz_adn
+    let s_cur_kv_hd128 := 128 * 2 + 128 * 2 + 128 + 128 + 4 * 128 * 2 + 4
+    let s_s2_b1        := 2 * 28 * 4 + 2 * 28 * 4 + 2 * 4
+    kvh < 8 ∧
+    sz_adn = 256 ∧ sz_lmdn = 256 ∧
+    (sz_adn + sz_lmdn = 512) ∧
+    (o_adn + 32 ≤ o_lmdn) ∧
+    (s_cur_kv_hd128 ≤ 8192) ∧ (s_s2_b1 ≤ 8192) := by
+  refine ⟨by omega, by decide, by decide, by decide, ?_, by decide, by decide⟩
+  dsimp only; omega
+
+/-- Wave 37: SWA ring non-aliasing for B=1 single-launch attention mega-fusion:
+    for any power-of-two `kv_cap > swa_window` and any prior token `t` with
+    `0 < pos - t < swa_window`, `t % kv_cap ≠ pos % kv_cap`. -/
+theorem mega_fusion_swa_ring_cur_pos_disjoint
+    (kv_cap swa_window pos t : Nat)
+    (hcap : kv_cap > swa_window)
+    (hlt : t < pos)
+    (hwin : pos - t < swa_window) :
+    t % kv_cap ≠ pos % kv_cap := by
+  intro heq
+  have h1 : t = kv_cap * (t / kv_cap) + t % kv_cap := (Nat.div_add_mod t kv_cap).symm
+  have h2 : pos = kv_cap * (pos / kv_cap) + pos % kv_cap := (Nat.div_add_mod pos kv_cap).symm
+  rcases Nat.lt_or_ge (t / kv_cap) (pos / kv_cap) with hq | hqle
+  · have hmul_ge : kv_cap * (t / kv_cap + 1) ≤ kv_cap * (pos / kv_cap) :=
+      Nat.mul_le_mul_left kv_cap hq
+    rw [Nat.mul_add, Nat.mul_one] at hmul_ge
+    omega
+  · have hmul : kv_cap * (pos / kv_cap) ≤ kv_cap * (t / kv_cap) :=
+      Nat.mul_le_mul_left kv_cap hqle
+    omega
+
 end Ult.Formal.SpeculativeTreeCascade
