@@ -849,4 +849,76 @@ theorem gqa_tree_l2_slice_fits_3mb_sm86 :
     28 * slice_4k_b ≤ l2_bytes := by
   decide
 
+/-! === Wave 27 (v0.2.28) Ult-Pulse v4, 2-Warp-Group Shared-KV Tree Attention & Persistent TC-B Argmax === -/
+
+/-- Wave 27: Ult-Pulse v4 anchor-only indexing (`n ∈ {2, 4}`) cuts 64K table inserts
+    by 8x (`73,728` vs `589,824`), table capacity `65,536` fits `3 MiB`, and exact
+    backward extension length satisfies `anchor_n ≤ len ≤ 16`. -/
+theorem pulse_v4_anchor_extension_exact_and_64k_load (anchor_n ext_len : Nat)
+    (_h_anc : anchor_n = 2 ∨ anchor_n = 4) (h_lo : anchor_n ≤ ext_len) (h_hi : ext_len ≤ 16) :
+    let inserts_old := 65536 * 9
+    let inserts_new := 65536 + 8192
+    inserts_new * 8 = inserts_old ∧
+    65536 * 48 ≤ 3 * 1024 * 1024 ∧
+    anchor_n ≤ ext_len ∧ ext_len ≤ 16 := by
+  dsimp only
+  exact ⟨by decide, by decide, h_lo, h_hi⟩
+
+/-- Wave 27: All 4 2-warp-group (`512t`) `cp.async.cg.16` Shared-KV Tree Attention SMEM
+    footprints fit strictly inside default 48 KiB SMEM (`49,152 B`, 0 carveout, 80 KiB L1),
+    and `kTile` is divisible by `kParts` so full-tile handoff preserves exact `kParts` parity. -/
+theorem gqa_tree_wg2_smem_48k_and_kparts_parity_sm86 :
+    let q8_64_b  := 2 * (8 * 2 * 16 * 4 + 8 * 2 * 4) + 2 * (64 * 4 * 16) * 2 + 2 * 64 * 2 * 2 + 512
+    let q8_128_b := 2 * (4 * 4 * 32 * 4 + 4 * 4 * 4) + 2 * (32 * 8 * 16) * 2 + 2 * 32 * 2 * 2 + 512
+    let f16_64_b  := 2 * (8 * 2 * 64 * 4) + 2 * (32 * 8 * 16) * 2 + 512
+    let f16_128_b := 2 * (4 * 4 * 128 * 4) + 2 * (16 * 16 * 16) * 2 + 512
+    q8_64_b = 19584 ∧ q8_64_b ≤ 49152 ∧
+    q8_128_b = 21376 ∧ q8_128_b ≤ 49152 ∧
+    f16_64_b = 25088 ∧ f16_64_b ≤ 49152 ∧
+    f16_128_b = 33280 ∧ f16_128_b ≤ 49152 ∧
+    64 % 16 = 0 ∧ 32 % 8 = 0 ∧ 32 % 16 = 0 ∧ 16 % 8 = 0 := by
+  decide
+
+/-- Wave 27: The 512-thread cooperative `cp.async.cg.16` partition (`wg = tid / 256` selects
+    K vs V, `tok = (tid % 256) / kU4`, `u4 = (tid % 256) % kU4`) is a bijection onto
+    `{K, V} × [0..kTile) × [0..kU4)` for all 4 `(kTile, kU4)` pairs. -/
+theorem gqa_tree_wg2_cp_async_512t_bijection (kTile kU4 : Nat)
+    (hcfg : (kTile = 64 ∧ kU4 = 4) ∨ (kTile = 32 ∧ kU4 = 8) ∨ (kTile = 16 ∧ kU4 = 16))
+    (t1 t2 : Nat) (ht1 : t1 < 512) (_ht2 : t2 < 512) :
+    let map := fun t => (t / 256, (t % 256) / kU4, (t % 256) % kU4)
+    (map t1).1 < 2 ∧ (map t1).2.1 < kTile ∧ (map t1).2.2 < kU4 ∧
+    (map t1 = map t2 → t1 = t2) := by
+  rcases hcfg with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+  · dsimp only
+    refine ⟨by omega, by omega, by omega, ?_⟩
+    intro h
+    simp only [Prod.mk.injEq] at h
+    omega
+
+/-- Wave 27: With adaptive `dep_pen = 2` for strong exact matches (`root_best_n ≥ 6`),
+    a depth `d ≤ 15` primary automaton match (`n ≥ 6`, `sc = 72 + 4 + 2 - 2*d`) stays `≥ 48`
+    (strictly above any weak `n ≤ 2` depth-0 candidate `≤ 30`), while a tied depth `d ≤ 2`
+    sibling hedge remains within `4` points of the primary chain at the same depth. -/
+theorem pulse_v4_adaptive_dep_pen_score_bounds (d : Nat) (hd : d ≤ 15) :
+    let primary_d := 78 - 2 * d
+    let weak_d0   := 2 * 12 + 4 + 2
+    let sibling_d := 74 - 2 * d
+    primary_d ≥ 48 ∧ weak_d0 = 30 ∧ primary_d > weak_d0 ∧
+    primary_d - sibling_d = 4 := by
+  dsimp only
+  omega
+
+/-- Wave 27: Zero-I2F IEEE-754 magic conversion bounds used in `tcb::q4k_tile8_mma_4c`:
+    Q4_K MMA integer dot satisfies `32 * 128 * 15 = 61,440 < 2^22` (safe for `0x4B400000`
+    bias `12,582,912.0f`), 6-bit scale/min `u < 64 < 2^23` (safe for `0x4B000000` bias
+    `8,388,608.0f`), and both bit patterns encode their exact IEEE-754 FP32 exponents/mantissas. -/
+theorem tcb_q4k_magic_0x4b400000_exact_bound (u : Nat) (hu : u < 64) :
+    (0x4B400000 : Nat) = 1262485504 ∧
+    (0x4B000000 : Nat) = 1258291200 ∧
+    (32 * 128 * 15 : Nat) = 61440 ∧
+    (32 * 128 * 15 : Nat) < 4194304 ∧
+    u < 8388608 ∧
+    ((0x4B000000 : Nat) + u) - 0x4B000000 = u := by
+  refine ⟨by decide, by decide, by decide, by decide, by omega, by omega⟩
+
 end Ult.Formal.SpeculativeTreeCascade

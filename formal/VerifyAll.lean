@@ -298,4 +298,9 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.swiglu_128x128_smem_two_phase_and_traffic_halving
 #print axioms Ult.Formal.PrefillTcQuants.q6k_ql_qh_reuse_index_equivalence
 #print axioms Ult.Formal.PrefillTcQuants.q6k_sm_sc4_pack_bank_free_and_size
+#print axioms Ult.Formal.SpeculativeTreeCascade.pulse_v4_anchor_extension_exact_and_64k_load
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_wg2_smem_48k_and_kparts_parity_sm86
+#print axioms Ult.Formal.SpeculativeTreeCascade.gqa_tree_wg2_cp_async_512t_bijection
+#print axioms Ult.Formal.SpeculativeTreeCascade.pulse_v4_adaptive_dep_pen_score_bounds
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_q4k_magic_0x4b400000_exact_bound
 #print axioms Ult.Formal.PrefillTcQuants.wave26_bm128_dispatch_wave_coverage

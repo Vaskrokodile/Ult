@@ -1,4 +1,5 @@
 #include "ult/core/ult_math.cuh"
+#include "ult/quant/tcb_m16.cuh"
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/prefill_tc_kquants.cuh"
 #include "ult/quant/q8_1.cuh"
@@ -3985,4 +3986,228 @@ void run_wave26_prefill_v6_exact_tests(int& pass, int& fail) {
     }
     std::printf("  [wave26 prefill_v6] %s\n", ok ? "ALL 16 BM=128/REUSE CASES PASS (cos>=0.9999 / qkvg exact)" : "FAILED");
     check_op(ok, "wave26_prefill_v6_exact", pass, fail);
+}
+
+/* =========================================================================
+ * Wave 27: 2-Warp-Group (512t) Shared-KV Tree Attention, Half-Warp REDUX,
+ *          Q4_K TC-B Magic Conversions, & Persistent TC-B Argmax Exactness
+ * ========================================================================= */
+__global__ void test_w27_halfwarp_redux_and_magic_kernel(
+    const int32_t* __restrict__ in_s32,
+    const float*   __restrict__ in_f32,
+    int32_t*       __restrict__ out_sum,
+    float*         __restrict__ out_max,
+    const int32_t* __restrict__ m_i32,
+    float*         __restrict__ out_mi,
+    int                         n_mi,
+    float*         __restrict__ out_u6
+) {
+    const int lane = threadIdx.x & 31;
+    out_sum[lane] = ult::runtime::ops::kv_q8_subwarp16_reduce_sum_s32(in_s32[lane]);
+    out_max[lane] = ult::runtime::ops::kv_q8_subwarp16_max_abs(in_f32[lane]);
+    for (int i = lane; i < n_mi; i += 32) {
+        out_mi[i] = ult::quant::tcb::i32_to_f32_magic(m_i32[i]);
+    }
+    for (int u = lane; u < 64; u += 32) {
+        out_u6[u] = ult::quant::tcb::u6_to_f32_magic(static_cast<uint32_t>(u));
+    }
+}
+
+static bool run_wave27_wg2_q8_tree_vs_b1_case(int n_q, int n_kv, int hd, int M, int base_pos, int swa_window, bool use_gate) {
+    const int max_splits = 28;
+    const int kv_cap = (swa_window > 0) ? 2048 : (base_pos + M + 64);
+    const int kv_mask = (swa_window > 0) ? (kv_cap - 1) : 0;
+    const int max_ctx = base_pos + M + 64;
+    const int n_q8_head = hd >> 5;
+    const int n_q8_row = n_q * n_q8_head;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(271000 + hd * 13 + M * 17 + base_pos * 7 + swa_window));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> iq(-64, 64);
+
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = base_pos;
+    meta.parent[0] = -1; meta.depth[0] = 0; meta.anc_mask[0] = 1u; meta.path_slot[0][0] = 0;
+    for (int m = 1; m < M; ++m) {
+        const int p = (m <= 3) ? 0 : (m - 1);
+        meta.parent[m] = static_cast<int8_t>(p);
+        meta.depth[m]  = static_cast<int8_t>(meta.depth[p] + 1);
+        meta.anc_mask[m] = static_cast<uint16_t>(meta.anc_mask[p] | (1u << m));
+        for (int d = 0; d < meta.depth[m]; ++d) meta.path_slot[m][d] = meta.path_slot[p][d];
+        meta.path_slot[m][meta.depth[m]] = static_cast<int8_t>(m);
+    }
+
+    const size_t q_sz = static_cast<size_t>(M) * n_q * hd;
+    const size_t kv_tok = static_cast<size_t>(n_kv) * kv_cap;
+    const size_t kv_sz = kv_tok * hd;
+    const size_t g_sz = static_cast<size_t>(M) * n_q;
+    std::vector<uint16_t> hq(q_sz), hks(kv_tok), hvs(kv_tok), hg(g_sz);
+    std::vector<int8_t> hk(kv_sz), hv(kv_sz);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = static_cast<int8_t>(iq(rng));
+    for (auto& v : hv) v = static_cast<int8_t>(iq(rng));
+    for (auto& v : hks) v = ult::f32_to_f16(0.015625f);
+    for (auto& v : hvs) v = ult::f32_to_f16(0.015625f);
+    for (auto& v : hg) v = ult::f32_to_bf16(fd(rng));
+
+    uint16_t *dq = nullptr, *dks = nullptr, *dvs = nullptr, *dg = nullptr;
+    int8_t *dk = nullptr, *dv = nullptr;
+    float *dacc = nullptr, *dm_buf = nullptr, *dl_buf = nullptr;
+    float *dacc1 = nullptr, *dm1 = nullptr, *dl1 = nullptr;
+    BlockQ8_1 *dout_tree = nullptr, *dout_ref = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dmeta = nullptr;
+    int32_t* dpos = nullptr;
+    const size_t out_n = static_cast<size_t>(M) * n_q8_row;
+    const size_t p_n = static_cast<size_t>(M) * n_q * max_splits;
+    cudaMalloc(&dq, q_sz * 2); cudaMalloc(&dk, kv_sz); cudaMalloc(&dv, kv_sz);
+    cudaMalloc(&dks, kv_tok * 2); cudaMalloc(&dvs, kv_tok * 2);
+    if (use_gate) cudaMalloc(&dg, g_sz * 2);
+    cudaMalloc(&dacc, p_n * hd * 4); cudaMalloc(&dm_buf, p_n * 4); cudaMalloc(&dl_buf, p_n * 4);
+    cudaMalloc(&dacc1, static_cast<size_t>(n_q) * max_splits * hd * 4);
+    cudaMalloc(&dm1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dl1, static_cast<size_t>(n_q) * max_splits * 4);
+    cudaMalloc(&dout_tree, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dout_ref, out_n * sizeof(BlockQ8_1));
+    cudaMalloc(&dmeta, sizeof(meta));
+    cudaMalloc(&dpos, 4);
+    cudaMemcpy(dq, hq.data(), q_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), kv_sz, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), kv_sz, cudaMemcpyHostToDevice);
+    cudaMemcpy(dks, hks.data(), kv_tok * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dvs, hvs.data(), kv_tok * 2, cudaMemcpyHostToDevice);
+    if (use_gate) cudaMemcpy(dg, hg.data(), g_sz * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dmeta, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+
+    const bool ok_launch = ult::runtime::ops::launch_gqa_tree_splitk_q8_q8_1(
+        dq, dk, dv, dks, dvs, use_gate ? dg : nullptr, dacc, dm_buf, dl_buf, dout_tree,
+        dmeta, max_ctx, max_splits, n_q, n_kv, hd, swa_window, scale, M, nullptr, kv_cap, kv_mask);
+
+    std::vector<int8_t> hk_tmp = hk, hv_tmp = hv;
+    std::vector<uint16_t> hks_tmp = hks, hvs_tmp = hvs;
+    for (int m = 0; m < M; ++m) {
+        const int dep = static_cast<int>(meta.depth[m]);
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            for (int d = 0; d <= dep; ++d) {
+                const int sp = base_pos + static_cast<int>(meta.path_slot[m][d]);
+                const int dp = base_pos + d;
+                const int sr = kv_mask ? (sp & kv_mask) : sp;
+                const int dr = kv_mask ? (dp & kv_mask) : dp;
+                const size_t tb = static_cast<size_t>(kvh) * kv_cap;
+                hks_tmp[tb + dr] = hks[tb + sr];
+                hvs_tmp[tb + dr] = hvs[tb + sr];
+                std::memcpy(&hk_tmp[(tb + dr) * hd], &hk[(tb + sr) * hd], static_cast<size_t>(hd));
+                std::memcpy(&hv_tmp[(tb + dr) * hd], &hv[(tb + sr) * hd], static_cast<size_t>(hd));
+            }
+        }
+        cudaMemcpy(dk, hk_tmp.data(), kv_sz, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, hv_tmp.data(), kv_sz, cudaMemcpyHostToDevice);
+        cudaMemcpy(dks, hks_tmp.data(), kv_tok * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvs, hvs_tmp.data(), kv_tok * 2, cudaMemcpyHostToDevice);
+        const int32_t pos_m = base_pos + dep;
+        cudaMemcpy(dpos, &pos_m, 4, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_gqa_splitk_q8_q8_1(
+            dq + static_cast<size_t>(m) * n_q * hd, dk, dv, dks, dvs,
+            dacc1, dm1, dl1,
+            use_gate ? (dg + static_cast<size_t>(m) * n_q) : nullptr,
+            dout_ref + static_cast<size_t>(m) * n_q8_row,
+            dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr, kv_cap, kv_mask);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> htree(out_n), href(out_n);
+    cudaMemcpy(htree.data(), dout_tree, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(href.data(), dout_ref, out_n * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        if (std::memcmp(&htree[i], &href[i], sizeof(BlockQ8_1)) != 0) ++diff;
+    }
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dks); cudaFree(dvs); if (dg) cudaFree(dg);
+    cudaFree(dacc); cudaFree(dm_buf); cudaFree(dl_buf);
+    cudaFree(dacc1); cudaFree(dm1); cudaFree(dl1);
+    cudaFree(dout_tree); cudaFree(dout_ref); cudaFree(dmeta); cudaFree(dpos);
+    if (!ok_launch || err != cudaSuccess || diff != 0) {
+        std::fprintf(stderr, "  FAIL wave27 wg2_q8 hd=%d M=%d base=%d swa=%d diff=%d/%zu\n", hd, M, base_pos, swa_window, diff, out_n);
+    }
+    return ok_launch && err == cudaSuccess && diff == 0;
+}
+
+void run_wave27_decode_pulse_v4_exact_tests(int& pass, int& fail) {
+    /* 1. Half-warp REDUX + Q4_K TC-B magic conversions (0-ULP bit-exact) */
+    bool ok_redux = true;
+    {
+        std::vector<int32_t> h_s32(32), h_sum(32);
+        std::vector<float> h_f32(32), h_max(32), h_u6(64);
+        for (int i = 0; i < 32; ++i) {
+            h_s32[i] = (i < 16) ? (i * 3 - 20) : (1000 + i * 7);
+            h_f32[i] = (i < 16) ? (-0.5f * (i + 1)) : (10.0f + static_cast<float>(i));
+        }
+        const std::vector<int32_t> h_mi = {
+            0, 1, -1, 15, -15, 128, -128, 61440, -61440, 4194303, -4194304
+        };
+        const int n_mi = static_cast<int>(h_mi.size());
+        std::vector<float> h_mi_out(n_mi);
+        int32_t *d_s32 = nullptr, *d_sum = nullptr, *d_mi = nullptr;
+        float *d_f32 = nullptr, *d_max = nullptr, *d_mi_out = nullptr, *d_u6 = nullptr;
+        cudaMalloc(&d_s32, 32 * 4); cudaMalloc(&d_sum, 32 * 4);
+        cudaMalloc(&d_f32, 32 * 4); cudaMalloc(&d_max, 32 * 4);
+        cudaMalloc(&d_mi, n_mi * 4); cudaMalloc(&d_mi_out, n_mi * 4);
+        cudaMalloc(&d_u6, 64 * 4);
+        cudaMemcpy(d_s32, h_s32.data(), 32 * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_f32, h_f32.data(), 32 * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mi, h_mi.data(), n_mi * 4, cudaMemcpyHostToDevice);
+        test_w27_halfwarp_redux_and_magic_kernel<<<1, 32>>>(d_s32, d_f32, d_sum, d_max, d_mi, d_mi_out, n_mi, d_u6);
+        cudaDeviceSynchronize();
+        cudaMemcpy(h_sum.data(), d_sum, 32 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_max.data(), d_max, 32 * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_mi_out.data(), d_mi_out, n_mi * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_u6.data(), d_u6, 64 * 4, cudaMemcpyDeviceToHost);
+        cudaFree(d_s32); cudaFree(d_sum); cudaFree(d_f32); cudaFree(d_max);
+        cudaFree(d_mi); cudaFree(d_mi_out); cudaFree(d_u6);
+        int32_t exp_s0 = 0, exp_s1 = 0;
+        float exp_m0 = 0.0f, exp_m1 = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            exp_s0 += h_s32[i]; exp_m0 = std::fmax(exp_m0, std::fabs(h_f32[i]));
+            exp_s1 += h_s32[16 + i]; exp_m1 = std::fmax(exp_m1, std::fabs(h_f32[16 + i]));
+        }
+        for (int i = 0; i < 16; ++i) {
+            if (h_sum[i] != exp_s0 || h_sum[16 + i] != exp_s1) ok_redux = false;
+            if (h_max[i] != exp_m0 || h_max[16 + i] != exp_m1) ok_redux = false;
+        }
+        for (int i = 0; i < n_mi; ++i) {
+            if (h_mi_out[i] != static_cast<float>(h_mi[i])) ok_redux = false;
+        }
+        for (int u = 0; u < 64; ++u) {
+            if (h_u6[u] != static_cast<float>(u)) ok_redux = false;
+        }
+    }
+    check_op(ok_redux, "wave27_subwarp16_and_magic_exact", pass, fail);
+
+    /* 2. 2-Warp-Group (512t) cp.async.cg.16 Shared-KV Tree Attention bit-exact (F16 + Q8_0) */
+    bool ok_wg2 = true;
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 8, 64, 9,  502,  0, false, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 8, 64, 13, 502,  0, false, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 8, 64, 16, 1005, 0, false, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 4, 128, 5,  251, 256, true, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 4, 128, 8,  266, 256, true, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 4, 128, 13, 255, 256, true, true);
+    ok_wg2 = ok_wg2 && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 1005, 0,  true, true);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 8, 64,  9, 1005, 0,   false);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 8, 64, 16, 1005, 0,   false);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 5,  251, 256, true);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 8,  266, 256, true);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 16, 1005, 0,  true);
+    ok_wg2 = ok_wg2 && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 16, 2042, 256, true);
+    check_op(ok_wg2, "wave27_wg2_tree_f16_q8_bit_exact", pass, fail);
+
+    /* 3. Persistent TC-B Q6_K_SoA argmax_batch M=5..16 exact parity vs B=1 */
+    bool ok_tcb = true;
+    const int tcb_ks[] = {256, 512, 1024, 1536, 2048};
+    const int tcb_ms[] = {5, 8, 9, 13, 16};
+    for (int K : tcb_ks) {
+        for (int M : tcb_ms) {
+            if (!run_wave8_argmax_batch_case((K <= 1024) ? 4099 : 8192, K, M)) {
+                ok_tcb = false;
+            }
+        }
+    }
+    check_op(ok_tcb, "wave27_q4k_magic_and_argmax_m5_m16_exact", pass, fail);
 }

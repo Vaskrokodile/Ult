@@ -1,0 +1,1925 @@
+{
+  "wave": 27,
+  "version": "0.2.28",
+  "date": "2026-12-24",
+  "title": "Decode & Long-Context Wave 27: Ult-Pulse v4 (2.84 ms 64K Anchor Oracle), 2-Warp-Group cp.async.cg.16 Shared-KV Tree Attention & Zero-I2F Q4_K TC-B Magic",
+  "hardware": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 324.94 GB/s STREAM)",
+  "shipped_changes": [
+    "CMakeLists.txt: version bumped 0.2.27 -> 0.2.28",
+    "Ult-Pulse v4 (pulse_cascade.hpp, pulse_cascade.cpp): kAutomatonCap=65536 (3 MiB host L3), anchor-only indexing n in {2,4} (full-64K n=4 + tail-windowed n=2 kN2PromptWindow=8192 + kLaPromptWindow=2048), O(1) backward extension up to kMaxN=16, kLaMaxHits=8 hysteresis cap, M=8 warmup fix on n==3 (after seen_m4_>=2), adaptive dep_pen=2 on strong matches (root_best_n>=6) preserving full sibling hedging (max_k unchanged). 64K index_all dropped ~110 ms -> 2.84 ms (38.7x).",
+    "2-Warp-Group (512t) cp.async.cg.16 Shared-KV Tree Attention (lfm_ops_tree.cu): gqa_tree_splitk_stage1_wg2_kernel cuts KV DRAM amplification 2x on LFM2 M=9..16 (mz=2 -> mz=1) and LFM3 M=5..16 (mz=4 -> mz=2) while preserving exact kParts (16 HD=64, 8 HD=128) => 0-ULP bit-exact parity vs B=1. All 4 instantiations REG:127-128, STACK:0, LOCAL:0, SMEM 19,536..33,008 B (default 48 KiB SMEM, 0 carveout, 80 KiB L1).",
+    "Zero-I2F Q4_K TC-B magic conversions (include/ult/quant/tcb_m16.cuh): i32_to_f32_magic (0x4B400000, exact for |x|<=2^22; Q4_K dot max 61,440) and u6_to_f32_magic (0x4B000000, exact for u in [0..63])."
+  ],
+  "reverted_ablations_logged_transparently": [
+    {
+      "name": "gemv_q6k_soa_tcb_argmax_batch_stage1_kernel",
+      "reason": "0.56x-0.67x slower than scalar DP4A across all 4 M=8/M=16 DLL shapes (argmax_lfm2_m8 189.4->325.6 us, argmax_lfm2_m16 321.5->494.6 us, argmax_lfm3_m8 378.9->674.7 us, argmax_lfm3_m16 625.7->948.1 us, argmax_lfm3_128k_m16 1222.7->1817.6 us; 0/3 wins each, diff=0). Reverted completely to W26 scalar DP4A dispatch."
+    },
+    {
+      "name": "halfwarp_masked_redux_sync_hd64_and_b1_q8_prefetch",
+      "reason": "ptxas lowered non-uniform half-warp masked redux.sync.add.s32 into REDUX.OR + BRA.DIV + BSSY + WARPSYNC.EXCLUSIVE + REDUX.SUM.S32 + BSYNC, serializing the warp and regressing LFM2 q8_0 B=1 (-7% to -12%) and Pulse (-10% to -29%, 0/3 wins). HD=128 prefetch also hit STACK:8. Reverted to converged 4x __shfl_xor_sync(0xffffffffu) (WARPSYNC.EXCLUSIVE=0, REG:56 STACK:0), flipping LFM2 q8_0 16K-64K from 0.71x-0.90x to 1.024x-1.386x."
+    },
+    {
+      "name": "pulse_v4_chain_mode_hedge_clamp_allow_n1_la_and_blind_burst4",
+      "reason": "W27 v1 telemetry showed consec_no_match>=3 burst=4 skipped match starts on LFM3 rag_copy (fb 5->9, -12%), chain_mode max_k=1 dropped LFM3 multi_branch_code (-15%), and allow_n1_la=true caused extra m4 probes on json_repeat (m4 13->23). Reverted while keeping dep_pen=2 on root_best_n>=6."
+    }
+  ],
+  "verification": {
+    "cuobjdump_zero_spill": {
+      "total_funcs": 336,
+      "spills": 0,
+      "dll": 104,
+      "ult_run": 114,
+      "ult_serve": 114,
+      "cubin": 4,
+      "hd64_q8_b1_reg": 56,
+      "hd64_q8_b1_warpsync_exclusive": 0
+    },
+    "lean_4_34_1": {
+      "modules": 14,
+      "theorems": 287,
+      "new_theorems": 5,
+      "sorry": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "elapsed_s": 45.86
+    },
+    "test_suites": {
+      "total_passed": 178,
+      "total_failed": 0,
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "92/92",
+      "ult_server_tests": "17/17",
+      "pytest": "32/32",
+      "cargo": "10/10"
+    },
+    "pulse_v4_64k_unit": {
+      "index_all_ms": 2.84,
+      "best_n": 12,
+      "cand": 99999,
+      "n3_promotes_m8": true
+    },
+    "live_128tok_parity": {
+      "passed": 12,
+      "total": 12,
+      "checks": [
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=55 accepted=14 verify=19 fallback=95)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "f16",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=54 accepted=7 m4=8 m8=0 m16=2 fb=111 la=0)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=51 accepted=14 verify=17 fallback=97)"
+        },
+        {
+          "model": "LFM2",
+          "kv": "q8_0",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=63 accepted=11 m4=11 m8=0 m16=2 fb=104 la=0)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=94 accepted=62 verify=32 fallback=34)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "f16",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=114 accepted=72 m4=6 m8=3 m16=5 fb=42 la=0)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-parity",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-spec-parity",
+          "ok": true,
+          "detail": "SPEC PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=94 accepted=62 verify=32 fallback=34)"
+        },
+        {
+          "model": "LFM3",
+          "kv": "q8_0",
+          "flag": "--verify-pulse-parity",
+          "ok": true,
+          "detail": "PULSE PARITY CHECK: EXACT BIT-FOR-BIT MATCH (128 vs 128 tokens | proposed=106 accepted=73 m4=8 m8=1 m16=5 fb=41 la=0)"
+        }
+      ]
+    }
+  },
+  "dll_ab_vs_w26": {
+    "smi_start": "13 %, 2109 MiB, 44, 1777 MHz, 7501 MHz",
+    "cases": {
+      "argmax_lfm2_m4": {
+        "w26_us": 178.18,
+        "w27_us": 183.3,
+        "speedup": 0.9721,
+        "wins": 1,
+        "diff": 0,
+        "w26_raw": [
+          178.18,
+          187.39,
+          178.18
+        ],
+        "w27_raw": [
+          184.32,
+          178.05,
+          183.3
+        ]
+      },
+      "argmax_lfm2_m8": {
+        "w26_us": 194.56,
+        "w27_us": 198.66,
+        "speedup": 0.9794,
+        "wins": 1,
+        "diff": 0,
+        "w26_raw": [
+          194.56,
+          194.56,
+          196.61
+        ],
+        "w27_raw": [
+          201.6,
+          198.66,
+          183.3
+        ]
+      },
+      "argmax_lfm2_m16": {
+        "w26_us": 324.61,
+        "w27_us": 322.56,
+        "speedup": 1.0063,
+        "wins": 2,
+        "diff": 0,
+        "w26_raw": [
+          315.17,
+          329.6,
+          324.61
+        ],
+        "w27_raw": [
+          317.44,
+          325.63,
+          322.56
+        ]
+      },
+      "argmax_lfm3_m4": {
+        "w26_us": 346.11,
+        "w27_us": 339.97,
+        "speedup": 1.0181,
+        "wins": 2,
+        "diff": 0,
+        "w26_raw": [
+          346.11,
+          340.99,
+          348.16
+        ],
+        "w27_raw": [
+          339.97,
+          337.92,
+          351.23
+        ]
+      },
+      "argmax_lfm3_m8": {
+        "w26_us": 369.66,
+        "w27_us": 368.64,
+        "speedup": 1.0028,
+        "wins": 2,
+        "diff": 0,
+        "w26_raw": [
+          366.3,
+          373.76,
+          369.66
+        ],
+        "w27_raw": [
+          367.62,
+          368.64,
+          369.63
+        ]
+      },
+      "argmax_lfm3_m16": {
+        "w26_us": 618.37,
+        "w27_us": 629.76,
+        "speedup": 0.9819,
+        "wins": 0,
+        "diff": 0,
+        "w26_raw": [
+          616.45,
+          629.76,
+          618.37
+        ],
+        "w27_raw": [
+          624.64,
+          629.76,
+          657.28
+        ]
+      },
+      "argmax_lfm3_128k_m16": {
+        "w26_us": 1218.56,
+        "w27_us": 1256.45,
+        "speedup": 0.9698,
+        "wins": 0,
+        "diff": 0,
+        "w26_raw": [
+          1212.42,
+          1244.16,
+          1218.56
+        ],
+        "w27_raw": [
+          1256.45,
+          1257.47,
+          1219.46
+        ]
+      },
+      "q4k_m16_4096x1024": {
+        "w26_us": 31.58,
+        "w27_us": 30.72,
+        "speedup": 1.0281,
+        "wins": 2,
+        "diff": 0,
+        "w26_raw": [
+          31.58,
+          31.49,
+          31.74
+        ],
+        "w27_raw": [
+          26.62,
+          45.06,
+          30.72
+        ]
+      },
+      "q4k_m16_4096x2048": {
+        "w26_us": 47.1,
+        "w27_us": 46.08,
+        "speedup": 1.0222,
+        "wins": 2,
+        "diff": 0,
+        "w26_raw": [
+          44.03,
+          56.26,
+          47.1
+        ],
+        "w27_raw": [
+          44.03,
+          47.84,
+          46.08
+        ]
+      },
+      "q4k_m16_6144x2048": {
+        "w26_us": 65.54,
+        "w27_us": 69.63,
+        "speedup": 0.9412,
+        "wins": 0,
+        "diff": 0,
+        "w26_raw": [
+          81.92,
+          65.54,
+          61.44
+        ],
+        "w27_raw": [
+          83.97,
+          69.63,
+          62.3
+        ]
+      }
+    },
+    "smi_end": "92 %, 2201 MiB, 54, 1912 MHz, 7301 MHz"
+  },
+  "live_3pair_ab_vs_w26": {
+    "smi_start": "15 %, 2107 MiB, 58, 1777 MHz, 7501 MHz",
+    "smi_end": "99 %, 2111 MiB, 68, 1905 MHz, 7301 MHz",
+    "all_70_exact": true,
+    "b1_median_ratio": 1.0017,
+    "pulse_all70_median_ratio": 1.0255,
+    "pulse_all70_geomean_ratio": 1.0507,
+    "pulse_all70_wins_gt_1": "48/70",
+    "pulse_long_ctx_16k_64k_median_ratio": 1.0425,
+    "pulse_long_ctx_16k_64k_geomean_ratio": 1.0765,
+    "pulse_long_ctx_16k_64k_wins_gt_1": "42/50",
+    "per_group": {
+      "LFM2_f16": {
+        "n_configs": 15,
+        "pulse_median_ratio": 1.0029,
+        "pulse_geomean_ratio": 1.056,
+        "long_ctx_16k_64k_median": 1.0263,
+        "long_ctx_16k_64k_geomean": 1.0973
+      },
+      "LFM2_q8_0": {
+        "n_configs": 20,
+        "pulse_median_ratio": 1.0356,
+        "pulse_geomean_ratio": 1.0665,
+        "long_ctx_16k_64k_median": 1.0615,
+        "long_ctx_16k_64k_geomean": 1.0929
+      },
+      "LFM3_f16": {
+        "n_configs": 15,
+        "pulse_median_ratio": 1.0077,
+        "pulse_geomean_ratio": 1.0293,
+        "long_ctx_16k_64k_median": 1.0234,
+        "long_ctx_16k_64k_geomean": 1.0501
+      },
+      "LFM3_q8_0": {
+        "n_configs": 20,
+        "pulse_median_ratio": 1.0364,
+        "pulse_geomean_ratio": 1.0474,
+        "long_ctx_16k_64k_median": 1.0419,
+        "long_ctx_16k_64k_geomean": 1.0645
+      }
+    },
+    "results": {
+      "LFM2": {
+        "q8_0": {
+          "0": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 775.98,
+                "b1_w27": 777.13,
+                "b1_ratio": 1.0015,
+                "b1_wins": 2,
+                "pulse_w26": 1322.51,
+                "pulse_w27": 1337.01,
+                "pulse_ratio": 1.011,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  771.57,
+                  792.77,
+                  777.13
+                ],
+                "pulse_w27_raw": [
+                  1312.56,
+                  1339.33,
+                  1337.01
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 778.6,
+                "b1_w27": 786.49,
+                "b1_ratio": 1.0101,
+                "b1_wins": 3,
+                "pulse_w26": 1516.75,
+                "pulse_w27": 1503.87,
+                "pulse_ratio": 0.9915,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  771.16,
+                  790.45,
+                  786.49
+                ],
+                "pulse_w27_raw": [
+                  1447.44,
+                  1503.87,
+                  1551.16
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 775.35,
+                "b1_w27": 784.02,
+                "b1_ratio": 1.0112,
+                "b1_wins": 2,
+                "pulse_w26": 1594.13,
+                "pulse_w27": 1555.71,
+                "pulse_ratio": 0.9759,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  784.02,
+                  784.35,
+                  768.87
+                ],
+                "pulse_w27_raw": [
+                  1555.71,
+                  1600.54,
+                  1547.73
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 774.12,
+                "b1_w27": 766.3,
+                "b1_ratio": 0.9899,
+                "b1_wins": 0,
+                "pulse_w26": 738.9,
+                "pulse_w27": 733.29,
+                "pulse_ratio": 0.9924,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  774.73,
+                  756.87,
+                  766.3
+                ],
+                "pulse_w27_raw": [
+                  733.29,
+                  716.94,
+                  742.47
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 771.9,
+                "b1_w27": 784.2,
+                "b1_ratio": 1.0159,
+                "b1_wins": 3,
+                "pulse_w26": 1480.36,
+                "pulse_w27": 1457.82,
+                "pulse_ratio": 0.9848,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  776.18,
+                  790.01,
+                  784.2
+                ],
+                "pulse_w27_raw": [
+                  1514.43,
+                  1437.79,
+                  1457.82
+                ]
+              }
+            },
+            "smi_last": "97 %, 2103 MiB, 64, 1920 MHz, 7301 MHz"
+          },
+          "16384": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 576.59,
+                "b1_w27": 563.93,
+                "b1_ratio": 0.978,
+                "b1_wins": 1,
+                "pulse_w26": 641.67,
+                "pulse_w27": 637.92,
+                "pulse_ratio": 0.9942,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  585.6,
+                  563.93,
+                  562.84
+                ],
+                "pulse_w27_raw": [
+                  637.92,
+                  636.58,
+                  673.96
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 579.31,
+                "b1_w27": 581.21,
+                "b1_ratio": 1.0033,
+                "b1_wins": 3,
+                "pulse_w26": 489.83,
+                "pulse_w27": 511.3,
+                "pulse_ratio": 1.0438,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  577.9,
+                  590.15,
+                  581.21
+                ],
+                "pulse_w27_raw": [
+                  525.69,
+                  510.49,
+                  511.3
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 577.32,
+                "b1_w27": 581.23,
+                "b1_ratio": 1.0068,
+                "b1_wins": 2,
+                "pulse_w26": 1014.63,
+                "pulse_w27": 1162.21,
+                "pulse_ratio": 1.1455,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  567.72,
+                  583.04,
+                  581.23
+                ],
+                "pulse_w27_raw": [
+                  1154.76,
+                  1176.11,
+                  1162.21
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 580.32,
+                "b1_w27": 581.33,
+                "b1_ratio": 1.0017,
+                "b1_wins": 2,
+                "pulse_w26": 521.19,
+                "pulse_w27": 519.95,
+                "pulse_ratio": 0.9976,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  584.27,
+                  581.33,
+                  577.56
+                ],
+                "pulse_w27_raw": [
+                  528.47,
+                  519.95,
+                  504.93
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 571.57,
+                "b1_w27": 581.77,
+                "b1_ratio": 1.0178,
+                "b1_wins": 2,
+                "pulse_w26": 862.1,
+                "pulse_w27": 885.67,
+                "pulse_ratio": 1.0273,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  567.31,
+                  584.7,
+                  581.77
+                ],
+                "pulse_w27_raw": [
+                  864.59,
+                  885.67,
+                  907.15
+                ]
+              }
+            },
+            "smi_last": "100 %, 2103 MiB, 68, 1905 MHz, 7301 MHz"
+          },
+          "32768": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 461.5,
+                "b1_w27": 465.64,
+                "b1_ratio": 1.009,
+                "b1_wins": 2,
+                "pulse_w26": 518.75,
+                "pulse_w27": 560.67,
+                "pulse_ratio": 1.0808,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  467.49,
+                  463.28,
+                  465.64
+                ],
+                "pulse_w27_raw": [
+                  560.67,
+                  581.42,
+                  550.73
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 458.91,
+                "b1_w27": 460.23,
+                "b1_ratio": 1.0029,
+                "b1_wins": 2,
+                "pulse_w26": 371.64,
+                "pulse_w27": 415.77,
+                "pulse_ratio": 1.1187,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  460.1,
+                  460.23,
+                  466.48
+                ],
+                "pulse_w27_raw": [
+                  411.38,
+                  415.77,
+                  421.88
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 463.32,
+                "b1_w27": 468.12,
+                "b1_ratio": 1.0104,
+                "b1_wins": 2,
+                "pulse_w26": 600.49,
+                "pulse_w27": 740.46,
+                "pulse_ratio": 1.2331,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  470.55,
+                  461.45,
+                  468.12
+                ],
+                "pulse_w27_raw": [
+                  733.79,
+                  746.1,
+                  740.46
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 464.69,
+                "b1_w27": 469.81,
+                "b1_ratio": 1.011,
+                "b1_wins": 2,
+                "pulse_w26": 410.11,
+                "pulse_w27": 419.85,
+                "pulse_ratio": 1.0237,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  469.81,
+                  457.88,
+                  472.89
+                ],
+                "pulse_w27_raw": [
+                  425.71,
+                  419.85,
+                  418.52
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 464.04,
+                "b1_w27": 457.45,
+                "b1_ratio": 0.9858,
+                "b1_wins": 1,
+                "pulse_w26": 542.42,
+                "pulse_w27": 555.35,
+                "pulse_ratio": 1.0238,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  457.45,
+                  334.97,
+                  464.22
+                ],
+                "pulse_w27_raw": [
+                  534.74,
+                  561.02,
+                  555.35
+                ]
+              }
+            },
+            "smi_last": "64 %, 2110 MiB, 64, 1905 MHz, 7501 MHz"
+          },
+          "65536": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 331.39,
+                "b1_w27": 331.0,
+                "b1_ratio": 0.9988,
+                "b1_wins": 2,
+                "pulse_w26": 354.67,
+                "pulse_w27": 414.05,
+                "pulse_ratio": 1.1674,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  334.05,
+                  331.0,
+                  330.71
+                ],
+                "pulse_w27_raw": [
+                  416.25,
+                  414.05,
+                  413.44
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 62.9,
+                "b1_w27": 62.19,
+                "b1_ratio": 0.9887,
+                "b1_wins": 1,
+                "pulse_w26": 219.4,
+                "pulse_w27": 304.05,
+                "pulse_ratio": 1.3858,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  60.11,
+                  62.47,
+                  62.19
+                ],
+                "pulse_w27_raw": [
+                  246.26,
+                  345.38,
+                  304.05
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 329.15,
+                "b1_w27": 332.13,
+                "b1_ratio": 1.0091,
+                "b1_wins": 2,
+                "pulse_w26": 392.24,
+                "pulse_w27": 416.36,
+                "pulse_ratio": 1.0615,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  332.13,
+                  327.16,
+                  336.55
+                ],
+                "pulse_w27_raw": [
+                  415.89,
+                  416.36,
+                  418.7
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 333.08,
+                "b1_w27": 333.89,
+                "b1_ratio": 1.0024,
+                "b1_wins": 1,
+                "pulse_w26": 335.11,
+                "pulse_w27": 368.58,
+                "pulse_ratio": 1.0999,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  333.89,
+                  331.81,
+                  335.63
+                ],
+                "pulse_w27_raw": [
+                  368.58,
+                  371.73,
+                  367.29
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 330.13,
+                "b1_w27": 331.66,
+                "b1_ratio": 1.0046,
+                "b1_wins": 2,
+                "pulse_w26": 353.29,
+                "pulse_w27": 372.21,
+                "pulse_ratio": 1.0536,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  331.25,
+                  335.06,
+                  331.66
+                ],
+                "pulse_w27_raw": [
+                  372.21,
+                  375.14,
+                  367.5
+                ]
+              }
+            },
+            "smi_last": "98 %, 2101 MiB, 67, 1905 MHz, 7301 MHz"
+          }
+        },
+        "f16": {
+          "0": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 781.36,
+                "b1_w27": 778.24,
+                "b1_ratio": 0.996,
+                "b1_wins": 1,
+                "pulse_w26": 1353.97,
+                "pulse_w27": 1318.39,
+                "pulse_ratio": 0.9737,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  779.8,
+                  778.24,
+                  774.07
+                ],
+                "pulse_w27_raw": [
+                  1302.46,
+                  1318.39,
+                  1319.84
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 775.05,
+                "b1_w27": 772.19,
+                "b1_ratio": 0.9963,
+                "b1_wins": 0,
+                "pulse_w26": 1611.43,
+                "pulse_w27": 1616.04,
+                "pulse_ratio": 1.0029,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  768.65,
+                  787.38,
+                  772.19
+                ],
+                "pulse_w27_raw": [
+                  1622.11,
+                  1615.02,
+                  1616.04
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 775.41,
+                "b1_w27": 778.92,
+                "b1_ratio": 1.0045,
+                "b1_wins": 2,
+                "pulse_w26": 1704.05,
+                "pulse_w27": 1576.65,
+                "pulse_ratio": 0.9252,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  778.92,
+                  772.39,
+                  785.87
+                ],
+                "pulse_w27_raw": [
+                  1692.79,
+                  1576.65,
+                  1572.02
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 779.84,
+                "b1_w27": 786.65,
+                "b1_ratio": 1.0087,
+                "b1_wins": 3,
+                "pulse_w26": 768.54,
+                "pulse_w27": 765.44,
+                "pulse_ratio": 0.996,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  786.06,
+                  791.88,
+                  786.65
+                ],
+                "pulse_w27_raw": [
+                  765.44,
+                  760.33,
+                  768.84
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 777.4,
+                "b1_w27": 775.33,
+                "b1_ratio": 0.9973,
+                "b1_wins": 1,
+                "pulse_w26": 1380.09,
+                "pulse_w27": 1371.95,
+                "pulse_ratio": 0.9941,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  775.33,
+                  774.03,
+                  785.31
+                ],
+                "pulse_w27_raw": [
+                  1371.95,
+                  1381.04,
+                  1345.01
+                ]
+              }
+            },
+            "smi_last": "99 %, 2101 MiB, 64, 1920 MHz, 7301 MHz"
+          },
+          "16384": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 485.89,
+                "b1_w27": 486.69,
+                "b1_ratio": 1.0016,
+                "b1_wins": 1,
+                "pulse_w26": 585.93,
+                "pulse_w27": 614.96,
+                "pulse_ratio": 1.0495,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  486.69,
+                  487.81,
+                  480.51
+                ],
+                "pulse_w27_raw": [
+                  589.93,
+                  625.14,
+                  614.96
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 484.24,
+                "b1_w27": 482.0,
+                "b1_ratio": 0.9954,
+                "b1_wins": 0,
+                "pulse_w26": 430.87,
+                "pulse_w27": 444.8,
+                "pulse_ratio": 1.0323,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  479.77,
+                  482.0,
+                  482.02
+                ],
+                "pulse_w27_raw": [
+                  447.86,
+                  444.8,
+                  444.24
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 483.17,
+                "b1_w27": 479.83,
+                "b1_ratio": 0.9931,
+                "b1_wins": 0,
+                "pulse_w26": 982.64,
+                "pulse_w27": 1058.76,
+                "pulse_ratio": 1.0775,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  479.83,
+                  474.38,
+                  479.85
+                ],
+                "pulse_w27_raw": [
+                  1061.62,
+                  1035.74,
+                  1058.76
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 485.87,
+                "b1_w27": 484.2,
+                "b1_ratio": 0.9966,
+                "b1_wins": 1,
+                "pulse_w26": 440.05,
+                "pulse_w27": 449.0,
+                "pulse_ratio": 1.0203,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  487.56,
+                  484.2,
+                  482.21
+                ],
+                "pulse_w27_raw": [
+                  445.89,
+                  449.44,
+                  449.0
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 481.32,
+                "b1_w27": 479.43,
+                "b1_ratio": 0.9961,
+                "b1_wins": 1,
+                "pulse_w26": 790.21,
+                "pulse_w27": 790.05,
+                "pulse_ratio": 0.9998,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  478.74,
+                  481.7,
+                  479.43
+                ],
+                "pulse_w27_raw": [
+                  786.89,
+                  790.05,
+                  798.64
+                ]
+              }
+            },
+            "smi_last": "97 %, 2101 MiB, 70, 1897 MHz, 7301 MHz"
+          },
+          "65536": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 226.76,
+                "b1_w27": 225.61,
+                "b1_ratio": 0.9949,
+                "b1_wins": 1,
+                "pulse_w26": 314.92,
+                "pulse_w27": 367.51,
+                "pulse_ratio": 1.167,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  225.76,
+                  224.52,
+                  225.61
+                ],
+                "pulse_w27_raw": [
+                  366.22,
+                  372.28,
+                  367.51
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 42.62,
+                "b1_w27": 42.32,
+                "b1_ratio": 0.993,
+                "b1_wins": 1,
+                "pulse_w26": 160.71,
+                "pulse_w27": 306.6,
+                "pulse_ratio": 1.9078,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  52.32,
+                  42.27,
+                  42.32
+                ],
+                "pulse_w27_raw": [
+                  247.27,
+                  330.94,
+                  306.6
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 225.43,
+                "b1_w27": 224.95,
+                "b1_ratio": 0.9979,
+                "b1_wins": 2,
+                "pulse_w26": 355.99,
+                "pulse_w27": 362.92,
+                "pulse_ratio": 1.0195,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  224.86,
+                  228.12,
+                  224.95
+                ],
+                "pulse_w27_raw": [
+                  361.81,
+                  365.76,
+                  362.92
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 225.17,
+                "b1_w27": 225.76,
+                "b1_ratio": 1.0026,
+                "b1_wins": 2,
+                "pulse_w26": 257.34,
+                "pulse_w27": 257.14,
+                "pulse_ratio": 0.9992,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  225.76,
+                  225.75,
+                  227.34
+                ],
+                "pulse_w27_raw": [
+                  257.14,
+                  253.66,
+                  264.93
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 226.06,
+                "b1_w27": 227.73,
+                "b1_ratio": 1.0074,
+                "b1_wins": 3,
+                "pulse_w26": 283.95,
+                "pulse_w27": 266.01,
+                "pulse_ratio": 0.9368,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  229.92,
+                  227.73,
+                  225.81
+                ],
+                "pulse_w27_raw": [
+                  274.12,
+                  263.04,
+                  266.01
+                ]
+              }
+            },
+            "smi_last": "99 %, 2111 MiB, 69, 1897 MHz, 7301 MHz"
+          }
+        }
+      },
+      "LFM3": {
+        "f16": {
+          "0": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 194.97,
+                "b1_w27": 197.0,
+                "b1_ratio": 1.0104,
+                "b1_wins": 2,
+                "pulse_w26": 784.94,
+                "pulse_w27": 845.68,
+                "pulse_ratio": 1.0774,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  194.63,
+                  197.0,
+                  197.86
+                ],
+                "pulse_w27_raw": [
+                  811.98,
+                  858.58,
+                  845.68
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 193.61,
+                "b1_w27": 195.38,
+                "b1_ratio": 1.0091,
+                "b1_wins": 2,
+                "pulse_w26": 504.32,
+                "pulse_w27": 515.86,
+                "pulse_ratio": 1.0229,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  195.72,
+                  193.83,
+                  195.38
+                ],
+                "pulse_w27_raw": [
+                  478.76,
+                  515.86,
+                  518.57
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 196.47,
+                "b1_w27": 195.0,
+                "b1_ratio": 0.9925,
+                "b1_wins": 0,
+                "pulse_w26": 441.12,
+                "pulse_w27": 397.49,
+                "pulse_ratio": 0.9011,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  195.0,
+                  194.76,
+                  195.08
+                ],
+                "pulse_w27_raw": [
+                  393.95,
+                  403.48,
+                  397.49
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 195.76,
+                "b1_w27": 194.07,
+                "b1_ratio": 0.9914,
+                "b1_wins": 0,
+                "pulse_w26": 862.83,
+                "pulse_w27": 832.91,
+                "pulse_ratio": 0.9653,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  195.11,
+                  192.84,
+                  194.07
+                ],
+                "pulse_w27_raw": [
+                  819.72,
+                  832.91,
+                  860.28
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 195.03,
+                "b1_w27": 193.99,
+                "b1_ratio": 0.9947,
+                "b1_wins": 1,
+                "pulse_w26": 1052.1,
+                "pulse_w27": 1037.16,
+                "pulse_ratio": 0.9858,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  195.99,
+                  193.99,
+                  193.09
+                ],
+                "pulse_w27_raw": [
+                  1042.63,
+                  1037.16,
+                  1005.28
+                ]
+              }
+            },
+            "smi_last": "93 %, 2106 MiB, 65, 1897 MHz, 7301 MHz"
+          },
+          "16384": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 168.46,
+                "b1_w27": 168.97,
+                "b1_ratio": 1.003,
+                "b1_wins": 2,
+                "pulse_w26": 300.04,
+                "pulse_w27": 340.27,
+                "pulse_ratio": 1.1341,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  169.29,
+                  168.97,
+                  168.72
+                ],
+                "pulse_w27_raw": [
+                  345.2,
+                  339.85,
+                  340.27
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 168.43,
+                "b1_w27": 169.23,
+                "b1_ratio": 1.0047,
+                "b1_wins": 2,
+                "pulse_w26": 393.18,
+                "pulse_w27": 417.09,
+                "pulse_ratio": 1.0608,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  169.14,
+                  169.23,
+                  169.64
+                ],
+                "pulse_w27_raw": [
+                  420.8,
+                  410.43,
+                  417.09
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 169.2,
+                "b1_w27": 169.24,
+                "b1_ratio": 1.0002,
+                "b1_wins": 2,
+                "pulse_w26": 283.64,
+                "pulse_w27": 280.1,
+                "pulse_ratio": 0.9875,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  169.24,
+                  169.74,
+                  168.06
+                ],
+                "pulse_w27_raw": [
+                  275.25,
+                  280.1,
+                  280.26
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 168.26,
+                "b1_w27": 169.78,
+                "b1_ratio": 1.009,
+                "b1_wins": 2,
+                "pulse_w26": 172.97,
+                "pulse_w27": 173.32,
+                "pulse_ratio": 1.002,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  168.26,
+                  170.47,
+                  169.78
+                ],
+                "pulse_w27_raw": [
+                  173.18,
+                  173.32,
+                  173.62
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 169.13,
+                "b1_w27": 168.28,
+                "b1_ratio": 0.995,
+                "b1_wins": 1,
+                "pulse_w26": 319.11,
+                "pulse_w27": 331.59,
+                "pulse_ratio": 1.0391,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  168.84,
+                  168.28,
+                  167.61
+                ],
+                "pulse_w27_raw": [
+                  336.25,
+                  329.9,
+                  331.59
+                ]
+              }
+            },
+            "smi_last": "98 %, 2101 MiB, 69, 1897 MHz, 7301 MHz"
+          },
+          "32768": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 149.73,
+                "b1_w27": 149.4,
+                "b1_ratio": 0.9978,
+                "b1_wins": 2,
+                "pulse_w26": 210.25,
+                "pulse_w27": 252.6,
+                "pulse_ratio": 1.2014,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  149.94,
+                  149.4,
+                  148.74
+                ],
+                "pulse_w27_raw": [
+                  252.59,
+                  252.6,
+                  254.96
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 149.14,
+                "b1_w27": 149.75,
+                "b1_ratio": 1.0041,
+                "b1_wins": 2,
+                "pulse_w26": 247.41,
+                "pulse_w27": 275.57,
+                "pulse_ratio": 1.1138,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  150.03,
+                  149.34,
+                  149.75
+                ],
+                "pulse_w27_raw": [
+                  275.57,
+                  276.05,
+                  271.25
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 148.91,
+                "b1_w27": 149.86,
+                "b1_ratio": 1.0064,
+                "b1_wins": 3,
+                "pulse_w26": 256.61,
+                "pulse_w27": 250.41,
+                "pulse_ratio": 0.9758,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  149.6,
+                  150.27,
+                  149.86
+                ],
+                "pulse_w27_raw": [
+                  257.45,
+                  248.84,
+                  250.41
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 150.46,
+                "b1_w27": 150.34,
+                "b1_ratio": 0.9992,
+                "b1_wins": 2,
+                "pulse_w26": 220.26,
+                "pulse_w27": 221.96,
+                "pulse_ratio": 1.0077,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  149.56,
+                  150.34,
+                  151.59
+                ],
+                "pulse_w27_raw": [
+                  228.09,
+                  220.85,
+                  221.96
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 149.94,
+                "b1_w27": 149.33,
+                "b1_ratio": 0.9959,
+                "b1_wins": 2,
+                "pulse_w26": 238.81,
+                "pulse_w27": 239.28,
+                "pulse_ratio": 1.002,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  150.52,
+                  149.33,
+                  148.33
+                ],
+                "pulse_w27_raw": [
+                  238.09,
+                  239.7,
+                  239.28
+                ]
+              }
+            },
+            "smi_last": "77 %, 2101 MiB, 64, 1905 MHz, 7301 MHz"
+          }
+        },
+        "q8_0": {
+          "0": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 196.17,
+                "b1_w27": 195.54,
+                "b1_ratio": 0.9968,
+                "b1_wins": 0,
+                "pulse_w26": 842.69,
+                "pulse_w27": 892.47,
+                "pulse_ratio": 1.0591,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  195.54,
+                  194.57,
+                  195.56
+                ],
+                "pulse_w27_raw": [
+                  892.47,
+                  906.8,
+                  887.68
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 194.34,
+                "b1_w27": 196.61,
+                "b1_ratio": 1.0117,
+                "b1_wins": 3,
+                "pulse_w26": 600.2,
+                "pulse_w27": 583.68,
+                "pulse_ratio": 0.9725,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  194.79,
+                  197.77,
+                  196.61
+                ],
+                "pulse_w27_raw": [
+                  583.68,
+                  577.25,
+                  589.03
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 195.46,
+                "b1_w27": 197.72,
+                "b1_ratio": 1.0116,
+                "b1_wins": 3,
+                "pulse_w26": 417.1,
+                "pulse_w27": 400.97,
+                "pulse_ratio": 0.9613,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  197.75,
+                  195.13,
+                  197.72
+                ],
+                "pulse_w27_raw": [
+                  400.97,
+                  396.2,
+                  401.57
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 195.16,
+                "b1_w27": 196.25,
+                "b1_ratio": 1.0056,
+                "b1_wins": 2,
+                "pulse_w26": 1013.64,
+                "pulse_w27": 1027.24,
+                "pulse_ratio": 1.0134,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  197.09,
+                  195.18,
+                  196.25
+                ],
+                "pulse_w27_raw": [
+                  970.46,
+                  1028.79,
+                  1027.24
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 194.53,
+                "b1_w27": 196.37,
+                "b1_ratio": 1.0095,
+                "b1_wins": 3,
+                "pulse_w26": 1069.59,
+                "pulse_w27": 1054.22,
+                "pulse_ratio": 0.9856,
+                "pulse_wins": 0,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  197.5,
+                  195.89,
+                  196.37
+                ],
+                "pulse_w27_raw": [
+                  1042.29,
+                  1063.61,
+                  1054.22
+                ]
+              }
+            },
+            "smi_last": "97 %, 2101 MiB, 65, 1905 MHz, 7301 MHz"
+          },
+          "16384": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 173.84,
+                "b1_w27": 175.06,
+                "b1_ratio": 1.007,
+                "b1_wins": 2,
+                "pulse_w26": 333.86,
+                "pulse_w27": 393.75,
+                "pulse_ratio": 1.1794,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  175.06,
+                  177.42,
+                  174.95
+                ],
+                "pulse_w27_raw": [
+                  399.12,
+                  360.04,
+                  393.75
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 175.83,
+                "b1_w27": 175.05,
+                "b1_ratio": 0.9956,
+                "b1_wins": 1,
+                "pulse_w26": 487.11,
+                "pulse_w27": 504.85,
+                "pulse_ratio": 1.0364,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  172.87,
+                  175.69,
+                  175.05
+                ],
+                "pulse_w27_raw": [
+                  510.82,
+                  504.85,
+                  491.35
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 176.08,
+                "b1_w27": 174.61,
+                "b1_ratio": 0.9917,
+                "b1_wins": 0,
+                "pulse_w26": 318.98,
+                "pulse_w27": 330.61,
+                "pulse_ratio": 1.0365,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  175.38,
+                  174.61,
+                  174.55
+                ],
+                "pulse_w27_raw": [
+                  332.79,
+                  330.61,
+                  329.11
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 177.12,
+                "b1_w27": 173.2,
+                "b1_ratio": 0.9779,
+                "b1_wins": 1,
+                "pulse_w26": 178.06,
+                "pulse_w27": 183.24,
+                "pulse_ratio": 1.0291,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  173.2,
+                  173.61,
+                  173.17
+                ],
+                "pulse_w27_raw": [
+                  183.24,
+                  183.79,
+                  183.14
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 174.27,
+                "b1_w27": 175.42,
+                "b1_ratio": 1.0066,
+                "b1_wins": 2,
+                "pulse_w26": 377.98,
+                "pulse_w27": 390.84,
+                "pulse_ratio": 1.034,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  175.8,
+                  175.39,
+                  175.42
+                ],
+                "pulse_w27_raw": [
+                  388.96,
+                  390.84,
+                  394.04
+                ]
+              }
+            },
+            "smi_last": "98 %, 2106 MiB, 68, 1897 MHz, 7301 MHz"
+          },
+          "32768": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 159.76,
+                "b1_w27": 159.26,
+                "b1_ratio": 0.9969,
+                "b1_wins": 2,
+                "pulse_w26": 262.47,
+                "pulse_w27": 317.23,
+                "pulse_ratio": 1.2086,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  159.26,
+                  157.86,
+                  161.26
+                ],
+                "pulse_w27_raw": [
+                  315.73,
+                  317.23,
+                  321.88
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 160.45,
+                "b1_w27": 159.03,
+                "b1_ratio": 0.9911,
+                "b1_wins": 1,
+                "pulse_w26": 337.46,
+                "pulse_w27": 356.45,
+                "pulse_ratio": 1.0563,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  159.03,
+                  158.28,
+                  161.08
+                ],
+                "pulse_w27_raw": [
+                  359.11,
+                  330.65,
+                  356.45
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 158.26,
+                "b1_w27": 159.27,
+                "b1_ratio": 1.0064,
+                "b1_wins": 2,
+                "pulse_w26": 347.19,
+                "pulse_w27": 335.73,
+                "pulse_ratio": 0.967,
+                "pulse_wins": 1,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  160.03,
+                  158.54,
+                  159.27
+                ],
+                "pulse_w27_raw": [
+                  354.02,
+                  335.73,
+                  331.45
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 159.15,
+                "b1_w27": 158.94,
+                "b1_ratio": 0.9987,
+                "b1_wins": 2,
+                "pulse_w26": 259.65,
+                "pulse_w27": 274.21,
+                "pulse_ratio": 1.0561,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  158.94,
+                  158.3,
+                  159.54
+                ],
+                "pulse_w27_raw": [
+                  272.83,
+                  276.33,
+                  274.21
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 159.5,
+                "b1_w27": 160.02,
+                "b1_ratio": 1.0033,
+                "b1_wins": 1,
+                "pulse_w26": 266.89,
+                "pulse_w27": 267.43,
+                "pulse_ratio": 1.002,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  158.39,
+                  160.02,
+                  160.59
+                ],
+                "pulse_w27_raw": [
+                  240.55,
+                  267.43,
+                  269.8
+                ]
+              }
+            },
+            "smi_last": "99 %, 2106 MiB, 68, 1897 MHz, 7301 MHz"
+          },
+          "65536": {
+            "cases": {
+              "code_edit": {
+                "b1_w26": 135.63,
+                "b1_w27": 136.39,
+                "b1_ratio": 1.0056,
+                "b1_wins": 2,
+                "pulse_w26": 182.17,
+                "pulse_w27": 228.36,
+                "pulse_ratio": 1.2536,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  135.83,
+                  136.39,
+                  136.83
+                ],
+                "pulse_w27_raw": [
+                  210.44,
+                  228.36,
+                  229.15
+                ]
+              },
+              "json_repeat": {
+                "b1_w26": 135.18,
+                "b1_w27": 135.86,
+                "b1_ratio": 1.005,
+                "b1_wins": 1,
+                "pulse_w26": 177.34,
+                "pulse_w27": 184.96,
+                "pulse_ratio": 1.043,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  134.63,
+                  137.02,
+                  135.86
+                ],
+                "pulse_w27_raw": [
+                  195.59,
+                  184.96,
+                  183.66
+                ]
+              },
+              "multi_branch_code": {
+                "b1_w26": 135.51,
+                "b1_w27": 135.18,
+                "b1_ratio": 0.9976,
+                "b1_wins": 2,
+                "pulse_w26": 178.35,
+                "pulse_w27": 185.82,
+                "pulse_ratio": 1.0419,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  135.18,
+                  135.65,
+                  134.81
+                ],
+                "pulse_w27_raw": [
+                  182.75,
+                  186.96,
+                  185.82
+                ]
+              },
+              "open_prose": {
+                "b1_w26": 135.96,
+                "b1_w27": 135.71,
+                "b1_ratio": 0.9982,
+                "b1_wins": 1,
+                "pulse_w26": 126.49,
+                "pulse_w27": 128.09,
+                "pulse_ratio": 1.0126,
+                "pulse_wins": 2,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  135.71,
+                  134.94,
+                  136.15
+                ],
+                "pulse_w27_raw": [
+                  128.5,
+                  128.09,
+                  127.1
+                ]
+              },
+              "rag_copy": {
+                "b1_w26": 135.9,
+                "b1_w27": 135.34,
+                "b1_ratio": 0.9959,
+                "b1_wins": 1,
+                "pulse_w26": 188.52,
+                "pulse_w27": 198.08,
+                "pulse_ratio": 1.0507,
+                "pulse_wins": 3,
+                "all_exact": true,
+                "b1_w27_raw": [
+                  134.37,
+                  135.58,
+                  135.34
+                ],
+                "pulse_w27_raw": [
+                  199.52,
+                  197.25,
+                  198.08
+                ]
+              }
+            },
+            "smi_last": "99 %, 2111 MiB, 68, 1905 MHz, 7301 MHz"
+          }
+        }
+      }
+    }
+  }
+}
