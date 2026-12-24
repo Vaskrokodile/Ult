@@ -45,6 +45,7 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         std::ostringstream oss;
         oss << "{\"status\":\"ok\",\"model\":" << json_escape_string(st.model_id)
             << ",\"max_ctx\":" << st.max_ctx
+            << ",\"decode_mode\":" << json_escape_string(decode_mode_name(st.decode_mode))
             << ",\"prefix_cached_tokens\":" << st.cached_tokens.size()
             << ",\"prefix_hits\":" << st.prefix_hits
             << ",\"requests\":" << st.requests << "}";
@@ -79,6 +80,12 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         return std::isfinite(v->n) ? v->n : def;
     };
     const bool stream = body.get("stream") ? body.get("stream")->as_bool(false) : false;
+    DecodeMode req_mode = st.decode_mode;
+    if (const auto* dm = body.get("ult_decode_mode")) {
+        if (!dm->is_string() || !parse_decode_mode(dm->as_string(), req_mode)) {
+            return json_error(400, "Field 'ult_decode_mode' must be one of: pulse, async, sync");
+        }
+    }
     int max_tokens = 128;
     if (const auto* mt = body.get("max_tokens")) {
         const double mv = finite_num(mt, 128.0);
@@ -150,7 +157,8 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         }
         return st.runner.prefill(seq);
     };
-    if (!st.cached_tokens.empty() && st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
+    if (!st.runner.state_dirty() && !st.cached_tokens.empty() &&
+        st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
         const size_t lcp = compute_lcp(st.cached_tokens, prompt_ids);
         if (lcp == st.cached_tokens.size() && lcp < prompt_ids.size()) {
             reused = lcp;
@@ -214,24 +222,71 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
         cur = sampler.sample(logits, recent);
     }
-    for (int i = 0; i < limit; ++i) {
-        if (cur == eos) { finish_reason = "stop"; break; }
-        const std::string piece = utf8.push(st.runner.decode_token_bytes(cur));
-        full_text += piece;
-        ++completion_tokens;
-        recent.push_back(cur);
-        if (stream && !piece.empty()) {
-            if (!emit_sse(piece, nullptr)) { client_ok = false; break; }
+    const bool use_fast = can_use_fast_greedy_decode(scfg.temperature, scfg.repeat_penalty, req_mode);
+    const char* active_mode_name = use_fast ? decode_mode_name(req_mode) : "sync";
+    ult::runtime::PulseStats pstats{};
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    if (use_fast) {
+        if (limit > 0 && cur == eos) {
+            finish_reason = "stop";
+        } else if (limit > 0) {
+            std::vector<int32_t> emitted_ids;
+            emitted_ids.reserve(static_cast<size_t>(limit));
+            auto on_tok = [&](int32_t tk) -> bool {
+                const std::string piece = utf8.push(st.runner.decode_token_bytes(tk));
+                full_text += piece;
+                ++completion_tokens;
+                if (stream && !piece.empty()) {
+                    if (!emit_sse(piece, nullptr)) {
+                        client_ok = false;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            int32_t ret_tok = eos;
+            if (req_mode == DecodeMode::Pulse) {
+                ret_tok = st.runner.generate_spec_pulse(prompt_ids, cur, limit, emitted_ids, &pstats, on_tok);
+            } else {
+                ret_tok = st.runner.generate_greedy_async(cur, limit, emitted_ids, stream ? 4 : 16, on_tok);
+            }
+            finish_reason = resolve_finish_reason(completion_tokens, limit, ret_tok, eos);
+            if (!st.runner.state_dirty() && client_ok &&
+                st.runner.position() == static_cast<int>(prompt_ids.size() + emitted_ids.size())) {
+                st.cached_tokens = prompt_ids;
+                st.cached_tokens.insert(st.cached_tokens.end(), emitted_ids.begin(), emitted_ids.end());
+            } else {
+                st.cached_tokens.clear();
+            }
         }
-        if (i + 1 >= limit) { finish_reason = "length"; break; }
-        int32_t nxt = st.runner.step_token(cur, true);
-        if (!st.cached_tokens.empty()) st.cached_tokens.push_back(cur);
-        if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
-            cur = sampler.sample(logits, recent);
-        } else {
-            cur = nxt;
+    } else {
+        for (int i = 0; i < limit; ++i) {
+            if (cur == eos) { finish_reason = "stop"; break; }
+            const std::string piece = utf8.push(st.runner.decode_token_bytes(cur));
+            full_text += piece;
+            ++completion_tokens;
+            recent.push_back(cur);
+            if (stream && !piece.empty()) {
+                if (!emit_sse(piece, nullptr)) { client_ok = false; break; }
+            }
+            if (i + 1 >= limit) { finish_reason = "length"; break; }
+            int32_t nxt = st.runner.step_token(cur, true);
+            if (!st.cached_tokens.empty()) st.cached_tokens.push_back(cur);
+            if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
+                cur = sampler.sample(logits, recent);
+            } else {
+                cur = nxt;
+            }
+        }
+        if (st.runner.state_dirty() || !client_ok) {
+            st.cached_tokens.clear();
         }
     }
+    const auto t_dec1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    const double decode_tok_s = (decode_ms > 0.0 && completion_tokens > 0)
+                                    ? (static_cast<double>(completion_tokens) * 1000.0 / decode_ms)
+                                    : 0.0;
     const std::string tail_u = utf8.flush();
     full_text += tail_u;
 
@@ -249,6 +304,17 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     }
 
     std::ostringstream oss;
+    auto write_timings = [&]() {
+        oss << "\"timings\":{\"ttft_ms\":" << ttft_ms
+            << ",\"decode_ms\":" << decode_ms
+            << ",\"decode_tok_s\":" << decode_tok_s
+            << ",\"decode_mode\":" << json_escape_string(active_mode_name);
+        if (use_fast && req_mode == DecodeMode::Pulse) {
+            oss << ",\"pulse_proposed\":" << pstats.draft_proposed
+                << ",\"pulse_accepted\":" << pstats.draft_accepted;
+        }
+        oss << ",\"total_ms\":" << total_ms << "}}";
+    };
     if (is_chat) {
         oss << "{\"id\":" << json_escape_string(req_id)
             << ",\"object\":\"chat.completion\",\"created\":" << now_s
@@ -258,8 +324,8 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
             << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
             << ",\"completion_tokens\":" << completion_tokens
             << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)
-            << ",\"prompt_tokens_reused\":" << reused << "},"
-            << "\"timings\":{\"ttft_ms\":" << ttft_ms << ",\"total_ms\":" << total_ms << "}}";
+            << ",\"prompt_tokens_reused\":" << reused << "},";
+        write_timings();
     } else {
         oss << "{\"id\":" << json_escape_string(req_id)
             << ",\"object\":\"text_completion\",\"created\":" << now_s
@@ -269,8 +335,8 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
             << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
             << ",\"completion_tokens\":" << completion_tokens
             << ",\"total_tokens\":" << (prompt_ids.size() + completion_tokens)
-            << ",\"prompt_tokens_reused\":" << reused << "},"
-            << "\"timings\":{\"ttft_ms\":" << ttft_ms << ",\"total_ms\":" << total_ms << "}}";
+            << ",\"prompt_tokens_reused\":" << reused << "},";
+        write_timings();
     }
     HttpResponse r;
     r.status = 200;

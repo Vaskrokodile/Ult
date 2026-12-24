@@ -28,12 +28,13 @@ static int parse_int_arg(const char* s, int lo, int hi, const char* name) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: ult_serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--api-key KEY | env ULT_API_KEY]\n");
+        std::fprintf(stderr, "Usage: ult_serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--max-ctx 4096] [--decode-mode pulse|async|sync] [--api-key KEY | env ULT_API_KEY]\n");
         return 2;
     }
     const std::string model_path = argv[1];
     ult::server::ServerConfig scfg;
     int max_ctx = 4096;
+    ult::server::DecodeMode decode_mode = ult::server::DecodeMode::Pulse;
     std::string api_key;
     if (const char* env_key = std::getenv("ULT_API_KEY")) {
         api_key = env_key;
@@ -43,6 +44,13 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) scfg.host = argv[++i];
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) scfg.port = static_cast<uint16_t>(parse_int_arg(argv[++i], 1, 65535, "--port"));
         else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = parse_int_arg(argv[++i], 64, 131072, "--max-ctx");
+        else if (std::strcmp(argv[i], "--decode-mode") == 0 && i + 1 < argc) {
+            const std::string mode_s = argv[++i];
+            if (!ult::server::parse_decode_mode(mode_s, decode_mode)) {
+                std::fprintf(stderr, "[ult_serve] Invalid --decode-mode '%s' (expected pulse|async|sync)\n", mode_s.c_str());
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
     }
 
@@ -61,8 +69,11 @@ int main(int argc, char** argv) {
         {},
         {},
         0,
-        0
+        0,
+        decode_mode
     };
+    std::fprintf(stderr, "[ult_serve] Ready: model=%s max_ctx=%d decode_mode=%s\n",
+                 model_id.c_str(), max_ctx, ult::server::decode_mode_name(decode_mode));
 
     ult::server::HttpServer srv(scfg);
     g_srv = &srv;
