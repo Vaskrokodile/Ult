@@ -1,0 +1,120 @@
+{
+  "wave": 24,
+  "version": "0.2.25",
+  "title": "Opt-In Symmetric INT8 (Q8_0) Split-SoA KV Cache (--kv-type f16|q8_0, --kv-q8)",
+  "hardware": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 324.94 GB/s STREAM)",
+  "base_commit_ult_desktop": "9873e49",
+  "previous_tag": "v0.2.24",
+  "design": {
+    "layout": "Split-SoA Head-Major int8_t payload [n_kv, kv_cap, head_dim] + uint16_t FP16 scale [n_kv, kv_cap]",
+    "scale_quantization": "redux.sync.max.u32 + __float2half_ru(max(amax/127, 2^-14)) avoiding FP16 underflow of 1e-8f",
+    "cli_flags": ["--kv-type f16|q8_0", "--kv-q8"],
+    "default_kv_type": "f16",
+    "server_health_field": "kv_type",
+    "note_zero_spill_fix": "gqa_tree_splitk_stage1_kernel<64,2,4,true> relaxed __launch_bounds__ to 2 CTAs/SM (REG=103, STACK=0, exact 2.00 waves on 112 LFM2 CTAs); F16 path untouched at 3 CTAs/SM (REG=80)."
+  },
+  "verification": {
+    "cuobjdump_zero_spill": {
+      "total_functions": 324,
+      "spills": 0,
+      "ult_kernels_dll": 100,
+      "ult_run_exe": 110,
+      "ult_serve_exe": 110,
+      "ult_hot_sm86_cubin": 4,
+      "key_kernels": {
+        "gqa_splitk_f16_stage1_fast_kernel<128,4,true>": {"reg": 54, "stack": 0, "shared": 10368, "local": 0},
+        "gqa_splitk_f16_stage1_fast_kernel<64,2,true>": {"reg": 56, "stack": 0, "shared": 8960, "local": 0},
+        "gqa_tree_splitk_stage1_kernel<128,4,4,true>": {"reg": 122, "stack": 0, "shared": 16584, "local": 0},
+        "gqa_tree_splitk_stage1_kernel<64,2,4,true>": {"reg": 103, "stack": 0, "shared": 10568, "local": 0},
+        "gqa_tree_splitk_stage1_kernel<64,2,8,true>": {"reg": 128, "stack": 0, "shared": 12664, "local": 0},
+        "gqa_prefill_flash_tc_f16_q8_1_kernel<128,64,32,true>": {"reg": 150, "stack": 0, "shared": 32768, "local": 0},
+        "gqa_prefill_flash_tc_f16_q8_1_kernel<64,64,64,true>": {"reg": 127, "stack": 0, "shared": 27648, "local": 0},
+        "commit_tree_kv_all_q8_kernel": {"reg": 38, "stack": 0, "shared": 0, "local": 0}
+      }
+    },
+    "lean_4_34_1": {
+      "status": "PASS",
+      "modules": 14,
+      "theorems": 272,
+      "new_theorems": 6,
+      "sorry_count": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "elapsed_s": 6.92
+    },
+    "test_suites": {
+      "total_passed": 172,
+      "total_failed": 0,
+      "ult_tests": "27/27",
+      "ult_runtime_tests": "86/86 (incl. wave24_q8_kv_exact)",
+      "ult_server_tests": "17/17 (incl. kv_cache_type_parse_and_name)",
+      "pytest": "32/32",
+      "cargo_test": "10/10"
+    },
+    "live_parity_128_tok": "12/12 EXACT (6/6 f16 + 6/6 q8_0 across LFM2 & LFM3: verify-parity, verify-spec-parity, verify-pulse-parity)",
+    "serve_smoke_q8_0": {"health_kv_type": "q8_0", "pulse_eq_sync": true, "output": "The capital of France is Paris."}
+  },
+  "vram_scaling_mib": {
+    "LFM2-350M": {
+      "4096":   {"f16": 306.0,  "q8_0": 282.8,  "delta": -23.2},
+      "16384":  {"f16": 453.1,  "q8_0": 360.1,  "delta": -93.0},
+      "32768":  {"f16": 649.1,  "q8_0": 463.1,  "delta": -186.0},
+      "65536":  {"f16": 1041.2, "q8_0": 669.2,  "delta": -372.0},
+      "131072": {"f16": 1825.5, "q8_0": 1081.5, "delta": -744.0}
+    },
+    "LFM3-1.7B": {
+      "4096":   {"f16": 1184.5, "q8_0": 1151.1, "delta": -33.4},
+      "16384":  {"f16": 1340.6, "q8_0": 1236.2, "delta": -104.4},
+      "32768":  {"f16": 1548.6, "q8_0": 1349.8, "delta": -198.8},
+      "65536":  {"f16": 1964.8, "q8_0": 1576.9, "delta": -387.9},
+      "131072": {"f16": 2797.0, "q8_0": 2031.2, "delta": -765.8, "delta_vs_w21_flat_kv": -2025.8}
+    }
+  },
+  "needle_retrieval_lfm3": {
+    "4K_ptoks_3015": {"f16_hit": true, "q8_0_hit": true, "verbatim_equal": true, "answer": "73914"},
+    "8K_ptoks_6255": {"f16_hit": true, "q8_0_hit": true, "verbatim_equal": true, "answer": "73914"}
+  },
+  "prefill_fidelity": {
+    "LFM2_pp512":  {"f16_tps": 38804.05, "q8_tps": 33999.60, "f16_cos": 0.999201, "q8_cos": 0.999488, "next_tok_f16": 2154, "next_tok_q8": 2154, "match": "EXACT"},
+    "LFM2_pp2048": {"f16_tps": 40261.54, "q8_tps": 39750.32, "f16_cos": 0.998828, "q8_cos": 0.999035, "next_tok_f16": 1141, "next_tok_q8": 1141, "match": "EXACT"},
+    "LFM3_pp512":  {"f16_tps": 8832.57,  "q8_tps": 7198.98,  "f16_cos": 0.999805, "q8_cos": 0.999684, "next_tok_f16": 302,  "next_tok_q8": 302,  "match": "EXACT"},
+    "LFM3_pp2048": {"f16_tps": 7352.93,  "q8_tps": 7343.05,  "f16_cos": 0.999902, "q8_cos": 0.999857, "next_tok_f16": 3980, "next_tok_q8": 3980, "match": "EXACT"}
+  },
+  "long_ctx_speed_ab_3pair_median": {
+    "gpu_load_note": "Background GPU util 14% at start -> 34% at end of part2; 14% -> 96% at end of 64K/W23 followup.",
+    "LFM2_4K":  {"median_b1_ratio": 1.042, "median_pulse_ratio": 0.956, "open_prose_b1": "671.44->702.56 (1.046x)", "open_prose_pulse": "626.83->652.46 (1.041x)", "all_exact": true},
+    "LFM2_16K": {"median_b1_ratio": 1.166, "median_pulse_ratio": 0.974, "open_prose_b1": "474.80->560.25 (1.180x)", "open_prose_pulse": "446.89->522.62 (1.169x)", "all_exact": true},
+    "LFM2_32K": {"median_b1_ratio": 1.261, "median_pulse_ratio": 0.946, "open_prose_b1": "346.93->437.60 (1.261x)", "open_prose_pulse": "320.45->353.63 (1.104x)", "all_exact": true},
+    "LFM3_4K":  {"median_b1_ratio": 0.998, "median_pulse_ratio": 0.992, "all_exact": true},
+    "LFM3_16K": {"median_b1_ratio": 1.003, "median_pulse_ratio": 0.992, "all_exact": true},
+    "LFM3_32K": {"median_b1_ratio": 1.001, "median_pulse_ratio": 0.977, "all_exact": true}
+  },
+  "ctx_64k_1pair_followup": {
+    "LFM2_64K": {
+      "code_edit":         {"b1_f16": 221.99, "b1_q8": 304.25, "b1_ratio": 1.371, "pulse_f16": 292.51, "pulse_q8": 282.77, "pulse_ratio": 0.967, "exact": true},
+      "json_repeat":       {"b1_f16": 42.24,  "b1_q8": 58.17,  "b1_ratio": 1.377, "pulse_f16": 196.12, "pulse_q8": 134.47, "pulse_ratio": 0.686, "exact": true},
+      "multi_branch_code": {"b1_f16": 225.71, "b1_q8": 305.69, "b1_ratio": 1.354, "pulse_f16": 261.40, "pulse_q8": 264.56, "pulse_ratio": 1.012, "exact": true},
+      "open_prose":        {"b1_f16": 224.46, "b1_q8": 304.06, "b1_ratio": 1.355, "pulse_f16": 200.64, "pulse_q8": 230.11, "pulse_ratio": 1.147, "exact": true},
+      "rag_copy":          {"b1_f16": 224.85, "b1_q8": 238.53, "b1_ratio": 1.061, "pulse_f16": 209.34, "pulse_q8": 208.89, "pulse_ratio": 0.998, "exact": true}
+    },
+    "LFM3_64K": {
+      "code_edit":         {"b1_f16": 120.79, "b1_q8": 121.09, "b1_ratio": 1.002, "pulse_f16": 171.62, "pulse_q8": 167.98, "pulse_ratio": 0.979, "exact": true},
+      "json_repeat":       {"b1_f16": 119.30, "b1_q8": 120.78, "b1_ratio": 1.012, "pulse_f16": 165.08, "pulse_q8": 159.55, "pulse_ratio": 0.967, "exact": true},
+      "multi_branch_code": {"b1_f16": 119.36, "b1_q8": 120.96, "b1_ratio": 1.013, "pulse_f16": 109.44, "pulse_q8": 106.37, "pulse_ratio": 0.972, "exact": true},
+      "open_prose":        {"b1_f16": 119.27, "b1_q8": 120.23, "b1_ratio": 1.008, "pulse_f16": 107.02, "pulse_q8": 106.21, "pulse_ratio": 0.992, "exact": true},
+      "rag_copy":          {"b1_f16": 120.81, "b1_q8": 119.59, "b1_ratio": 0.990, "pulse_f16": 194.13, "pulse_q8": 196.31, "pulse_ratio": 1.011, "exact": true}
+    }
+  },
+  "w23_vs_w24_f16_zero_overhead_3pair_lfm2_ctx0": {
+    "code_edit":         {"b1_w23": 765.43, "b1_w24": 795.65, "b1_ratio": 1.039, "pulse_w23": 1753.22, "pulse_w24": 1901.42, "pulse_ratio": 1.085},
+    "json_repeat":       {"b1_w23": 776.58, "b1_w24": 787.26, "b1_ratio": 1.014, "pulse_w23": 1486.81, "pulse_w24": 1590.64, "pulse_ratio": 1.070},
+    "multi_branch_code": {"b1_w23": 763.83, "b1_w24": 758.35, "b1_ratio": 0.993, "pulse_w23": 3958.63, "pulse_w24": 3778.64, "pulse_ratio": 0.955},
+    "open_prose":        {"b1_w23": 798.56, "b1_w24": 796.64, "b1_ratio": 0.998, "pulse_w23": 781.87,  "pulse_w24": 780.30,  "pulse_ratio": 0.998},
+    "rag_copy":          {"b1_w23": 782.71, "b1_w24": 770.87, "b1_ratio": 0.985, "pulse_w23": 4765.59, "pulse_w24": 4721.02, "pulse_ratio": 0.991}
+  },
+  "engineering_findings": [
+    "LFM2 B=1 scales strongly with Q8_0 KV (1.042x @ 4K, 1.166x @ 16K, 1.261x @ 32K, 1.354x-1.377x @ 64K up to 305.69 tok/s).",
+    "LFM3 Q8_0 saves 765.8 MiB at 128K (-2,025.8 MiB / -71.9% KV vs W21 flat KV) at speed parity (1.001x-1.008x B=1 @ 16K-64K) because W22 SWA ring already shrank 5/11 layers to cap=2048 and scalar int8->f32 unpack offsets bandwidth gains on the remaining 6 full layers.",
+    "Next optimization angle for Wave 25: int8-Q dot / dp4a or fused 4-byte SIMD unpack for LFM3 Q8_0 decode & tree verify (where LFM2 Pulse was 0.946x-0.974x vs f16)."
+  ]
+}

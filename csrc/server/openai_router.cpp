@@ -46,6 +46,7 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         oss << "{\"status\":\"ok\",\"model\":" << json_escape_string(st.model_id)
             << ",\"max_ctx\":" << st.max_ctx
             << ",\"decode_mode\":" << json_escape_string(decode_mode_name(st.decode_mode))
+            << ",\"kv_type\":" << json_escape_string(st.kv_type)
             << ",\"prefix_cached_tokens\":" << st.cached_tokens.size()
             << ",\"prefix_hits\":" << st.prefix_hits
             << ",\"requests\":" << st.requests << "}";
