@@ -1486,26 +1486,60 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
 
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
+            const bool can_fuse_q = (M >= 16) && (hd == 64 || hd == 128) &&
+                                    (((reinterpret_cast<uintptr_t>(d_q64_) |
+                                       reinterpret_cast<uintptr_t>(lw.q_norm) |
+                                       reinterpret_cast<uintptr_t>(rope_lut)) & 15u) == 0u);
             if (kv_type_ == KvCacheType::Q8_0) {
-                ops::launch_qk_norm_rope_lut_kv_batch_q8(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
-                                                         lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
-                                                         base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
-                                                         lw.kv_cap, lw.kv_ring_mask);
-                if (!ops::launch_gqa_prefill_flash_q8_q8_1(d_q64_, lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
-                                                           lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
-                                                           n_q, n_kv, hd, swa_win, attn_scale, M, st,
-                                                           lw.kv_cap, lw.kv_ring_mask)) {
-                    return false;
+                const bool kv_al16 = (((reinterpret_cast<uintptr_t>(lw.k_cache_q8) |
+                                        reinterpret_cast<uintptr_t>(lw.v_cache_q8)) & 15u) == 0u);
+                if (can_fuse_q && kv_al16) {
+                    ops::launch_kv_norm_rope_lut_batch_q8(d_k64_, d_v64_, lw.k_norm, rope_lut,
+                                                          lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
+                                                          base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                                          lw.kv_cap, lw.kv_ring_mask);
+                    if (!ops::launch_gqa_prefill_flash_q8_q8_1(d_q64_, lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
+                                                               lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
+                                                               n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                               lw.kv_cap, lw.kv_ring_mask, lw.q_norm, rope_lut, eps)) {
+                        return false;
+                    }
+                } else {
+                    ops::launch_qk_norm_rope_lut_kv_batch_q8(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
+                                                             lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
+                                                             base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                                             lw.kv_cap, lw.kv_ring_mask);
+                    if (!ops::launch_gqa_prefill_flash_q8_q8_1(d_q64_, lw.k_cache_q8, lw.v_cache_q8, lw.k_scale, lw.v_scale,
+                                                               lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
+                                                               n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                               lw.kv_cap, lw.kv_ring_mask)) {
+                        return false;
+                    }
                 }
             } else {
-                ops::launch_qk_norm_rope_lut_kv_batch(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
-                                                      lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
-                                                      lw.kv_cap, lw.kv_ring_mask);
-                if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
-                                                            lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
-                                                            n_q, n_kv, hd, swa_win, attn_scale, M, st,
-                                                            lw.kv_cap, lw.kv_ring_mask)) {
-                    return false;
+                const bool kv_al16 = (((reinterpret_cast<uintptr_t>(lw.k_cache) |
+                                        reinterpret_cast<uintptr_t>(lw.v_cache)) & 15u) == 0u);
+                if (can_fuse_q && kv_al16) {
+                    ops::launch_kv_norm_rope_lut_batch(d_k64_, d_v64_, lw.k_norm, rope_lut,
+                                                       lw.k_cache, lw.v_cache, base_pos, max_ctx_,
+                                                       n_q, n_kv, hd, eps, M, st,
+                                                       lw.kv_cap, lw.kv_ring_mask);
+                    if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
+                                                                lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
+                                                                n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                                lw.kv_cap, lw.kv_ring_mask, lw.q_norm, rope_lut, eps)) {
+                        return false;
+                    }
+                } else {
+                    ops::launch_qk_norm_rope_lut_kv_batch(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
+                                                          lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                                          lw.kv_cap, lw.kv_ring_mask);
+                    if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
+                                                                lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
+                                                                n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                                lw.kv_cap, lw.kv_ring_mask)) {
+                        return false;
+                    }
                 }
             }
             if (!launch_tc_gemm(lw.wo, lw.wo_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;

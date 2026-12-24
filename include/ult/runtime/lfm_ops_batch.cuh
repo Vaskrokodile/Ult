@@ -230,6 +230,47 @@ void launch_qk_norm_rope_lut_kv_batch_q8(
     int             kv_ring_mask = 0
 );
 
+/* Wave 36: KV-only norm/RoPE cache write (skips Q when fused into FlashAttn TC Q-prologue). */
+void launch_kv_norm_rope_lut_batch(
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16,
+    const float*    k_norm,
+    const float2*   rope_lut,
+    uint16_t*       k_cache,
+    uint16_t*       v_cache,
+    int             base_pos,
+    int             max_ctx,
+    int             n_q,
+    int             n_kv,
+    int             hd,
+    float           eps,
+    int             M,
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
+);
+
+void launch_kv_norm_rope_lut_batch_q8(
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16,
+    const float*    k_norm,
+    const float2*   rope_lut,
+    int8_t*         k_cache_q8,
+    int8_t*         v_cache_q8,
+    uint16_t*       k_scale,
+    uint16_t*       v_scale,
+    int             base_pos,
+    int             max_ctx,
+    int             n_q,
+    int             n_kv,
+    int             hd,
+    float           eps,
+    int             M,
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
+);
+
 void launch_gqa_causal_batch_f16_q8_1(
     const uint16_t* q_bf16,
     const uint16_t* k_cache,
