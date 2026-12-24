@@ -5600,3 +5600,37 @@ void run_wave33_decode_tree_v9_exact_tests(int& pass, int& fail) {
     ok_sc = ok_sc && run_w33_shortconv_b1_fixed_exact_case(2048, 7);
     check_op(ok_sc, "wave33_shortconv_b1_fixed_l3_l7_exact", pass, fail);
 }
+
+/* ============================================================================
+ * Wave 34 (v0.2.35) Prefill V10 & Decode B=1 Wave-Tail Exactness Tests
+ * ============================================================================ */
+void run_wave34_prefill_v10_exact_tests(int& pass, int& fail) {
+    /* 1. 2-barrier Q4_K + K>=1024 128x128 unlock + branchless epilogue + odd tails */
+    bool ok_q4 = true;
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(2048, 3072, 1024, false);
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(2048, 1024, 1024, false);
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(512,  2048, 2048, false);
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(133,   135, 1024, false);
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(133,   135,  512, true);
+    /* 2. 2-barrier QKVG + K>=1024 128x128 unlock */
+    ok_q4 = ok_q4 && run_wave17_tc_qkv_gate_case(2048, 1024, 512, 0,  1024);
+    ok_q4 = ok_q4 && run_wave17_tc_qkv_gate_case(2048, 2048, 512, 16, 2048);
+    /* 3. SwiGLU BM=32/64/128 register-direct subwarp4 + hoisted w_gate + lean epilogue */
+    for (int M : {32, 64, 133, 256, 512}) {
+        ok_q4 = ok_q4 && run_wave17_tc_swiglu_case(M, 4608, 1024, false);
+        ok_q4 = ok_q4 && run_wave17_tc_swiglu_case(M, 7680, 2048, false);
+    }
+    /* 4. Q6_K_SoA 2-barrier half-split sm_ws[16][BN/2] + sub-pass relief */
+    for (int M : {32, 64, 133, 256}) {
+        ok_q4 = ok_q4 && run_wave17_tc_q6k_case(M, 1024, 1024, false);
+        ok_q4 = ok_q4 && run_wave17_tc_q6k_case(M, 2048, 2048, false);
+    }
+    /* 5. FlashAttn TC register-direct subwarp4 epilogue + Q8Kv raw XOR swizzle */
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 8, 64,  17,  0,   0,   false);
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 8, 64,  64,  0,   0,   true);
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 8, 64,  133, 64,  0,   true);
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 4, 128, 17,  0,   0,   false);
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 4, 128, 64,  0,   0,   true);
+    ok_q4 = ok_q4 && run_w31_flash_tc_gqa_case(16, 4, 128, 133, 256, 256, true);
+    check_op(ok_q4, "wave34_prefill_v10_two_barrier_and_k1024_128x128_exact", pass, fail);
+}

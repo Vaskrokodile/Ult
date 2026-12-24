@@ -331,3 +331,6 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.swiglu_128x128_subwarp4_transpose_and_align
 #print axioms Ult.Formal.SpeculativeTreeCascade.q6k_iadd3_unpack_equiv
 #print axioms Ult.Formal.SpeculativeTreeCascade.shortconv_b1_fixed_wrap_equiv
+#print axioms Ult.Formal.PrefillTcQuants.prefill_v10_two_barrier_smem_and_disjoint
+#print axioms Ult.Formal.PrefillTcQuants.div9_free_cp_async_step_bijection
+#print axioms Ult.Formal.PrefillTcQuants.flashattn_v10_subwarp4_no_smem_o_and_q8_raw_swizzle

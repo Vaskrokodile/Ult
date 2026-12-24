@@ -460,6 +460,18 @@ __device__ __forceinline__ int32_t q6_sub32_i8x4(uint32_t w) {
     return static_cast<int32_t>((w + 0x60606060u) ^ 0x80808080u);
 }
 
+/* Wave 33/34: Disjoint IADD3 + shift fold for Q6_K_SoA unpack (0-ULP identical to q6_sub32_i8x4). */
+template <int Pair, bool HighNib>
+__device__ __forceinline__ uint32_t q6_unpack_iadd3_sub32_i8x4(uint32_t ql, uint32_t qh) {
+    const uint32_t ql_m = HighNib ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+    uint32_t qh_m;
+    if constexpr (!HighNib && Pair == 0)      qh_m = (qh << 4) & 0x30303030u;
+    else if constexpr (!HighNib && Pair == 1) qh_m = (qh << 2) & 0x30303030u;
+    else if constexpr (HighNib && Pair == 0)  qh_m = qh & 0x30303030u;
+    else                                      qh_m = (qh >> 2) & 0x30303030u;
+    return (ql_m + qh_m + 0x60606060u) ^ 0x80808080u;
+}
+
 __device__ __forceinline__ float vecdot_q6_k_q8_1(
     const BlockQ6_K* __restrict__ blk,
     const BlockQ8_1* __restrict__ x_q8

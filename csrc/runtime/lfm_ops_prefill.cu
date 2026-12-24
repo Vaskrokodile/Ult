@@ -703,7 +703,6 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             alignas(16) int8_t   raw[kBkv][HD];
             alignas(16) uint16_t sc[kBkv];
         } q8;
-        alignas(16) float o[kBq][HD];
     } smem_u;
 
     const int qh     = static_cast<int>(blockIdx.x);
@@ -807,13 +806,14 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     };
 
     constexpr int kRawU4Row   = HD / 16;
+    constexpr int kRawMask    = kRawU4Row - 1;
     constexpr int kRawStageU4 = kBkv * kRawU4Row;
     auto stage_q8_raw = [&](const uint4* src_q8_u4, const uint16_t* src_sc, int t_start) {
         const int tlen = min(kBkv, seq_len_hi - t_start);
         for (int idx = tid; idx < kRawStageU4; idx += kThreads) {
             const int tk  = idx / kRawU4Row;
             const int c16 = idx - tk * kRawU4Row;
-            uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[tk]) + c16;
+            uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[tk]) + (c16 ^ (tk & kRawMask));
             if (tk < tlen) {
                 const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
                 const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * static_cast<size_t>(kRawU4Row) + c16;
@@ -840,7 +840,7 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
         for (int idx = tid; idx < kRawStageU4; idx += kThreads) {
             const int tk  = idx / kRawU4Row;
             const int c16 = idx - tk * kRawU4Row;
-            const uint4 r = reinterpret_cast<const uint4*>(smem_u.q8.raw[tk])[c16];
+            const uint4 r = reinterpret_cast<const uint4*>(smem_u.q8.raw[tk])[c16 ^ (tk & kRawMask)];
             const uint16_t sc_u = smem_u.q8.sc[tk];
             uint4* dst_base = reinterpret_cast<uint4*>(smem_u.q8.fp16[tk]);
             dst_base[swiz_c4(tk, c16 * 2 + 0)] = kv_q8_unpack_h2x4(r.x, r.y, sc_u);
@@ -1139,27 +1139,25 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
         }
         const float mult0 = inv_l0 * g0;
         const float mult1 = inv_l1 * g1;
-        const int ml0 = m_loc_base + group_id;
-        const int ml1 = ml0 + 8;
+        /* Wave 34: Register-direct subwarp4 MMA epilogue (0 SMEM writes/reads, 0 syncwarp, STG.32). */
+        constexpr int n_q8_head = HD >> 5; /* 2 or 4 */
+        const size_t q8_r0 = (static_cast<size_t>(r0_m) * static_cast<size_t>(n_q) + static_cast<size_t>(qh)) * static_cast<size_t>(n_q8_head);
+        const size_t q8_r1 = (static_cast<size_t>(r1_m) * static_cast<size_t>(n_q) + static_cast<size_t>(qh)) * static_cast<size_t>(n_q8_head);
 #pragma unroll
-        for (int dt = 0; dt < kDTiles; ++dt) {
-            const int c0 = dt * 8 + tid_in_grp * 2;
-            smem_u.o[ml0][c0 + 0] = o_acc[dt][0] * mult0;
-            smem_u.o[ml0][c0 + 1] = o_acc[dt][1] * mult0;
-            smem_u.o[ml1][c0 + 0] = o_acc[dt][2] * mult1;
-            smem_u.o[ml1][c0 + 1] = o_acc[dt][3] * mult1;
-        }
-        __syncwarp();
-        constexpr int n_q8_head = HD >> 5;
-        for (int r = 0; r < 16; ++r) {
-            const int mg = m_warp + r;
-            if (mg < M) {
-                const size_t q8_base = (static_cast<size_t>(mg) * static_cast<size_t>(n_q) + static_cast<size_t>(qh)) * static_cast<size_t>(n_q8_head);
+        for (int sb = 0; sb < n_q8_head; ++sb) {
+            float v0[8], v1[8];
 #pragma unroll
-                for (int sb = 0; sb < n_q8_head; ++sb) {
-                    ult::quant::warp_quantize_q8_1_prefill(smem_u.o[m_loc_base + r][sb * 32 + lid], lid, out_q8 + q8_base + sb);
-                }
+            for (int k = 0; k < 4; ++k) {
+                const int dt = sb * 4 + k;
+                v0[k * 2 + 0] = o_acc[dt][0] * mult0;
+                v0[k * 2 + 1] = o_acc[dt][1] * mult0;
+                v1[k * 2 + 0] = o_acc[dt][2] * mult1;
+                v1[k * 2 + 1] = o_acc[dt][3] * mult1;
             }
+            ult::quant::subwarp4_quantize_q8_1_vec8_mma_prefill(
+                v0, tid_in_grp, r0_m < M, out_q8 + q8_r0 + sb);
+            ult::quant::subwarp4_quantize_q8_1_vec8_mma_prefill(
+                v1, tid_in_grp, r1_m < M, out_q8 + q8_r1 + sb);
         }
     }
 }
