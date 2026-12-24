@@ -213,8 +213,9 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8(
 
     if (active) {
         if (sub_lane == 0) {
-            dst_blk->d_f16 = ult::f32_to_f16(d);
-            dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
+            const uint32_t ds = static_cast<uint32_t>(ult::f32_to_f16(d)) |
+                                (static_cast<uint32_t>(ult::f32_to_f16(d * static_cast<float>(q_sum))) << 16);
+            *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = ds;
         }
         const uint32_t p0 = pack_i8x4(q[0], q[1], q[2], q[3]);
         const uint32_t p1 = pack_i8x4(q[4], q[5], q[6], q[7]);

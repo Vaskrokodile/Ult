@@ -190,6 +190,21 @@ __device__ __forceinline__ float u6_to_f32_magic(uint32_t u) {
     return __uint_as_float(0x4B000000u | u) - 8388608.0f;
 }
 
+/* Wave 29: 0-ULP bit-exact Q6_K zero-I2F fused-FMA magic (s_v in [-128..127], |d_i32| <= 65,536 < 2^22).
+ * neg_fs_c = -(fs * 12582912.0f) is exact (|3*s_v| <= 384 < 2^9); |s_v * d_i32| <= 2^23 < 2^24. */
+__device__ __forceinline__ float q6k_s8_to_f32_magic(int32_t s_v) {
+    return __uint_as_float(0x4B400000u + static_cast<uint32_t>(s_v)) - 12582912.0f;
+}
+
+__device__ __forceinline__ float q6k_mul_i32_magic(float fs, float neg_fs_c, int32_t d_i32) {
+    return fmaf(fs, __uint_as_float(0x4B400000u + static_cast<uint32_t>(d_i32)), neg_fs_c);
+}
+
+__device__ __forceinline__ int32_t q6k_sc_u4_get(const uint4& sc4, int idx) {
+    const uint32_t w = (idx < 4) ? sc4.x : ((idx < 8) ? sc4.y : ((idx < 12) ? sc4.z : sc4.w));
+    return static_cast<int32_t>(static_cast<int8_t>((w >> ((idx & 3) * 8)) & 0xFFu));
+}
+
 /* Evaluates ALL 4 chunks c=0..3 from 1x-loaded TcbQ4kWarpSmem (bit-exact vs B=1 DP4A!). */
 __device__ __forceinline__ void q4k_tile8_mma_4c(
     const TcbQ4kWarpSmem&         sm,
@@ -297,9 +312,9 @@ __device__ __forceinline__ void load_q6k_tile8_warp(
     const int gr_qh = n_base + r_qh;
     if (gr_qh < out_features) {
         const uint8_t* rp = weights_soa + static_cast<size_t>(gr_qh) * row_stride;
-        sm.qh[r_qh][u_qh] = ldg_u4_stream(rp + n_blocks * 128 + b * 64 + u_qh * 16);
+        sm.qh[r_qh][u_qh ^ (r_qh >> 1)] = ldg_u4_stream(rp + n_blocks * 128 + b * 64 + u_qh * 16);
     } else {
-        sm.qh[r_qh][u_qh] = make_uint4(0u, 0u, 0u, 0u);
+        sm.qh[r_qh][u_qh ^ (r_qh >> 1)] = make_uint4(0u, 0u, 0u, 0u);
     }
     if (lane < 8) {
         const int gr = n_base + lane;
@@ -335,8 +350,8 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
     const bool ok1 = (n_base + c1_loc < out_features);
     const float db0 = ok0 ? ult::f16_to_f32(sm.d[c0_loc]) : 0.0f;
     const float db1 = ok1 ? ult::f16_to_f32(sm.d[c1_loc]) : 0.0f;
-    const int8_t* sb0 = reinterpret_cast<const int8_t*>(&sm.sc[c0_loc]);
-    const int8_t* sb1 = reinterpret_cast<const int8_t*>(&sm.sc[c1_loc]);
+    const uint4 sc0_u4 = ok0 ? sm.sc[c0_loc] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 sc1_u4 = ok1 ? sm.sc[c1_loc] : make_uint4(0u, 0u, 0u, 0u);
     const int m0 = group_id;
     const int m1 = group_id + 8;
     const int32_t c_zero[4] = {0, 0, 0, 0};
@@ -348,7 +363,7 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
         const int qb  = (b << 3) + n * 4;
         const uint32_t ql0_v = reinterpret_cast<const uint32_t*>(&sm.ql[group_id][(n * 4 + sub) ^ group_id])[tid_in_grp];
         const uint32_t ql1_v = reinterpret_cast<const uint32_t*>(&sm.ql[group_id][(n * 4 + 2 + sub) ^ group_id])[tid_in_grp];
-        const uint32_t qh_v  = reinterpret_cast<const uint32_t*>(&sm.qh[group_id][n * 2 + sub])[tid_in_grp];
+        const uint32_t qh_v  = reinterpret_cast<const uint32_t*>(&sm.qh[group_id][(n * 2 + sub) ^ (group_id >> 1)])[tid_in_grp];
         const int sc_off = n * 8 + sub;
         float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
 #pragma unroll
@@ -373,18 +388,26 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
             const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
             int32_t d_i32[4];
             safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
-            const int32_t s0_v = static_cast<int32_t>(sb0[sc_off + 2 * g]);
-            const int32_t s1_v = static_cast<int32_t>(sb1[sc_off + 2 * g]);
+            const int32_t s0_v = q6k_sc_u4_get(sc0_u4, sc_off + 2 * g);
+            const int32_t s1_v = q6k_sc_u4_get(sc1_u4, sc_off + 2 * g);
+            const float fs0 = q6k_s8_to_f32_magic(s0_v);
+            const float fs1 = q6k_s8_to_f32_magic(s1_v);
+            const float nfs0 = -(fs0 * 12582912.0f);
+            const float nfs1 = -(fs1 * 12582912.0f);
+            const float p0 = q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);
+            const float p1 = q6k_mul_i32_magic(fs1, nfs1, d_i32[1]);
+            const float p2 = q6k_mul_i32_magic(fs0, nfs0, d_i32[2]);
+            const float p3 = q6k_mul_i32_magic(fs1, nfs1, d_i32[3]);
             if (g == 0) {
-                ss0 = da0 * static_cast<float>(s0_v * d_i32[0]);
-                ss1 = da0 * static_cast<float>(s1_v * d_i32[1]);
-                ss2 = da1 * static_cast<float>(s0_v * d_i32[2]);
-                ss3 = da1 * static_cast<float>(s1_v * d_i32[3]);
+                ss0 = da0 * p0;
+                ss1 = da0 * p1;
+                ss2 = da1 * p2;
+                ss3 = da1 * p3;
             } else {
-                ss0 = fmaf(da0, static_cast<float>(s0_v * d_i32[0]), ss0);
-                ss1 = fmaf(da0, static_cast<float>(s1_v * d_i32[1]), ss1);
-                ss2 = fmaf(da1, static_cast<float>(s0_v * d_i32[2]), ss2);
-                ss3 = fmaf(da1, static_cast<float>(s1_v * d_i32[3]), ss3);
+                ss0 = fmaf(da0, p0, ss0);
+                ss1 = fmaf(da0, p1, ss1);
+                ss2 = fmaf(da1, p2, ss2);
+                ss3 = fmaf(da1, p3, ss3);
             }
         }
         if (is_first) {

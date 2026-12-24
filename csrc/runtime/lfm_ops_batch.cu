@@ -1,4 +1,5 @@
 #include "ult/runtime/lfm_ops_batch.cuh"
+#include "ult/runtime/fused_norm_vec8.cuh"
 
 #include "ult/core/ult_math.cuh"
 #include "ult/quant/ggml_vecdotq.cuh"
@@ -2241,12 +2242,28 @@ void launch_rmsnorm_f32w_q8_1_batch(const uint16_t* x, const float* w, BlockQ8_1
 
 void launch_res_rmsnorm_f32w_q8_1_batch(const uint16_t* a, const uint16_t* b, const float* w,
                                         uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, int M, cudaStream_t s) {
+    if (n == 2048 && fused_norm_vec8_aligned16(a, b, nullptr, w, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<2048, false><<<M, 256, 0, s>>>(a, b, nullptr, w, out_res, out_q8, eps);
+        return;
+    }
+    if (n == 1024 && fused_norm_vec8_aligned16(a, b, nullptr, w, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<1024, false><<<M, 128, 0, s>>>(a, b, nullptr, w, out_res, out_q8, eps);
+        return;
+    }
     fused_norm_res_rmsnorm_q8_1_batch_kernel<true, false><<<M, 256, 0, s>>>(a, b, nullptr, w, out_res, out_q8, n, eps);
 }
 
 void launch_postnorm_res_rmsnorm_f32w_q8_1_batch(const uint16_t* a, const uint16_t* b, const float* w_post,
                                                  const float* w_next, uint16_t* out_res, BlockQ8_1* out_q8,
                                                  int n, float eps, int M, cudaStream_t s) {
+    if (n == 2048 && fused_norm_vec8_aligned16(a, b, w_post, w_next, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<2048, true><<<M, 256, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, eps);
+        return;
+    }
+    if (n == 1024 && fused_norm_vec8_aligned16(a, b, w_post, w_next, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<1024, true><<<M, 128, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, eps);
+        return;
+    }
     fused_norm_res_rmsnorm_q8_1_batch_kernel<true, true><<<M, 256, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, n, eps);
 }
 
