@@ -314,10 +314,10 @@ void gqa_prefill_flash_f16_q8_1_kernel(
                         const size_t sc_off = kv_tok_base + static_cast<size_t>(ts);
                         const uint2 qk = __ldg(k_q8_u2 + off);
                         const uint2 qv = __ldg(v_q8_u2 + off);
-                        const float ksc = ult::f16_to_f32(__ldg(k_scale_f16 + sc_off));
-                        const float vsc = ult::f16_to_f32(__ldg(v_scale_f16 + sc_off));
-                        reinterpret_cast<uint4*>(smem_u.kv.k[tk])[c4] = kv_q8_unpack_h2x4(qk.x, qk.y, ksc);
-                        reinterpret_cast<uint4*>(smem_u.kv.v[tk])[c4] = kv_q8_unpack_h2x4(qv.x, qv.y, vsc);
+                        const uint16_t ksc_u = __ldg(k_scale_f16 + sc_off);
+                        const uint16_t vsc_u = __ldg(v_scale_f16 + sc_off);
+                        reinterpret_cast<uint4*>(smem_u.kv.k[tk])[c4] = kv_q8_unpack_h2x4(qk.x, qk.y, ksc_u);
+                        reinterpret_cast<uint4*>(smem_u.kv.v[tk])[c4] = kv_q8_unpack_h2x4(qv.x, qv.y, vsc_u);
                     }
                 }
             } else {
@@ -654,8 +654,8 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
 #endif
                 } else {
                     const uint2 qv = __ldg(src_q8_u2 + off);
-                    const float sc = ult::f16_to_f32(__ldg(src_sc + kv_tok_base + static_cast<size_t>(ts)));
-                    *dst = kv_q8_unpack_h2x4(qv.x, qv.y, sc);
+                    const uint16_t sc_u = __ldg(src_sc + kv_tok_base + static_cast<size_t>(ts));
+                    *dst = kv_q8_unpack_h2x4(qv.x, qv.y, sc_u);
                 }
             } else {
                 *dst = make_uint4(0u, 0u, 0u, 0u);

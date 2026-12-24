@@ -289,3 +289,8 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.flash_tc_hd128_xor_swizzle_3cta_sm86
 #print axioms Ult.Formal.PrefillTcQuants.swiglu_4barrier_prescale_overlap_hazard_free
 #print axioms Ult.Formal.PrefillTcQuants.swiglu_kswz4_bijective_and_l2_fit_m1024
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_dp4a_dot_int32_and_magic_f32_exact_bound
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_fp16_magic_0x6400_scaled_unpack_exact
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_redux_s32_dot_order_invariant
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_log2_softmax_scale_monotone_and_boundary
+#print axioms Ult.Formal.AttentionAndSpeculative.q8_wave25_smem_occupancy_sm86
