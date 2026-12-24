@@ -323,3 +323,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.wg2_swa_ring_and_parallel_epilogue_smem_fit
 #print axioms Ult.Formal.SpeculativeTreeCascade.shortconv_tree_l7_unified_smem_exact
 #print axioms Ult.Formal.SpeculativeTreeCascade.commit_tree_conv_tail_overwrite_equiv
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_rewind_no_clobber_iff
+#print axioms Ult.Formal.AttentionAndSpeculative.pulse_v5_b1_event_slot_disjoint
+#print axioms Ult.Formal.ServerAndPrefixCache.conv_ckpt_ring_phase_exact
+#print axioms Ult.Formal.ServerAndPrefixCache.eos_overshoot_replay_state_exact
+#print axioms Ult.Formal.ServerAndPrefixCache.sampler_minp_log_threshold_monotone

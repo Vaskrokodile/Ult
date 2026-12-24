@@ -48,7 +48,10 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
             << ",\"decode_mode\":" << json_escape_string(decode_mode_name(st.decode_mode))
             << ",\"kv_type\":" << json_escape_string(st.kv_type)
             << ",\"prefix_cached_tokens\":" << st.cached_tokens.size()
+            << ",\"prefix_checkpoints\":" << st.conv_ckpts.entries.size()
             << ",\"prefix_hits\":" << st.prefix_hits
+            << ",\"prefix_rewinds\":" << st.prefix_rewinds
+            << ",\"eos_recoveries\":" << st.eos_recoveries
             << ",\"requests\":" << st.requests << "}";
         HttpResponse r; r.status = 200; r.body = oss.str(); return r;
     }
@@ -142,45 +145,78 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
         return json_error(400, "Prompt exceeds max_ctx");
     }
 
-    /* Exact safe prefix-cache reuse (ShortConv-safe: only reuse when prompt strictly extends cached state!). */
+    /* Arbitrary-LCP ShortConv-checkpoint prefix cache reuse (exact SWA ring-wrap invariant). */
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = st.runner.config().bos_id;
     size_t reused = 0;
     const bool need_first_logits = (scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f);
+    auto on_ckpt = [&](int, const ult::runtime::ConvCheckpoint& ck) {
+        st.conv_ckpts.push_or_replace(ck);
+    };
     auto run_prefill_exact = [&](const std::vector<int32_t>& seq) -> int32_t {
-        if (need_first_logits && !seq.empty()) {
-            /* Ensure d_logits_ (single-token buffer) is populated for the final prompt token. */
+        if (seq.empty()) return st.runner.config().bos_id;
+        const bool tc_ok = (seq.size() > 4 &&
+                            st.runner.position() + static_cast<int>(seq.size()) <= st.max_ctx &&
+                            (st.runner.config().head_dim == 64 || st.runner.config().head_dim == 128));
+        if (need_first_logits && !tc_ok) {
+            /* Ensure d_logits_ (single-token buffer) is populated for short prompts (<= 4 tokens). */
             if (seq.size() > 1) {
                 std::vector<int32_t> head(seq.begin(), seq.end() - 1);
-                st.runner.prefill(head);
+                st.runner.prefill(head, on_ckpt);
             }
             return st.runner.step_token(seq.back(), true);
         }
-        return st.runner.prefill(seq);
+        return st.runner.prefill(seq, on_ckpt);
     };
-    if (!st.runner.state_dirty() && !st.cached_tokens.empty() &&
-        st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
-        const size_t lcp = compute_lcp(st.cached_tokens, prompt_ids);
-        if (lcp == st.cached_tokens.size() && lcp < prompt_ids.size()) {
-            reused = lcp;
+
+    const size_t lcp = (!st.cached_tokens.empty()) ? compute_lcp(st.cached_tokens, prompt_ids) : 0;
+    const size_t max_reuse = (lcp == prompt_ids.size()) ? ((lcp > 0) ? (lcp - 1) : 0) : lcp;
+    if (!st.runner.state_dirty() && !st.runner.cuda_error() && !st.cached_tokens.empty() &&
+        max_reuse == st.cached_tokens.size() &&
+        st.runner.position() == static_cast<int>(max_reuse) &&
+        max_reuse < prompt_ids.size()) {
+        /* Fast zero-restore strict monotonic extension. */
+        reused = max_reuse;
+        ++st.prefix_hits;
+        const std::vector<int32_t> tail(prompt_ids.begin() + static_cast<std::ptrdiff_t>(reused), prompt_ids.end());
+        next_tok = run_prefill_exact(tail);
+    } else if (!st.runner.cuda_error() && !st.cached_tokens.empty() && max_reuse > 0) {
+        const auto* best = st.conv_ckpts.find_best_if(static_cast<int>(max_reuse), [&](int p) {
+            return st.runner.can_rewind_kv_to(p);
+        });
+        if (best && st.runner.restore_conv_checkpoint(*best)) {
+            reused = static_cast<size_t>(best->pos);
             ++st.prefix_hits;
-            const std::vector<int32_t> tail(prompt_ids.begin() + static_cast<std::ptrdiff_t>(lcp), prompt_ids.end());
+            ++st.prefix_rewinds;
+            st.conv_ckpts.truncate_after(best->pos);
+            st.cached_tokens.resize(reused);
+            const std::vector<int32_t> tail(prompt_ids.begin() + static_cast<std::ptrdiff_t>(reused), prompt_ids.end());
             next_tok = run_prefill_exact(tail);
         } else {
             st.runner.reset_state();
+            st.conv_ckpts.clear();
+            st.cached_tokens.clear();
             next_tok = run_prefill_exact(prompt_ids);
         }
     } else {
         st.runner.reset_state();
+        st.conv_ckpts.clear();
+        st.cached_tokens.clear();
         next_tok = run_prefill_exact(prompt_ids);
     }
     const auto t_prefill = std::chrono::steady_clock::now();
     const double ttft_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
 
-    if (st.runner.position() == static_cast<int>(prompt_ids.size())) {
+    if (!st.runner.state_dirty() && !st.runner.cuda_error() &&
+        st.runner.position() == static_cast<int>(prompt_ids.size())) {
         st.cached_tokens = prompt_ids;
+        ult::runtime::ConvCheckpoint pck;
+        if (st.runner.capture_conv_checkpoint(pck)) {
+            st.conv_ckpts.push_or_replace(std::move(pck));
+        }
     } else {
         st.cached_tokens.clear();
+        st.conv_ckpts.clear();
     }
     const int32_t eos = st.runner.config().eos_id;
     const int avail = std::max(0, st.max_ctx - 1 - st.runner.position());
@@ -188,7 +224,6 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
 
     ult::runtime::Utf8StreamDecoder utf8;
     ult::runtime::Sampler sampler(scfg);
-    std::vector<float> logits;
     std::string full_text;
     std::vector<int32_t> recent = prompt_ids;
     int completion_tokens = 0;
@@ -220,8 +255,12 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
     bool client_ok = true;
     const char* finish_reason = "length";
     int32_t cur = next_tok;
-    if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
-        cur = sampler.sample(logits, recent);
+    if (scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) {
+        const uint16_t* bf16_logits = nullptr;
+        int vocab = 0;
+        if (st.runner.get_logits_bf16_pinned(bf16_logits, vocab)) {
+            cur = sampler.sample_bf16(bf16_logits, vocab, recent);
+        }
     }
     const bool use_fast = can_use_fast_greedy_decode(scfg.temperature, scfg.repeat_penalty, req_mode);
     const char* active_mode_name = use_fast ? decode_mode_name(req_mode) : "sync";
@@ -246,18 +285,26 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
                 return true;
             };
             int32_t ret_tok = eos;
+            bool eos_rec = false;
             if (req_mode == DecodeMode::Pulse) {
                 ret_tok = st.runner.generate_spec_pulse(prompt_ids, cur, limit, emitted_ids, &pstats, on_tok);
             } else {
-                ret_tok = st.runner.generate_greedy_async(cur, limit, emitted_ids, stream ? 4 : 16, on_tok);
+                ret_tok = st.runner.generate_greedy_async(cur, limit, emitted_ids, stream ? 4 : 16, on_tok,
+                                                          nullptr, nullptr, &eos_rec);
+                if (eos_rec) ++st.eos_recoveries;
             }
             finish_reason = resolve_finish_reason(completion_tokens, limit, ret_tok, eos);
-            if (!st.runner.state_dirty() && client_ok &&
+            if (!st.runner.state_dirty() && !st.runner.cuda_error() && client_ok &&
                 st.runner.position() == static_cast<int>(prompt_ids.size() + emitted_ids.size())) {
                 st.cached_tokens = prompt_ids;
                 st.cached_tokens.insert(st.cached_tokens.end(), emitted_ids.begin(), emitted_ids.end());
-            } else {
+                ult::runtime::ConvCheckpoint cck;
+                if (st.runner.capture_conv_checkpoint(cck)) {
+                    st.conv_ckpts.push_or_replace(std::move(cck));
+                }
+            } else if (st.runner.state_dirty() || st.runner.cuda_error()) {
                 st.cached_tokens.clear();
+                st.conv_ckpts.clear();
             }
         }
     } else {
@@ -271,16 +318,30 @@ HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req
                 if (!emit_sse(piece, nullptr)) { client_ok = false; break; }
             }
             if (i + 1 >= limit) { finish_reason = "length"; break; }
-            int32_t nxt = st.runner.step_token(cur, true);
-            if (!st.cached_tokens.empty()) st.cached_tokens.push_back(cur);
-            if ((scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) && st.runner.get_logits_f32(logits)) {
-                cur = sampler.sample(logits, recent);
+            if (scfg.temperature > 0.0f || scfg.repeat_penalty != 1.0f) {
+                const uint16_t* bf16_logits = nullptr;
+                int vocab = 0;
+                if (!st.runner.step_token_logits_bf16(cur, bf16_logits, vocab, true)) {
+                    break;
+                }
+                if (!st.cached_tokens.empty()) st.cached_tokens.push_back(cur);
+                cur = sampler.sample_bf16(bf16_logits, vocab, recent);
             } else {
-                cur = nxt;
+                const int32_t step_in = cur;
+                cur = st.runner.step_token(step_in, true);
+                if (!st.cached_tokens.empty()) st.cached_tokens.push_back(step_in);
             }
         }
-        if (st.runner.state_dirty() || !client_ok) {
+        if (!st.runner.state_dirty() && !st.runner.cuda_error() && client_ok &&
+            !st.cached_tokens.empty() &&
+            st.cached_tokens.size() == static_cast<size_t>(st.runner.position())) {
+            ult::runtime::ConvCheckpoint cck;
+            if (st.runner.capture_conv_checkpoint(cck)) {
+                st.conv_ckpts.push_or_replace(std::move(cck));
+            }
+        } else if (st.runner.state_dirty() || st.runner.cuda_error() || !client_ok) {
             st.cached_tokens.clear();
+            st.conv_ckpts.clear();
         }
     }
     const auto t_dec1 = std::chrono::steady_clock::now();

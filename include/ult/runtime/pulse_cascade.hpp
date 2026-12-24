@@ -52,6 +52,7 @@ public:
     int  choose_verify_width(int max_allowed_nodes, int best_match_n) const;
     bool in_skip_cooldown() const { return skip_budget_m4_ > 0; }
     int  skip_budget() const { return skip_budget_m4_; }
+    int  consec_miss_m4() const { return consec_miss_m4_; }
     void update_telemetry(int M, int accepted_total, double step_ms, int step_count = 1);
 
     /* Builds an optimal valid speculative tree using priority best-first multi-depth expansion.

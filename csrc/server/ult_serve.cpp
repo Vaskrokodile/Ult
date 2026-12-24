@@ -80,7 +80,10 @@ int main(int argc, char** argv) {
         0,
         0,
         decode_mode,
-        ult::runtime::kv_cache_type_name(runner.kv_type())
+        ult::runtime::kv_cache_type_name(runner.kv_type()),
+        {},
+        0,
+        0
     };
     std::fprintf(stderr, "[ult_serve] Ready: model=%s max_ctx=%d decode_mode=%s kv_type=%s\n",
                  model_id.c_str(), max_ctx, ult::server::decode_mode_name(decode_mode),

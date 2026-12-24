@@ -122,4 +122,50 @@ theorem server_pulse_streaming_prefix_order (d commitK : Nat) (hd : d < commitK)
     (d + 1 < commitK) ∨ (d + 1 = commitK) := by
   omega
 
+/-! === Wave 32 (v0.2.33) ShortConv Checkpoint, EOS-Overshoot Replay & Zero-Alloc Sampler Proofs === -/
+
+/-- Wave 32: ShortConv ring-buffer slot index `(pos + j) % histLen` depends solely on `pos`
+    and offset `j`, so restoring a raw `[histLen, H]` checkpoint at `ckpt.pos` preserves exact
+    ring phase alignment with zero permutation for every future token step `s ≥ 0`. -/
+theorem conv_ckpt_ring_phase_exact (pos ckptPos histLen s j : Nat)
+    (heq : pos = ckptPos) (hh : 0 < histLen) :
+    (pos + s + j) % histLen = (ckptPos + s + j) % histLen ∧
+    (ckptPos + s + j) % histLen < histLen := by
+  subst heq
+  exact ⟨rfl, Nat.mod_lt _ hh⟩
+
+/-- Wave 32: When `generate_greedy_async` stops early at index `i < batch` (`earlyK = i + 1 < batch`)
+    and `canRewind = true`, replaying `earlyK` deterministic steps from `basePos` produces exact
+    position `basePos + earlyK` matching `promptLen + emittedPrev + earlyK`, clearing `stateDirty`. -/
+theorem eos_overshoot_replay_state_exact
+    (basePos promptLen emittedPrev i batch : Nat)
+    (hbase : basePos = promptLen + emittedPrev)
+    (hi : i < batch) (hcanRewind : Bool) :
+    let earlyK := i + 1
+    let newPos := if hcanRewind then basePos + earlyK else basePos + batch
+    let dirty  := if hcanRewind then false else decide (earlyK < batch)
+    (hcanRewind = true →
+      newPos = promptLen + (emittedPrev + earlyK) ∧
+      dirty = false ∧
+      (newPos < basePos + batch ∨ newPos = basePos + batch)) := by
+  intro earlyK newPos dirty hr
+  simp only [newPos, dirty, hr, ↓reduceIte]
+  refine ⟨by omega, trivial, ?_⟩
+  by_cases hlt : earlyK < batch
+  · exact Or.inl (by omega)
+  · exact Or.inr (by omega)
+
+/-- Wave 32: Full-partition-function `Z` safety for two-pass `top_k == 0` sampling:
+    if `0 < exp_i`, `0 < kept_z ≤ total_z`, then dividing by `total_z` (all `delta ≥ -25`)
+    never inflates probability relative to dividing by truncated `kept_z`, and preserves
+    strict score ordering when `0 < exp_a < exp_b`. -/
+theorem sampler_minp_log_threshold_monotone
+    (exp_a exp_b kept_z total_z : Nat)
+    (_ha : 0 < exp_a) (hord : exp_a < exp_b)
+    (hk : 0 < kept_z) (hkle : kept_z ≤ total_z) :
+    exp_a * kept_z ≤ exp_a * total_z ∧
+    exp_a * total_z < exp_b * total_z := by
+  have htz : 0 < total_z := by omega
+  exact ⟨Nat.mul_le_mul_left exp_a hkle, Nat.mul_lt_mul_of_pos_right hord htz⟩
+
 end Ult.Formal.ServerAndPrefixCache

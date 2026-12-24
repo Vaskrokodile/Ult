@@ -224,6 +224,9 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     SOCKET s = static_cast<SOCKET>(sock_handle);
     DWORD to = static_cast<DWORD>(cfg_.recv_timeout_ms);
     ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    int nodelay = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.recv_timeout_ms);
 
     std::string buf;
@@ -311,13 +314,18 @@ void HttpServer::serve_client(uintptr_t sock_handle) {
     bool sse_started = false;
     StreamWriteFn write_fn = [&](const char* data, size_t len) -> bool {
         if (!sse_started) {
+            std::string pkt;
             const std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
                 "Cache-Control: no-cache\r\n" + cors_hdr +
                 "Connection: close\r\n\r\n";
-            if (!send_all(s, sse_hdr.data(), sse_hdr.size())) return false;
+            pkt.reserve(sse_hdr.size() + len);
+            pkt.append(sse_hdr);
+            if (data && len > 0) pkt.append(data, len);
+            if (!send_all(s, pkt.data(), pkt.size())) return false;
             sse_started = true;
+            return true;
         }
         return send_all(s, data, len);
     };
