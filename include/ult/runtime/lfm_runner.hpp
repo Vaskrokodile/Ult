@@ -50,8 +50,10 @@ struct LayerWeightsGpu {
     void*     wgate = nullptr; GgmlType wgate_t = GgmlType::Q4_K; /* LFM3 optional */
     float*    q_norm = nullptr;
     float*    k_norm = nullptr;
-    uint16_t* k_cache = nullptr; /* FP16 head-major [n_kv, max_ctx, head_dim] */
+    uint16_t* k_cache = nullptr; /* FP16 head-major [n_kv, kv_cap, head_dim] (ring when kv_ring_mask != 0) */
     uint16_t* v_cache = nullptr;
+    int       kv_cap = 0;
+    int       kv_ring_mask = 0;
 
     /* FFN SwiGLU weights */
     void*     ffn_gate = nullptr; GgmlType fg_t = GgmlType::Q4_K;
@@ -197,6 +199,8 @@ private:
     uint16_t** d_k_cache_ptrs_    = nullptr;
     uint16_t** d_v_cache_ptrs_    = nullptr;
     int32_t*   d_n_kv_arr_        = nullptr;
+    int32_t*   d_kv_cap_arr_      = nullptr;
+    int32_t*   d_kv_mask_arr_     = nullptr;
     int        n_conv_layers_     = 0;
     int        n_attn_layers_     = 0;
     int        max_n_kv_          = 0;

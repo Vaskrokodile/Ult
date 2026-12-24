@@ -477,6 +477,10 @@ void shortconv_gated_q8_1_ring_kernel(
     ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + blk);
 }
 
+__device__ __forceinline__ int kv_ring_slot(int t, int ring_mask) {
+    return ring_mask ? (t & ring_mask) : t;
+}
+
 /* 4. Per-head F32-weight RMSNorm + Precomputed NEOX RoPE LUT + FP16 KV write.
  * Zero powf(), zero __sincosf() at decode time! */
 __global__ __launch_bounds__(32, 16)
@@ -494,7 +498,9 @@ void qk_norm_rope_lut_kv_write_kernel(
     int                          n_q,
     int                          n_kv,
     int                          head_dim,
-    float                        eps
+    float                        eps,
+    int                          kv_cap,
+    int                          kv_ring_mask
 ) {
     if (head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
     const int pos = *d_pos;
@@ -540,10 +546,12 @@ void qk_norm_rope_lut_kv_write_kernel(
         } else {
             const int kv = h - n_q;
             if (kv >= n_kv) return;
+            const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+            const int slot = kv_ring_slot(pos, kv_ring_mask);
             const uint16_t* kh = k_bf16 + kv * head_dim;
             const uint16_t* vh = v_bf16 + kv * head_dim;
-            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
-            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+            uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * stride_kv + slot) * head_dim;
+            uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * stride_kv + slot) * head_dim;
 
             const float k0 = ult::bf16_to_f32(__ldg(kh + tid));
             const float k1 = ult::bf16_to_f32(__ldg(kh + tid + half));
@@ -601,10 +609,12 @@ void qk_norm_rope_lut_kv_write_kernel(
     } else {
         const int kv = h - n_q;
         if (kv >= n_kv) return;
+        const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+        const int slot = kv_ring_slot(pos, kv_ring_mask);
         const uint16_t* kh = k_bf16 + kv * head_dim;
         const uint16_t* vh = v_bf16 + kv * head_dim;
-        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
-        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + pos) * head_dim;
+        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * stride_kv + slot) * head_dim;
+        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * stride_kv + slot) * head_dim;
 
         float sq = 0.0f;
         for (int i = tid; i < head_dim; i += 32) {
@@ -678,7 +688,9 @@ void gqa_splitk_f16_stage1_fast_kernel(
     int                          n_q,
     int                          n_kv,
     int                          swa_window,
-    float                        scale
+    float                        scale,
+    int                          kv_cap,
+    int                          kv_ring_mask
 ) {
     static_assert((HD == 64 && G == 2) || (HD == 128 && G == 4), "Unsupported B=1 fast GQA template");
     constexpr int kParts    = (HD == 64) ? 16 : 8;
@@ -731,7 +743,8 @@ void gqa_splitk_f16_stage1_fast_kernel(
     }
 
     const bool single_split = (active == 1);
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(HD);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(HD);
     const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
     const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
 
@@ -751,7 +764,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
         float o3[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
 
         for (int t = lo + wid; t < hi; t += 8) {
-            const size_t u2_off = static_cast<size_t>(t) * 32u + lid;
+            const size_t u2_off = static_cast<size_t>(kv_ring_slot(t, kv_ring_mask)) * 32u + lid;
             const uint2 ku = __ldg(k_u2 + u2_off);
             const uint2 vu = __ldg(v_u2 + u2_off);
             const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -859,7 +872,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
 #pragma unroll 2
         for (; t_base + 1 < hi; t_base += 16) {
             const int t = t_base + sub;
-            const size_t u2_off = static_cast<size_t>(t) * 16u + sl;
+            const size_t u2_off = static_cast<size_t>(kv_ring_slot(t, kv_ring_mask)) * 16u + sl;
             const uint2 ku = __ldg(k_u2 + u2_off);
             const uint2 vu = __ldg(v_u2 + u2_off);
             const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -905,7 +918,7 @@ void gqa_splitk_f16_stage1_fast_kernel(
             float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
             float vx0 = 0.0f, vy0 = 0.0f, vx1 = 0.0f, vy1 = 0.0f;
             if (valid) {
-                const size_t u2_off = static_cast<size_t>(t) * 16u + sl;
+                const size_t u2_off = static_cast<size_t>(kv_ring_slot(t, kv_ring_mask)) * 16u + sl;
                 const uint2 ku = __ldg(k_u2 + u2_off);
                 const uint2 vu = __ldg(v_u2 + u2_off);
                 const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -1008,7 +1021,9 @@ void gqa_splitk_f16_shared_stage1_kernel(
     int                          n_kv,
     int                          head_dim,
     int                          swa_window,
-    float                        scale
+    float                        scale,
+    int                          kv_cap,
+    int                          kv_ring_mask
 ) {
     __shared__ alignas(16) float s_q[128];
     __shared__ alignas(16) float s_acc[8][128]; /* 4,096 B */
@@ -1056,7 +1071,8 @@ void gqa_splitk_f16_shared_stage1_kernel(
         return;
     }
 
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(head_dim);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(head_dim);
 
     /* Generic fallback for any other (hd, G) configuration (head-major KV). */
     const int d0 = lid, d1 = lid + 32, d2 = lid + 64, d3 = lid + 96;
@@ -1069,7 +1085,7 @@ void gqa_splitk_f16_shared_stage1_kernel(
         float m_val = -FLT_MAX, l_val = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
         for (int t = lo + wid; t < hi; t += 8) {
-            const size_t off = kv_head_base + static_cast<size_t>(t) * static_cast<size_t>(head_dim);
+            const size_t off = kv_head_base + static_cast<size_t>(kv_ring_slot(t, kv_ring_mask)) * static_cast<size_t>(head_dim);
             const uint16_t* kp = k_cache_f16 + off;
             const uint16_t* vp = v_cache_f16 + off;
             float dot = 0.0f;
@@ -2013,10 +2029,10 @@ void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float
     if (H <= 0 || (H & 31) != 0) return;
     shortconv_gated_q8_1_ring_kernel<<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H, L);
 }
-void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s) {
-    qk_norm_rope_lut_kv_write_kernel<<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, d_pos, max_ctx, n_q, n_kv, hd, eps);
+void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s, int kv_cap, int kv_ring_mask) {
+    qk_norm_rope_lut_kv_write_kernel<<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, d_pos, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
 }
-void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s) {
+void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {
     if (max_ctx <= 0 || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || hd <= 0 || hd > 128 || (hd & 31) != 0) return;
     const int launch_splits = (n_kv == 8) ? 14 : kMaxAttnSplits;
     const int stage2_threads = (hd >> 5) * 32;
@@ -2024,17 +2040,17 @@ void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uin
     const int G = n_q / n_kv;
     if (kv_u2_aligned && hd == 64 && G == 2) {
         gqa_splitk_f16_stage1_fast_kernel<64, 2><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale);
+            q, kc, vc, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
             part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
     } else if (kv_u2_aligned && hd == 128 && G == 4) {
         gqa_splitk_f16_stage1_fast_kernel<128, 4><<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale);
+            q, kc, vc, gate, out_q8, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
         gqa_splitk_f16_stage2_q8_1_kernel<true><<<n_q, stage2_threads, 0, s>>>(
             part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
     } else {
         gqa_splitk_f16_shared_stage1_kernel<<<dim3(n_kv, launch_splits), 256, 0, s>>>(
-            q, kc, vc, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale);
+            q, kc, vc, part_acc, part_m, part_l, d_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, kv_cap, kv_ring_mask);
         gqa_splitk_f16_stage2_q8_1_kernel<false><<<n_q, stage2_threads, 0, s>>>(
             part_acc, part_m, part_l, gate, out_q8, d_pos, max_ctx, n_q, n_kv, hd, swa_window);
     }

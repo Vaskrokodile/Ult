@@ -274,7 +274,9 @@ void qk_norm_rope_tree_kv_kernel(
     int                                n_q,
     int                                n_kv,
     int                                head_dim,
-    float                              eps
+    float                              eps,
+    int                                kv_cap,
+    int                                kv_ring_mask
 ) {
     if (head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) return;
     const int m        = static_cast<int>(blockIdx.y);
@@ -344,10 +346,12 @@ void qk_norm_rope_tree_kv_kernel(
     } else {
         const int kv = h - n_q;
         if (kv >= n_kv) return;
+        const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+        const int ring_slot = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
         const uint16_t* kh = k_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
         const uint16_t* vh = v_bf16 + (static_cast<size_t>(m) * n_kv + kv) * head_dim;
-        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
-        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * max_ctx + slot_pos) * head_dim;
+        uint16_t* kd = k_cache_f16 + (static_cast<size_t>(kv) * stride_kv + ring_slot) * head_dim;
+        uint16_t* vd = v_cache_f16 + (static_cast<size_t>(kv) * stride_kv + ring_slot) * head_dim;
 
         if (head_dim == 128) {
             const float x0 = ult::bf16_to_f32(__ldg(kh + tid));
@@ -463,7 +467,9 @@ void gqa_tree_f16_q8_1_kernel(
     int                                n_kv,
     int                                swa_window,
     float                              scale,
-    int                                M
+    int                                M,
+    int                                kv_cap,
+    int                                kv_ring_mask
 ) {
     static_assert(HD == 64 || HD == 128, "Tree GQA supports HD in {64, 128}");
     constexpr int kParts = (HD == 64) ? 16 : 8;
@@ -501,7 +507,8 @@ void gqa_tree_f16_q8_1_kernel(
     }
     __syncthreads();
 
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(HD);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(HD);
     const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
     const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
 
@@ -521,7 +528,8 @@ void gqa_tree_f16_q8_1_kernel(
                 const int slot_pos = (t < base_pos)
                     ? t
                     : (base_pos + static_cast<int>(d_meta->path_slot[m][t - base_pos]));
-                const size_t u2_off = static_cast<size_t>(slot_pos) * kU2Row + lid;
+                const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lid;
                 const uint2 ku = __ldg(k_u2 + u2_off);
                 const uint2 vu = __ldg(v_u2 + u2_off);
                 const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -590,7 +598,8 @@ void gqa_tree_f16_q8_1_kernel(
                     const int slot_pos = (t < base_pos)
                         ? t
                         : (base_pos + static_cast<int>(d_meta->path_slot[m][t - base_pos]));
-                    const size_t u2_off = static_cast<size_t>(slot_pos) * kU2Row + sl;
+                    const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                    const size_t u2_off = static_cast<size_t>(rs) * kU2Row + sl;
                     const uint2 ku = __ldg(k_u2 + u2_off);
                     const uint2 vu = __ldg(v_u2 + u2_off);
                     const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
@@ -712,7 +721,9 @@ void commit_tree_kv_kernel(
     const DeviceTreeMeta* __restrict__ d_meta,
     int                                max_ctx,
     int                                n_kv,
-    int                                hd
+    int                                hd,
+    int                                kv_cap,
+    int                                kv_ring_mask
 ) {
     const int base_pos = d_meta->base_pos;
     const int accept_k = d_meta->accept_k;
@@ -721,15 +732,18 @@ void commit_tree_kv_kernel(
     if (idx >= row_elems) return;
     const int kvh  = idx / hd;
     const int d_in = idx - kvh * hd;
-    const size_t head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
     for (int d = 0; d < accept_k; ++d) {
         const int node = d_meta->win_path[d];
         if (node == d || node < 0 || node >= kMaxTreeNodes) continue;
         const int dst_pos = base_pos + d;
         const int src_pos = base_pos + node;
         if (dst_pos >= 0 && dst_pos < max_ctx && src_pos >= 0 && src_pos < max_ctx) {
-            const size_t dst_off = head_base + static_cast<size_t>(dst_pos) * static_cast<size_t>(hd);
-            const size_t src_off = head_base + static_cast<size_t>(src_pos) * static_cast<size_t>(hd);
+            const int dst_slot = kv_ring_mask ? (dst_pos & kv_ring_mask) : dst_pos;
+            const int src_slot = kv_ring_mask ? (src_pos & kv_ring_mask) : src_pos;
+            const size_t dst_off = head_base + static_cast<size_t>(dst_slot) * static_cast<size_t>(hd);
+            const size_t src_off = head_base + static_cast<size_t>(src_slot) * static_cast<size_t>(hd);
             k_cache[dst_off] = k_cache[src_off];
             v_cache[dst_off] = v_cache[src_off];
         }
@@ -812,11 +826,13 @@ void launch_qk_norm_rope_tree_kv(
     int                   hd,
     float                 eps,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
 ) {
     const int gx = (n_q + n_kv + 7) / 8;
     qk_norm_rope_tree_kv_kernel<<<dim3(gx, M), 256, 0, s>>>(
-        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache, d_meta, max_ctx, n_q, n_kv, hd, eps);
+        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_lut, k_cache, v_cache, d_meta, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
 }
 
 bool launch_gqa_tree_f16_q8_1(
@@ -833,18 +849,20 @@ bool launch_gqa_tree_f16_q8_1(
     int                   swa_window,
     float                 scale,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
 ) {
     if (M <= 0 || n_q <= 0 || n_kv <= 0) return false;
     if (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) != 0u) return false;
     if (hd == 64) {
         gqa_tree_f16_q8_1_kernel<64><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M);
+            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     } else if (hd == 128) {
         enable_max_smem_carveout_once_t<0>(reinterpret_cast<const void*>(&gqa_tree_f16_q8_1_kernel<128>));
         gqa_tree_f16_q8_1_kernel<128><<<dim3(n_q, M), 256, 0, s>>>(
-            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M);
+            q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     }
     return false;
@@ -877,7 +895,9 @@ void gqa_tree_splitk_stage1_kernel(
     int                                n_kv,
     int                                swa_window,
     float                              scale,
-    int                                M
+    int                                M,
+    int                                kv_cap,
+    int                                kv_ring_mask
 ) {
     static_assert((HD == 64 || HD == 128) && (G % 2) == 0 && G * MT <= 16, "Invalid Stage 1 config");
     constexpr int kParts  = (HD == 64) ? 16 : 8;
@@ -1007,7 +1027,8 @@ void gqa_tree_splitk_stage1_kernel(
     }
     __syncthreads();
 
-    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(HD);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(HD);
     const uint2* k_u2 = reinterpret_cast<const uint2*>(k_cache_f16 + kv_head_base);
     const uint2* v_u2 = reinterpret_cast<const uint2*>(v_cache_f16 + kv_head_base);
 
@@ -1092,7 +1113,8 @@ void gqa_tree_splitk_stage1_kernel(
             const int t = t_base + sub;
             float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
             float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
-            const size_t u2_off = static_cast<size_t>(t) * kU2Row + lane_u2;
+            const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+            const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
             unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
@@ -1110,7 +1132,8 @@ void gqa_tree_splitk_stage1_kernel(
             const bool t_in_prefix = (t < base_pos);
             uint2 pku = make_uint2(0u, 0u), pvu = make_uint2(0u, 0u);
             if (t_in_prefix && t < c_hi_max) {
-                const size_t u2_off = static_cast<size_t>(t) * kU2Row + lane_u2;
+                const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
                 pku = __ldg(k_u2 + u2_off);
                 pvu = __ldg(v_u2 + u2_off);
             }
@@ -1121,7 +1144,8 @@ void gqa_tree_splitk_stage1_kernel(
                     uint2 ku = pku, vu = pvu;
                     if (valid && !t_in_prefix) {
                         const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
-                        const size_t u2_off = static_cast<size_t>(slot_pos) * kU2Row + lane_u2;
+                        const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                        const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
                         ku = __ldg(k_u2 + u2_off);
                         vu = __ldg(v_u2 + u2_off);
                     }
@@ -1148,7 +1172,8 @@ void gqa_tree_splitk_stage1_kernel(
             const int t_ld  = t_ld_base + tok_off;
             uint2 ku = make_uint2(0u, 0u), vu = make_uint2(0u, 0u);
             if (t_ld >= 0 && t_ld < shared_end_max) {
-                const size_t off = static_cast<size_t>(t_ld) * kU2Row + col;
+                const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
+                const size_t off = static_cast<size_t>(ts) * kU2Row + col;
                 ku = __ldg(k_u2 + off);
                 vu = __ldg(v_u2 + off);
             }
@@ -1204,7 +1229,8 @@ void gqa_tree_splitk_stage1_kernel(
                     float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
                     if (valid) {
                         const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
-                        const size_t u2_off = static_cast<size_t>(slot_pos) * kU2Row + lane_u2;
+                        const int rs = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                        const size_t u2_off = static_cast<size_t>(rs) * kU2Row + lane_u2;
                         unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                     }
 #pragma unroll
@@ -1409,11 +1435,13 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     int                   swa_window,
     float                 scale,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
 ) {
     if (M <= 0 || n_q <= 0 || n_kv <= 0 || max_splits < kTreeMaxAttnSplits || !part_acc || !part_m || !part_l) {
         return launch_gqa_tree_f16_q8_1(q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta,
-                                        max_ctx, n_q, n_kv, hd, swa_window, scale, M, s);
+                                        max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
     }
     if (((reinterpret_cast<uintptr_t>(k_cache) | reinterpret_cast<uintptr_t>(v_cache)) & 7u) != 0u) return false;
     const int launch_splits = (n_kv == 8) ? 14 : kTreeMaxAttnSplits;
@@ -1421,12 +1449,12 @@ bool launch_gqa_tree_splitk_f16_q8_1(
         if (M <= 4) {
             gqa_tree_splitk_stage1_kernel<64, 2, 4><<<dim3(1, n_kv, launch_splits), 256, 0, s>>>(
                 q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
-                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         } else {
             const int mz = (M + 7) / 8;
             gqa_tree_splitk_stage1_kernel<64, 2, 8><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
                 q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
-                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
+                max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
         gqa_tree_splitk_stage2_q8_1_kernel<64><<<dim3(n_q, M), 64, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
@@ -1436,13 +1464,13 @@ bool launch_gqa_tree_splitk_f16_q8_1(
         const int mz = (M + 3) / 4;
         gqa_tree_splitk_stage1_kernel<128, 4, 4><<<dim3(mz, n_kv, launch_splits), 256, 0, s>>>(
             q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
-            max_ctx, max_splits, n_q, n_kv, swa_window, scale, M);
+            max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
     }
     return launch_gqa_tree_f16_q8_1(q_bf16, k_cache, v_cache, attn_gate_bf16, out_q8, d_meta,
-                                    max_ctx, n_q, n_kv, hd, swa_window, scale, M, s);
+                                    max_ctx, n_q, n_kv, hd, swa_window, scale, M, s, kv_cap, kv_ring_mask);
 }
 
 void launch_commit_tree_conv(
@@ -1464,11 +1492,13 @@ void launch_commit_tree_kv(
     int                   max_ctx,
     int                   n_kv,
     int                   hd,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap,
+    int                   kv_ring_mask
 ) {
     const int row_elems = n_kv * hd;
     const int gx = (row_elems + 127) / 128;
-    commit_tree_kv_kernel<<<gx, 128, 0, s>>>(k_cache, v_cache, d_meta, max_ctx, n_kv, hd);
+    commit_tree_kv_kernel<<<gx, 128, 0, s>>>(k_cache, v_cache, d_meta, max_ctx, n_kv, hd, kv_cap, kv_ring_mask);
 }
 
 /* 7. Fused Multi-Layer Commit Kernels (1 CUDA-Graph node for ALL conv/attn layers + GPU *d_pos update). */
@@ -1518,6 +1548,8 @@ void commit_tree_kv_all_kernel(
     uint16_t* const*        __restrict__ k_ptrs,
     uint16_t* const*        __restrict__ v_ptrs,
     const int32_t*          __restrict__ n_kv_arr,
+    const int32_t*          __restrict__ kv_cap_arr,
+    const int32_t*          __restrict__ kv_mask_arr,
     const DeviceCommitMeta* __restrict__ d_cmeta,
     int                                  n_attn,
     int                                  max_ctx,
@@ -1527,6 +1559,9 @@ void commit_tree_kv_all_kernel(
     const int a = static_cast<int>(blockIdx.y);
     if (a >= n_attn) return;
     const int n_kv = n_kv_arr[a];
+    const int kv_cap = kv_cap_arr ? kv_cap_arr[a] : max_ctx;
+    const int kv_mask = kv_mask_arr ? kv_mask_arr[a] : 0;
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
     const int row_elems = n_kv * hd;
     const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     if (idx >= row_elems) return;
@@ -1539,15 +1574,17 @@ void commit_tree_kv_all_kernel(
     if (k_lim <= 0) return;
     const int kvh  = idx / hd;
     const int d_in = idx - kvh * hd;
-    const size_t head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
+    const size_t head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(hd) + static_cast<size_t>(d_in);
     for (int d = 0; d < k_lim; ++d) {
         const int node = d_cmeta->win_path[d];
         if (node == d || node < 0 || node >= kMaxTreeNodes) continue;
         const int dst_pos = base_pos + d;
         const int src_pos = base_pos + node;
         if (dst_pos >= 0 && dst_pos < max_ctx && src_pos >= 0 && src_pos < max_ctx) {
-            const size_t dst_off = head_base + static_cast<size_t>(dst_pos) * static_cast<size_t>(hd);
-            const size_t src_off = head_base + static_cast<size_t>(src_pos) * static_cast<size_t>(hd);
+            const int dst_slot = kv_mask ? (dst_pos & kv_mask) : dst_pos;
+            const int src_slot = kv_mask ? (src_pos & kv_mask) : src_pos;
+            const size_t dst_off = head_base + static_cast<size_t>(dst_slot) * static_cast<size_t>(hd);
+            const size_t src_off = head_base + static_cast<size_t>(src_slot) * static_cast<size_t>(hd);
             k_cache[dst_off] = k_cache[src_off];
             v_cache[dst_off] = v_cache[src_off];
         }
@@ -1582,12 +1619,14 @@ void launch_commit_tree_kv_all(
     int                     max_ctx,
     int                     max_n_kv,
     int                     hd,
-    cudaStream_t            s
+    cudaStream_t            s,
+    const int32_t*          d_kv_cap_arr,
+    const int32_t*          d_kv_mask_arr
 ) {
     if (n_attn <= 0 || max_n_kv <= 0 || hd <= 0) return;
     const int gx = (max_n_kv * hd + 127) / 128;
     commit_tree_kv_all_kernel<<<dim3(gx, n_attn), 128, 0, s>>>(
-        d_k_ptrs, d_v_ptrs, d_n_kv_arr, d_cmeta, n_attn, max_ctx, hd);
+        d_k_ptrs, d_v_ptrs, d_n_kv_arr, d_kv_cap_arr, d_kv_mask_arr, d_cmeta, n_attn, max_ctx, hd);
 }
 
 } /* namespace ult::runtime::ops */

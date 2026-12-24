@@ -188,7 +188,9 @@ void launch_qk_norm_rope_lut_kv_batch(
     int             hd,
     float           eps,
     int             M,
-    cudaStream_t    s
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
 );
 
 void launch_gqa_causal_batch_f16_q8_1(
@@ -205,7 +207,9 @@ void launch_gqa_causal_batch_f16_q8_1(
     int             swa_window,
     float           scale,
     int             M,
-    cudaStream_t    s
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
 );
 
 void launch_argmax_bf16_batch(

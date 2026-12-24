@@ -100,6 +100,11 @@ import Formal
 #print axioms Ult.Formal.AttentionAndSpeculative.gqa_group_partition_bijection
 #print axioms Ult.Formal.AttentionAndSpeculative.gqa_persistent_bid_split_bijection
 #print axioms Ult.Formal.AttentionAndSpeculative.splitk_active_chunks_cover_and_disjoint
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_cap_pow2_mask_eq_mod
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_prefill_window_no_alias
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_tree_verify_no_alias
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_commit_ascending_alias_free
+#print axioms Ult.Formal.AttentionAndSpeculative.swa_ring_lfm3_vram_savings_128k
 
 #print axioms Ult.Formal.CubinAbiAndBounds.ult_mega_op_size_and_alignment
 #print axioms Ult.Formal.CubinAbiAndBounds.grid_ceil_covers
