@@ -334,3 +334,6 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.prefill_v10_two_barrier_smem_and_disjoint
 #print axioms Ult.Formal.PrefillTcQuants.div9_free_cp_async_step_bijection
 #print axioms Ult.Formal.PrefillTcQuants.flashattn_v10_subwarp4_no_smem_o_and_q8_raw_swizzle
+#print axioms Ult.Formal.SpeculativeTreeCascade.tcb_m16_q4k_swiglu_smem_and_frag_bijection
+#print axioms Ult.Formal.SpeculativeTreeCascade.wg2_3stage_swa_smem_and_ring_disjoint
+#print axioms Ult.Formal.SpeculativeTreeCascade.q4k_tcb_m16_butterfly_block_perm

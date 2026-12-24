@@ -1088,4 +1088,60 @@ theorem shortconv_b1_fixed_wrap_equiv (H cur k pos : Nat)
   · have h := Nat.and_two_pow_sub_one_eq_mod pos 1
     simp [h]
 
+/-! === Wave 35 (v0.2.36) s_a_qs TC-B Q4_K/SwiGLU M=16 & wg2 3-Stage SWA Theorems === -/
+
+/-- Wave 35: Exact SMEM occupancy budgets for `s_a_qs`-staged TC-B Q4_K/SwiGLU M=16
+    (`SmallK` 4 CTAs/SM, `!SmallK` 2 CTAs/SM incl. `s_gate_save[8][128]` inside `101,376 B`)
+    and bijective `(g, t)` fragment indexing for `s_a_qs[qb][ln]`. -/
+theorem tcb_m16_q4k_swiglu_smem_and_frag_bijection
+    (g1 g2 : Fin 8) (t1 t2 : Fin 4) :
+    let sm_small := 32 * 32 * 16 + 32 * 8 * 8 + 4 * 1152
+    let sm_q4_big := 64 * 32 * 16 + 64 * 8 * 8 + 8 * 1152
+    let sm_sw_big := sm_q4_big + 8 * 128 * 4
+    let s_out_16_big := 16 * 64 * 4
+    sm_small = 23040 ∧ 4 * sm_small ≤ 101376 ∧
+    sm_q4_big = 46080 ∧ 2 * sm_q4_big ≤ 101376 ∧
+    sm_sw_big = 50176 ∧ 2 * sm_sw_big ≤ 101376 ∧
+    s_out_16_big ≤ 8 * 1152 ∧
+    (g1.val * 4 + t1.val < 32) ∧
+    (g1.val * 4 + t1.val = g2.val * 4 + t2.val → g1 = g2 ∧ t1 = t2) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by omega, ?_⟩
+  intro h
+  exact ⟨Fin.ext (by omega), Fin.ext (by omega)⟩
+
+/-- Wave 35: All 4 `IsSwa=true` 3-stage `wg2` SMEM configs fit strictly under `49,152 B`
+    (48 KiB default SMEM, zero carveout), and `buf0 = iter % 3`, `buf1 = (iter + 1) % 3`,
+    `buf2 = (iter + 2) % 3` are pairwise disjoint with `shift + off < 2 * kTile`. -/
+theorem wg2_3stage_swa_smem_and_ring_disjoint (iter kTile shift off : Nat)
+    (hk : kTile = 16 ∨ kTile = 32 ∨ kTile = 64)
+    (hsh : shift < kTile) (hoff : off < kTile) :
+    let swa_64_f16  := 2 * 16 * 16 * 16 + 2 * 3 * 32 * 8 * 16
+    let swa_64_q8   := 2 * 16 * 68      + 2 * 3 * 64 * 4 * 16 + 2 * 3 * 64 * 2
+    let swa_128_f16 := 2 * 16 * 32 * 16 + 2 * 3 * 16 * 16 * 16
+    let swa_128_q8  := 2 * 16 * 132     + 2 * 3 * 32 * 8 * 16 + 2 * 3 * 32 * 2
+    let b0 := iter % 3
+    let b1 := (iter + 1) % 3
+    let b2 := (iter + 2) % 3
+    swa_64_f16 ≤ 49152 ∧ swa_64_q8 ≤ 49152 ∧
+    swa_128_f16 ≤ 49152 ∧ swa_128_q8 ≤ 49152 ∧
+    b0 ≠ b1 ∧ b1 ≠ b2 ∧ b0 ≠ b2 ∧
+    (shift + off < 2 * kTile) := by
+  refine ⟨by decide, by decide, by decide, by decide, by omega, by omega, by omega, ?_⟩
+  rcases hk with rfl | rfl | rfl <;> omega
+
+/-- Wave 35: Exact Q4_K TC-B M=16 butterfly block permutations cover `[0..4)` (`SmallK`)
+    and `[0..8)` (`!SmallK`) bijectively with B=1 XOR-butterfly pair distance preserved. -/
+theorem q4k_tcb_m16_butterfly_block_perm :
+    let p4 : Fin 4 → Nat := fun i =>
+      match i.val with | 0 => 0 | 1 => 2 | 2 => 1 | _ => 3
+    let p8 : Fin 8 → Nat := fun i =>
+      match i.val with | 0 => 0 | 1 => 4 | 2 => 2 | 3 => 6 | 4 => 1 | 5 => 5 | 6 => 3 | _ => 7
+    (∀ i : Fin 4, p4 i < 4) ∧ (∀ i j : Fin 4, p4 i = p4 j → i = j) ∧
+    (∀ i : Fin 8, p8 i < 8) ∧ (∀ i j : Fin 8, p8 i = p8 j → i = j) ∧
+    (p8 ⟨0, by omega⟩ ^^^ p8 ⟨1, by omega⟩ = 4) ∧
+    (p8 ⟨2, by omega⟩ ^^^ p8 ⟨3, by omega⟩ = 4) ∧
+    (p8 ⟨4, by omega⟩ ^^^ p8 ⟨5, by omega⟩ = 4) ∧
+    (p8 ⟨6, by omega⟩ ^^^ p8 ⟨7, by omega⟩ = 4) := by
+  decide
+
 end Ult.Formal.SpeculativeTreeCascade
