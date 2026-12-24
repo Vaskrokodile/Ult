@@ -945,4 +945,39 @@ theorem flashattn_v10_subwarp4_no_smem_o_and_q8_raw_swizzle
   · intro h
     refine ⟨Fin.ext ?_, Fin.ext ?_, Fin.ext ?_⟩ <;> omega
 
+/-! === Wave 36 (v0.2.37) Fused FlashAttn Q-Prologue & KV-Only Norm/RoPE === -/
+
+/-- Wave 36: Fused HD=128 FlashAttn Q-prologue `swiz_c4(ml, lid/4) * 4 + (lid%4)` is
+    bijective over the 32 shared-memory 32-bit banks (zero bank conflicts per warp),
+    for both the low half (`c4 = lid/4`) and high half (`c4 = 8 + lid/4`). -/
+theorem flash_tc_v11_fused_q_prologue_bank_free (ml : Fin 64) (l1 l2 : Fin 32) :
+    let swiz := fun (r c : Nat) => c ^^^ (r % 8)
+    let b_lo := fun (l : Nat) => (swiz ml.val (l / 4) * 4 + (l % 4)) % 32
+    let b_hi := fun (l : Nat) => (swiz ml.val (8 + l / 4) * 4 + (l % 4)) % 32
+    (b_lo l1.val = b_lo l2.val → l1 = l2) ∧
+    (b_hi l1.val = b_hi l2.val → l1 = l2) := by
+  intro swiz b_lo b_hi
+  have hlo : ∀ r : Fin 8, ∀ a b : Fin 32,
+      (((a.val / 4) ^^^ r.val) * 4 + a.val % 4) % 32 =
+      (((b.val / 4) ^^^ r.val) * 4 + b.val % 4) % 32 → a = b := by decide
+  have hhi : ∀ r : Fin 8, ∀ a b : Fin 32,
+      (((8 + a.val / 4) ^^^ r.val) * 4 + a.val % 4) % 32 =
+      (((8 + b.val / 4) ^^^ r.val) * 4 + b.val % 4) % 32 → a = b := by decide
+  exact ⟨hlo ⟨ml.val % 8, Nat.mod_lt _ (by omega)⟩ l1 l2,
+         hhi ⟨ml.val % 8, Nat.mod_lt _ (by omega)⟩ l1 l2⟩
+
+/-- Wave 36: KV-only norm/RoPE cuts per-token CTAs 5x on LFM3 (`n_q=16, n_kv=4`: `5 -> 1`)
+    and 3x on LFM2 (`n_q=16, n_kv=8`: `6 -> 2`), and eliminates `176 MiB` (`LFM3`) /
+    `48 MiB` (`LFM2`) Q global R+W traffic per `pp2048` chunk. -/
+theorem kv_only_norm_rope_cta_reduction_and_traffic :
+    let lfm3_old := (16 + 4 + 3) / 4
+    let lfm3_new := (4 + 3) / 4
+    let lfm2_old := (16 + 8 + 3) / 4
+    let lfm2_new := (8 + 3) / 4
+    let lfm3_q_rw_mib := (11 * 2048 * 16 * 128 * 2 * 2) / (1024 * 1024)
+    let lfm2_q_rw_mib := (6 * 2048 * 16 * 64 * 2 * 2) / (1024 * 1024)
+    lfm3_old = 5 ∧ lfm3_new = 1 ∧ lfm2_old = 6 ∧ lfm2_new = 2 ∧
+    lfm3_q_rw_mib = 176 ∧ lfm2_q_rw_mib = 48 := by
+  decide
+
 end Ult.Formal.PrefillTcQuants

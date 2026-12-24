@@ -75,7 +75,10 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     int             M,
     cudaStream_t    s,
     int             kv_cap = 0,
-    int             kv_ring_mask = 0
+    int             kv_ring_mask = 0,
+    const float*    q_norm_w = nullptr,
+    const float2*   rope_lut = nullptr,
+    float           norm_eps = 1e-5f
 );
 
 bool launch_gqa_prefill_flash_q8_q8_1(
@@ -96,7 +99,10 @@ bool launch_gqa_prefill_flash_q8_q8_1(
     int             M,
     cudaStream_t    s,
     int             kv_cap = 0,
-    int             kv_ring_mask = 0
+    int             kv_ring_mask = 0,
+    const float*    q_norm_w = nullptr,
+    const float2*   rope_lut = nullptr,
+    float           norm_eps = 1e-5f
 );
 
 } /* namespace ult::runtime::ops */

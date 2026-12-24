@@ -355,7 +355,10 @@ void gqa_prefill_flash_f16_q8_1_kernel(
     float                        scale,
     int                          M,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    const float*    __restrict__ q_norm_w = nullptr,
+    const float2*   __restrict__ rope_lut = nullptr,
+    float                        norm_eps = 1e-5f
 ) {
     static_assert(HD == 64 || HD == 128, "Flash prefill GQA supports HD in {64, 128}");
     constexpr int kBq         = 8;
@@ -675,7 +678,10 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     float                        scale,
     int                          M,
     int                          kv_cap,
-    int                          kv_ring_mask
+    int                          kv_ring_mask,
+    const float*    __restrict__ q_norm_w = nullptr,
+    const float2*   __restrict__ rope_lut = nullptr,
+    float                        norm_eps = 1e-5f
 ) {
     static_assert(HD == 64 || HD == 128, "TC FlashAttention supports HD in {64, 128}");
     static_assert(kBq == 32 || kBq == 64, "TC FlashAttention supports kBq in {32, 64}");
@@ -747,25 +753,80 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const int t1_s = (r1_m < M && swa_window > 0 && seq1 > swa_window) ? (seq1 - swa_window) : 0;
 
     /* Wave 28 (Prefill V7): Vectorized uint4 Q staging -> preload into registers qa[kKTiles][4] ONCE
-     * so smem_u.q_init is completely freed for KV (enabling HD=128 kBkv=64 in exact 32,768 B). */
+     * so smem_u.q_init is completely freed for KV (enabling HD=128 kBkv=64 in exact 32,768 B).
+     * Wave 36: Optional fused Q-RMSNorm + NEOX RoPE in Q-prologue (eliminates 176 MiB/pp2048 on LFM3). */
     const float q_scale_log2e = scale * 1.4426950408889634f;
-    constexpr int kQU4Total = kBq * kU4Row;
-    for (int idx = tid; idx < kQU4Total; idx += kThreads) {
-        const int ml = idx / kU4Row;
-        const int c4 = idx - ml * kU4Row;
-        const int mg = m_base + ml;
-        uint4* dst = reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, c4);
-        if (mg < M) {
-            const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD) + c4);
-            auto cvt_pair = [&](uint32_t pair) -> uint32_t {
-                const float f0 = ult::bf16_to_f32(static_cast<uint16_t>(pair & 0xFFFFu)) * q_scale_log2e;
-                const float f1 = ult::bf16_to_f32(static_cast<uint16_t>(pair >> 16)) * q_scale_log2e;
-                const __half2 h2 = __floats2half2_rn(f0, f1);
-                return *reinterpret_cast<const uint32_t*>(&h2);
-            };
-            *dst = make_uint4(cvt_pair(qv.x), cvt_pair(qv.y), cvt_pair(qv.z), cvt_pair(qv.w));
-        } else {
-            *dst = make_uint4(0u, 0u, 0u, 0u);
+    if (q_norm_w != nullptr && rope_lut != nullptr) {
+        constexpr int kWarps = kBq / 16;
+        constexpr int kHalf  = HD >> 1;
+        for (int ml = wid; ml < kBq; ml += kWarps) {
+            const int mg = m_base + ml;
+            if (mg < M) {
+                const int pos = base_pos + mg;
+                const uint16_t* qh_p = q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD;
+                const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(kHalf);
+                if constexpr (HD == 128) {
+                    const int i0 = lid * 2;
+                    const uint32_t q_lo = __ldg(reinterpret_cast<const uint32_t*>(qh_p + i0));
+                    const uint32_t q_hi = __ldg(reinterpret_cast<const uint32_t*>(qh_p + 64 + i0));
+                    const float q0 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo & 0xFFFFu));
+                    const float q1 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo >> 16));
+                    const float q2 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi & 0xFFFFu));
+                    const float q3 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi >> 16));
+                    float sq = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv  = rsqrtf(fmaf(sq, 1.0f / 128.0f, norm_eps)) * q_scale_log2e;
+                    const float2 w_lo = __ldg(reinterpret_cast<const float2*>(q_norm_w + i0));
+                    const float2 w_hi = __ldg(reinterpret_cast<const float2*>(q_norm_w + 64 + i0));
+                    const float4 cs   = __ldg(reinterpret_cast<const float4*>(cs_row) + lid);
+                    const float x0 = q0 * inv * w_lo.x;
+                    const float x2 = q2 * inv * w_hi.x;
+                    const float x1 = q1 * inv * w_lo.y;
+                    const float x3 = q3 * inv * w_hi.y;
+                    const __half2 h_lo = __floats2half2_rn(fmaf(x0, cs.x, -x2 * cs.y), fmaf(x1, cs.z, -x3 * cs.w));
+                    const __half2 h_hi = __floats2half2_rn(fmaf(x0, cs.y,  x2 * cs.x), fmaf(x1, cs.w,  x3 * cs.z));
+                    uint32_t* d_lo = reinterpret_cast<uint32_t*>(reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, lid >> 2));
+                    uint32_t* d_hi = reinterpret_cast<uint32_t*>(reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, 8 + (lid >> 2)));
+                    d_lo[lid & 3] = *reinterpret_cast<const uint32_t*>(&h_lo);
+                    d_hi[lid & 3] = *reinterpret_cast<const uint32_t*>(&h_hi);
+                } else {
+                    const float q0 = ult::bf16_to_f32(__ldg(qh_p + lid));
+                    const float q1 = ult::bf16_to_f32(__ldg(qh_p + lid + 32));
+                    float sq = fmaf(q0, q0, q1 * q1);
+                    sq = ult::warp_reduce_sum(sq);
+                    const float inv = rsqrtf(fmaf(sq, 1.0f / 64.0f, norm_eps)) * q_scale_log2e;
+                    const float x0 = q0 * inv * __ldg(q_norm_w + lid);
+                    const float x1 = q1 * inv * __ldg(q_norm_w + lid + 32);
+                    const float2 cs = __ldg(cs_row + lid);
+                    smem_u.q_init[ml][lid]      = __float2half_rn(fmaf(x0, cs.x, -x1 * cs.y));
+                    smem_u.q_init[ml][lid + 32] = __float2half_rn(fmaf(x0, cs.y,  x1 * cs.x));
+                }
+            } else {
+                uint4* dst = reinterpret_cast<uint4*>(smem_u.q_init[ml]);
+                for (int c4 = lid; c4 < kU4Row; c4 += 32) {
+                    dst[swiz_c4(ml, c4)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+    } else {
+        constexpr int kQU4Total = kBq * kU4Row;
+        for (int idx = tid; idx < kQU4Total; idx += kThreads) {
+            const int ml = idx / kU4Row;
+            const int c4 = idx - ml * kU4Row;
+            const int mg = m_base + ml;
+            uint4* dst = reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, c4);
+            if (mg < M) {
+                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD) + c4);
+                auto cvt_pair = [&](uint32_t pair) -> uint32_t {
+                    const float f0 = ult::bf16_to_f32(static_cast<uint16_t>(pair & 0xFFFFu)) * q_scale_log2e;
+                    const float f1 = ult::bf16_to_f32(static_cast<uint16_t>(pair >> 16)) * q_scale_log2e;
+                    const __half2 h2 = __floats2half2_rn(f0, f1);
+                    return *reinterpret_cast<const uint32_t*>(&h2);
+                };
+                *dst = make_uint4(cvt_pair(qv.x), cvt_pair(qv.y), cvt_pair(qv.z), cvt_pair(qv.w));
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     }
     __syncthreads();
@@ -1300,7 +1361,10 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     int             M,
     cudaStream_t    s,
     int             kv_cap,
-    int             kv_ring_mask
+    int             kv_ring_mask,
+    const float*    q_norm_w,
+    const float2*   rope_lut,
+    float           norm_eps
 ) {
     if (M <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + M > max_ctx || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return false;
     const int gy = (M + 7) / 8;
@@ -1313,15 +1377,16 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<1>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, false>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, false><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 enable_max_smem_carveout_once_pf<2>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, false>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, false><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             }
             return true;
         }
+        if (q_norm_w || rope_lut) return false;
         if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<64, true, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<64, true, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<64, false, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
@@ -1333,15 +1398,16 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<3>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 enable_max_smem_carveout_once_pf<4>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             }
             return true;
         }
+        if (q_norm_w || rope_lut) return false;
         if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<128, true, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<128, true, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<128, false, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
@@ -1369,7 +1435,10 @@ bool launch_gqa_prefill_flash_q8_q8_1(
     int             M,
     cudaStream_t    s,
     int             kv_cap,
-    int             kv_ring_mask
+    int             kv_ring_mask,
+    const float*    q_norm_w,
+    const float2*   rope_lut,
+    float           norm_eps
 ) {
     if (M <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + M > max_ctx ||
         n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0 || !k_scale || !v_scale) return false;
@@ -1384,15 +1453,16 @@ bool launch_gqa_prefill_flash_q8_q8_1(
                 enable_max_smem_carveout_once_pf<5>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, true>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, true><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 enable_max_smem_carveout_once_pf<6>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, true>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, true><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             }
             return true;
         }
+        if (q_norm_w || rope_lut) return false;
         if (gqa_pair && aligned8)        gqa_prefill_flash_f16_q8_1_kernel<64, true, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<64, true, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (aligned8)               gqa_prefill_flash_f16_q8_1_kernel<64, false, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
@@ -1404,15 +1474,16 @@ bool launch_gqa_prefill_flash_q8_q8_1(
                 enable_max_smem_carveout_once_pf<7>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 enable_max_smem_carveout_once_pf<8>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             }
             return true;
         }
+        if (q_norm_w || rope_lut) return false;
         if (gqa_pair && aligned8)        gqa_prefill_flash_f16_q8_1_kernel<128, true, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<128, true, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         else if (aligned8)               gqa_prefill_flash_f16_q8_1_kernel<128, false, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);

@@ -5756,3 +5756,101 @@ void run_wave35_tcb_m16_and_wg2_exact_tests(int& pass, int& fail) {
 
     check_op(ok, "wave35_tcb_m16_and_wg2_exact", pass, fail);
 }
+
+/* ============================================================================
+ * Wave 36 (v0.2.37) Fused Q-RMSNorm+RoPE FlashAttn Q-Prologue & SwiGLU M=8 Hoist
+ * ============================================================================ */
+static bool run_w36_fused_q_prologue_case(int n_q, int n_kv, int hd, int M, int base_pos, int swa, bool q8_kv) {
+    const int max_ctx = base_pos + M + 64;
+    const int half = hd / 2;
+    const float eps = 1e-5f;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(36037u + n_q * 7 + hd * 3 + M + (q8_kv ? 99 : 0) + swa);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<uint16_t> hq(size_t(M) * n_q * hd), hk(size_t(M) * n_kv * hd), hv(size_t(M) * n_kv * hd);
+    for (auto& x : hq) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hk) x = ult::f32_to_bf16(dist(rng));
+    for (auto& x : hv) x = ult::f32_to_bf16(dist(rng));
+    std::vector<float> hqn(hd), hkn(hd);
+    for (int i = 0; i < hd; ++i) { hqn[i] = 0.8f + 0.4f * (i % 5) / 4.0f; hkn[i] = 0.9f + 0.2f * (i % 3) / 2.0f; }
+    std::vector<float2> hrope(size_t(max_ctx) * half);
+    for (int p = 0; p < max_ctx; ++p) {
+        for (int i = 0; i < half; ++i) {
+            float a = float(p) * 0.01f / float(i + 1);
+            hrope[size_t(p) * half + i] = make_float2(std::cos(a), std::sin(a));
+        }
+    }
+    const size_t kv_sz = size_t(n_kv) * max_ctx;
+    uint16_t *dq_ref = nullptr, *dq_fused = nullptr, *dk = nullptr, *dv = nullptr;
+    float *dqn = nullptr, *dkn = nullptr; float2* drope = nullptr;
+    uint16_t *dkc = nullptr, *dvc = nullptr, *dks = nullptr, *dvs = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr;
+    BlockQ8_1 *do_ref = nullptr, *do_fus = nullptr;
+    const size_t out_blks = size_t(M) * n_q * (hd / 32);
+
+    cudaMalloc(&dq_ref, hq.size() * 2); cudaMalloc(&dq_fused, hq.size() * 2);
+    cudaMalloc(&dk, hk.size() * 2);     cudaMalloc(&dv, hv.size() * 2);
+    cudaMalloc(&dqn, hqn.size() * 4);   cudaMalloc(&dkn, hkn.size() * 4);
+    cudaMalloc(&drope, hrope.size() * sizeof(float2));
+    cudaMalloc(&do_ref, out_blks * sizeof(BlockQ8_1));
+    cudaMalloc(&do_fus, out_blks * sizeof(BlockQ8_1));
+    cudaMemcpy(dq_ref, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dq_fused, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dqn, hqn.data(), hqn.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkn, hkn.data(), hkn.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(drope, hrope.data(), hrope.size() * sizeof(float2), cudaMemcpyHostToDevice);
+
+    if (!q8_kv) {
+        cudaMalloc(&dkc, kv_sz * hd * 2); cudaMalloc(&dvc, kv_sz * hd * 2);
+        cudaMemset(dkc, 0, kv_sz * hd * 2); cudaMemset(dvc, 0, kv_sz * hd * 2);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv_batch(dq_ref, dk, dv, dqn, dkn, drope, dkc, dvc, base_pos, max_ctx, n_q, n_kv, hd, eps, M, nullptr);
+        ult::runtime::ops::launch_gqa_prefill_flash_f16_q8_1(dq_ref, dkc, dvc, nullptr, do_ref, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr);
+        ult::runtime::ops::launch_kv_norm_rope_lut_batch(dk, dv, dkn, drope, dkc, dvc, base_pos, max_ctx, n_q, n_kv, hd, eps, M, nullptr);
+        ult::runtime::ops::launch_gqa_prefill_flash_f16_q8_1(dq_fused, dkc, dvc, nullptr, do_fus, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr, 0, 0, dqn, drope, eps);
+    } else {
+        cudaMalloc(&dkq, kv_sz * hd); cudaMalloc(&dvq, kv_sz * hd);
+        cudaMalloc(&dks, kv_sz * 2);  cudaMalloc(&dvs, kv_sz * 2);
+        cudaMemset(dkq, 0, kv_sz * hd); cudaMemset(dvq, 0, kv_sz * hd);
+        cudaMemset(dks, 0, kv_sz * 2);  cudaMemset(dvs, 0, kv_sz * 2);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv_batch_q8(dq_ref, dk, dv, dqn, dkn, drope, dkq, dvq, dks, dvs, base_pos, max_ctx, n_q, n_kv, hd, eps, M, nullptr);
+        ult::runtime::ops::launch_gqa_prefill_flash_q8_q8_1(dq_ref, dkq, dvq, dks, dvs, nullptr, do_ref, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr);
+        ult::runtime::ops::launch_kv_norm_rope_lut_batch_q8(dk, dv, dkn, drope, dkq, dvq, dks, dvs, base_pos, max_ctx, n_q, n_kv, hd, eps, M, nullptr);
+        ult::runtime::ops::launch_gqa_prefill_flash_q8_q8_1(dq_fused, dkq, dvq, dks, dvs, nullptr, do_fus, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr, 0, 0, dqn, drope, eps);
+    }
+    cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> hr(out_blks), hf(out_blks);
+    cudaMemcpy(hr.data(), do_ref, out_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hf.data(), do_fus, out_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t b = 0; b < out_blks; ++b) {
+        const float dr = ult::f16_to_f32(hr[b].d_f16), df = ult::f16_to_f32(hf[b].d_f16);
+        for (int i = 0; i < 32; ++i) {
+            const double vr = dr * double(hr[b].qs[i]), vf = df * double(hf[b].qs[i]);
+            dot += vr * vf; na += vr * vr; nb += vf * vf;
+        }
+    }
+    const double cosv = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+    cudaFree(dq_ref); cudaFree(dq_fused); cudaFree(dk); cudaFree(dv);
+    cudaFree(dqn); cudaFree(dkn); cudaFree(drope);
+    cudaFree(dkc); cudaFree(dvc); cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs);
+    cudaFree(do_ref); cudaFree(do_fus);
+    if (cosv < 0.9999) {
+        std::fprintf(stderr, "  FAIL w36 fused_q nq=%d nkv=%d hd=%d M=%d q8=%d swa=%d cos=%.7f\n", n_q, n_kv, hd, M, q8_kv ? 1 : 0, swa, cosv);
+        return false;
+    }
+    return true;
+}
+
+void run_wave36_fused_q_prologue_and_swiglu_m8_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    ok = ok && run_w36_fused_q_prologue_case(16, 8,  64,  64,  0,   0, false);
+    ok = ok && run_w36_fused_q_prologue_case(16, 8,  64, 193, 32,   0, true);
+    ok = ok && run_w36_fused_q_prologue_case(16, 4, 128,  64,  0,   0, false);
+    ok = ok && run_w36_fused_q_prologue_case(16, 4, 128, 193, 128, 256, false);
+    ok = ok && run_w36_fused_q_prologue_case(16, 4, 128, 193, 128, 256, true);
+    ok = ok && run_w36_fused_q_prologue_case(16, 4, 128, 256,  0,   0, true);
+    check_op(ok, "wave36_fused_q_prologue_and_kv_only_exact", pass, fail);
+}
