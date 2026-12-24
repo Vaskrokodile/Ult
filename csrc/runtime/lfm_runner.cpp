@@ -27,8 +27,8 @@ void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_
 void launch_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w_post, const float* w_next, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s);
 void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8, const int32_t* d_pos, int H, int L, cudaStream_t s);
-void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s);
-void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s);
+void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s, int kv_cap = 0, int kv_ring_mask = 0);
+void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap = 0, int kv_ring_mask = 0);
 void launch_fused_qkv_gate_gemv(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa, const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k, uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate, int K, cudaStream_t s);
 void launch_q4k_swiglu_q8_1(const BlockQ4_K* wg, const BlockQ4_K* wu, const BlockQ8_1* xq, BlockQ8_1* out_q8, int M, int K, cudaStream_t s);
 void launch_silu_mul_bf16(uint16_t* up_dst, const uint16_t* gate, int n, cudaStream_t s);
@@ -38,6 +38,25 @@ void launch_argmax_stage2(const float* part_val, const int32_t* part_idx, int32_
 namespace ult::runtime {
 
 namespace {
+
+inline void compute_swa_kv_ring(int max_ctx, int swa_window, int prefill_chunk, int max_tree,
+                                int& out_cap, int& out_mask) {
+    if (swa_window <= 0) {
+        out_cap = max_ctx;
+        out_mask = 0;
+        return;
+    }
+    const int need = swa_window + prefill_chunk + max_tree;
+    int p2 = 1;
+    while (p2 < need && p2 < (1 << 29)) p2 <<= 1;
+    if (max_ctx > p2) {
+        out_cap = p2;
+        out_mask = p2 - 1;
+    } else {
+        out_cap = max_ctx;
+        out_mask = 0;
+    }
+}
 
 inline float bf16_to_f32_host(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -120,6 +139,7 @@ void LfmRunner::cleanup() {
     d_conv_bx_ptrs_ = nullptr; d_conv_state_ptrs_ = nullptr;
     d_k_cache_ptrs_ = nullptr; d_v_cache_ptrs_ = nullptr;
     d_n_kv_arr_ = nullptr;
+    d_kv_cap_arr_ = nullptr; d_kv_mask_arr_ = nullptr;
     n_conv_layers_ = n_attn_layers_ = max_n_kv_ = 0;
     d_x64_ = d_tmp64_ = d_q64_ = d_k64_ = d_v64_ = d_gate64_ = d_ff64_ = nullptr;
     d_xq8_64_ = d_ff_q8_64_ = nullptr;
@@ -289,7 +309,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
             lw.q_norm = static_cast<float*>(upload_tensor(pfx + "attn_q_norm.weight", nullptr, true, false));
             lw.k_norm = static_cast<float*>(upload_tensor(pfx + "attn_k_norm.weight", nullptr, true, false));
             lw.wgate  = upload_tensor(pfx + "attn_gate.weight", &lw.wgate_t, false, true);
-            const size_t kv_bytes = static_cast<size_t>(max_ctx_) * static_cast<size_t>(n_kv) *
+            compute_swa_kv_ring(max_ctx_, lw.is_swa ? cfg_.sliding_window : 0, kPrefillChunk, kMaxTree,
+                                lw.kv_cap, lw.kv_ring_mask);
+            const size_t kv_bytes = static_cast<size_t>(lw.kv_cap) * static_cast<size_t>(n_kv) *
                                     static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);
             lw.k_cache = static_cast<uint16_t*>(alloc_zero(kv_bytes));
             lw.v_cache = static_cast<uint16_t*>(alloc_zero(kv_bytes));
@@ -407,7 +429,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
     /* Build compact device pointer tables for 1-launch multi-layer commit graphs. */
     std::vector<float*>    h_conv_bx, h_conv_state;
     std::vector<uint16_t*> h_k_ptrs, h_v_ptrs;
-    std::vector<int32_t>   h_n_kv;
+    std::vector<int32_t>   h_n_kv, h_kv_cap, h_kv_mask;
     max_n_kv_ = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
         const auto& lw = layers_[l];
@@ -419,6 +441,8 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
             h_v_ptrs.push_back(lw.v_cache);
             const int nkv = cfg_.n_head_kv[l];
             h_n_kv.push_back(nkv);
+            h_kv_cap.push_back(lw.kv_cap);
+            h_kv_mask.push_back(lw.kv_ring_mask);
             if (nkv > max_n_kv_) max_n_kv_ = nkv;
         }
     }
@@ -441,10 +465,14 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx) {
         d_k_cache_ptrs_ = static_cast<uint16_t**>(alloc_zero(ab));
         d_v_cache_ptrs_ = static_cast<uint16_t**>(alloc_zero(ab));
         d_n_kv_arr_     = static_cast<int32_t*>(alloc_zero(nb));
-        if (!d_k_cache_ptrs_ || !d_v_cache_ptrs_ || !d_n_kv_arr_ ||
+        d_kv_cap_arr_   = static_cast<int32_t*>(alloc_zero(nb));
+        d_kv_mask_arr_  = static_cast<int32_t*>(alloc_zero(nb));
+        if (!d_k_cache_ptrs_ || !d_v_cache_ptrs_ || !d_n_kv_arr_ || !d_kv_cap_arr_ || !d_kv_mask_arr_ ||
             cudaMemcpy(d_k_cache_ptrs_, h_k_ptrs.data(), ab, cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_v_cache_ptrs_, h_v_ptrs.data(), ab, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_n_kv_arr_, h_n_kv.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaMemcpy(d_n_kv_arr_, h_n_kv.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_kv_cap_arr_, h_kv_cap.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_kv_mask_arr_, h_kv_mask.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "[LfmRunner] Failed uploading attn commit pointer tables\n");
             return false;
         }
@@ -658,11 +686,12 @@ bool LfmRunner::record_decode_ops(bool chain_gpu) {
             }
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             ops::launch_qk_norm_rope_lut_kv(d_q_, d_k_, d_v_, lw.q_norm, lw.k_norm, rope_lut,
-                                            lw.k_cache, lw.v_cache, d_pos_, max_ctx_, n_q, n_kv, hd, eps, st);
+                                            lw.k_cache, lw.v_cache, d_pos_, max_ctx_, n_q, n_kv, hd, eps, st,
+                                            lw.kv_cap, lw.kv_ring_mask);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             ops::launch_gqa_splitk_f16_q8_1(d_q_, lw.k_cache, lw.v_cache, d_attn_acc_, d_attn_m_, d_attn_l_,
                                             lw.wgate ? d_gate_ : nullptr, d_xq8_, d_pos_, max_ctx_, n_q, n_kv, hd,
-                                            swa_win, attn_scale, st);
+                                            swa_win, attn_scale, st, lw.kv_cap, lw.kv_ring_mask);
             if (!launch_gemv(lw.wo, lw.wo_t, d_xq8_, d_tmp_, H, H)) return false;
         } else {
             if (!launch_gemv(lw.conv_in, lw.conv_in_t, d_xq8_, d_tmp_, 3 * H, H)) return false;
@@ -934,7 +963,8 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
             }
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             ops::launch_qk_norm_rope_lut_kv_batch(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
-                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
+                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                                  lw.kv_cap, lw.kv_ring_mask);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             bool attn_done = false;
             if (chain_meta_ready) {
@@ -943,12 +973,13 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
                     lw.wgate ? d_gate4_ : nullptr,
                     d_attn_acc4_, d_attn_m4_, d_attn_l4_,
                     d_xq8_4_, d_tree_meta_, max_ctx_, kAttnSplits,
-                    n_q, n_kv, hd, swa_win, attn_scale, M, st);
+                    n_q, n_kv, hd, swa_win, attn_scale, M, st, lw.kv_cap, lw.kv_ring_mask);
             }
             if (!attn_done) {
                 ops::launch_gqa_causal_batch_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
                                                       lw.wgate ? d_gate4_ : nullptr, d_xq8_4_, base_pos, max_ctx_,
-                                                      n_q, n_kv, hd, swa_win, attn_scale, M, st);
+                                                      n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                      lw.kv_cap, lw.kv_ring_mask);
             }
             if (!launch_gemv_m4(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H, M)) return false;
         } else {
@@ -1129,11 +1160,13 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
 
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             ops::launch_qk_norm_rope_lut_kv_batch(d_q64_, d_k64_, d_v64_, lw.q_norm, lw.k_norm, rope_lut,
-                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st);
+                                                  lw.k_cache, lw.v_cache, base_pos, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                                  lw.kv_cap, lw.kv_ring_mask);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             if (!ops::launch_gqa_prefill_flash_f16_q8_1(d_q64_, lw.k_cache, lw.v_cache,
                                                         lw.wgate ? d_gate64_ : nullptr, d_xq8_64_, base_pos, max_ctx_,
-                                                        n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
+                                                        n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                        lw.kv_cap, lw.kv_ring_mask)) {
                 return false;
             }
             if (!launch_tc_gemm(lw.wo, lw.wo_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;
@@ -1276,13 +1309,15 @@ bool LfmRunner::record_tree_verify_ops(int M) {
             }
             const float2* rope_lut = static_cast<const float2*>((lw.is_swa && d_rope_swa_) ? d_rope_swa_ : d_rope_full_);
             ops::launch_qk_norm_rope_tree_kv(d_q4_, d_k4_, d_v4_, lw.q_norm, lw.k_norm, rope_lut,
-                                             lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_q, n_kv, hd, eps, M, st);
+                                             lw.k_cache, lw.v_cache, d_tree_meta_, max_ctx_, n_q, n_kv, hd, eps, M, st,
+                                             lw.kv_cap, lw.kv_ring_mask);
             const int swa_win = lw.is_swa ? cfg_.sliding_window : 0;
             if (!ops::launch_gqa_tree_splitk_f16_q8_1(d_q4_, lw.k_cache, lw.v_cache,
                                                       lw.wgate ? d_gate4_ : nullptr,
                                                       d_attn_acc4_, d_attn_m4_, d_attn_l4_,
                                                       d_xq8_4_, d_tree_meta_,
-                                                      max_ctx_, kAttnSplits, n_q, n_kv, hd, swa_win, attn_scale, M, st)) {
+                                                      max_ctx_, kAttnSplits, n_q, n_kv, hd, swa_win, attn_scale, M, st,
+                                                      lw.kv_cap, lw.kv_ring_mask)) {
                 return false;
             }
             if (!run_gemv_tree(lw.wo, lw.wo_t, d_xq8_4_, d_tmp4_, H, H)) return false;
@@ -1379,7 +1414,8 @@ bool LfmRunner::build_tree_verify_graphs() {
         if (with_kv && n_attn_layers_ > 0) {
             ops::launch_commit_tree_kv_all(
                 d_k_cache_ptrs_, d_v_cache_ptrs_, d_n_kv_arr_, d_commit_meta_,
-                n_attn_layers_, max_ctx_, max_n_kv_, cfg_.head_dim, st);
+                n_attn_layers_, max_ctx_, max_n_kv_, cfg_.head_dim, st,
+                d_kv_cap_arr_, d_kv_mask_arr_);
         }
         const cudaError_t end_err = cudaStreamEndCapture(st, &g);
         if (end_err != cudaSuccess || !g) {

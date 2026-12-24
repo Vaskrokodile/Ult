@@ -48,7 +48,9 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     int             swa_window,
     float           scale,
     int             M,
-    cudaStream_t    s
+    cudaStream_t    s,
+    int             kv_cap = 0,
+    int             kv_ring_mask = 0
 );
 
 } /* namespace ult::runtime::ops */

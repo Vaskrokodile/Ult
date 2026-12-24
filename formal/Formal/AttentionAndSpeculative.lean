@@ -458,4 +458,79 @@ theorem splitk_active_chunks_cover_and_disjoint (t_start seq_len active t : Nat)
       have h1 : t < t_start + s1 * chunk := Nat.lt_of_lt_of_le hr2' (Nat.add_le_add_left hle t_start)
       exact False.elim (Nat.not_lt_of_ge hl1 h1)
 
+/-! === Wave 22 (v0.2.23) Exact Power-of-2 SWA Ring-Buffer KV Theorems === -/
+
+/-- Wave 22: For any power-of-2 ring capacity `2^k`, bitwise masking `t &&& (2^k - 1)`
+    equals exact modular wrap `t % 2^k` and lands strictly inside `[0, 2^k)`. -/
+theorem swa_ring_cap_pow2_mask_eq_mod (t k : Nat) :
+    (t &&& (2^k - 1)) = t % 2^k ∧ (t &&& (2^k - 1)) < 2^k := by
+  have h := Nat.and_two_pow_sub_one_eq_mod t k
+  exact ⟨h, h ▸ Nat.mod_lt t (Nat.two_pow_pos k)⟩
+
+private theorem mod_ne_of_lt_diff {a b n : Nat} (hlt : a < b) (hdiff : b - a < n) :
+    a % n ≠ b % n := by
+  intro heq
+  have hn : 0 < n := by omega
+  have h1 := Nat.div_add_mod a n
+  have h2 := Nat.div_add_mod b n
+  have hq : a / n < b / n := by
+    cases Nat.lt_or_ge (a / n) (b / n) with
+    | inl h => exact h
+    | inr hle =>
+      have hmul : n * (b / n) ≤ n * (a / n) := Nat.mul_le_mul_left n hle
+      omega
+  have hq1 : a / n + 1 ≤ b / n := Nat.succ_le_of_lt hq
+  have hmul : n * (a / n + 1) ≤ n * (b / n) := Nat.mul_le_mul_left n hq1
+  rw [Nat.mul_add, Nat.mul_one] at hmul
+  omega
+
+/-- Wave 22: For any prefill chunk of length `M <= prefillChunk` starting at `basePos`,
+    if `kvCap >= swaWindow + prefillChunk`, then two distinct live tokens `t1 < t2`
+    in `[basePos + m - swaWindow, basePos + m]` (for any `m < M`) NEVER collide modulo `kvCap`. -/
+theorem swa_ring_prefill_window_no_alias
+    (basePos m M swaWindow prefillChunk kvCap t1 t2 : Nat)
+    (hm : m < M) (hM : M ≤ prefillChunk)
+    (hcap : swaWindow + prefillChunk ≤ kvCap)
+    (h1 : basePos + m ≤ t1 + swaWindow)
+    (h2 : t2 ≤ basePos + m)
+    (hlt : t1 < t2) :
+    t1 % kvCap ≠ t2 % kvCap :=
+  mod_ne_of_lt_diff hlt (by omega)
+
+/-- Wave 22: During M<=16 tree verify at `basePos`, if `kvCap >= swaWindow + maxTree`,
+    every tentative slot `basePos + s` (`s < maxTree`) is disjoint modulo `kvCap` from
+    every active SWA history token `t` in `[basePos - swaWindow, basePos)`. -/
+theorem swa_ring_tree_verify_no_alias
+    (basePos swaWindow maxTree kvCap t s : Nat)
+    (hcap : swaWindow + maxTree ≤ kvCap)
+    (hs : s < maxTree)
+    (ht_lo : basePos ≤ t + swaWindow)
+    (ht_hi : t < basePos) :
+    t % kvCap ≠ (basePos + s) % kvCap :=
+  mod_ne_of_lt_diff (by omega) (by omega)
+
+/-- Wave 22: Ascending in-place compaction along any strictly increasing path `winPath[d] >= d`
+    with `winPath[d] < maxTree <= kvCap` remains alias-free modulo `kvCap` for all `d' < d < k`. -/
+theorem swa_ring_commit_ascending_alias_free
+    (basePos maxTree kvCap d' d w : Nat)
+    (hcap : maxTree ≤ kvCap)
+    (hd' : d' < d) (hdw : d ≤ w) (hw : w < maxTree) :
+    (basePos + d') % kvCap ≠ (basePos + w) % kvCap :=
+  mod_ne_of_lt_diff (by omega) (by omega)
+
+/-- Wave 22: Exact LFM3-1.7B KV VRAM savings from ring capacity `kvCap = 2048` on 5/11 SWA=256
+    layers (`kv_per_layer_128k = 131072 * 4 * 128 * 2 * 2 = 256 MiB`, ring = `4 MiB`):
+    saves `5 * 252 = 1260 MiB` (`2816 -> 1556 MiB`, 44.7% KV VRAM reduction at 128K). -/
+theorem swa_ring_lfm3_vram_savings_128k :
+    let flat_layer_mib := (131072 * 4 * 128 * 2 * 2) / (1024 * 1024)
+    let ring_layer_mib := (2048 * 4 * 128 * 2 * 2) / (1024 * 1024)
+    let flat_total_mib := 11 * flat_layer_mib
+    let ring_total_mib := 6 * flat_layer_mib + 5 * ring_layer_mib
+    let need := 256 + 1024 + 16
+    flat_layer_mib = 256 ∧ ring_layer_mib = 4 ∧
+    flat_total_mib = 2816 ∧ ring_total_mib = 1556 ∧
+    flat_total_mib - ring_total_mib = 1260 ∧
+    need ≤ 2048 := by
+  decide
+
 end Ult.Formal.AttentionAndSpeculative

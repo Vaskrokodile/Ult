@@ -387,6 +387,8 @@ int main(int argc, char** argv) {
     run_wave19_prefill_v4_exact_tests(g_pass, g_fail);
     extern void run_wave20_m16_streaming_swiglu_and_gqa_swizzle_exact_tests(int& pass, int& fail);
     run_wave20_m16_streaming_swiglu_and_gqa_swizzle_exact_tests(g_pass, g_fail);
+    extern void run_wave22_swa_ring_kv_exact_tests(int& pass, int& fail);
+    run_wave22_swa_ring_kv_exact_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

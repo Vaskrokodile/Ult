@@ -1,0 +1,113 @@
+{
+  "wave": 22,
+  "version": "0.2.23",
+  "date": "2026-12-24",
+  "title": "Exact Power-of-2 SWA Ring-Buffer KV Allocation (-44.7% LFM3 KV VRAM / -1,260.0 MiB at 128K, 0-ULP Bit-Exact)",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2)",
+    "nvidia_smi_pulse_start": "15 %, 2100 MiB, 1777 MHz, 47",
+    "nvidia_smi_pulse_ctx4096": "14 %, 2107 MiB, 1777 MHz, 50",
+    "nvidia_smi_prefill_start": "13 %, 2108 MiB, 1777 MHz, 52",
+    "nvidia_smi_prefill_end": "99 %, 2105 MiB, 1837 MHz, 69"
+  },
+  "zero_spill_audit": {
+    "tool": "E:\\CUDA\\v13.3\\bin\\cuobjdump.exe --dump-resource-usage",
+    "ult_kernels_dll": { "kernels": 100, "spills": 0 },
+    "ult_run_exe": { "kernels": 83, "spills": 0 },
+    "ult_serve_exe": { "kernels": 83, "spills": 0 },
+    "ult_hot_sm86_cubin": { "kernels": 4, "spills": 0 },
+    "total_kernels": 270,
+    "total_spills": 0
+  },
+  "lean_verification": {
+    "version": "4.34.1",
+    "modules": 14,
+    "theorems": 261,
+    "new_theorems": 5,
+    "added": [
+      "swa_ring_cap_pow2_mask_eq_mod",
+      "swa_ring_prefill_window_no_alias",
+      "swa_ring_tree_verify_no_alias",
+      "swa_ring_commit_ascending_alias_free",
+      "swa_ring_lfm3_vram_savings_128k"
+    ],
+    "sorry_count": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 21.31
+  },
+  "tests": {
+    "ult_tests": { "passed": 27, "failed": 0 },
+    "ult_runtime_tests": { "passed": 84, "failed": 0, "wave22_swa_ring_kv_exact": "20/20 cross-wrap bit-exact (diff=0 vs flat KV)" },
+    "ult_server_tests": { "passed": 16, "failed": 0 },
+    "pytest": { "passed": 32, "failed": 0 },
+    "cargo_test": { "passed": 10, "failed": 0 },
+    "total_passed": 169
+  },
+  "lfm3_vram_scaling": [
+    { "max_ctx": 4096,   "w21_vram_mb": 1204.5, "w22_vram_mb": 1184.5, "saved_mb": 20.0 },
+    { "max_ctx": 16384,  "w21_vram_mb": 1480.6, "w22_vram_mb": 1340.6, "saved_mb": 140.0 },
+    { "max_ctx": 32768,  "w21_vram_mb": 1848.6, "w22_vram_mb": 1548.6, "saved_mb": 300.0 },
+    { "max_ctx": 65536,  "w21_vram_mb": 2584.8, "w22_vram_mb": 1964.8, "saved_mb": 620.0 },
+    { "max_ctx": 131072, "w21_vram_mb": 4057.0, "w22_vram_mb": 2797.0, "saved_mb": 1260.0 }
+  ],
+  "kv_vram_formula_128k": {
+    "swa_layers": 5,
+    "full_layers": 6,
+    "flat_kv_per_layer_mib": 256,
+    "ring_kv_per_swa_layer_mib": 4,
+    "ring_capacity_tokens": 2048,
+    "flat_total_kv_mib": 2816,
+    "ring_total_kv_mib": 1556,
+    "saved_kv_mib": 1260,
+    "kv_vram_reduction_pct": 44.74
+  },
+  "cross_wrap_live_parity": {
+    "ctx4096_2wraps": { "exact": true, "len": 684 },
+    "ctx8192_4wraps": { "exact": true, "len": 686 }
+  },
+  "live_parity_128tok": {
+    "lfm2_verify_parity": "EXACT (128/128)",
+    "lfm2_verify_spec_parity": "EXACT (128/128, proposed=84 accepted=25 verify=28 fallback=75)",
+    "lfm2_verify_pulse_parity": "EXACT (128/128, proposed=74 accepted=15 m4=10 m8=2 m16=2 fb=99 la=0)",
+    "lfm3_verify_parity": "EXACT (128/128)",
+    "lfm3_verify_spec_parity": "EXACT (128/128, proposed=39 accepted=23 verify=13 fallback=92)",
+    "lfm3_verify_pulse_parity": "EXACT (128/128, proposed=42 accepted=28 m4=4 m8=0 m16=2 fb=94 la=0)",
+    "all_exact": true
+  },
+  "lfm3_ctx4096_pulse_3pair_ab": {
+    "w21_vram_mb": 1216.0,
+    "w22_vram_mb": 1191.0,
+    "exact_runs": "6/6 (5/5 cases each)",
+    "cases": {
+      "code_edit":         { "b1_w21": 182.9, "b1_w22": 183.1, "b1_pct": 0.14,  "m4_w21": 345.6, "m4_w22": 344.2, "m4_pct": -0.43, "pulse_w21": 368.4, "pulse_w22": 373.4, "pulse_pct": 1.37 },
+      "json_repeat":       { "b1_w21": 181.8, "b1_w22": 181.1, "b1_pct": -0.40, "m4_w21": 249.3, "m4_w22": 245.4, "m4_pct": -1.58, "pulse_w21": 262.8, "pulse_w22": 264.7, "pulse_pct": 0.71 },
+      "multi_branch_code": { "b1_w21": 183.2, "b1_w22": 183.7, "b1_pct": 0.29,  "m4_w21": 329.2, "m4_w22": 329.6, "m4_pct": 0.12,  "pulse_w21": 370.5, "pulse_w22": 408.1, "pulse_pct": 10.13 },
+      "rag_copy":          { "b1_w21": 183.7, "b1_w22": 184.6, "b1_pct": 0.46,  "m4_w21": 328.1, "m4_w22": 327.8, "m4_pct": -0.07, "pulse_w21": 367.4, "pulse_w22": 375.8, "pulse_pct": 2.27 },
+      "open_prose":        { "b1_w21": 182.7, "b1_w22": 183.2, "b1_pct": 0.27,  "m4_w21": 205.1, "m4_w22": 200.6, "m4_pct": -2.18, "pulse_w21": 207.8, "pulse_w22": 208.4, "pulse_pct": 0.25 }
+    },
+    "note": "Pair 0 w21 had a transient cold-ramp M=4/Pulse dip (m4=152.34, pulse=218.30); medians across all 3 interleaved pairs are clean and all 5/5 Pulse medians are positive."
+  },
+  "lfm3_prefill_ab": {
+    "pp128": {
+      "w21": { "ms": 23.40, "tps": 5470.41, "next_tok": 64019, "cos_tc": 0.997716, "match": "EXACT" },
+      "w22": { "ms": 23.82, "tps": 5373.05, "next_tok": 64019, "cos_tc": 0.997716, "match": "EXACT" }
+    },
+    "pp2048_3pair_ab": {
+      "w21_tps": [6987.50, 6990.14, 6879.49],
+      "w22_tps": [8382.60, 6981.68, 6999.23],
+      "median_w21_tps": 6987.50,
+      "median_w22_tps": 6999.23,
+      "delta_pct": 0.17,
+      "next_tok": 355,
+      "cos_tc": 0.998688,
+      "exact_vs_w21": true,
+      "note": "pair 0 w22 spiked to 8382.60 tok/s (244.32 ms) before settling at 6981.68/6999.23; honest median reported."
+    },
+    "pp4096_cross_wrap": {
+      "w21": { "ms": 605.92, "tps": 6760.01, "next_tok": 266, "cos_tc": 0.998328, "match": "EXACT" },
+      "w22": { "ms": 603.17, "tps": 6790.75, "next_tok": 266, "cos_tc": 0.998328, "match": "EXACT" },
+      "exact_vs_w21": true
+    }
+  }
+}

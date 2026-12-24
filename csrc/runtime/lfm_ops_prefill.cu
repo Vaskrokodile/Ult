@@ -220,7 +220,9 @@ void gqa_prefill_flash_f16_q8_1_kernel(
     int                          n_kv,
     int                          swa_window,
     float                        scale,
-    int                          M
+    int                          M,
+    int                          kv_cap,
+    int                          kv_ring_mask
 ) {
     static_assert(HD == 64 || HD == 128, "Flash prefill GQA supports HD in {64, 128}");
     constexpr int kBq         = 8;
@@ -247,8 +249,9 @@ void gqa_prefill_flash_f16_q8_1_kernel(
     if (qh0 >= n_q || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return;
 
     const int kvh = qh0 / (n_q / n_kv);
-    const size_t kv_u4_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(kU4PerRow);
-    const size_t kv_h2_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(kH2);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_u4_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(kU4PerRow);
+    const size_t kv_h2_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(kH2);
 
     const int seq_len_hi = base_pos + m_hi + 1;
     const int seq_len_lo = base_pos + m_lo + 1;
@@ -297,7 +300,8 @@ void gqa_prefill_flash_f16_q8_1_kernel(
                 const int tk = idx / kU4PerRow;
                 const int c4 = idx - tk * kU4PerRow;
                 if (tk < tile_len) {
-                    const size_t off = kv_u4_head_base + static_cast<size_t>(t0 + tk) * kU4PerRow + c4;
+                    const int ts = kv_ring_mask ? ((t0 + tk) & kv_ring_mask) : (t0 + tk);
+                    const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * kU4PerRow + c4;
                     void* dk = reinterpret_cast<uint4*>(smem_u.kv.k[tk]) + c4;
                     void* dv = reinterpret_cast<uint4*>(smem_u.kv.v[tk]) + c4;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -319,7 +323,8 @@ void gqa_prefill_flash_f16_q8_1_kernel(
                 const int tk = idx / kH2;
                 const int d2 = idx - tk * kH2;
                 if (tk < tile_len) {
-                    const size_t off = kv_h2_head_base + static_cast<size_t>(t0 + tk) * kH2 + d2;
+                    const int ts = kv_ring_mask ? ((t0 + tk) & kv_ring_mask) : (t0 + tk);
+                    const size_t off = kv_h2_head_base + static_cast<size_t>(ts) * kH2 + d2;
                     smem_u.kv.k[tk][d2] = __ldg(k_h2 + off);
                     smem_u.kv.v[tk][d2] = __ldg(v_h2 + off);
                 }
@@ -491,7 +496,9 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     int                          n_kv,
     int                          swa_window,
     float                        scale,
-    int                          M
+    int                          M,
+    int                          kv_cap,
+    int                          kv_ring_mask
 ) {
     static_assert(HD == 64 || HD == 128, "TC FlashAttention supports HD in {64, 128}");
     static_assert(kBq == 32 || kBq == 64, "TC FlashAttention supports kBq in {32, 64}");
@@ -529,7 +536,8 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const int m_loc_base = wid * 16;
 
     const int kvh = qh / (n_q / n_kv);
-    const size_t kv_u4_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_ctx) * static_cast<size_t>(kU4Row);
+    const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+    const size_t kv_u4_head_base = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv) * static_cast<size_t>(kU4Row);
     const uint4* k_u4 = reinterpret_cast<const uint4*>(k_cache_f16);
     const uint4* v_u4 = reinterpret_cast<const uint4*>(v_cache_f16);
 
@@ -573,7 +581,8 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             const int c4 = idx - tk * kU4Row;
             uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + c4;
             if (tk < tlen) {
-                const size_t off = kv_u4_head_base + static_cast<size_t>(t_start + tk) * kU4Row + c4;
+                const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * kU4Row + c4;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
 #else
@@ -925,7 +934,9 @@ bool launch_gqa_prefill_flash_f16_q8_1(
     int             swa_window,
     float           scale,
     int             M,
-    cudaStream_t    s
+    cudaStream_t    s,
+    int             kv_cap,
+    int             kv_ring_mask
 ) {
     if (M <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + M > max_ctx || n_q <= 0 || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return false;
     const int gy = (M + 7) / 8;
@@ -938,19 +949,19 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<1>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             } else {
                 enable_max_smem_carveout_once_pf<2>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             }
             return true;
         }
-        if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<64, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<64, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<64, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else                             gqa_prefill_flash_f16_q8_1_kernel<64, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+        if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<64, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<64, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<64, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else                             gqa_prefill_flash_f16_q8_1_kernel<64, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     } else if (hd == 128) {
         if (M >= 16 && aligned16) {
@@ -958,19 +969,19 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<3>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32>);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32><<<dim3(n_q, gy_tc), 64, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             } else {
                 enable_max_smem_carveout_once_pf<4>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32>);
                 const int gy_tc = (M + 63) / 64;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 32><<<dim3(n_q, gy_tc), 128, 0, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+                    q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
             }
             return true;
         }
-        if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<128, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<128, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<128, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
-        else                             gqa_prefill_flash_f16_q8_1_kernel<128, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M);
+        if (gqa_pair && aligned16)       gqa_prefill_flash_f16_q8_1_kernel<128, true, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else if (gqa_pair)               gqa_prefill_flash_f16_q8_1_kernel<128, true, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else if (aligned16)              gqa_prefill_flash_f16_q8_1_kernel<128, false, true><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
+        else                             gqa_prefill_flash_f16_q8_1_kernel<128, false, false><<<dim3(gx, gy), 256, 0, s>>>(q_bf16, k_cache_f16, v_cache_f16, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         return true;
     }
     return false;

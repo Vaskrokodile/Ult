@@ -84,7 +84,9 @@ void launch_qk_norm_rope_tree_kv(
     int                   hd,
     float                 eps,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
 );
 
 /* Tree-masked Causal GQA FP16 Attention with depth-anchored SWA + optional attn_gate + Q8_1 epilogue.
@@ -103,7 +105,9 @@ bool launch_gqa_tree_f16_q8_1(
     int                   swa_window,
     float                 scale,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
 );
 
 /* Wave 14: 2-Stage Bit-Exact GQA-Shared Multi-Token Split-KV Tree Attention (default 48 KiB SMEM,
@@ -127,7 +131,9 @@ bool launch_gqa_tree_splitk_f16_q8_1(
     int                   swa_window,
     float                 scale,
     int                   M,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
 );
 
 /* Commits winning path bx_out[win_path[0..accept_k-1]] directly into ShortConv ring buffer. */
@@ -156,7 +162,9 @@ void launch_commit_tree_kv(
     int                   max_ctx,
     int                   n_kv,
     int                   hd,
-    cudaStream_t          s
+    cudaStream_t          s,
+    int                   kv_cap = 0,
+    int                   kv_ring_mask = 0
 );
 
 /* Fused multi-layer ShortConv commit + GPU *d_pos update (1 CUDA-Graph node for ALL conv layers). */
@@ -181,7 +189,9 @@ void launch_commit_tree_kv_all(
     int                     max_ctx,
     int                     max_n_kv,
     int                     hd,
-    cudaStream_t            s
+    cudaStream_t            s,
+    const int32_t*          d_kv_cap_arr = nullptr,
+    const int32_t*          d_kv_mask_arr = nullptr
 );
 
 } /* namespace ult::runtime::ops */
