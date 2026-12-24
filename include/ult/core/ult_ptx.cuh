@@ -51,6 +51,19 @@ __device__ __forceinline__ float rcp_approx_ftz_f32(float x) {
     return out;
 }
 
+/* Wave 23: Hardware Ampere (sm_80+) single-instruction warp reductions. */
+__device__ __forceinline__ uint32_t redux_sync_max_u32(uint32_t v) {
+    uint32_t out;
+    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
+    return out;
+}
+
+__device__ __forceinline__ int32_t redux_sync_add_s32(int32_t v) {
+    int32_t out;
+    asm("redux.sync.add.s32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(v));
+    return out;
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"

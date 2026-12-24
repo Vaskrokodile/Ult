@@ -2,6 +2,9 @@
 #define ULT_QUANT_Q8_1_CUH
 
 #include <cstdint>
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
 
 #include "ult/core/ult_math.cuh"
 #include "ult/core/ult_ptx.cuh"
@@ -97,11 +100,22 @@ __device__ __forceinline__ void warp_quantize_q8_1(
     BlockQ8_1* dst_blk
 ) {
     const float vf = ult::finite_or_zero(v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float amax = __uint_as_float(ult::ptx::redux_sync_max_u32(__float_as_uint(vf) & 0x7FFFFFFFu));
+#else
     const float amax = ult::warp_reduce_max(fabsf(vf));
+#endif
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     const int q = clamp_q8(vf * inv_d);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int q_sum = ult::ptx::redux_sync_add_s32(q);
+    if (lane == 0) {
+        const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+    }
+#else
     constexpr unsigned FULL_MASK = 0xffffffffu;
     int q_sum = q;
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
@@ -109,23 +123,26 @@ __device__ __forceinline__ void warp_quantize_q8_1(
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
-
     if (lane == 0) {
         dst_blk->d_f16 = ult::f32_to_f16(d);
         dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
     }
+#endif
     dst_blk->qs[lane] = static_cast<int8_t>(q);
 }
 
-/* Prefill-only call-free variant: replaces libdevice fdiv with __frcp_rn(amax)
- * while keeping exact 0.5-ULP IEEE reciprocal accuracy and preserving decode parity. */
+/* Prefill-only call-free variant: Ampere redux.sync + rcp.approx.ftz.f32 + packed STG.32. */
 __device__ __forceinline__ void warp_quantize_q8_1_prefill(
     float      v,
     int        lane,
     BlockQ8_1* dst_blk
 ) {
     const float vf = ult::finite_or_zero(v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float amax = __uint_as_float(ult::ptx::redux_sync_max_u32(__float_as_uint(vf) & 0x7FFFFFFFu));
+#else
     const float amax = ult::warp_reduce_max(fabsf(vf));
+#endif
     const float d = amax * (1.0f / 127.0f);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
@@ -134,6 +151,13 @@ __device__ __forceinline__ void warp_quantize_q8_1_prefill(
 #endif
     const int q = clamp_q8(vf * inv_d);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int q_sum = ult::ptx::redux_sync_add_s32(q);
+    if (lane == 0) {
+        const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+    }
+#else
     constexpr unsigned FULL_MASK = 0xffffffffu;
     int q_sum = q;
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 16);
@@ -141,11 +165,11 @@ __device__ __forceinline__ void warp_quantize_q8_1_prefill(
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4);
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2);
     q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1);
-
     if (lane == 0) {
         dst_blk->d_f16 = ult::f32_to_f16(d);
         dst_blk->s_f16 = ult::f32_to_f16(d * static_cast<float>(q_sum));
     }
+#endif
     dst_blk->qs[lane] = static_cast<int8_t>(q);
 }
 

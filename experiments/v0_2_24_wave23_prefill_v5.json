@@ -1,0 +1,109 @@
+{
+  "wave": 23,
+  "version": "0.2.24",
+  "date": "2026-12-24",
+  "title": "Prefill V5: Ampere redux.sync Call-Free Q8_1, 3-CTA/SM XOR-Swizzled FlashAttn TC<128>, 4-Barrier kSwz=4 SwiGLU, Wave-Exact Q6_K_SoA Dispatch & Fused Layer-0 Embed+RMSNorm",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2)",
+    "nvidia_smi_start": "13 %, 2128 MiB, 1777 MHz, 46",
+    "nvidia_smi_end": "97 %, 2208 MiB, 1905 MHz, 68"
+  },
+  "zero_spill_audit": {
+    "tool": "E:\\CUDA\\v13.3\\bin\\cuobjdump.exe --dump-resource-usage",
+    "ult_kernels_dll": { "kernels": 100, "spills": 0 },
+    "ult_run_exe": { "kernels": 84, "spills": 0 },
+    "ult_serve_exe": { "kernels": 84, "spills": 0 },
+    "ult_hot_sm86_cubin": { "kernels": 4, "spills": 0 },
+    "total_kernels": 272,
+    "total_spills": 0,
+    "key_kernels": {
+      "prefill_tc_q6k_soa_BM32_aligned": { "reg": 128, "stack": 0, "smem_b": 30464, "ctas_per_sm": 3 },
+      "prefill_tc_q6k_soa_BM64_aligned": { "reg": 154, "stack": 0, "smem_b": 44288, "ctas_per_sm": 2 },
+      "gqa_prefill_flash_tc_HD128_Bq64_Bkv32": { "reg": 150, "stack": 0, "smem_b": 32768, "ctas_per_sm": 3 },
+      "gqa_prefill_flash_tc_HD64_Bq64_Bkv64": { "reg": 127, "stack": 0, "smem_b": 27648, "ctas_per_sm": 3 },
+      "prefill_tc_q4k_swiglu_BM64_aligned": { "reg": 168, "stack": 0, "smem_b": 45056, "ctas_per_sm": 2 },
+      "embed_lookup_q6k_soa_batch_rmsnorm_q8_1": { "reg": 40, "stack": 0, "smem_b": 8228 }
+    }
+  },
+  "sass_audit": {
+    "prefill_tc_q4k_swiglu_q8_1_BM64": { "call_rel_before": 51, "call_rel_after": 24, "redux": 24, "bar_sync": 7, "f2f_bf16": 0, "f2fp_bf16": 0 },
+    "gqa_prefill_flash_tc_HD128_64_32": { "call_rel_before": 42, "call_rel_after": 9, "redux": 10, "bar_sync": 3, "f2f_bf16": 0, "f2fp_bf16": 0 },
+    "gqa_prefill_flash_tc_HD64_64_64":  { "call_rel_before": 21, "call_rel_after": 9, "redux": 10, "bar_sync": 3, "f2f_bf16": 0, "f2fp_bf16": 0 }
+  },
+  "lean_verification": {
+    "version": "4.34.1",
+    "modules": 14,
+    "theorems": 266,
+    "new_theorems": 5,
+    "added": [
+      "q8_1_redux_max_u32_order_and_sum_bound",
+      "q6k_wave_exact_bm32_dispatch_sm86",
+      "flash_tc_hd128_xor_swizzle_3cta_sm86",
+      "swiglu_4barrier_prescale_overlap_hazard_free",
+      "swiglu_kswz4_bijective_and_l2_fit_m1024"
+    ],
+    "sorry_count": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 55.84
+  },
+  "tests": {
+    "ult_tests": { "passed": 27, "failed": 0 },
+    "ult_runtime_tests": { "passed": 85, "failed": 0, "wave23_prefill_v5_exact": "24/24 PASS (redux.sync/fused L0 bit-exact, TC/Flash cos>=0.9999)" },
+    "ult_server_tests": { "passed": 16, "failed": 0 },
+    "pytest": { "passed": 32, "failed": 0 },
+    "cargo_test": { "passed": 10, "failed": 0 },
+    "total_passed": 170
+  },
+  "reverted_ablations": [
+    {
+      "name": "q6k_soa_direct_ldg_scales_2stage_bm32",
+      "reason": "Per-nt/per-qgrp uncoalesced __ldg(uint16_t*) inside inner MMA loop caused TEX stalls and raised BM=64 REG 154->208; restored coalesced uint2 stage_q6_scales + 1-stage BM=32 (30,464 B, 3 CTAs/SM) while keeping wave-exact tiles64<=42 dispatch.",
+      "measured_speedup_vs_w22": {
+        "q6k_lfm2_ffn_dn_M128": 0.591,
+        "q6k_lfm2_ffn_dn_M512": 0.801,
+        "q6k_lfm3_ffn_dn_M512": 0.824,
+        "q6k_lfm3_ffn_dn_M128": 1.003,
+        "q6k_lfm3_wv_M512": 0.990
+      }
+    }
+  ],
+  "dll_ab_vs_w22": [
+    { "name": "q6k_lfm2_ffn_dn", "M": 128,  "w22_us": 112.51,  "w23_us": 116.74,  "speedup": 0.9638, "cos_vs_w22": 1.0 },
+    { "name": "q6k_lfm2_ffn_dn", "M": 512,  "w22_us": 282.59,  "w23_us": 278.53,  "speedup": 1.0146, "cos_vs_w22": 1.0 },
+    { "name": "q6k_lfm3_ffn_dn", "M": 128,  "w22_us": 355.33,  "w23_us": 291.84,  "speedup": 1.2175, "cos_vs_w22": 1.0 },
+    { "name": "q6k_lfm3_ffn_dn", "M": 512,  "w22_us": 788.48,  "w23_us": 795.65,  "speedup": 0.9910, "cos_vs_w22": 1.0 },
+    { "name": "q6k_lfm3_wv",     "M": 512,  "w22_us": 103.42,  "w23_us": 89.09,   "speedup": 1.1609, "cos_vs_w22": 1.0 },
+    { "name": "swiglu_lfm2",     "M": 128,  "w22_us": 114.69,  "w23_us": 96.93,   "speedup": 1.1832, "cos_vs_w22": 0.9999802 },
+    { "name": "swiglu_lfm2",     "M": 512,  "w22_us": 370.53,  "w23_us": 310.27,  "speedup": 1.1942, "cos_vs_w22": 0.9999800 },
+    { "name": "swiglu_lfm3",     "M": 128,  "w22_us": 283.65,  "w23_us": 257.02,  "speedup": 1.1036, "cos_vs_w22": 0.9999806 },
+    { "name": "swiglu_lfm3",     "M": 512,  "w22_us": 1067.71, "w23_us": 961.54,  "speedup": 1.1104, "cos_vs_w22": 0.9999811 },
+    { "name": "swiglu_lfm3",     "M": 1024, "w22_us": 2054.14, "w23_us": 1905.73, "speedup": 1.0779, "cos_vs_w22": 0.9999806 },
+    { "name": "q4k_lfm3_cout",   "M": 512,  "w22_us": 152.58,  "w23_us": 154.62,  "speedup": 0.9868, "cos_vs_w22": 1.0 },
+    { "name": "qkvg_lfm3",       "M": 512,  "w22_us": 216.06,  "w23_us": 216.06,  "speedup": 1.0000, "cos_vs_w22": 1.0 }
+  ],
+  "live_parity_128tok": {
+    "lfm2_verify_parity": "EXACT (128/128)",
+    "lfm2_verify_spec_parity": "EXACT (128/128, proposed=84 accepted=25 verify=28 fallback=75)",
+    "lfm2_verify_pulse_parity": "EXACT (128/128, proposed=71 accepted=12 m4=9 m8=2 m16=2 fb=103 la=0)",
+    "lfm3_verify_parity": "EXACT (128/128)",
+    "lfm3_verify_spec_parity": "EXACT (128/128, proposed=39 accepted=23 verify=13 fallback=92)",
+    "lfm3_verify_pulse_parity": "EXACT (128/128, proposed=42 accepted=28 m4=4 m8=0 m16=2 fb=94 la=0)",
+    "all_exact": true
+  },
+  "live_prefill_3pair_ab_vs_w22": {
+    "lfm2_pp512":  { "smi": "100 %, 2213 MiB, 1935 MHz, 57", "w22_tps": 28826.39, "w23_tps": 31918.01, "delta_pct": 10.72, "pair_wins": "3/3", "cos_w22": 0.999125, "cos_w23": 0.999201, "match_w22": "HIGH_COS_DIFF", "match_w23": "EXACT", "max_w23_tps": 39952.24 },
+    "lfm2_pp2048": { "smi": "93 %, 2215 MiB, 1935 MHz, 56",  "w22_tps": 30767.01, "w23_tps": 40099.62, "delta_pct": 30.33, "pair_wins": "2/3", "cos_w22": 0.998828, "cos_w23": 0.998828, "match_w23": "EXACT", "max_w23_tps": 41062.33 },
+    "lfm3_pp512":  { "smi": "28 %, 2214 MiB, 1920 MHz, 61",  "w22_tps": 6845.92,  "w23_tps": 7273.64,  "delta_pct": 6.25,  "pair_wins": "3/3", "cos_w22": 0.999627, "cos_w23": 0.999687, "match_w23": "EXACT", "max_w23_tps": 7277.21 },
+    "lfm3_pp2048": { "smi": "97 %, 2210 MiB, 1845 MHz, 65",  "w22_tps": 7018.90,  "w23_tps": 7381.88,  "delta_pct": 5.17,  "pair_wins": "3/3", "cos_w22": 0.998688, "cos_w23": 0.999719, "match_w23": "EXACT", "max_w23_tps": 7523.51 },
+    "lfm3_pp4096": { "smi": "12 %, 2208 MiB, 1905 MHz, 62",  "w22_tps": 6808.92,  "w23_tps": 7151.23,  "delta_pct": 5.03,  "pair_wins": "3/3", "cos_w22": 0.998328, "cos_w23": 0.998372, "match_w23": "EXACT", "max_w23_tps": 7186.64 }
+  },
+  "pulse_ctx4096_1pair_sanity": {
+    "smi": "13 %, 2325 MiB, 1905 MHz, 62",
+    "code_edit":         { "b1_pct": 0.82, "m4_pct": 4.80,  "pulse_w22": 369.91, "pulse_w23": 382.17, "pulse_pct": 3.31, "exact": true },
+    "json_repeat":       { "b1_pct": 2.04, "m4_pct": 4.98,  "pulse_w22": 259.93, "pulse_w23": 277.35, "pulse_pct": 6.70, "exact": true },
+    "multi_branch_code": { "b1_pct": 1.36, "m4_pct": 0.91,  "pulse_w22": 397.82, "pulse_w23": 408.71, "pulse_pct": 2.74, "exact": true },
+    "rag_copy":          { "b1_pct": 1.49, "m4_pct": -0.94, "pulse_w22": 382.56, "pulse_w23": 386.62, "pulse_pct": 1.06, "exact": true },
+    "open_prose":        { "b1_pct": 0.73, "m4_pct": 15.01, "pulse_w22": 202.12, "pulse_w23": 209.19, "pulse_pct": 3.50, "exact": true }
+  }
+}

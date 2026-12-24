@@ -278,3 +278,8 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.prefill_chunk1024_covers_and_bounded
 #print axioms Ult.Formal.PrefillTcQuants.flash_tc_interior_tile_sound
 #print axioms Ult.Formal.PrefillTcQuants.flash_tc_hd64_kbkv64_3cta_sm86
+#print axioms Ult.Formal.PrefillTcQuants.q8_1_redux_max_u32_order_and_sum_bound
+#print axioms Ult.Formal.PrefillTcQuants.q6k_wave_exact_bm32_dispatch_sm86
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_hd128_xor_swizzle_3cta_sm86
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_4barrier_prescale_overlap_hazard_free
+#print axioms Ult.Formal.PrefillTcQuants.swiglu_kswz4_bijective_and_l2_fit_m1024

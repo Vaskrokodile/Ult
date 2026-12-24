@@ -21,13 +21,13 @@ struct alignas(16) SmemAHalfRow {
 };
 static_assert(sizeof(SmemAHalfRow) == 144u, "SmemAHalfRow must be 144 bytes (16B aligned, bank-free, 0 padding)");
 
+template <int kSwz = 8>
 __device__ __forceinline__ void swizzle_cta_2d(int gx, int gy, int& out_bx, int& out_by) {
-    if (gy <= 1 || gx <= 8) {
+    if (gy <= 1 || gx <= kSwz) {
         out_bx = static_cast<int>(blockIdx.x);
         out_by = static_cast<int>(blockIdx.y);
         return;
     }
-    constexpr int kSwz = 8;
     const int lin        = static_cast<int>(blockIdx.y) * gx + static_cast<int>(blockIdx.x);
     const int group_size = kSwz * gy;
     const int gid        = lin / group_size;
@@ -262,13 +262,6 @@ __device__ __forceinline__ void load_a_half_q8_sync(
     }
 }
 
-__device__ __forceinline__ float fast_bf16_round_f32(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return ult::bf16_to_f32(ult::ptx::cvt_rn_bf16_f32(x));
-#else
-    return ult::bf16_to_f32(ult::f32_to_bf16(x));
-#endif
-}
 
 __device__ __forceinline__ float fast_silu_prefill_f32(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -765,7 +758,7 @@ void prefill_tc_q4k_swiglu_q8_1_kernel(
     constexpr int kMTiles = (BM == 64) ? 2 : 1;
 
     int bx = 0, by = 0;
-    swizzle_cta_2d(static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), bx, by);
+    swizzle_cta_2d<4>(static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), bx, by);
     const int bm_base    = by * BM;
     const int bn_base    = bx * BN;
     const int tid        = static_cast<int>(threadIdx.x);
@@ -802,33 +795,31 @@ void prefill_tc_q4k_swiglu_q8_1_kernel(
             load_a_half_q8<BM, true>(smem_u.sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
+            ult::ptx::cp_async_wait_all();
 #endif
+            __syncthreads();
+            prescale_q4k_tile_f4(sm_b[0], sm_ws[0], tid);
+            __syncthreads();
         }
         for (int kb = 0; kb < nb_k256; ++kb) {
-            /* G1: w_up(kb) + A(kb, 1). */
+            /* G1: prefetch w_up(kb) + A(kb, 1) overlapped with w_gate(kb) half=0. */
             load_b_tile_q4k<true>(sm_b[1], w_up, bn_base, kb, I, nb_k256, tid);
             load_a_half_q8<BM, true>(smem_u.sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
-            ult::ptx::cp_async_wait_group<1>(); /* w_gate(kb) + A(kb, 0) ready! */
 #endif
-            __syncthreads();
-
-            prescale_q4k_tile_f4(sm_b[0], sm_ws[0], tid);
-            __syncthreads();
-
             compute_q4k_half_mma<kMTiles>(smem_u.sm_a[0], sm_b[0], sm_ws[0], acc_g,
                                           row0_base, warp_n, group_id, tid_in_grp, 0);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            ult::ptx::cp_async_wait_all(); /* w_up(kb) + A(kb, 1) ready! */
+            ult::ptx::cp_async_wait_all();
 #endif
-            __syncthreads();
+            __syncthreads(); /* Bar 1: w_up(kb) + A(kb, 1) ready; sm_a[0] free */
 
-            /* Overlap prescale(w_up) -> sm_ws[1] with compute(w_gate, half=1) reading sm_ws[0]. */
+            /* Overlap prescale(w_up) -> sm_ws[1] with compute(w_gate, half=1). */
             prescale_q4k_tile_f4(sm_b[1], sm_ws[1], tid);
             compute_q4k_half_mma<kMTiles>(smem_u.sm_a[1], sm_b[0], sm_ws[0], acc_g,
                                           row0_base, warp_n, group_id, tid_in_grp, 1);
-            __syncthreads();
+            __syncthreads(); /* Bar 2: sm_ws[1] ready; sm_b[0] + sm_ws[0] free */
 
             /* G2a: prefetch w_gate(kb+1) overlapped with w_up half=0. */
             if (kb + 1 < nb_k256) {
@@ -839,18 +830,25 @@ void prefill_tc_q4k_swiglu_q8_1_kernel(
             }
             compute_q4k_half_mma<kMTiles>(smem_u.sm_a[0], sm_b[1], sm_ws[1], acc_u,
                                           row0_base, warp_n, group_id, tid_in_grp, 0);
-            __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (kb + 1 < nb_k256) ult::ptx::cp_async_wait_all();
+#endif
+            __syncthreads(); /* Bar 3: w_gate(kb+1) ready; sm_a[0] free */
 
-            /* G2b: prefetch A(kb+1, 0) overlapped with w_up half=1. */
+            /* G2b: overlap A(kb+1, 0) + prescale(w_gate(kb+1)) with w_up half=1. */
             if (kb + 1 < nb_k256) {
                 load_a_half_q8<BM, true>(smem_u.sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
+                prescale_q4k_tile_f4(sm_b[0], sm_ws[0], tid);
             }
             compute_q4k_half_mma<kMTiles>(smem_u.sm_a[1], sm_b[1], sm_ws[1], acc_u,
                                           row0_base, warp_n, group_id, tid_in_grp, 1);
-            __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (kb + 1 < nb_k256) ult::ptx::cp_async_wait_all();
+#endif
+            __syncthreads(); /* Bar 4: A(kb+1, 0) + sm_ws[0] ready; sm_a[1], sm_b[1], sm_ws[1] free */
         }
     } else {
         for (int kb = 0; kb < nb_k256; ++kb) {
@@ -883,18 +881,18 @@ void prefill_tc_q4k_swiglu_q8_1_kernel(
         for (int nt = 0; nt < 4; ++nt) {
             const int col0 = warp_n * 32 + nt * 8 + tid_in_grp * 2;
             const int col1 = col0 + 1;
-            const float g0 = ult::finite_or_zero(fast_bf16_round_f32(acc_g[mt][nt][0]));
-            const float u0 = ult::finite_or_zero(fast_bf16_round_f32(acc_u[mt][nt][0]));
-            const float g1 = ult::finite_or_zero(fast_bf16_round_f32(acc_g[mt][nt][1]));
-            const float u1 = ult::finite_or_zero(fast_bf16_round_f32(acc_u[mt][nt][1]));
-            const float g2 = ult::finite_or_zero(fast_bf16_round_f32(acc_g[mt][nt][2]));
-            const float u2 = ult::finite_or_zero(fast_bf16_round_f32(acc_u[mt][nt][2]));
-            const float g3 = ult::finite_or_zero(fast_bf16_round_f32(acc_g[mt][nt][3]));
-            const float u3 = ult::finite_or_zero(fast_bf16_round_f32(acc_u[mt][nt][3]));
-            smem_u.sm_out[r0][col0] = fast_bf16_round_f32(fast_silu_prefill_f32(g0) * u0);
-            smem_u.sm_out[r0][col1] = fast_bf16_round_f32(fast_silu_prefill_f32(g1) * u1);
-            smem_u.sm_out[r1][col0] = fast_bf16_round_f32(fast_silu_prefill_f32(g2) * u2);
-            smem_u.sm_out[r1][col1] = fast_bf16_round_f32(fast_silu_prefill_f32(g3) * u3);
+            const float g0 = ult::finite_or_zero(acc_g[mt][nt][0]);
+            const float u0 = ult::finite_or_zero(acc_u[mt][nt][0]);
+            const float g1 = ult::finite_or_zero(acc_g[mt][nt][1]);
+            const float u1 = ult::finite_or_zero(acc_u[mt][nt][1]);
+            const float g2 = ult::finite_or_zero(acc_g[mt][nt][2]);
+            const float u2 = ult::finite_or_zero(acc_u[mt][nt][2]);
+            const float g3 = ult::finite_or_zero(acc_g[mt][nt][3]);
+            const float u3 = ult::finite_or_zero(acc_u[mt][nt][3]);
+            smem_u.sm_out[r0][col0] = fast_silu_prefill_f32(g0) * u0;
+            smem_u.sm_out[r0][col1] = fast_silu_prefill_f32(g1) * u1;
+            smem_u.sm_out[r1][col0] = fast_silu_prefill_f32(g2) * u2;
+            smem_u.sm_out[r1][col1] = fast_silu_prefill_f32(g3) * u3;
         }
     }
     __syncthreads();
@@ -1322,17 +1320,25 @@ inline int64_t ceil_div_i64(int64_t a, int64_t b) {
     return (a + b - 1) / b;
 }
 
+/* Wave 23: Wave-exact 1-wave BM=32 dispatch on RTX 3060 (28 SMs).
+ * 3-CTA/SM kernels (q4k, qkv_gate, q6k_soa): 2 * tiles64 <= 84 <=> tiles64 <= 42.
+ * 2-CTA/SM SwiGLU: 2 * tiles64 <= 56 <=> tiles64 <= 28. */
 inline bool use_bm32(int M, int64_t N) {
     if (M <= 32) return true;
     const int64_t tiles64 = ceil_div_i64(N, 64) * ceil_div_i64(static_cast<int64_t>(M), 64);
-    return tiles64 <= 72;
+    return tiles64 <= 42;
 }
 
-/* Wave 19: Q6_K_SoA BM=32 now uses single-stage sm_a[1][32] (30,464 B -> 3 CTAs/SM, 84 slots). */
 inline bool use_bm32_q6k(int M, int64_t N) {
     if (M <= 32) return true;
     const int64_t tiles64 = ceil_div_i64(N, 64) * ceil_div_i64(static_cast<int64_t>(M), 64);
-    return tiles64 <= 72;
+    return tiles64 <= 42;
+}
+
+inline bool use_bm32_swiglu(int M, int64_t I) {
+    if (M <= 32) return true;
+    const int64_t tiles64 = ceil_div_i64(I, 64) * ceil_div_i64(static_cast<int64_t>(M), 64);
+    return tiles64 <= 28;
 }
 
 /* Unlock 100 KiB SMEM carveout on sm_86 so 31-45 KiB TC CTAs hit 2-3 CTAs/SM! */
@@ -1464,7 +1470,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
                               reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u);
     const int64_t gx64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(I), 64);
     const unsigned int gx = static_cast<unsigned int>(gx64);
-    if (ult::quant::tc::use_bm32(M, I)) {
+    if (ult::quant::tc::use_bm32_swiglu(M, I)) {
         const int64_t gy64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), 32);
         if (!ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
         const unsigned int gy = static_cast<unsigned int>(gy64);

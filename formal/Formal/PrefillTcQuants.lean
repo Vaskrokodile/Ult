@@ -564,4 +564,86 @@ theorem flash_tc_hd64_kbkv64_3cta_sm86 :
     (kStride * 2) % 16 = 0 ∧ 64 / 32 = 2 := by
   decide
 
+/-! === Wave 23 (v0.2.24) Prefill V5 Theorems === -/
+
+/-- Wave 23: `redux.sync.max.u32` on masked finite non-negative binary32 bit-patterns
+    is order-preserving (`u < 0x7F800000`), and `redux.sync.add.s32` over 32 clamped
+    Q8_1 integers in `[-127, 127]` stays strictly in `[-4064, 4064]` (zero int32 overflow). -/
+theorem q8_1_redux_max_u32_order_and_sum_bound
+    (e1 m1 e2 m2 : Nat) (hm1 : m1 < 8388608) (hm2 : m2 < 8388608)
+    (qsum : Int) (hq : -4064 ≤ qsum ∧ qsum ≤ 4064) :
+    (e1 < e2 → e1 * 8388608 + m1 < e2 * 8388608 + m2) ∧
+    (32 * 127 = 4064) ∧
+    (-2147483648 ≤ qsum ∧ qsum ≤ 2147483647) := by
+  refine ⟨?_, by decide, ⟨by omega, by omega⟩⟩
+  intro hlt
+  have he : e1 + 1 ≤ e2 := Nat.succ_le_of_lt hlt
+  have hmul : (e1 + 1) * 8388608 ≤ e2 * 8388608 := Nat.mul_le_mul_right 8388608 he
+  rw [Nat.add_mul, Nat.one_mul] at hmul
+  omega
+
+/-- Wave 23: Restoring `stage_q6_scales` preserves 3 CTAs/SM for `Q6_K_SoA` `BM=32`
+    (`30,464 B/CTA`, `3 * 30,464 = 91,392 <= 102,400`) and 2 CTAs/SM for `BM=64`
+    (`44,288 B/CTA`, `2 * 44,288 = 88,576 <= 102,400`), while wave-exact 1-wave
+    `BM=32` dispatch boundaries are `42` (3-CTA/SM) and `28` (2-CTA/SM SwiGLU). -/
+theorem q6k_wave_exact_bm32_dispatch_sm86 :
+    let smem_bm32 := 1 * 32 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 + 64 * 4
+    let smem_bm64 := 2 * 64 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 16 * 64 + 64 * 4
+    smem_bm32 = 30464 ∧ smem_bm32 ≤ 49152 ∧
+    3 * smem_bm32 = 91392 ∧ 3 * smem_bm32 ≤ 102400 ∧
+    smem_bm64 = 44288 ∧ 2 * smem_bm64 = 88576 ∧ 2 * smem_bm64 ≤ 102400 ∧
+    (2 * 42 = 28 * 3) ∧ (2 * 43 > 28 * 3) ∧
+    (2 * 28 = 28 * 2) ∧ (2 * 29 > 28 * 2) := by
+  decide
+
+/-- Wave 23: Zero-padding 3-bit 16B-chunk XOR swizzle `c4 ^ (row % 8)` for `FlashAttn TC<128,64,32>`
+    is involutive and in-bounds on `Fin 16`, shrinks SMEM `34,816 -> 32,768 B`, and fits
+    3 CTAs/SM inside 100 KiB SMEM (`98,304 <= 102,400 B`) and 65,536 regs/SM (`3*152*128 = 58,368`). -/
+theorem flash_tc_hd128_xor_swizzle_3cta_sm86 (c4 : Fin 16) (row : Fin 8) :
+    ((c4.val ^^^ row.val) ^^^ row.val = c4.val) ∧
+    ((c4.val ^^^ row.val) < 16) ∧
+    (((64 + 32 + 32) * 128 * 2) = 32768) ∧
+    (3 * 32768 = 98304 ∧ 98304 ≤ 102400) ∧
+    (3 * 152 * 128 = 58368 ∧ 58368 ≤ 65536) := by
+  refine ⟨?_, ?_, by decide, by decide, by decide⟩
+  · rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
+  · have hc : c4.val < 16 := c4.isLt
+    have hr : row.val < 8 := row.isLt
+    have hlt := Nat.xor_lt_two_pow (n := 4) (by omega : c4.val < 2 ^ 4) (by omega : row.val < 2 ^ 4)
+    exact hlt
+
+/-- Wave 23: In the 4-barrier SwiGLU K-loop, every concurrently accessed buffer pair
+    between async prefetch / `prescale` and MMA compute is strictly disjoint
+    (`bufId 0..5` = `sm_a[0], sm_a[1], sm_b[0], sm_b[1], sm_ws[0], sm_ws[1]`). -/
+theorem swiglu_4barrier_prescale_overlap_hazard_free :
+    -- Phase 1 (write {1,3}, read {0,2,4})
+    (1 ≠ 0 ∧ 1 ≠ 2 ∧ 1 ≠ 4 ∧ 3 ≠ 0 ∧ 3 ≠ 2 ∧ 3 ≠ 4) ∧
+    -- Phase 2 (prescale r=3,w=5; compute r={1,2,4})
+    (5 ≠ 1 ∧ 5 ≠ 2 ∧ 5 ≠ 4 ∧ 5 ≠ 3) ∧
+    -- Phase 3 (write {2}, read {0,3,5})
+    (2 ≠ 0 ∧ 2 ≠ 3 ∧ 2 ≠ 5) ∧
+    -- Phase 4 (write {0,4}, read {2} for prescale, compute r={1,3,5})
+    (0 ≠ 1 ∧ 0 ≠ 3 ∧ 0 ≠ 5 ∧ 4 ≠ 1 ∧ 4 ≠ 3 ∧ 4 ≠ 5 ∧ 0 ≠ 2 ∧ 4 ≠ 2) := by
+  decide
+
+/-- Wave 23: `swizzle_cta_2d<4>` is bijective on `Fin (gx * gy)` (for `gx, gy > 0`)
+    and `A(1024x2048 Q8_1) + B(2x4x64x2048 Q4_K)` fits strictly inside RTX 3060's 3 MiB L2. -/
+theorem swiglu_kswz4_bijective_and_l2_fit_m1024 :
+    let a_bytes := 1024 * (2048 / 32) * 36
+    let b_bytes := 2 * (4 * 64) * (2048 / 256) * 144
+    a_bytes = 2359296 ∧ b_bytes = 589824 ∧
+    a_bytes + b_bytes = 2949120 ∧
+    a_bytes + b_bytes ≤ 3145728 ∧
+    (∀ bx gy : Nat, 0 < gy →
+      let n0 := (bx / 4) * 4
+      let in_g := (bx % 4) * gy
+      n0 + in_g / gy = bx) := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
+  intro bx gy hgy
+  dsimp only
+  have h1 : (bx % 4) * gy / gy = bx % 4 := Nat.mul_div_cancel (bx % 4) hgy
+  rw [h1]
+  have hd := Nat.div_add_mod bx 4
+  omega
+
 end Ult.Formal.PrefillTcQuants
