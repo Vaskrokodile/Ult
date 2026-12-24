@@ -890,4 +890,59 @@ theorem shortconv_vec4_pingpong_war_free (c lane8 elem : Nat)
   · intro hev hodd; dsimp [inSnap] at hodd; omega
   · intro hodd; dsimp [inSnap]; exact hodd
 
+/-! === Wave 34 (v0.2.35) Prefill V10 Theorems === -/
+
+/-- Wave 34: 2-barrier double-buffered prescale fits `BM=64` (`2 × 43,520 = 87,040 ≤ 101,376`)
+    and `128×128` (`87,040 ≤ 101,376`), while `BM=32` keeps 1-stage (`3 × 30,976 = 92,928 ≤ 101,376`). -/
+theorem prefill_v10_two_barrier_smem_and_disjoint :
+    let q4k_32  := 2 * 32 * 144 + 2 * 64 * 144 + 1 * (8 * 32 * 8 + 64 * 4 * 4 + 32 * 8)
+    let q4k_64  := 2 * 64 * 144 + 2 * 64 * 144 + 2 * (8 * 32 * 8 + 64 * 4 * 4 + 32 * 8)
+    let q4k_128 := 2 * 128 * 144 + 2 * 128 * 144 + 2 * (8 * 64 * 8 + 128 * 4 * 4 + 64 * 8)
+    q4k_32 = 30976 ∧ q4k_64 = 43520 ∧ q4k_128 = 87040 ∧
+    3 * q4k_32 ≤ 101376 ∧ 2 * q4k_64 ≤ 101376 ∧ q4k_128 ≤ 101376 := by
+  decide
+
+/-- Wave 34: Div9-free `cp.async` step for `NTHREADS ∈ {128, 256}` (`128 = 14*9 + 2`, `256 = 28*9 + 4`)
+    preserves exact linear chunk index `r * 9 + ch` and 144 B row byte offset `r * 144 + ch * 16`. -/
+theorem div9_free_cp_async_step_bijection (r : Nat) (ch : Fin 9) :
+    let ch128 := if ch.val + 2 ≥ 9 then ch.val + 2 - 9 else ch.val + 2
+    let r128  := if ch.val + 2 ≥ 9 then r + 14 + 1 else r + 14
+    let ch256 := if ch.val + 4 ≥ 9 then ch.val + 4 - 9 else ch.val + 4
+    let r256  := if ch.val + 4 ≥ 9 then r + 28 + 1 else r + 28
+    (14 * 9 + 2 = 128) ∧ (28 * 9 + 4 = 256) ∧
+    (ch128 < 9) ∧ (r128 * 9 + ch128 = r * 9 + ch.val + 128) ∧
+    (ch256 < 9) ∧ (r256 * 9 + ch256 = r * 9 + ch.val + 256) ∧
+    (r * 144 + ch.val * 16 = (r * 9 + ch.val) * 16) := by
+  refine ⟨by decide, by decide, ?_, ?_, ?_, ?_, by omega⟩
+  · split <;> omega
+  · split <;> omega
+  · split <;> omega
+  · split <;> omega
+
+/-- Wave 34: Removing `smem_u.o[kBq][HD]` shrinks `Q8Kv` FlashAttn SMEM strictly below the
+    previous union (`HD=128: 24,704 < 32,768`, `HD=64: 12,416 < 16,384`), and `subwarp4`
+    plus `Q8Kv` `raw` XOR swizzle (`Fin 8` / `Fin 4`) are bijective. -/
+theorem flashattn_v10_subwarp4_no_smem_o_and_q8_raw_swizzle
+    (c1 c2 : Fin 8) (tk8 : Fin 8) (d1 d2 : Fin 4) (tk4 : Fin 4)
+    (sb1 sb2 : Fin 4) (k1 k2 : Fin 4) (t1 t2 : Fin 4) :
+    let q8_128 := 64 * 128 * 2 + 64 * 128 + 64 * 2
+    let q8_64  := 64 * 64 * 2 + 64 * 64 + 64 * 2
+    q8_128 = 24704 ∧ q8_128 < 32768 ∧
+    q8_64 = 12416 ∧ q8_64 < 16384 ∧
+    ((c1.val ^^^ tk8.val) = (c2.val ^^^ tk8.val) → c1 = c2) ∧
+    ((d1.val ^^^ tk4.val) = (d2.val ^^^ tk4.val) → d1 = d2) ∧
+    (sb1.val * 32 + k1.val * 8 + t1.val * 2 = sb2.val * 32 + k2.val * 8 + t2.val * 2 →
+      sb1 = sb2 ∧ k1 = k2 ∧ t1 = t2) := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_, ?_, ?_⟩
+  · intro h
+    have hx : (c1.val ^^^ tk8.val) ^^^ tk8.val = (c2.val ^^^ tk8.val) ^^^ tk8.val := congrArg (· ^^^ tk8.val) h
+    simp only [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero] at hx
+    exact Fin.ext hx
+  · intro h
+    have hx : (d1.val ^^^ tk4.val) ^^^ tk4.val = (d2.val ^^^ tk4.val) ^^^ tk4.val := congrArg (· ^^^ tk4.val) h
+    simp only [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero] at hx
+    exact Fin.ext hx
+  · intro h
+    refine ⟨Fin.ext ?_, Fin.ext ?_, Fin.ext ?_⟩ <;> omega
+
 end Ult.Formal.PrefillTcQuants

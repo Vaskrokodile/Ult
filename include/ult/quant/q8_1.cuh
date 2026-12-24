@@ -274,6 +274,68 @@ __device__ __forceinline__ void subwarp8_quantize_q8_1_vec4_prefill(
     reinterpret_cast<uint32_t*>(dst_blk->qs)[lane8] = pack_i8x4(q[0], q[1], q[2], q[3]);
 }
 
+/* Wave 33/34: Register-direct 4-lane subwarp BlockQ8_1 quantizer for MMA fragment layout
+ * (3-shuffle 4x4 transpose, 4-byte aligned STG.32).
+ * IMPORTANT: All 32 lanes of the warp must invoke this together for mask 0xffffffffu; caller guards stores via write_ok.
+ * BlockQ8_1 is 36 B (36 % 8 == 4), so qs is only 4-byte aligned on odd blocks (use STG.32, NOT uint2 STG.64!). */
+__device__ __forceinline__ void subwarp4_quantize_q8_1_vec8_mma_prefill(
+    const float (&v)[8],
+    int         tid_in_grp,
+    bool        write_ok,
+    BlockQ8_1*  dst_blk
+) {
+    float vf[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        vf[i] = ult::finite_or_zero(v[i]);
+        amax = fmaxf(amax, fabsf(vf[i]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float d = amax * (1.0f / 127.0f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
+#else
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#endif
+    int q[8];
+    int qsum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q[i] = clamp_q8(vf[i] * inv_d);
+        qsum += q[i];
+    }
+    qsum += __shfl_xor_sync(0xffffffffu, qsum, 2);
+    qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
+
+    auto pack_i8x2 = [](int a, int b) -> uint32_t {
+        const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(a)));
+        const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(b)));
+        return lo | (hi << 8);
+    };
+    const uint32_t p0 = pack_i8x2(q[0], q[1]);
+    const uint32_t p1 = pack_i8x2(q[2], q[3]);
+    const uint32_t p2 = pack_i8x2(q[4], q[5]);
+    const uint32_t p3 = pack_i8x2(q[6], q[7]);
+    const uint32_t e0 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p0 : p1, 1);
+    const uint32_t pair01 = (tid_in_grp & 1) ? (e0 | (p1 << 16)) : (p0 | (e0 << 16));
+    const uint32_t e2 = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 1) ? p2 : p3, 1);
+    const uint32_t pair23 = (tid_in_grp & 1) ? (e2 | (p3 << 16)) : (p2 | (e2 << 16));
+    const uint32_t other  = __shfl_xor_sync(0xffffffffu, (tid_in_grp & 2) ? pair01 : pair23, 2);
+    const uint32_t lo32   = (tid_in_grp & 2) ? other  : pair01;
+    const uint32_t hi32   = (tid_in_grp & 2) ? pair23 : other;
+    if (write_ok) {
+        uint32_t* q32 = reinterpret_cast<uint32_t*>(dst_blk->qs) + tid_in_grp * 2;
+        q32[0] = lo32;
+        q32[1] = hi32;
+        if (tid_in_grp == 0) {
+            const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(qsum));
+            *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+        }
+    }
+}
+
 /* Coherent (non-.nc) 8-element BF16 load for buffers mutated within the same kernel launch. */
 __device__ __forceinline__ void load_bf16x8_coherent(const uint16_t* ptr, float (&out)[8]) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
