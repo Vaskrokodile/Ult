@@ -304,3 +304,8 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.pulse_v4_adaptive_dep_pen_score_bounds
 #print axioms Ult.Formal.SpeculativeTreeCascade.tcb_q4k_magic_0x4b400000_exact_bound
 #print axioms Ult.Formal.PrefillTcQuants.wave26_bm128_dispatch_wave_coverage
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_v7_q_in_regs_bkv64_smem_budget
+#print axioms Ult.Formal.PrefillTcQuants.flash_tc_v7_q8_pingpong_smem_disjoint
+#print axioms Ult.Formal.PrefillTcQuants.q6k_soa_128x128_smem_and_traffic_halving
+#print axioms Ult.Formal.PrefillTcQuants.q6k_soa_128x128_scale_pack_warp_contiguous
+#print axioms Ult.Formal.PrefillTcQuants.qk_norm_rope_batch_128t_zero_waste_and_vec128_bijection
