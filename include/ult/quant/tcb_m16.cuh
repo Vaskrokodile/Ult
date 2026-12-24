@@ -141,7 +141,18 @@ __device__ __forceinline__ void load_q8_pair_m16(
     }
 }
 
-/* 1x coalesced 128-byte LDG.E.128.CS load of 8 Q4_K rows into warp-private XOR-swizzled SMEM. */
+/* 1x coalesced 128-byte LDG.E.128 load of 8 Q4_K rows into warp-private XOR-swizzled SMEM.
+ * Wave 35: Template StreamW=false uses L1/L2 cached __ldg for small K<=1024 weights (< 3 MiB L2). */
+template <bool StreamW = true>
+__device__ __forceinline__ uint4 ldg_u4_q4k_mode(const void* ptr) {
+    if constexpr (StreamW) {
+        return ldg_u4_stream(ptr);
+    } else {
+        return __ldg(reinterpret_cast<const uint4*>(ptr));
+    }
+}
+
+template <bool StreamW = true>
 __device__ __forceinline__ void load_q4k_tile8_warp(
     TcbQ4kWarpSmem&               sm,
     const BlockQ4_K* __restrict__ weights,
@@ -157,25 +168,71 @@ __device__ __forceinline__ void load_q4k_tile8_warp(
     const int gr1 = gr0 + 4;
     if (gr0 < out_features) {
         const BlockQ4_K* blk = weights + static_cast<int64_t>(gr0) * static_cast<int64_t>(n_blocks) + b;
-        sm.qs[r0][u ^ r0] = ldg_u4_stream(blk->qs + u * 16);
+        sm.qs[r0][u ^ r0] = ldg_u4_q4k_mode<StreamW>(blk->qs + u * 16);
     } else {
         sm.qs[r0][u ^ r0] = make_uint4(0u, 0u, 0u, 0u);
     }
     if (gr1 < out_features) {
         const BlockQ4_K* blk = weights + static_cast<int64_t>(gr1) * static_cast<int64_t>(n_blocks) + b;
-        sm.qs[r0 + 4][u ^ (r0 + 4)] = ldg_u4_stream(blk->qs + u * 16);
+        sm.qs[r0 + 4][u ^ (r0 + 4)] = ldg_u4_q4k_mode<StreamW>(blk->qs + u * 16);
     } else {
         sm.qs[r0 + 4][u ^ (r0 + 4)] = make_uint4(0u, 0u, 0u, 0u);
     }
     if (lane < 8) {
         const int gr = n_base + lane;
         if (gr < out_features) {
-            sm.hdr[lane] = ldg_u4_stream(weights + static_cast<int64_t>(gr) * static_cast<int64_t>(n_blocks) + b);
+            sm.hdr[lane] = ldg_u4_q4k_mode<StreamW>(weights + static_cast<int64_t>(gr) * static_cast<int64_t>(n_blocks) + b);
         } else {
             sm.hdr[lane] = make_uint4(0u, 0u, 0u, 0u);
         }
     }
     __syncwarp();
+}
+
+/* Wave 35: Bank-free SMEM staging of M<=16 BlockQ8_1 activations directly in
+ * mma.sync.m16n8k32.s8 A-fragment layout (1x LDS.128 per qb, 1x LDS.64 broadcast for d/s). */
+template <int kMaxQ8, int kThreads>
+__device__ __forceinline__ void stage_q8_m16_tcb_k32(
+    const BlockQ8_1* __restrict__ activations,
+    int                           n_q8,
+    int                           num_tokens,
+    int                           tid,
+    uint4                         (&s_a_qs)[kMaxQ8][32],
+    uint2                         (&s_a_ds)[kMaxQ8][8]
+) {
+    for (int idx = tid; idx < n_q8 * 32; idx += kThreads) {
+        const int qb = idx >> 5;
+        const int ln = idx & 31;
+        const int g  = ln >> 2;
+        const int t  = ln & 3;
+        uint32_t q00 = 0u, q02 = 0u, q10 = 0u, q12 = 0u;
+        if (g < num_tokens) {
+            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(
+                activations[static_cast<size_t>(g) * static_cast<size_t>(n_q8) + qb].qs);
+            q00 = __ldg(p0 + t);
+            q02 = __ldg(p0 + t + 4);
+        }
+        if (g + 8 < num_tokens) {
+            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(
+                activations[static_cast<size_t>(g + 8) * static_cast<size_t>(n_q8) + qb].qs);
+            q10 = __ldg(p1 + t);
+            q12 = __ldg(p1 + t + 4);
+        }
+        s_a_qs[qb][ln] = make_uint4(q00, q10, q02, q12);
+    }
+    for (int idx = tid; idx < n_q8 * 8; idx += kThreads) {
+        const int qb = idx >> 3;
+        const int g  = idx & 7;
+        const uint32_t ds0 = (g < num_tokens)
+            ? __ldg(reinterpret_cast<const uint32_t*>(
+                &activations[static_cast<size_t>(g) * static_cast<size_t>(n_q8) + qb].d_f16))
+            : 0u;
+        const uint32_t ds1 = (g + 8 < num_tokens)
+            ? __ldg(reinterpret_cast<const uint32_t*>(
+                &activations[static_cast<size_t>(g + 8) * static_cast<size_t>(n_q8) + qb].d_f16))
+            : 0u;
+        s_a_ds[qb][g] = make_uint2(ds0, ds1);
+    }
 }
 
 /* Wave 27: Zero-I2F magic conversions for Q4_K TC-B MMA epilogue.
@@ -271,6 +328,92 @@ __device__ __forceinline__ void q4k_tile8_mma_4c(
                       -dm1 * fmaf(mn0, sa0_lo, mn1 * sa0_hi));
             v3 = fmaf(d1, fmaf(sc0 * da1_lo, i32_to_f32_magic(dt0[3]), sc1 * da1_hi * i32_to_f32_magic(dt1[3])),
                       -dm1 * fmaf(mn0, sa1_lo, mn1 * sa1_hi));
+        }
+        if (is_first) {
+            acc[c][0] = v0; acc[c][1] = v1; acc[c][2] = v2; acc[c][3] = v3;
+        } else {
+            acc[c][0] += v0; acc[c][1] += v1; acc[c][2] += v2; acc[c][3] += v3;
+        }
+    }
+}
+
+/* Wave 35: SMEM-staged Q4_K TC-B 4-chunk evaluator (2x LDS.128 + 2x LDS.64 broadcast per chunk).
+ * Identical FP32 math & zero-I2F magic as q4k_tile8_mma_4c => 0-ULP bit-exact vs B=1! */
+template <int kMaxQ8>
+__device__ __forceinline__ void q4k_tile8_mma_4c_smem(
+    const TcbQ4kWarpSmem& sm,
+    const uint4           (&s_a_qs)[kMaxQ8][32],
+    const uint2           (&s_a_ds)[kMaxQ8][8],
+    int                   b,
+    int                   out_features,
+    int                   n_base,
+    int                   group_id,
+    int                   tid_in_grp,
+    int                   lane,
+    bool                  is_first,
+    float                 (&acc)[4][4]
+) {
+    const int c0_loc = tid_in_grp * 2;
+    const int c1_loc = c0_loc + 1;
+    const bool ok0 = (n_base + c0_loc < out_features);
+    const bool ok1 = (n_base + c1_loc < out_features);
+
+    float d0 = 0.0f, dm0 = 0.0f, d1 = 0.0f, dm1 = 0.0f;
+    uint32_t d0_03 = 0u, m0_03 = 0u, d0_47 = 0u, m0_47 = 0u;
+    uint32_t d1_03 = 0u, m1_03 = 0u, d1_47 = 0u, m1_47 = 0u;
+    if (ok0) unpack_q4k_hdr_u4(sm.hdr[c0_loc], d0, dm0, d0_03, m0_03, d0_47, m0_47);
+    if (ok1) unpack_q4k_hdr_u4(sm.hdr[c1_loc], d1, dm1, d1_03, m1_03, d1_47, m1_47);
+
+    const int32_t c_zero[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int qb_lo = (b << 3) + 2 * c;
+        const int qb_hi = qb_lo + 1;
+        const uint4 aq0 = s_a_qs[qb_lo][lane];
+        const uint4 aq1 = s_a_qs[qb_hi][lane];
+        const uint32_t fa0[4] = { aq0.x, aq0.y, aq0.z, aq0.w };
+        const uint32_t fa1[4] = { aq1.x, aq1.y, aq1.z, aq1.w };
+        const uint2 dsu_lo = s_a_ds[qb_lo][group_id];
+        const uint2 dsu_hi = s_a_ds[qb_hi][group_id];
+        const float2 f0l = __half22float2(*reinterpret_cast<const __half2*>(&dsu_lo.x));
+        const float2 f1l = __half22float2(*reinterpret_cast<const __half2*>(&dsu_lo.y));
+        const float2 f0h = __half22float2(*reinterpret_cast<const __half2*>(&dsu_hi.x));
+        const float2 f1h = __half22float2(*reinterpret_cast<const __half2*>(&dsu_hi.y));
+
+        const uint32_t raw0 = reinterpret_cast<const uint32_t*>(&sm.qs[group_id][(2 * c) ^ group_id])[tid_in_grp];
+        const uint32_t raw1 = reinterpret_cast<const uint32_t*>(&sm.qs[group_id][(2 * c + 1) ^ group_id])[tid_in_grp];
+        const uint32_t fb_lo[2] = { raw0 & 0x0F0F0F0Fu, raw1 & 0x0F0F0F0Fu };
+        const uint32_t fb_hi[2] = { (raw0 >> 4) & 0x0F0F0F0Fu, (raw1 >> 4) & 0x0F0F0F0Fu };
+        int32_t dt0[4], dt1[4];
+        safe_mma_m16n8k32_s8(dt0, fa0, fb_lo, c_zero);
+        safe_mma_m16n8k32_s8(dt1, fa1, fb_hi, c_zero);
+
+        const int sh0 = (c & 1) * 16;
+        const int sh1 = sh0 + 8;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (ok0) {
+            const uint32_t dp = (c < 2) ? d0_03 : d0_47;
+            const uint32_t mp = (c < 2) ? m0_03 : m0_47;
+            const float sc0 = u6_to_f32_magic((dp >> sh0) & 0x3Fu);
+            const float sc1 = u6_to_f32_magic((dp >> sh1) & 0x3Fu);
+            const float mn0 = u6_to_f32_magic((mp >> sh0) & 0x3Fu);
+            const float mn1 = u6_to_f32_magic((mp >> sh1) & 0x3Fu);
+            v0 = fmaf(d0, fmaf(sc0 * f0l.x, i32_to_f32_magic(dt0[0]), sc1 * f0h.x * i32_to_f32_magic(dt1[0])),
+                      -dm0 * fmaf(mn0, f0l.y, mn1 * f0h.y));
+            v2 = fmaf(d0, fmaf(sc0 * f1l.x, i32_to_f32_magic(dt0[2]), sc1 * f1h.x * i32_to_f32_magic(dt1[2])),
+                      -dm0 * fmaf(mn0, f1l.y, mn1 * f1h.y));
+        }
+        if (ok1) {
+            const uint32_t dp = (c < 2) ? d1_03 : d1_47;
+            const uint32_t mp = (c < 2) ? m1_03 : m1_47;
+            const float sc0 = u6_to_f32_magic((dp >> sh0) & 0x3Fu);
+            const float sc1 = u6_to_f32_magic((dp >> sh1) & 0x3Fu);
+            const float mn0 = u6_to_f32_magic((mp >> sh0) & 0x3Fu);
+            const float mn1 = u6_to_f32_magic((mp >> sh1) & 0x3Fu);
+            v1 = fmaf(d1, fmaf(sc0 * f0l.x, i32_to_f32_magic(dt0[1]), sc1 * f0h.x * i32_to_f32_magic(dt1[1])),
+                      -dm1 * fmaf(mn0, f0l.y, mn1 * f0h.y));
+            v3 = fmaf(d1, fmaf(sc0 * f1l.x, i32_to_f32_magic(dt0[3]), sc1 * f1h.x * i32_to_f32_magic(dt1[3])),
+                      -dm1 * fmaf(mn0, f1l.y, mn1 * f1h.y));
         }
         if (is_first) {
             acc[c][0] = v0; acc[c][1] = v1; acc[c][2] = v2; acc[c][3] = v3;

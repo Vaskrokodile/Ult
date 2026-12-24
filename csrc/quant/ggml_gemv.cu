@@ -4726,6 +4726,123 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 6 : 4) void gemv_q6k_soa_m8_
     }
 }
 
+/* Wave 35: Warp-Independent Zero-Barrier Persistent s_a_qs-Staged TC-B Q4_K M=16 GEMV (K <= 2048).
+ *   - SmallK == true  (K <= 1024): 128t, 4 warps, 32 rows/CTA, 23,040 B SMEM => 4 CTAs/SM (92,160 B <= 101,376 B).
+ *   - SmallK == false (K <= 2048): 256t, 8 warps, 64 rows/CTA, 46,080 B SMEM => 2 CTAs/SM (92,160 B <= 101,376 B). */
+template <bool SmallK>
+__global__ __launch_bounds__(SmallK ? 128 : 256, SmallK ? 4 : 2)
+void gemv_q4k_m16_tcb_warp_kernel(
+    const BlockQ4_K* __restrict__ weights,
+    const BlockQ8_1* __restrict__ activations,
+    uint16_t*        __restrict__ out_bf16,
+    int                           out_features,
+    int                           n_blocks,
+    int                           num_tokens
+) {
+    constexpr int kWarps   = SmallK ? 4 : 8;
+    constexpr int kThreads = kWarps * 32;
+    constexpr int kMaxQ8   = SmallK ? 32 : 64;
+    __shared__ uint4 s_a_qs[kMaxQ8][32];
+    __shared__ uint2 s_a_ds[kMaxQ8][8];
+    __shared__ ult::quant::tcb::TcbQ4kWarpSmem s_w[kWarps];
+
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int wid        = tid >> 5;
+    const int lane       = tid & 31;
+    const int bid        = static_cast<int>(blockIdx.x);
+    const int group_id   = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int n_q8       = n_blocks << 3;
+
+    ult::quant::tcb::stage_q8_m16_tcb_k32<kMaxQ8, kThreads>(
+        activations, n_q8, num_tokens, tid, s_a_qs, s_a_ds);
+    __syncthreads();
+
+    const int c0_loc = tid_in_grp * 2;
+    const int c1_loc = c0_loc + 1;
+    ult::quant::tcb::TcbQ4kWarpSmem& sm = s_w[wid];
+    const bool out_aligned4 = (((out_features & 1) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u));
+    const int step = static_cast<int>(gridDim.x) * (kWarps * 8);
+
+    for (int n_base = (bid * kWarps + wid) * 8; n_base < out_features; n_base += step) {
+        const bool ok0 = (n_base + c0_loc < out_features);
+        const bool ok1 = (n_base + c1_loc < out_features);
+
+        auto eval_b = [&](int b, float (&dst)[4][4], bool is_first) {
+            if (b >= n_blocks) {
+                if (is_first) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        dst[c][0] = 0.0f; dst[c][1] = 0.0f; dst[c][2] = 0.0f; dst[c][3] = 0.0f;
+                    }
+                }
+                return;
+            }
+            ult::quant::tcb::load_q4k_tile8_warp<!SmallK>(sm, weights, out_features, n_blocks, n_base, b, lane);
+            ult::quant::tcb::q4k_tile8_mma_4c_smem<kMaxQ8>(
+                sm, s_a_qs, s_a_ds, b, out_features, n_base, group_id, tid_in_grp, lane, is_first, dst);
+        };
+
+        float acc0[4][4];
+        if constexpr (SmallK) {
+            float acc1[4][4];
+            eval_b(0, acc0, true); eval_b(2, acc0, false);
+            eval_b(1, acc1, true); eval_b(3, acc1, false);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc0[c][k] += acc1[c][k];
+            }
+        } else {
+            float acc1[4][4], acc2[4][4];
+#pragma unroll 1
+            for (int s = 0; s < 8; ++s) {
+                if (s < 2)      eval_b((s == 0) ? 0 : 4, acc0, s == 0);
+                else if (s < 4) eval_b((s == 2) ? 2 : 6, acc1, s == 2);
+                else if (s < 6) eval_b((s == 4) ? 1 : 5, acc1, s == 4);
+                else            eval_b((s == 6) ? 3 : 7, acc2, s == 6);
+                if (s == 3) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) acc0[c][k] += acc1[c][k];
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    acc1[c][k] += acc2[c][k];
+                    acc0[c][k] += acc1[c][k];
+                }
+            }
+        }
+
+        const int m0 = group_id;
+        const int m1 = group_id + 8;
+        auto store_tok = [&](int m, float a, float b) {
+            if (m >= num_tokens) return;
+            uint16_t* row_p = out_bf16 + static_cast<size_t>(m) * out_features + n_base + c0_loc;
+            if (ok1 && out_aligned4) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                *reinterpret_cast<uint32_t*>(row_p) = ult::ptx::cvt_rn_bf16x2_f32(a, b);
+#else
+                row_p[0] = ult::f32_to_bf16(a);
+                row_p[1] = ult::f32_to_bf16(b);
+#endif
+            } else {
+                if (ok0) row_p[0] = ult::f32_to_bf16(a);
+                if (ok1) row_p[1] = ult::f32_to_bf16(b);
+            }
+        };
+        store_tok(m0, (acc0[0][0] + acc0[2][0]) + (acc0[1][0] + acc0[3][0]),
+                      (acc0[0][1] + acc0[2][1]) + (acc0[1][1] + acc0[3][1]));
+        store_tok(m1, (acc0[0][2] + acc0[2][2]) + (acc0[1][2] + acc0[3][2]),
+                      (acc0[0][3] + acc0[2][3]) + (acc0[1][3] + acc0[3][3]));
+    }
+}
+
 /* =========================================================================
  * Wave 13: Bit-Exact M in [1..16] Q4_K / Q6_K_SoA GEMV Kernels (1x weight read!)
  *   - SmallK (K <= 1024): 128t (8 sub-warps), SmemQ8Int4Swiz32[16] (20,480 B, 4 CTAs/SM in 100K)
@@ -5169,17 +5286,35 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     const int64_t grid_x8 = (static_cast<int64_t>(out_features) + 7) / 8;
     if (grid_x8 <= 0 || grid_x8 > 2147483647LL) return ULT_ERR_INVALID_ARG;
     if (n_blocks <= 4) {
-        const int cap = sms * 4;
-        const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
-        enable_max_smem_carveout_once<20>(gemv_q4k_m16_smem_kernel<true>);
-        gemv_q4k_m16_smem_kernel<true><<<static_cast<unsigned int>(gx), kGemvThreads, 0, cs>>>(
-            weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        if (out_features > 1024) {
+            const int cap = sms * 4;
+            const int gx32 = static_cast<int>((static_cast<int64_t>(out_features) + 31) / 32);
+            const int gx = (gx32 < cap) ? gx32 : cap;
+            enable_max_smem_carveout_once<33>(gemv_q4k_m16_tcb_warp_kernel<true>);
+            gemv_q4k_m16_tcb_warp_kernel<true><<<static_cast<unsigned int>(gx), 128u, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        } else {
+            const int cap = sms * 4;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            enable_max_smem_carveout_once<20>(gemv_q4k_m16_smem_kernel<true>);
+            gemv_q4k_m16_smem_kernel<true><<<static_cast<unsigned int>(gx), kGemvThreads, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        }
     } else if (n_blocks <= 8) {
-        const int cap = sms * 2;
-        const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
-        enable_max_smem_carveout_once<21>(gemv_q4k_m16_smem_kernel<false>);
-        gemv_q4k_m16_smem_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
-            weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        if (out_features >= 1024) {
+            const int cap = sms * 2;
+            const int gx64 = static_cast<int>((static_cast<int64_t>(out_features) + 63) / 64);
+            const int gx = (gx64 < cap) ? gx64 : cap;
+            enable_max_smem_carveout_once<34>(gemv_q4k_m16_tcb_warp_kernel<false>);
+            gemv_q4k_m16_tcb_warp_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        } else {
+            const int cap = sms * 2;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            enable_max_smem_carveout_once<21>(gemv_q4k_m16_smem_kernel<false>);
+            gemv_q4k_m16_smem_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
+                weights, activations, out_bf16, out_features, n_blocks, num_tokens);
+        }
     } else {
         gemv_q4k_tcb_m16_kernel<false><<<static_cast<unsigned int>(grid_x8), 256u, 0, cs>>>(
             weights, activations, out_bf16, out_features, n_blocks, num_tokens);

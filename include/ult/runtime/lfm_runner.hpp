@@ -279,6 +279,7 @@ private:
     void* gexec_commit_conv_kv_ = nullptr;
     void* ev_step_start_[2]     = {nullptr, nullptr};
     void* ev_step_end_[2]       = {nullptr, nullptr};
+    void* pulse_oracle_         = nullptr; /* Persistent UltPulseOracle (avoids per-request 3 MiB zero-fault) */
 };
 
 } /* namespace ult::runtime */

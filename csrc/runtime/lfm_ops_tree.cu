@@ -2129,22 +2129,22 @@ void gqa_tree_splitk_stage1_kernel(
  *   - Identical kParts per warp-group (16 for HD=64, 8 for HD=128) => 0-ULP bit-exact vs B=1!
  *   - Fits strictly inside default 48 KiB SMEM (19.6..33.3 KiB, 0 carveout, 80 KiB L1!)
  * ========================================================================= */
-template <int kTile, int kU4PerTok, bool Q8Kv>
+template <int kTile, int kU4PerTok, bool Q8Kv, int kStages = 2>
 struct Wg2KvStage {
-    alignas(16) uint4 k[2][kTile][kU4PerTok];
-    alignas(16) uint4 v[2][kTile][kU4PerTok];
+    alignas(16) uint4 k[kStages][kTile][kU4PerTok];
+    alignas(16) uint4 v[kStages][kTile][kU4PerTok];
 };
-template <int kTile, int kU4PerTok>
-struct Wg2KvStage<kTile, kU4PerTok, true> {
-    alignas(16) uint4    k[2][kTile][kU4PerTok];
-    alignas(16) uint4    v[2][kTile][kU4PerTok];
-    alignas(16) uint16_t ks[2][kTile];
-    alignas(16) uint16_t vs[2][kTile];
+template <int kTile, int kU4PerTok, int kStages>
+struct Wg2KvStage<kTile, kU4PerTok, true, kStages> {
+    alignas(16) uint4    k[kStages][kTile][kU4PerTok];
+    alignas(16) uint4    v[kStages][kTile][kU4PerTok];
+    alignas(16) uint16_t ks[kStages][kTile];
+    alignas(16) uint16_t vs[kStages][kTile];
 };
 
 __device__ __forceinline__ void wg2_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    ult::ptx::cp_async_cg_16(smem_ptr, gmem_ptr);
+    ult::ptx::cp_async_cg_16_l2_256(smem_ptr, gmem_ptr);
 #else
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
@@ -2198,19 +2198,23 @@ void gqa_tree_splitk_stage1_wg2_kernel(
     constexpr int kTile         = Q8Kv ? ((HD == 64) ? 64 : 32) : ((HD == 64) ? 32 : 16);
     constexpr int kU4PerTok     = (Q8Kv ? HD : (HD * 2)) / 16;
     constexpr int kStepsPerTile = kTile / kParts;
+    constexpr int kStages       = IsSwa ? 3 : 2;
     static_assert(kTile * kU4PerTok == 256, "kTile * kU4PerTok must equal 256 for 512t K/V split");
     static_assert((kTile % kParts) == 0, "kTile must be divisible by kParts");
 
     __shared__ TreeSmemQ<HD, G, MT_WG, Q8Kv> smem_q[2];
     __shared__ union {
         alignas(16) float s_acc[2][2][kParts][HD]; /* 16,384 B <= sizeof(stage) */
-        Wg2KvStage<kTile, kU4PerTok, Q8Kv> stage;
+        Wg2KvStage<kTile, kU4PerTok, Q8Kv, kStages> stage;
     } u_smem;
+    static_assert(sizeof(smem_q) + sizeof(u_smem) <= 49152, "WG2 SMEM must fit in default 48 KiB");
     __shared__ float    s_m[2][2][kParts];
     __shared__ float    s_l[2][2][kParts];
     __shared__ int      s_lo[MT_CTA];
     __shared__ int      s_hi[MT_CTA];
     __shared__ int      s_act[MT_CTA];
+    __shared__ int      s_shift[MT_CTA];
+    __shared__ int      s_tend[MT_CTA];
     __shared__ uint32_t s_act_mask_cta;
     __shared__ int      s_cta_scalars[5]; /* [0]=all_same_lo, [1]=lo_min, [2]=sh_end_min, [3]=lo_max, [4]=sh_end_max */
 
@@ -2271,9 +2275,19 @@ void gqa_tree_splitk_stage1_wg2_kernel(
                 }
             }
         }
+        const int lo_min_final = (lo_min == INT32_MAX) ? 0 : lo_min;
+        for (int idx = 0; idx < MT_CTA; ++idx) {
+            if (act_mask & (1u << idx)) {
+                s_shift[idx] = s_lo[idx] - lo_min_final;
+                s_tend[idx]  = min(s_hi[idx], base_pos);
+            } else {
+                s_shift[idx] = 0;
+                s_tend[idx]  = 0;
+            }
+        }
         s_act_mask_cta   = act_mask;
         s_cta_scalars[0] = all_same;
-        s_cta_scalars[1] = (lo_min == INT32_MAX) ? 0 : lo_min;
+        s_cta_scalars[1] = lo_min_final;
         s_cta_scalars[2] = sh_end_min;
         s_cta_scalars[3] = (lo_max < 0) ? 0 : lo_max;
         s_cta_scalars[4] = sh_end_max;
@@ -2537,84 +2551,88 @@ void gqa_tree_splitk_stage1_wg2_kernel(
         }
     };
 
-    if constexpr (!IsSwa) {
-        if (all_same_lo && (shared_end_min - first_lo) >= kTile) {
-            /* Path A: Double-buffered cp.async.cg.16 cooperative KV staging (1x HBM read across BOTH warp-groups!). */
-            const int n_tiles = (shared_end_min - first_lo) / kTile;
-            const int st_tok  = tid_wg / kU4PerTok;
-            const int st_u4   = tid_wg % kU4PerTok;
-            const bool is_v   = (wg == 1);
+    auto run_path_a = [&]() {
+        /* Path A: Cooperative cp.async.cg.16_l2_256 KV staging (1x HBM read across BOTH warp-groups!). */
+        const int n_tiles = (shared_end_min - first_lo) / kTile;
+        const int st_tok  = tid_wg / kU4PerTok;
+        const int st_u4   = tid_wg % kU4PerTok;
+        const bool is_v   = (wg == 1);
 
-            auto issue_tile_async = [&](int buf, int t_tile_base) {
-                const int t_ld = t_tile_base + st_tok;
-                const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-                const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
-                if (!is_v) {
-                    wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
-                } else {
-                    wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+        auto issue_tile_async = [&](int buf, int t_tile_base) {
+            const int t_ld = t_tile_base + st_tok;
+            const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
+            const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
+            if (!is_v) {
+                wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
+            } else {
+                wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+            }
+            if constexpr (Q8Kv) {
+                if (tid < kTile) {
+                    const int t_s = t_tile_base + tid;
+                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
+                    u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
+                } else if (tid < 2 * kTile) {
+                    const int lt  = tid - kTile;
+                    const int t_s = t_tile_base + lt;
+                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
+                    u_smem.stage.vs[buf][lt] = __ldg(v_sc_head + rs);
                 }
-                if constexpr (Q8Kv) {
-                    if (tid < kTile) {
-                        const int t_s = t_tile_base + tid;
-                        const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                        u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
-                    } else if (tid < 2 * kTile) {
-                        const int lt  = tid - kTile;
-                        const int t_s = t_tile_base + lt;
-                        const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                        u_smem.stage.vs[buf][lt] = __ldg(v_sc_head + rs);
-                    }
-                }
-                wg2_cp_async_commit();
-            };
+            }
+            wg2_cp_async_commit();
+        };
 
-            issue_tile_async(0, first_lo);
-            for (int ti = 0; ti < n_tiles; ++ti) {
-                const int cur = ti & 1;
-                const int nxt = cur ^ 1;
-                if (ti + 1 < n_tiles) {
-                    issue_tile_async(nxt, first_lo + (ti + 1) * kTile);
-                    wg2_cp_async_wait<1>();
-                } else {
-                    wg2_cp_async_wait<0>();
-                }
-                __syncthreads();
-                if (wg_act_mask != 0u) {
+        issue_tile_async(0, first_lo);
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const int cur = (kStages == 2) ? (ti & 1) : (ti % kStages);
+            const int nxt = (kStages == 2) ? (cur ^ 1) : ((ti + 1) % kStages);
+            if (ti + 1 < n_tiles) {
+                issue_tile_async(nxt, first_lo + (ti + 1) * kTile);
+                wg2_cp_async_wait<1>();
+            } else {
+                wg2_cp_async_wait<0>();
+            }
+            __syncthreads();
+            if (wg_act_mask != 0u) {
 #pragma unroll
-                    for (int s = 0; s < kStepsPerTile; ++s) {
-                        const int loc_t = s * kParts + part_id;
-                        if constexpr (!Q8Kv) {
-                            const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[cur][loc_t])[lane_u2];
-                            const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[cur][loc_t])[lane_u2];
-                            float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
-                            unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                for (int s = 0; s < kStepsPerTile; ++s) {
+                    const int loc_t = s * kParts + part_id;
+                    if constexpr (!Q8Kv) {
+                        const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
+                        unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
 #pragma unroll
-                            for (int i = 0; i < MT_WG; ++i) {
-                                if (wg_act_mask & (1u << i)) {
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
 #pragma unroll
-                                    for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
-                                }
+                                for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                             }
-                        } else {
-                            const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.stage.k[cur][loc_t])[lane_u2];
-                            const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.stage.v[cur][loc_t])[lane_u2];
-                            const float k_sc = ult::f16_to_f32(u_smem.stage.ks[cur][loc_t]);
-                            const float4 vf  = kv_q8_unpack_f4_scaled(vu, u_smem.stage.vs[cur][loc_t]);
+                        }
+                    } else {
+                        const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        const float k_sc = ult::f16_to_f32(u_smem.stage.ks[cur][loc_t]);
+                        const float4 vf  = kv_q8_unpack_f4_scaled(vu, u_smem.stage.vs[cur][loc_t]);
 #pragma unroll
-                            for (int i = 0; i < MT_WG; ++i) {
-                                if (wg_act_mask & (1u << i)) {
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
 #pragma unroll
-                                    for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
-                                }
+                                for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
                             }
                         }
                     }
                 }
-                __syncthreads();
             }
-            /* Exact continuation from t_cursor = first_lo + n_tiles * kTile (bit-exact tree tail!). */
-            run_wg_cohort(wg_act_mask, first_lo + n_tiles * kTile);
+            __syncthreads();
+        }
+        /* Exact continuation from t_cursor = first_lo + n_tiles * kTile (bit-exact tree tail!). */
+        run_wg_cohort(wg_act_mask, first_lo + n_tiles * kTile);
+    };
+
+    if constexpr (!IsSwa) {
+        if (all_same_lo && (shared_end_min - first_lo) >= kTile) {
+            run_path_a();
         } else {
             /* Path B: Independent per-warp-group cohort fallback (exact across chunk boundary jumps). */
             uint32_t rem = wg_act_mask;
@@ -2631,9 +2649,11 @@ void gqa_tree_splitk_stage1_wg2_kernel(
             }
         }
     } else {
-        /* Wave 31 (T1): Path A2 — 512t cp.async.cg.16 Cooperative SWA-Ring reusing u_smem.stage
-         * (2 * kTile tokens, 0 extra SMEM, 0-ULP bit-exact to B=1 across shifted SWA windows!). */
-        if ((lo_max_cta - first_lo) <= (kTile - 1)) {
+        /* Wave 35: Fast Path A when all SWA windows share the same start (e.g. seq_len <= swa_window),
+         * else 3-stage cp.async.cg.16_l2_256 wait<1> Path A2 with SMEM-precomputed s_shift/s_tend. */
+        if (all_same_lo && (shared_end_min - first_lo) >= kTile) {
+            run_path_a();
+        } else if ((lo_max_cta - first_lo) <= (kTile - 1)) {
             const int st_tok = tid_wg / kU4PerTok;
             const int st_u4  = tid_wg % kU4PerTok;
             const bool is_v  = (wg == 1);
@@ -2670,34 +2690,40 @@ void gqa_tree_splitk_stage1_wg2_kernel(
 
             if (shared_end_max > first_lo) {
                 issue_ring_tile(0, first_lo);
+                if (first_lo + kTile < shared_end_max) {
+                    issue_ring_tile(1, first_lo + kTile);
+                }
                 for (int iter = 0; ; ++iter) {
                     const int block_t = first_lo + iter * kTile;
                     if (block_t >= shared_end_max) break;
-                    if (block_t + kTile < shared_end_max) {
-                        issue_ring_tile((iter + 1) & 1, block_t + kTile);
+                    const int buf0 = iter % 3;
+                    const int buf1 = (iter + 1) % 3;
+                    const int buf2 = (iter + 2) % 3;
+                    if (block_t + 2 * kTile < shared_end_max) {
+                        issue_ring_tile(buf2, block_t + 2 * kTile);
+                        wg2_cp_async_wait<1>();
+                    } else {
+                        wg2_cp_async_wait<0>();
                     }
-                    /* Wait for BOTH current tile and lookahead tile (shift_i + off can span into nxt!). */
-                    wg2_cp_async_wait<0>();
                     __syncthreads();
                     if (wg_act_mask != 0u) {
-                        const int half_base = (iter & 1) * kTile;
 #pragma unroll
                         for (int s = 0; s < kStepsPerTile; ++s) {
                             const int off = s * kParts + part_id;
 #pragma unroll
                             for (int i = 0; i < MT_WG; ++i) {
                                 if (wg_act_mask & (1u << i)) {
-                                    const int shift_i = s_lo[wg_off + i] - first_lo;
+                                    const int shift_i = s_shift[wg_off + i];
                                     const int t_i     = block_t + shift_i + off;
-                                    const int t_end_i = min(s_hi[wg_off + i], base_pos);
+                                    const int t_end_i = s_tend[wg_off + i];
                                     const bool valid  = (t_i < t_end_i);
+                                    const int rel     = shift_i + off;
+                                    const int r_buf   = (rel < kTile) ? buf0 : buf1;
+                                    const int r_loc   = rel & (kTile - 1);
                                     if constexpr (!Q8Kv) {
                                         float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
                                         float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
                                         if (valid) {
-                                            const int r_flat = (half_base + shift_i + off) & (2 * kTile - 1);
-                                            const int r_buf  = r_flat / kTile;
-                                            const int r_loc  = r_flat & (kTile - 1);
                                             const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[r_buf][r_loc])[lane_u2];
                                             const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[r_buf][r_loc])[lane_u2];
                                             unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
@@ -2708,9 +2734,6 @@ void gqa_tree_splitk_stage1_wg2_kernel(
                                         uint32_t k1 = 0u, v1 = 0u;
                                         uint16_t k_sc_u = 0u, v_sc_u = 0u;
                                         if (valid) {
-                                            const int r_flat = (half_base + shift_i + off) & (2 * kTile - 1);
-                                            const int r_buf  = r_flat / kTile;
-                                            const int r_loc  = r_flat & (kTile - 1);
                                             k1 = reinterpret_cast<const uint32_t*>(u_smem.stage.k[r_buf][r_loc])[lane_u2];
                                             v1 = reinterpret_cast<const uint32_t*>(u_smem.stage.v[r_buf][r_loc])[lane_u2];
                                             k_sc_u = u_smem.stage.ks[r_buf][r_loc];

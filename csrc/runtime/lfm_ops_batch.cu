@@ -4,6 +4,7 @@
 #include "ult/core/ult_math.cuh"
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/q8_1.cuh"
+#include "ult/quant/tcb_m16.cuh"
 #include "ult/runtime/kv_q8_helpers.cuh"
 
 #include <cfloat>
@@ -3678,6 +3679,185 @@ void gemv_q4k_swiglu_q8_1_m16_kernel(
     }
 }
 
+/* Wave 35: Warp-Independent s_a_qs-Staged TC-B Q4_K SwiGLU -> Q8_1 M=16 Kernel (K <= 2048).
+ *   - SmallK == true  (K <= 1024): 128t (4 warps, 32 rows = 1 BlockQ8_1/CTA), 23,040 B SMEM => 4 CTAs/SM.
+ *   - SmallK == false (K <= 2048): 256t (8 warps, 64 rows = 2 BlockQ8_1/CTA), 46,080 B SMEM => 2 CTAs/SM.
+ *   - 2-pass #pragma unroll 1 loop shares 100% of MMA regs across Gate & Up (STACK:0, 0-ULP bit-exact). */
+template <bool SmallK>
+__global__ __launch_bounds__(SmallK ? 128 : 256, SmallK ? 4 : 2)
+void gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel(
+    const BlockQ4_K* __restrict__ w_gate,
+    const BlockQ4_K* __restrict__ w_up,
+    const BlockQ8_1* __restrict__ activations,
+    BlockQ8_1*       __restrict__ out_q8,
+    int                           out_features,
+    int                           n_blocks,
+    int                           M
+) {
+    constexpr int kWarps    = SmallK ? 4 : 8;
+    constexpr int kThreads  = kWarps * 32;
+    constexpr int kMaxQ8    = SmallK ? 32 : 64;
+    constexpr int kTileRows = kWarps * 8;
+    struct SmemLayout {
+        uint4 s_a_qs[kMaxQ8][32];
+        uint2 s_a_ds[kMaxQ8][8];
+        union {
+            ult::quant::tcb::TcbQ4kWarpSmem s_w[kWarps];
+            float s_out[16][kTileRows];
+        } u;
+        float s_gate_save[SmallK ? 1 : kWarps][SmallK ? 1 : 128]; /* 4,096 B for !SmallK: keeps g0..g3 out of RF */
+    };
+    extern __shared__ uint8_t smem_raw[];
+    SmemLayout& smem = *reinterpret_cast<SmemLayout*>(smem_raw);
+    auto& s_a_qs = smem.s_a_qs;
+    auto& s_a_ds = smem.s_a_ds;
+    auto& u      = smem.u;
+
+    const int n_q8 = n_blocks << 3;
+
+    ult::quant::tcb::stage_q8_m16_tcb_k32<kMaxQ8, kThreads>(
+        activations, n_q8, M, static_cast<int>(threadIdx.x), s_a_qs, s_a_ds);
+    __syncthreads();
+
+    for (int tile_base = static_cast<int>(blockIdx.x) * kTileRows;
+         tile_base < out_features;
+         tile_base += static_cast<int>(gridDim.x) * kTileRows) {
+        const int wid_l  = static_cast<int>(threadIdx.x) >> 5;
+        const int lane_l = static_cast<int>(threadIdx.x) & 31;
+        const int n_base = tile_base + wid_l * 8;
+        float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+
+        if (n_base < out_features) {
+            const int grp_l = lane_l >> 2;
+            const int tig_l = lane_l & 3;
+            ult::quant::tcb::TcbQ4kWarpSmem& sm = u.s_w[wid_l];
+#pragma unroll 1
+            for (int pass = 0; pass < 2; ++pass) {
+                const BlockQ4_K* w_ptr = (pass == 0) ? w_gate : w_up;
+                auto eval_b = [&](int b, float (&dst)[4][4], bool is_first) {
+                    if (b >= n_blocks) {
+                        if (is_first) {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                dst[c][0] = 0.0f; dst[c][1] = 0.0f; dst[c][2] = 0.0f; dst[c][3] = 0.0f;
+                            }
+                        }
+                        return;
+                    }
+                    ult::quant::tcb::load_q4k_tile8_warp<!SmallK>(sm, w_ptr, out_features, n_blocks, n_base, b, lane_l);
+                    ult::quant::tcb::q4k_tile8_mma_4c_smem<kMaxQ8>(
+                        sm, s_a_qs, s_a_ds, b, out_features, n_base, grp_l, tig_l, lane_l, is_first, dst);
+                };
+
+                float acc0[4][4];
+                if constexpr (SmallK) {
+                    float acc1[4][4];
+                    eval_b(0, acc0, true); eval_b(2, acc0, false);
+                    eval_b(1, acc1, true); eval_b(3, acc1, false);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) acc0[c][k] += acc1[c][k];
+                    }
+                } else {
+                    float acc1[4][4], acc2[4][4];
+#pragma unroll 1
+                    for (int s = 0; s < 8; ++s) {
+                        if (s < 2)      eval_b((s == 0) ? 0 : 4, acc0, s == 0);
+                        else if (s < 4) eval_b((s == 2) ? 2 : 6, acc1, s == 2);
+                        else if (s < 6) eval_b((s == 4) ? 1 : 5, acc1, s == 4);
+                        else            eval_b((s == 6) ? 3 : 7, acc2, s == 6);
+                        if (s == 3) {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) acc0[c][k] += acc1[c][k];
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            acc1[c][k] += acc2[c][k];
+                            acc0[c][k] += acc1[c][k];
+                        }
+                    }
+                }
+
+                const float r0 = (acc0[0][0] + acc0[2][0]) + (acc0[1][0] + acc0[3][0]);
+                const float r1 = (acc0[0][1] + acc0[2][1]) + (acc0[1][1] + acc0[3][1]);
+                const float r2 = (acc0[0][2] + acc0[2][2]) + (acc0[1][2] + acc0[3][2]);
+                const float r3 = (acc0[0][3] + acc0[2][3]) + (acc0[1][3] + acc0[3][3]);
+                if constexpr (SmallK) {
+                    if (pass == 0) {
+                        g0 = r0; g1 = r1; g2 = r2; g3 = r3;
+                    } else {
+                        u0 = r0; u1 = r1; u2 = r2; u3 = r3;
+                    }
+                } else {
+                    if (pass == 0) {
+                        smem.s_gate_save[wid_l][lane_l +  0] = r0;
+                        smem.s_gate_save[wid_l][lane_l + 32] = r1;
+                        smem.s_gate_save[wid_l][lane_l + 64] = r2;
+                        smem.s_gate_save[wid_l][lane_l + 96] = r3;
+                    }
+                    /* Unconditional write breaks SSA loop-carried phi dependency across pass! */
+                    u0 = r0; u1 = r1; u2 = r2; u3 = r3;
+                }
+            }
+            if constexpr (!SmallK) {
+                g0 = smem.s_gate_save[wid_l][lane_l +  0];
+                g1 = smem.s_gate_save[wid_l][lane_l + 32];
+                g2 = smem.s_gate_save[wid_l][lane_l + 64];
+                g3 = smem.s_gate_save[wid_l][lane_l + 96];
+            }
+        }
+
+        /* CRITICAL: u.s_out aliases u.s_w across warps! */
+        __syncthreads();
+        const int n_out_blks = out_features >> 5;
+        const int wid  = static_cast<int>(threadIdx.x) >> 5;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int m0   = lane >> 2;
+        const int m1   = m0 + 8;
+        const int c0_loc = (lane & 3) * 2;
+        const int c1_loc = c0_loc + 1;
+        const int col0 = wid * 8 + c0_loc;
+        const int col1 = col0 + 1;
+        const bool ok0 = (n_base + c0_loc < out_features);
+        const bool ok1 = (n_base + c1_loc < out_features);
+        if (m0 < M) {
+            u.s_out[m0][col0] = ok0 ? ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g0) * u0)) : 0.0f;
+            u.s_out[m0][col1] = ok1 ? ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g1) * u1)) : 0.0f;
+        }
+        if (m1 < M) {
+            u.s_out[m1][col0] = ok0 ? ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g2) * u2)) : 0.0f;
+            u.s_out[m1][col1] = ok1 ? ult::bf16_to_f32(ult::f32_to_bf16(ult::silu_exact(g3) * u3)) : 0.0f;
+        }
+        __syncthreads();
+
+        if constexpr (SmallK) {
+            const int blk0 = tile_base >> 5;
+            for (int m = wid; m < M; m += 4) {
+                ult::quant::warp_quantize_q8_1(u.s_out[m][lane], lane,
+                    out_q8 + static_cast<size_t>(m) * n_out_blks + blk0);
+            }
+        } else {
+            const int sub_blk = wid >> 2;
+            const int blk     = (tile_base >> 5) + sub_blk;
+            if (blk < n_out_blks) {
+                for (int m = (wid & 3); m < M; m += 4) {
+                    ult::quant::warp_quantize_q8_1(u.s_out[m][sub_blk * 32 + lane], lane,
+                        out_q8 + static_cast<size_t>(m) * n_out_blks + blk);
+                }
+            }
+        }
+        if (tile_base + static_cast<int>(gridDim.x) * kTileRows < out_features) __syncthreads();
+    }
+}
+
 void launch_fused_qkv_gate_gemv_m16(const BlockQ4_K* wq, const BlockQ4_K* wk, const void* wv, int wv_is_q6k_soa,
                                     const BlockQ4_K* wgate, const BlockQ8_1* xq, uint16_t* out_q, uint16_t* out_k,
                                     uint16_t* out_v, uint16_t* out_gate, int dim_q, int dim_kv, int dim_gate,
@@ -3724,15 +3904,39 @@ void launch_q4k_swiglu_q8_1_m16(const BlockQ4_K* wg, const BlockQ4_K* wu, const 
     const int n_blocks = K >> 8;
     const int sms = gpu_sm_count_batch();
     if (n_blocks <= 4) {
-        const int cap = sms * 4;
-        const int gx = (n_out_blks < cap) ? n_out_blks : cap;
-        enable_max_smem_carveout_once_b<22>(gemv_q4k_swiglu_q8_1_m16_kernel<true>);
-        gemv_q4k_swiglu_q8_1_m16_kernel<true><<<gx, 128, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        if (out_features >= 1024) {
+            constexpr int kDynSmem = 23056; /* 16384 + 2048 + 4608 + 16 */
+            const int cap = sms * 4;
+            const int gx = (n_out_blks < cap) ? n_out_blks : cap;
+            enable_max_smem_carveout_once_b<24>(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<true>);
+            gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<true><<<gx, 128, kDynSmem, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        } else {
+            const int cap = sms * 4;
+            const int gx = (n_out_blks < cap) ? n_out_blks : cap;
+            enable_max_smem_carveout_once_b<22>(gemv_q4k_swiglu_q8_1_m16_kernel<true>);
+            gemv_q4k_swiglu_q8_1_m16_kernel<true><<<gx, 128, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        }
     } else {
-        const int cap = sms * 2;
-        const int gx = (n_out_blks < cap) ? n_out_blks : cap;
-        enable_max_smem_carveout_once_b<23>(gemv_q4k_swiglu_q8_1_m16_kernel<false>);
-        gemv_q4k_swiglu_q8_1_m16_kernel<false><<<gx, 256, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        if (out_features >= 1024) {
+            constexpr int kDynSmem = 50176; /* 32768 + 4096 + 9216 + 4096 (2x = 100,352 B <= 101,376 B) */
+            static bool attr_set = false;
+            if (!attr_set) {
+                cudaFuncSetAttribute(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem);
+                cudaFuncSetAttribute(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                attr_set = true;
+            }
+            const int cap = sms * 2;
+            const int n_t64 = (out_features + 63) / 64;
+            const int gx = (n_t64 < cap) ? n_t64 : cap;
+            gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false><<<gx, 256, kDynSmem, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        } else {
+            const int cap = sms * 2;
+            const int gx = (n_out_blks < cap) ? n_out_blks : cap;
+            enable_max_smem_carveout_once_b<23>(gemv_q4k_swiglu_q8_1_m16_kernel<false>);
+            gemv_q4k_swiglu_q8_1_m16_kernel<false><<<gx, 256, 0, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
+        }
     }
 }
 

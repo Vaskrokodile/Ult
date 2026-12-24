@@ -156,6 +156,7 @@ void LfmRunner::cleanup() {
     if (h_arg_pinned_)        { cudaFreeHost(h_arg_pinned_);        h_arg_pinned_        = nullptr; }
     if (h_conv_stage_pinned_) { cudaFreeHost(h_conv_stage_pinned_); h_conv_stage_pinned_ = nullptr; }
     if (h_logits_pinned_)     { cudaFreeHost(h_logits_pinned_);     h_logits_pinned_     = nullptr; }
+    if (pulse_oracle_)        { delete static_cast<UltPulseOracle*>(pulse_oracle_); pulse_oracle_ = nullptr; }
     layers_.clear();
     if (stream_) { cudaStreamDestroy(static_cast<cudaStream_t>(stream_)); stream_ = nullptr; }
     host_pos_ = 0;
@@ -2039,7 +2040,9 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> history = prompt_ids;
     history.reserve(prompt_ids.size() + static_cast<size_t>(n_gen) + 16);
-    UltPulseOracle oracle;
+    if (!pulse_oracle_) pulse_oracle_ = new UltPulseOracle();
+    UltPulseOracle& oracle = *static_cast<UltPulseOracle*>(pulse_oracle_);
+    oracle.reset();
     oracle.index_all(history);
 
     int32_t cur_tok = first_tok;
