@@ -1,0 +1,1056 @@
+{
+  "version": "0.2.34",
+  "wave": 33,
+  "date": "2026-12-24",
+  "title": "Prefill V9 (SwiGLU 128x128 Register-Direct subwarp4 + Q6_K_SoA IADD3 Fold), Q6_K k2048_reg 8-CTA/SM & Fixed-L ShortConv",
+  "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 100 KiB SMEM carveout = 101,376 B, 324.94 GB/s STREAM)",
+  "baseline_tag": "v0.2.33",
+  "shipped_components": [
+    {
+      "id": "P2",
+      "name": "SwiGLU 128x128 Register-Direct subwarp4 Epilogue + Fused Dual Bias",
+      "file": "csrc/quant/prefill_tc_kquants.cu",
+      "details": "Eliminates sm_out[64][129] alias & 2 epilogue __syncthreads() via 3-shuffle 4x4 subwarp4 transpose with 4-byte aligned STG.32 (BlockQ8_1 is 36 B, 36 % 8 == 4), plus fused dual apply_q4k_hmma_bias sharing 1x sa_frag load (-16 LDS/kb). Zero spills: REG:243/236, STACK:0, LOCAL:0."
+    },
+    {
+      "id": "P3",
+      "name": "Q6_K_SoA IADD3 + Shift Fold Unpack",
+      "file": "csrc/quant/prefill_tc_kquants.cu",
+      "details": "Compile-time templated q6_unpack_iadd3_sub32_i8x4<Pair, HighNib> eliminates redundant shift/mask ALU ops (0-ULP identical to q6_sub32_i8x4). Removed 4 unused qh_sh_a/b declarations (0 #177-D warnings). Zero spills: REG:198/168/162/161, STACK:0, LOCAL:0."
+    },
+    {
+      "id": "D3_k2048_reg",
+      "name": "Q6_K_SoA k2048_reg 8-CTA/SM + .cs Streaming Hints",
+      "file": "csrc/quant/ggml_gemv.cu",
+      "details": "gemv_q6k_soa_k2048_reg_kernel raised to 8 CTAs/SM with ldg_u4_cs_exact streaming weight loads (REG:50, STACK:0, 0 B SMEM); .cs hints applied to k1024_reg and global fallback."
+    },
+    {
+      "id": "D4",
+      "name": "B=1 Fixed-L (3|7) ShortConv Ring",
+      "file": "csrc/runtime/lfm_ops.cu",
+      "details": "shortconv_gated_q8_1_ring_fixed_kernel<3|7> eliminates runtime modulo division via branchless wrap (cur+k < H ? cur+k : cur+k-H) and pos & 1 (REG:26/32, STACK:0, 0 B SMEM). Isolated cudaEvent timing: H=1024 L=3 7.04 us, H=2048 L=7 5.12 us."
+    }
+  ],
+  "reverted_ablations": [
+    {
+      "id": "D1",
+      "name": "Q6_K_SoA M=16 double-buffered cp.async without s_a_qs",
+      "reason": "After clearing STACK spills (REG:101-128, STACK:0), 3-pair interleaved DLL A/B regressed 0.4039x-0.8752x across all 6 shapes due to dropping s_a_qs to direct L1 __ldg and #pragma unroll 1 on inner g loop in argmax.",
+      "measurements": {
+        "d1_argmax_65536x2048_m16": {
+          "w32_us": 462.848,
+          "w33_us": 1145.856,
+          "speedup": 0.4039,
+          "w32_gbs": 237.9,
+          "w33_gbs": 96.1
+        },
+        "d1_argmax_65536x1024_m16": {
+          "w32_us": 230.4,
+          "w33_us": 560.128,
+          "speedup": 0.4113,
+          "w32_gbs": 241.2,
+          "w33_gbs": 99.2
+        },
+        "d1_m16_7680x2048_m16": {
+          "w32_us": 72.704,
+          "w33_us": 92.16,
+          "speedup": 0.7889,
+          "w32_gbs": 177.5,
+          "w33_gbs": 140.0
+        },
+        "d1_m16_2048x2048_m16": {
+          "w32_us": 31.744,
+          "w33_us": 37.856,
+          "speedup": 0.8385,
+          "w32_gbs": 108.4,
+          "w33_gbs": 90.9
+        },
+        "d1_m16_4608x1024_m16": {
+          "w32_us": 25.536,
+          "w33_us": 34.816,
+          "speedup": 0.7335,
+          "w32_gbs": 153.0,
+          "w33_gbs": 112.2
+        },
+        "d1_m16_65536x2048_m16": {
+          "w32_us": 481.28,
+          "w33_us": 549.888,
+          "speedup": 0.8752,
+          "w32_gbs": 228.8,
+          "w33_gbs": 200.2
+        }
+      }
+    },
+    {
+      "id": "D2",
+      "name": "SwiGLU M=16 TC-B mma.m16n8k32.s8 two-pass",
+      "reason": "Bit-exact (0/14,592 BlockQ8_1 diffs vs m8(8)+m8(M-8)), REG:128, STACK:0, SHARED:13,312 B, but regressed vs even m8x2 due to uncoalesced L1 __ldg activations per warp and 2-CTA/SM occupancy.",
+      "measurements": {
+        "swiglu_m16_H1024_I4608": {
+          "m8x2_us": 54.21,
+          "m16_tcb_us": 59.17,
+          "m8x2_over_m16": 0.9162,
+          "m16_gbs": 89.7
+        },
+        "swiglu_m16_H2048_I7680": {
+          "m8x2_us": 145.41,
+          "m16_tcb_us": 230.4,
+          "m8x2_over_m16": 0.6311,
+          "m16_gbs": 76.8
+        }
+      }
+    },
+    {
+      "id": "D3_256_carveout",
+      "name": "8-CTA/SM 100 KiB carveout on <256> B=1 Q4_K / Q6_K_SoA GEMV",
+      "reason": "Capping registers at 64/thread regressed Q4_K <256> (0.8238x-0.9072x) and Q6_K_SoA 2048x7680 (0.9318x); reverted <256> back to 4 CTAs/SM while keeping k2048_reg 8-CTA/SM.",
+      "measurements": {
+        "d3_q4k_2048x7680_b1": {
+          "w32_us": 31.584,
+          "w33_us": 34.816,
+          "speedup": 0.9072,
+          "w32_gbs": 280.1,
+          "w33_gbs": 254.1
+        },
+        "d3_q4k_1024x4608_b1": {
+          "w32_us": 13.312,
+          "w33_us": 16.16,
+          "speedup": 0.8238,
+          "w32_gbs": 199.4,
+          "w33_gbs": 164.2
+        },
+        "d3_q4k_2048x2048_b1": {
+          "w32_us": 11.232,
+          "w33_us": 11.264,
+          "speedup": 0.9972,
+          "w32_gbs": 210.1,
+          "w33_gbs": 209.5
+        },
+        "d3_q6k_2048x7680_b1": {
+          "w32_us": 41.984,
+          "w33_us": 45.056,
+          "speedup": 0.9318,
+          "w32_gbs": 307.5,
+          "w33_gbs": 286.5
+        },
+        "d3_q6k_1024x4608_b1": {
+          "w32_us": 19.232,
+          "w33_us": 18.432,
+          "speedup": 1.0434,
+          "w32_gbs": 201.9,
+          "w33_gbs": 210.7
+        },
+        "d3_q6k_2048x2048_b1": {
+          "w32_us": 16.384,
+          "w33_us": 16.384,
+          "speedup": 1.0,
+          "w32_gbs": 210.0,
+          "w33_gbs": 210.0
+        },
+        "d3_q6k_65536x2048_b1": {
+          "w32_us": 335.872,
+          "w33_us": 334.848,
+          "speedup": 1.0031,
+          "w32_gbs": 327.8,
+          "w33_gbs": 328.8
+        }
+      }
+    },
+    {
+      "id": "P1",
+      "name": "FlashAttn <128, 64, 64, false> kSub=32 3-CTA/SM",
+      "reason": "Spilled STACK:80 -> 48 (rolled sub loop) -> 32 (#pragma unroll 1 stage_kv_tile + moved mask vars) -> 48 (stage_kv_tile moved after sub loop) at REG:168; automatic fallback cleanly reverted lfm_ops_prefill.cu to Wave 32 (2 CTAs/SM, STACK:0).",
+      "spill_progression_bytes": [
+        80,
+        48,
+        32,
+        48
+      ]
+    }
+  ],
+  "verification": {
+    "cuobjdump": {
+      "binaries": [
+        "ult_kernels.dll",
+        "ult_run.exe",
+        "ult_serve.exe",
+        "ult_hot_sm86.cubin"
+      ],
+      "total_kernels": 406,
+      "spills": 0,
+      "local": 0
+    },
+    "lean": {
+      "version": "4.34.1",
+      "modules": 14,
+      "theorems": 314,
+      "sorry": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "elapsed_s": 31.39
+    },
+    "test_suites": {
+      "ult_server_tests": "21/21 PASS",
+      "ult_tests": "27/27 PASS",
+      "ult_runtime_tests": "114/114 PASS",
+      "pytest": "32/32 PASS",
+      "cargo_test": "10/10 PASS",
+      "total": "204/204 PASS"
+    },
+    "live_decode_parity": {
+      "pass": 12,
+      "total": 12,
+      "cases": [
+        {
+          "model": "LFM2",
+          "ctx": 0,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "ctx": 0,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "ctx": 4096,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "ctx": 4096,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "ctx": 16384,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM2",
+          "ctx": 16384,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 0,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 0,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 4096,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 4096,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (89/89 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 16384,
+          "kv": "f16",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        },
+        {
+          "model": "LFM3",
+          "ctx": 16384,
+          "kv": "q8_0",
+          "ok": true,
+          "detail": "PARITY CHECK: EXACT MATCH (77/77 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+        }
+      ]
+    }
+  },
+  "isolated_dll_ab_3pair": {
+    "p2_swiglu_m128_4608x1024": {
+      "w32_us": 98.304,
+      "w33_us": 98.304,
+      "speedup": 1.0
+    },
+    "p2_swiglu_m512_4608x1024": {
+      "w32_us": 336.896,
+      "w33_us": 273.408,
+      "speedup": 1.2322
+    },
+    "p2_swiglu_m2048_4608x1024": {
+      "w32_us": 1163.264,
+      "w33_us": 940.896,
+      "speedup": 1.2363
+    },
+    "p2_swiglu_m128_7680x2048": {
+      "w32_us": 258.048,
+      "w33_us": 250.88,
+      "speedup": 1.0286
+    },
+    "p2_swiglu_m512_7680x2048": {
+      "w32_us": 892.928,
+      "w33_us": 775.168,
+      "speedup": 1.1519
+    },
+    "p2_swiglu_m2048_7680x2048": {
+      "w32_us": 3406.848,
+      "w33_us": 2967.552,
+      "speedup": 1.148
+    },
+    "p3_q6k_m128_1024x2048": {
+      "w32_us": 61.44,
+      "w33_us": 58.368,
+      "speedup": 1.0526
+    },
+    "p3_q6k_m512_1024x2048": {
+      "w32_us": 109.568,
+      "w33_us": 103.424,
+      "speedup": 1.0594
+    },
+    "p3_q6k_m2048_1024x2048": {
+      "w32_us": 331.68,
+      "w33_us": 327.424,
+      "speedup": 1.013
+    },
+    "p3_q6k_m128_2048x2048": {
+      "w32_us": 67.584,
+      "w33_us": 67.584,
+      "speedup": 1.0
+    },
+    "p3_q6k_m512_2048x2048": {
+      "w32_us": 197.632,
+      "w33_us": 189.44,
+      "speedup": 1.0432
+    },
+    "p3_q6k_m2048_2048x2048": {
+      "w32_us": 640.0,
+      "w33_us": 631.808,
+      "speedup": 1.013
+    },
+    "d3_q6k_k2048_65536x2048": {
+      "w32_us": 338.912,
+      "w33_us": 333.6,
+      "speedup": 1.0159
+    },
+    "d3_q6k_k2048_2048x2048": {
+      "w32_us": 18.432,
+      "w33_us": 16.384,
+      "speedup": 1.125
+    }
+  },
+  "live_prefill_ab_3pair": {
+    "median_speedup": 1.0644,
+    "wins": "7/7",
+    "cases": {
+      "lfm2_pp512_f16": {
+        "ms_w32": 12.59,
+        "ms_w33": 11.6,
+        "tps_w32": 40675.6,
+        "tps_w33": 44123.86,
+        "speedup": 1.0848,
+        "cos_w33": [
+          0.998541,
+          0.998541,
+          0.998541
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm2_pp2048_f16": {
+        "ms_w32": 44.95,
+        "ms_w33": 41.52,
+        "tps_w32": 45560.92,
+        "tps_w33": 49327.76,
+        "speedup": 1.0827,
+        "cos_w33": [
+          0.999449,
+          0.999449,
+          0.999449
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm2_pp2048_q8_0": {
+        "ms_w32": 44.76,
+        "ms_w33": 42.05,
+        "tps_w32": 45751.36,
+        "tps_w33": 48699.64,
+        "speedup": 1.0644,
+        "cos_w33": [
+          0.999342,
+          0.999342,
+          0.999342
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm3_pp512_f16": {
+        "ms_w32": 54.81,
+        "ms_w33": 52.11,
+        "tps_w32": 9342.13,
+        "tps_w33": 9826.24,
+        "speedup": 1.0518,
+        "cos_w33": [
+          0.999619,
+          0.999619,
+          0.999619
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm3_pp2048_f16": {
+        "ms_w32": 198.97,
+        "ms_w33": 195.63,
+        "tps_w32": 10292.98,
+        "tps_w33": 10468.96,
+        "speedup": 1.0171,
+        "cos_w33": [
+          0.999837,
+          0.999837,
+          0.999837
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm3_pp2048_q8_0": {
+        "ms_w32": 205.18,
+        "ms_w33": 190.88,
+        "tps_w32": 9981.29,
+        "tps_w33": 10729.08,
+        "speedup": 1.0749,
+        "cos_w33": [
+          0.999756,
+          0.999756,
+          0.999756
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      },
+      "lfm3_pp4096_f16": {
+        "ms_w32": 419.56,
+        "ms_w33": 404.71,
+        "tps_w32": 9762.72,
+        "tps_w33": 10120.9,
+        "speedup": 1.0367,
+        "cos_w33": [
+          0.999758,
+          0.999758,
+          0.999758
+        ],
+        "match_w33": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ]
+      }
+    }
+  },
+  "live_pulse_ab_3pair": {
+    "summary": {
+      "n_cases": 35,
+      "b1_median_ratio": 1.0,
+      "pulse_median_ratio": 0.9905,
+      "pulse_diffs": 0
+    },
+    "cases": {
+      "lfm2_ctx0_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 824.26,
+            "b1_w33": 537.34,
+            "b1_ratio": 0.6519,
+            "pulse_w32": 1064.17,
+            "pulse_w33": 974.32,
+            "pulse_ratio": 0.9156,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 921.06,
+            "b1_w33": 764.32,
+            "b1_ratio": 0.8298,
+            "pulse_w32": 1162.92,
+            "pulse_w33": 798.62,
+            "pulse_ratio": 0.6867,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 652.87,
+            "b1_w33": 661.09,
+            "b1_ratio": 1.0126,
+            "pulse_w32": 1175.64,
+            "pulse_w33": 1473.06,
+            "pulse_ratio": 1.253,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 787.76,
+            "b1_w33": 691.99,
+            "b1_ratio": 0.8784,
+            "pulse_w32": 447.76,
+            "pulse_w33": 674.74,
+            "pulse_ratio": 1.5069,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 788.12,
+            "b1_w33": 905.47,
+            "b1_ratio": 1.1489,
+            "pulse_w32": 1323.79,
+            "pulse_w33": 823.24,
+            "pulse_ratio": 0.6219,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "8 %, 1777 MHz, 51, 2387 MiB",
+          "11 %, 1927 MHz, 55, 2515 MiB",
+          "33 %, 1927 MHz, 57, 2593 MiB"
+        ],
+        "smi_w33": [
+          "13 %, 1777 MHz, 50, 2867 MiB",
+          "2 %, 1927 MHz, 51, 2449 MiB",
+          "93 %, 1927 MHz, 59, 2216 MiB"
+        ]
+      },
+      "lfm2_ctx0_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 824.81,
+            "b1_w33": 847.31,
+            "b1_ratio": 1.0273,
+            "pulse_w32": 1714.52,
+            "pulse_w33": 1639.57,
+            "pulse_ratio": 0.9563,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 914.86,
+            "b1_w33": 856.42,
+            "b1_ratio": 0.9361,
+            "pulse_w32": 1713.89,
+            "pulse_w33": 1463.13,
+            "pulse_ratio": 0.8537,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 902.94,
+            "b1_w33": 886.71,
+            "b1_ratio": 0.982,
+            "pulse_w32": 1750.71,
+            "pulse_w33": 1720.46,
+            "pulse_ratio": 0.9827,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 897.87,
+            "b1_w33": 889.66,
+            "b1_ratio": 0.9909,
+            "pulse_w32": 776.01,
+            "pulse_w33": 745.83,
+            "pulse_ratio": 0.9611,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 924.08,
+            "b1_w33": 866.71,
+            "b1_ratio": 0.9379,
+            "pulse_w32": 1493.37,
+            "pulse_w33": 1396.81,
+            "pulse_ratio": 0.9353,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "86 %, 1927 MHz, 58, 2304 MiB",
+          "75 %, 1927 MHz, 56, 2455 MiB",
+          "86 %, 1927 MHz, 59, 2435 MiB"
+        ],
+        "smi_w33": [
+          "6 %, 1927 MHz, 56, 2489 MiB",
+          "89 %, 1927 MHz, 59, 2638 MiB",
+          "88 %, 1927 MHz, 60, 2425 MiB"
+        ]
+      },
+      "lfm2_ctx4096_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 747.77,
+            "b1_w33": 777.08,
+            "b1_ratio": 1.0392,
+            "pulse_w32": 1550.13,
+            "pulse_w33": 1546.93,
+            "pulse_ratio": 0.9979,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 756.24,
+            "b1_w33": 781.55,
+            "b1_ratio": 1.0335,
+            "pulse_w32": 1702.72,
+            "pulse_w33": 1729.21,
+            "pulse_ratio": 1.0156,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 751.84,
+            "b1_w33": 752.94,
+            "b1_ratio": 1.0015,
+            "pulse_w32": 1370.18,
+            "pulse_w33": 1259.13,
+            "pulse_ratio": 0.919,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 766.89,
+            "b1_w33": 757.78,
+            "b1_ratio": 0.9881,
+            "pulse_w32": 693.78,
+            "pulse_w33": 664.05,
+            "pulse_ratio": 0.9571,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 771.18,
+            "b1_w33": 777.08,
+            "b1_ratio": 1.0077,
+            "pulse_w32": 2221.11,
+            "pulse_w33": 2319.11,
+            "pulse_ratio": 1.0441,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "94 %, 1912 MHz, 63, 2415 MiB",
+          "95 %, 1912 MHz, 64, 2416 MiB",
+          "95 %, 1912 MHz, 65, 2416 MiB"
+        ],
+        "smi_w33": [
+          "88 %, 1912 MHz, 62, 2454 MiB",
+          "91 %, 1912 MHz, 63, 2518 MiB",
+          "91 %, 1912 MHz, 65, 2418 MiB"
+        ]
+      },
+      "lfm3_ctx0_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 223.17,
+            "b1_w33": 223.18,
+            "b1_ratio": 1.0,
+            "pulse_w32": 1006.35,
+            "pulse_w33": 1100.42,
+            "pulse_ratio": 1.0935,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 223.7,
+            "b1_w33": 227.68,
+            "b1_ratio": 1.0178,
+            "pulse_w32": 600.08,
+            "pulse_w33": 584.1,
+            "pulse_ratio": 0.9734,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 222.83,
+            "b1_w33": 228.8,
+            "b1_ratio": 1.0268,
+            "pulse_w32": 458.85,
+            "pulse_w33": 460.75,
+            "pulse_ratio": 1.0041,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 226.33,
+            "b1_w33": 227.47,
+            "b1_ratio": 1.005,
+            "pulse_w32": 961.58,
+            "pulse_w33": 989.43,
+            "pulse_ratio": 1.029,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 223.89,
+            "b1_w33": 229.43,
+            "b1_ratio": 1.0247,
+            "pulse_w32": 1206.59,
+            "pulse_w33": 1211.13,
+            "pulse_ratio": 1.0038,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "96 %, 1912 MHz, 66, 2400 MiB",
+          "96 %, 1912 MHz, 67, 2411 MiB",
+          "8 %, 1912 MHz, 61, 2347 MiB"
+        ],
+        "smi_w33": [
+          "84 %, 1912 MHz, 62, 2362 MiB",
+          "70 %, 1912 MHz, 63, 2361 MiB",
+          "6 %, 1912 MHz, 61, 2331 MiB"
+        ]
+      },
+      "lfm3_ctx0_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 231.22,
+            "b1_w33": 227.79,
+            "b1_ratio": 0.9852,
+            "pulse_w32": 1032.75,
+            "pulse_w33": 1025.66,
+            "pulse_ratio": 0.9931,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 234.06,
+            "b1_w33": 230.81,
+            "b1_ratio": 0.9861,
+            "pulse_w32": 601.34,
+            "pulse_w33": 609.2,
+            "pulse_ratio": 1.0131,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 238.27,
+            "b1_w33": 230.91,
+            "b1_ratio": 0.9691,
+            "pulse_w32": 480.95,
+            "pulse_w33": 460.37,
+            "pulse_ratio": 0.9572,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 234.96,
+            "b1_w33": 232.42,
+            "b1_ratio": 0.9892,
+            "pulse_w32": 1178.82,
+            "pulse_w33": 1167.63,
+            "pulse_ratio": 0.9905,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 225.95,
+            "b1_w33": 233.01,
+            "b1_ratio": 1.0312,
+            "pulse_w32": 1222.71,
+            "pulse_w33": 1230.11,
+            "pulse_ratio": 1.0061,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "8 %, 1912 MHz, 61, 2333 MiB",
+          "4 %, 1920 MHz, 59, 2436 MiB",
+          "53 %, 1905 MHz, 67, 2293 MiB"
+        ],
+        "smi_w33": [
+          "96 %, 1912 MHz, 67, 2329 MiB",
+          "6 %, 1912 MHz, 61, 2475 MiB",
+          "8 %, 1905 MHz, 61, 2417 MiB"
+        ]
+      },
+      "lfm3_ctx4096_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 232.1,
+            "b1_w33": 235.14,
+            "b1_ratio": 1.0131,
+            "pulse_w32": 957.27,
+            "pulse_w33": 961.25,
+            "pulse_ratio": 1.0042,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 236.62,
+            "b1_w33": 235.4,
+            "b1_ratio": 0.9948,
+            "pulse_w32": 734.17,
+            "pulse_w33": 730.98,
+            "pulse_ratio": 0.9957,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 235.05,
+            "b1_w33": 233.91,
+            "b1_ratio": 0.9951,
+            "pulse_w32": 579.69,
+            "pulse_w33": 579.99,
+            "pulse_ratio": 1.0005,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 235.28,
+            "b1_w33": 237.03,
+            "b1_ratio": 1.0074,
+            "pulse_w32": 222.88,
+            "pulse_w33": 349.89,
+            "pulse_ratio": 1.5699,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 235.77,
+            "b1_w33": 235.24,
+            "b1_ratio": 0.9978,
+            "pulse_w32": 412.18,
+            "pulse_w33": 399.08,
+            "pulse_ratio": 0.9682,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "10 %, 1912 MHz, 62, 2290 MiB",
+          "93 %, 1905 MHz, 68, 2230 MiB",
+          "3 %, 1920 MHz, 59, 2257 MiB"
+        ],
+        "smi_w33": [
+          "95 %, 1905 MHz, 67, 2144 MiB",
+          "96 %, 1905 MHz, 68, 2224 MiB",
+          "96 %, 1905 MHz, 68, 2257 MiB"
+        ]
+      },
+      "lfm3_ctx16384_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w32": 221.52,
+            "b1_w33": 221.82,
+            "b1_ratio": 1.0014,
+            "pulse_w32": 496.85,
+            "pulse_w33": 505.81,
+            "pulse_ratio": 1.018,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w32": 220.37,
+            "b1_w33": 222.72,
+            "b1_ratio": 1.0107,
+            "pulse_w32": 632.47,
+            "pulse_w33": 561.47,
+            "pulse_ratio": 0.8877,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w32": 221.6,
+            "b1_w33": 216.2,
+            "b1_ratio": 0.9756,
+            "pulse_w32": 405.47,
+            "pulse_w33": 400.33,
+            "pulse_ratio": 0.9873,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w32": 222.91,
+            "b1_w33": 222.55,
+            "b1_ratio": 0.9984,
+            "pulse_w32": 220.88,
+            "pulse_w33": 210.39,
+            "pulse_ratio": 0.9525,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w32": 222.64,
+            "b1_w33": 222.94,
+            "b1_ratio": 1.0013,
+            "pulse_w32": 495.89,
+            "pulse_w33": 485.48,
+            "pulse_ratio": 0.979,
+            "match_w33": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w32": [
+          "3 %, 1912 MHz, 64, 2257 MiB",
+          "99 %, 1905 MHz, 66, 2202 MiB",
+          "98 %, 1897 MHz, 70, 2202 MiB"
+        ],
+        "smi_w33": [
+          "94 %, 1897 MHz, 69, 2241 MiB",
+          "49 %, 1897 MHz, 69, 2228 MiB",
+          "3 %, 1905 MHz, 63, 2202 MiB"
+        ]
+      }
+    }
+  },
+  "nvidia_smi": {
+    "start": "2 %, 1777 MHz, 48, 2093 MiB",
+    "end": "3 %, 1905 MHz, 63, 2202 MiB",
+    "note": "WDDM background load varied 2%-96% during Pulse A/B (lfm2_ctx0_f16 W33 run 3 spiked to 93% GPU load)."
+  }
+}

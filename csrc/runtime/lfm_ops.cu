@@ -479,6 +479,50 @@ void shortconv_gated_q8_1_ring_kernel(
     ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + blk);
 }
 
+/* Wave 33 D4: Fixed-L B=1 ShortConv ring-buffer kernel (eliminates ALL loop-body integer divisions). */
+template <int LFixed>
+__global__ __launch_bounds__(32, 16)
+void shortconv_gated_q8_1_ring_fixed_kernel(
+    const uint16_t* __restrict__ bcx,
+    const float*    __restrict__ w_conv, /* [H, LFixed] */
+    float*          __restrict__ state,  /* [LFixed-1, H] coalesced ring buffer */
+    BlockQ8_1*      __restrict__ out_q8, /* [H / 32] */
+    const int32_t*  __restrict__ d_pos,
+    int                          H
+) {
+    static_assert(LFixed == 3 || LFixed == 7, "Specialized for L in {3, 7}");
+    constexpr int kHist = LFixed - 1;
+    const int lid = static_cast<int>(threadIdx.x);
+    const int blk = static_cast<int>(blockIdx.x);
+    const int i   = (blk << 5) + lid;
+    if (H <= 0 || (H & 31) != 0 || blk >= (H >> 5)) return;
+
+    const float b_g = ult::bf16_to_f32(__ldg(bcx + i));
+    const float c_g = ult::bf16_to_f32(__ldg(bcx + H + i));
+    const float x_v = ult::bf16_to_f32(__ldg(bcx + 2 * H + i));
+    const float bx  = b_g * x_v;
+
+    const float* wc = w_conv + static_cast<size_t>(i) * static_cast<size_t>(LFixed);
+    const int pos = *d_pos;
+    int cur_slot;
+    if constexpr (kHist == 2) {
+        cur_slot = pos & 1;
+    } else {
+        cur_slot = ((pos % kHist) + kHist) % kHist;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kHist; ++k) {
+        int slot = cur_slot + k;
+        if (slot >= kHist) slot -= kHist;
+        acc = fmaf(state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i], __ldg(wc + k), acc);
+    }
+    acc = fmaf(bx, __ldg(wc + kHist), acc);
+    state[static_cast<size_t>(cur_slot) * static_cast<size_t>(H) + i] = bx;
+
+    ult::quant::warp_quantize_q8_1(c_g * acc, lid, out_q8 + blk);
+}
+
 __device__ __forceinline__ int kv_ring_slot(int t, int ring_mask) {
     return ring_mask ? (t & ring_mask) : t;
 }
@@ -2546,6 +2590,14 @@ void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b,
 }
 void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8, const int32_t* d_pos, int H, int L, cudaStream_t s) {
     if (H <= 0 || (H & 31) != 0) return;
+    if (L == 3) {
+        shortconv_gated_q8_1_ring_fixed_kernel<3><<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H);
+        return;
+    }
+    if (L == 7) {
+        shortconv_gated_q8_1_ring_fixed_kernel<7><<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H);
+        return;
+    }
     shortconv_gated_q8_1_ring_kernel<<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H, L);
 }
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s, int kv_cap, int kv_ring_mask) {

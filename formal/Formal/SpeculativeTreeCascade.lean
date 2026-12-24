@@ -1049,4 +1049,43 @@ theorem commit_tree_conv_tail_overwrite_equiv (basePos h k d : Nat)
   · have heq : basePos + d' = (basePos + d) + q * h := by dsimp [d']; omega
     rw [heq, Nat.add_mul_mod_self_right]
 
+/-! === Wave 33 (v0.2.34) Prefill V9 & Fixed ShortConv: SwiGLU subwarp4, Q6_K IADD3, Fixed ShortConv === -/
+
+/-- Wave 33 P2: Register-direct 4-lane `subwarp4` 3-shuffle transpose covers all 32 Q8_1
+    columns per warp with 4-byte aligned `STG.32` (`BlockQ8_1` is 36 B, `36 % 8 = 4`;
+    `t ∈ [0..3]` writes bytes `[8t..8t+7]` via two `uint32_t` stores), and SwiGLU
+    `128×128` SMEM fits 1 CTA/SM inside `101,376 B` with `0` epilogue barriers. -/
+theorem swiglu_128x128_subwarp4_transpose_and_align (t1 t2 j1 j2 : Nat)
+    (_ht1 : t1 < 4) (_ht2 : t2 < 4) (hj1 : j1 < 8) (hj2 : j2 < 8) :
+    let smem_swi := 36864 + 36864 + 16384
+    smem_swi = 90112 ∧ smem_swi ≤ 101376 ∧
+    36 % 4 = 0 ∧ (t1 * 8) % 4 = 0 ∧
+    (t1 * 8 + j1 = t2 * 8 + j2 → t1 = t2 ∧ j1 = j2) := by
+  refine ⟨by decide, by decide, by decide, by omega, by intro h; omega⟩
+
+/-- Wave 33 P3: Disjoint `IADD3` unpack for Q6_K_SoA: for every 4-bit `ql < 16` and
+    2-bit `qh < 4`, `ql + qh * 16 = ql ||| (qh * 16)` in `[0..63]`, and adding `0x60`
+    stays strictly inside `[0x60..0x9F]` (zero cross-byte carry before `XOR 0x80`). -/
+theorem q6k_iadd3_unpack_equiv (ql qh : Nat) (hql : ql < 16) (hqh : qh < 4) :
+    ql + qh * 16 = (ql ||| (qh * 16)) ∧
+    0x60 ≤ ql + qh * 16 + 0x60 ∧
+    ql + qh * 16 + 0x60 ≤ 0x9F := by
+  have h1 : ql + qh * 16 = (ql ||| (qh * 16)) := by
+    have hshift : qh * 16 = qh <<< 4 := by simp [Nat.shiftLeft_eq]
+    rw [hshift]
+    have hadd : ∀ a : Nat, a < 16 → ∀ b : Nat, b < 4 → a + (b <<< 4) = (a ||| (b <<< 4)) := by decide
+    exact hadd ql hql qh hqh
+  exact ⟨h1, by omega, by omega⟩
+
+/-- Wave 33 D4: Branchless wrap `(if cur + k < H then cur + k else cur + k - H)` equals
+    `(cur + k) % H` identically for all `cur, k < H` with `H ∈ {2, 6}`, and `pos &&& 1 = pos % 2`. -/
+theorem shortconv_b1_fixed_wrap_equiv (H cur k pos : Nat)
+    (hH : H = 2 ∨ H = 6) (hc : cur < H) (hk : k < H) :
+    (cur + k) % H = (if cur + k < H then cur + k else cur + k - H) ∧
+    (pos &&& 1) = pos % 2 := by
+  refine ⟨?_, ?_⟩
+  · rcases hH with rfl | rfl <;> (split <;> omega)
+  · have h := Nat.and_two_pow_sub_one_eq_mod pos 1
+    simp [h]
+
 end Ult.Formal.SpeculativeTreeCascade

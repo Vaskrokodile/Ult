@@ -328,3 +328,6 @@ import Formal
 #print axioms Ult.Formal.ServerAndPrefixCache.conv_ckpt_ring_phase_exact
 #print axioms Ult.Formal.ServerAndPrefixCache.eos_overshoot_replay_state_exact
 #print axioms Ult.Formal.ServerAndPrefixCache.sampler_minp_log_threshold_monotone
+#print axioms Ult.Formal.SpeculativeTreeCascade.swiglu_128x128_subwarp4_transpose_and_align
+#print axioms Ult.Formal.SpeculativeTreeCascade.q6k_iadd3_unpack_equiv
+#print axioms Ult.Formal.SpeculativeTreeCascade.shortconv_b1_fixed_wrap_equiv
