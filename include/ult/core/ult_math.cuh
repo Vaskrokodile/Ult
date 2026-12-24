@@ -35,6 +35,14 @@ ULT_HD float bf16_to_f32(uint16_t bits) {
 }
 
 ULT_HD uint16_t f32_to_bf16(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if ((__float_as_uint(x) & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>(0x7FC0u);
+    }
+    uint16_t res = 0;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(res) : "f"(x));
+    return res;
+#else
     uint32_t u = 0;
 #if defined(__CUDA_ARCH__)
     u = __float_as_uint(x);
@@ -53,6 +61,7 @@ ULT_HD uint16_t f32_to_bf16(float x) {
     const uint32_t lsb = (u >> 16) & 1u;
     const uint32_t rounding_bias = 0x00007FFFu + lsb;
     return static_cast<uint16_t>((u + rounding_bias) >> 16);
+#endif
 }
 
 /* =========================================================================

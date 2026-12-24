@@ -4,6 +4,7 @@
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/q8_1.cuh"
 #include "ult/runtime/kv_q8_helpers.cuh"
+#include "ult/runtime/fused_norm_vec8.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -2317,9 +2318,25 @@ void launch_rmsnorm_f32w_q8_1(const uint16_t* x, const float* w, BlockQ8_1* out_
     fused_norm_res_rmsnorm_q8_1_kernel<false, false><<<1, 256, 0, s>>>(x, nullptr, nullptr, w, nullptr, out_q8, n, eps);
 }
 void launch_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s) {
+    if (n == 2048 && fused_norm_vec8_aligned16(a, b, nullptr, w, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<2048, false><<<1, 256, 0, s>>>(a, b, nullptr, w, out_res, out_q8, eps);
+        return;
+    }
+    if (n == 1024 && fused_norm_vec8_aligned16(a, b, nullptr, w, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<1024, false><<<1, 128, 0, s>>>(a, b, nullptr, w, out_res, out_q8, eps);
+        return;
+    }
     fused_norm_res_rmsnorm_q8_1_kernel<true, false><<<1, 256, 0, s>>>(a, b, nullptr, w, out_res, out_q8, n, eps);
 }
 void launch_postnorm_res_rmsnorm_f32w_q8_1(const uint16_t* a, const uint16_t* b, const float* w_post, const float* w_next, uint16_t* out_res, BlockQ8_1* out_q8, int n, float eps, cudaStream_t s) {
+    if (n == 2048 && fused_norm_vec8_aligned16(a, b, w_post, w_next, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<2048, true><<<1, 256, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, eps);
+        return;
+    }
+    if (n == 1024 && fused_norm_vec8_aligned16(a, b, w_post, w_next, out_res)) {
+        fused_norm_res_rmsnorm_q8_1_vec8_kernel<1024, true><<<1, 128, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, eps);
+        return;
+    }
     fused_norm_res_rmsnorm_q8_1_kernel<true, true><<<1, 256, 0, s>>>(a, b, w_post, w_next, out_res, out_q8, n, eps);
 }
 void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8, const int32_t* d_pos, int H, int L, cudaStream_t s) {

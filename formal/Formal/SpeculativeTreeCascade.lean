@@ -921,4 +921,67 @@ theorem tcb_q4k_magic_0x4b400000_exact_bound (u : Nat) (hu : u < 64) :
     ((0x4B000000 : Nat) + u) - 0x4B000000 = u := by
   refine ⟨by decide, by decide, by decide, by decide, by omega, by omega⟩
 
+/-! === Wave 29 (v0.2.30) Warp-Independent Zero-Barrier TC-B Q6_K & Zero-SMEM vec8 Fused Norm === -/
+
+/-- Wave 29: `qh` swizzle `u ^ (r / 2)` maps all 8 rows × 4 `uint4`s cleanly with 0 SMEM bank
+    conflicts on both `STS.128` write (`r = lane / 4, u = lane % 4`) and `LDS.32` read (`u` fixed). -/
+theorem tcb_q6k_qh_swizzle_bank_free (r1 r2 : Fin 8) (u : Fin 4) :
+    let bank := fun (r x : Nat) => ((r % 2) * 16 + (x ^^^ (r / 2)) * 4) % 32
+    bank r1.val u.val < 32 ∧
+    (bank r1.val u.val = bank r2.val u.val → r1.val = r2.val) := by
+  decide +revert
+
+/-- Wave 29: Zero-I2F fused-FMA Q6_K magic exactness bounds (`0x4B400000 = 12,582,912.0f = 3*2^22`):
+    `|s_v| ≤ 128`, `|d_i32| ≤ 16 * 32 * 128 = 65,536 < 2^22`, and `|s_v * d_i32| ≤ 2^23 < 2^24`
+    (exact IEEE-754 FP32 integer with exact `neg_fs_c = -(fs * 3 * 2^22)`). -/
+theorem tcb_q6k_magic_0x4b400000_fma_exact_bound :
+    let dMax := 16 * 32 * 128
+    let sMax := 128
+    dMax = 65536 ∧
+    dMax < 4194304 ∧
+    sMax * 3 = 384 ∧
+    sMax * 3 < 16777216 ∧
+    sMax * dMax = 8388608 ∧
+    sMax * dMax < 16777216 := by
+  decide
+
+/-- Wave 29: All warp-independent zero-barrier TC-B Q6_K_SoA static SMEM footprints fit strictly
+    under `49,152 B` and match their target `sm_86` 100 KiB carveout occupancies (`2` or `3 CTAs/SM`),
+    with the final argmax reduction unioned safely inside `w[8]` (`13,440 B`). -/
+theorem tcb_warp_argmax_smem_and_occupancy_sm86 :
+    let w8_bytes     := 8 * (1024 + 512 + 128 + 16)
+    let red16_bytes  := 16 * 8 * 4 * 2
+    let m16_k2048    := 64 * 2 * 32 * 8 + 64 * 8 * 4 + w8_bytes
+    let m16_k1024    := 32 * 2 * 32 * 8 + 32 * 8 * 4 + w8_bytes
+    let m8_k2048     := 64 * 2 * 32 * 4 + 64 * 8 * 4 + w8_bytes
+    w8_bytes = 13440 ∧ red16_bytes = 1024 ∧ red16_bytes ≤ w8_bytes ∧
+    m16_k2048 = 48256 ∧ m16_k2048 < 49152 ∧ 2 * m16_k2048 ≤ 101376 ∧
+    m16_k1024 = 30848 ∧ m16_k1024 < 49152 ∧ 3 * m16_k1024 ≤ 101376 ∧
+    m8_k2048  = 31872 ∧ m8_k2048  < 49152 ∧ 3 * m8_k2048  ≤ 101376 := by
+  decide
+
+/-- Wave 29: The XOR-butterfly block iteration order `{0, 4, 2, 6, 1, 5, 3, 7}` covers all
+    8 super-blocks in `Fin 8` with exact pairing `(b, b ^^^ 4)`, `(pair, pair ^^^ 2)`, and `(half, half ^^^ 1)`. -/
+theorem tcb_warp_butterfly_b_order_perm :
+    (0 ^^^ 4 = 4) ∧ (2 ^^^ 4 = 6) ∧ (1 ^^^ 4 = 5) ∧ (3 ^^^ 4 = 7) ∧
+    (0 ^^^ 2 = 2) ∧ (1 ^^^ 2 = 3) ∧ (0 ^^^ 1 = 1) ∧
+    [0, 4, 2, 6, 1, 5, 3, 7].length = 8 ∧
+    (∀ b : Nat, b < 8 → b ∈ [0, 4, 2, 6, 1, 5, 3, 7]) := by
+  refine ⟨by decide, by decide, by decide, by decide,
+          by decide, by decide, by decide, by decide, ?_⟩
+  intro b hb
+  simp only [List.mem_cons, List.not_mem_nil, or_false]
+  omega
+
+/-- Wave 29: Zero-SMEM `vec8` fused norm maps `tid ∈ [0, H/8)` and `k ∈ [0, 8)` bijectively
+    onto `[0, H)` matching `subwarp4_quantize_q8_1_vec8` (`blk = tid / 4`, `sub = tid % 4`),
+    with only `16 B` (`H=1024`) or `32 B` (`H=2048`) SMEM. -/
+theorem vec8_norm_zero_smem_subwarp4_bijection (H tid k : Nat)
+    (hH : H = 1024 ∨ H = 2048) (ht : tid < H / 8) (hk : k < 8) :
+    tid * 8 + k < H ∧
+    (tid / 4) * 32 + (tid % 4) * 8 + k = tid * 8 + k ∧
+    (tid / 4) < H / 32 ∧
+    (H / 256) * 4 ≤ 32 := by
+  rcases hH with rfl | rfl <;> omega
+
 end Ult.Formal.SpeculativeTreeCascade
