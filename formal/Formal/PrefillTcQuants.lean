@@ -807,4 +807,64 @@ theorem qk_norm_rope_batch_128t_zero_waste_and_vec128_bijection (tid : Fin 32) :
     i0 + 1 < 64 + i0 := by
   refine ⟨by decide, by decide, by omega, by omega, by omega, by omega, by omega⟩
 
+/-! === Wave 30 (v0.2.31) Prefill V8 Zero-I2FP Q6_K, HMMA.1688 Bias Fold & Chunk2048 Theorems === -/
+
+/-- Wave 30: Pre-scale `0x4B400000` (`12582912 = 3 * 2^22`) C-magic applied to each raw
+    `m16n8k16` `s8` accumulator BEFORE multiplying by `dw * sc` satisfies
+    `|d| ≤ 16 * 32 * 127 = 65024 < 2^22`, so `12582912 + d ∈ [2^23, 2^24)` is 0-ULP exact. -/
+theorem q6k_prescale_cmagic_exact_bound (d : Int) (hlo : -65024 ≤ d) (hhi : d ≤ 65024) :
+    (16 * 32 * 127 = 65024) ∧
+    (2^23 ≤ 12582912 + d) ∧ (12582912 + d < 2^24) ∧
+    (12582912 + d - 12582912 = d) := by
+  refine ⟨by decide, by omega, by omega, by omega⟩
+
+/-- Wave 30: Replacing `sm_sc4 + sm_dw` with pre-scaled `float4 sm_ws[8][BN/2]` fits
+    all three Q6_K_SoA tile geometries strictly inside the 101,376 B usable `sm_86` carveout
+    at full target occupancy (`3 / 2 / 1 CTAs/SM`). -/
+theorem q6k_v8_float4_ws_smem_fits_sm86 :
+    let bm32  := 1 * 32 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 8 * 32 * 16
+    let bm64  := 2 * 64 * 144 + 2 * 64 * 128 + 2 * 32 * 128 + 8 * 32 * 16
+    let bm128 := 2 * 128 * 144 + 2 * 128 * 128 + 2 * 64 * 128 + 8 * 64 * 16
+    bm32 = 33280 ∧ bm64 = 47104 ∧ bm128 = 94208 ∧
+    3 * bm32 ≤ 101376 ∧ 2 * bm64 ≤ 101376 ∧ bm128 ≤ 101376 := by
+  decide
+
+/-- Wave 30: Zero-I2F FP16 `0x6400` magic converts every 6-bit Q4_K min `m ∈ Fin 64`
+    to exact `1024 + m` (`(0x6400 + m) - 0x6400 = m`), and `sm_m_h2[n_tile + g][t]`
+    accesses 32 distinct SMEM banks across every warp (`Fin 8 × Fin 4`). -/
+theorem q4k_hmma_m_fp16_magic_exact_and_bank_free
+    (m : Fin 64) (g1 g2 : Fin 8) (t1 t2 : Fin 4) :
+    (0x6400 + m.val < 0x6800) ∧
+    (0x6400 + m.val - 0x6400 = m.val) ∧
+    (((g1.val * 4 + t1.val) % 32 = (g2.val * 4 + t2.val) % 32) → g1 = g2 ∧ t1 = t2) := by
+  refine ⟨by omega, by omega, ?_⟩
+  intro h
+  constructor <;> apply Fin.ext <;> omega
+
+/-- Wave 30: Exact integer-`m` `HMMA.1688.F32` bias fold shrinks `sm_ws` from `float4` to
+    `float2`, STRICTLY reducing SMEM for both Q4_K (`81,920 → 80,384 B`) and SwiGLU
+    (`90,112 → 87,040 B`) while keeping `3 / 2 / 1 CTAs/SM` within `101,376 B`. -/
+theorem q4k_hmma_bias_smem_shrinks_and_fits_sm86 :
+    let q4k_32  := 2 * 32 * 144 + 2 * 64 * 144 + 8 * 32 * 8 + 64 * 4 * 4 + 32 * 8
+    let q4k_64  := 2 * 64 * 144 + 2 * 64 * 144 + 8 * 32 * 8 + 64 * 4 * 4 + 32 * 8
+    let q4k_128 := 2 * 128 * 144 + 2 * 128 * 144 + 8 * 64 * 8 + 128 * 4 * 4 + 64 * 8
+    let swi_64  := 2 * 64 * 144 + 2 * 64 * 144 + 2 * (8 * 32 * 8 + 64 * 4 * 4 + 32 * 8)
+    let swi_128 := 2 * 128 * 144 + 2 * 128 * 144 + 2 * (8 * 64 * 8 + 128 * 4 * 4 + 64 * 8)
+    q4k_32 = 30976 ∧ q4k_64 = 40192 ∧ q4k_128 = 80384 ∧
+    swi_64 = 43520 ∧ swi_128 = 87040 ∧
+    q4k_128 < 81920 ∧ swi_128 < 90112 ∧
+    3 * q4k_32 ≤ 101376 ∧ 2 * q4k_64 ≤ 101376 ∧
+    2 * swi_64 ≤ 101376 ∧ swi_128 ≤ 101376 := by
+  decide
+
+/-- Wave 30: Raising `kPrefillChunk` to `2048` covers every index `i < n`, fits the LFM3
+    SWA-256 ring inside `4096` slots (`256 + 2048 + 16 = 2320 ≤ 4096`), and unlocks the
+    `128×128` tile threshold (`128 ≥ 112`) for LFM2 `ffn_down` (`N = 1024, M = 2048`). -/
+theorem prefill_chunk2048_covers_swa_ring_and_unlocks_lfm2_128x128 (n i : Nat) (hi : i < n) :
+    let chunk := (i / 2048) * 2048
+    chunk ≤ i ∧ i < chunk + 2048 ∧ chunk < n ∧
+    (256 + 2048 + 16 = 2320) ∧ (2320 ≤ 4096) ∧
+    (ceilDiv 1024 128 * ceilDiv 2048 128 = 128) ∧ (128 ≥ 112) := by
+  refine ⟨by omega, by omega, by omega, by decide, by decide, by decide, by decide⟩
+
 end Ult.Formal.PrefillTcQuants

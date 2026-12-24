@@ -4761,3 +4761,145 @@ void run_wave29_tcb_warp_and_vec8_norm_exact_tests(int& pass, int& fail) {
     }
     check_op(ok_norm, "wave29_vec8_fused_norm_res_rmsnorm_bit_exact", pass, fail);
 }
+
+static bool run_wave30_q4k_tiny_dmin_case(int M, int N, int K, bool swiglu) {
+    /* Regression guard against the W26 FP16 (-dmin * m) underflow trap:
+     * set d = 0.0005f, dmin = 1e-5f (normal FP16 ~6e-5 or subnormal 1e-5) and verify cos >= 0.9999. */
+    std::mt19937 rng(30100 + M * 13 + N + K + int(swiglu));
+    const int nb256 = K / 256;
+    const int nb32  = K / 32;
+    std::vector<BlockQ4_K> hw(static_cast<size_t>(N) * nb256);
+    fill_rand_q4k(hw, rng, 0.5f);
+    for (auto& b : hw) {
+        b.d    = ult::f32_to_f16(0.0005f);
+        b.dmin = ult::f32_to_f16(1.0e-5f);
+        for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>((i * 29 + 17) & 0x3Fu);
+    }
+    std::vector<BlockQ4_K> hw2;
+    if (swiglu) {
+        hw2 = hw;
+        for (auto& b : hw2) {
+            b.d    = ult::f32_to_f16(0.0007f);
+            b.dmin = ult::f32_to_f16(2.0e-5f);
+        }
+    }
+    std::vector<BlockQ8_1> hx(static_cast<size_t>(M) * nb32);
+    std::uniform_int_distribution<int> i8(-32, 32);
+    for (auto& blk : hx) {
+        float s = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const int v = i8(rng);
+            blk.qs[i] = static_cast<int8_t>(v);
+            s += static_cast<float>(v);
+        }
+        /* Ensure large sum relative to d so bias term dominates like tiny-dmin outliers! */
+        const float d = 0.5f;
+        blk.d_f16 = ult::f32_to_f16(d);
+        blk.s_f16 = ult::f32_to_f16(d * (s + 400.0f));
+    }
+
+    BlockQ4_K *dw = nullptr, *dw2 = nullptr;
+    BlockQ8_1 *dx = nullptr, *dq_tc = nullptr, *dq_ref = nullptr;
+    uint16_t *dy_tc = nullptr, *dy_ref = nullptr, *dy_ref2 = nullptr;
+    cudaMalloc(&dw, hw.size() * sizeof(BlockQ4_K));
+    cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+    cudaMemcpy(dw, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+
+    bool ok = true;
+    double cos = 0.0;
+    if (!swiglu) {
+        cudaMalloc(&dy_tc,  static_cast<size_t>(M) * N * 2);
+        cudaMalloc(&dy_ref, static_cast<size_t>(M) * N * 2);
+        ok = (ult_prefill_tc_q4k(dx, dw, dy_tc, M, N, K, nullptr) == ULT_OK);
+        for (int m0 = 0; m0 < M && ok; m0 += 16) {
+            const int bm = (M - m0 < 16) ? (M - m0) : 16;
+            ok = (ult_quant_gemv_q4k_m16(dw, dx + static_cast<size_t>(m0) * nb32,
+                                         dy_ref + static_cast<size_t>(m0) * N, N, K, bm, nullptr) == ULT_OK);
+        }
+        std::vector<uint16_t> ht(static_cast<size_t>(M) * N), hr(static_cast<size_t>(M) * N);
+        cudaMemcpy(ht.data(), dy_tc,  ht.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), dy_ref, hr.size() * 2, cudaMemcpyDeviceToHost);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < ht.size(); ++i) {
+            const double a = ult::bf16_to_f32(ht[i]), b = ult::bf16_to_f32(hr[i]);
+            dot += a * b; na += a * a; nb += b * b;
+        }
+        cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+        cudaFree(dy_tc); cudaFree(dy_ref);
+    } else {
+        const int n_q8_i = N / 32;
+        cudaMalloc(&dw2,     hw2.size() * sizeof(BlockQ4_K));
+        cudaMalloc(&dq_tc,   static_cast<size_t>(M) * n_q8_i * sizeof(BlockQ8_1));
+        cudaMalloc(&dq_ref,  static_cast<size_t>(M) * n_q8_i * sizeof(BlockQ8_1));
+        cudaMalloc(&dy_ref,  static_cast<size_t>(M) * N * 2);
+        cudaMalloc(&dy_ref2, static_cast<size_t>(M) * N * 2);
+        cudaMemcpy(dw2, hw2.data(), hw2.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice);
+        ok = (ult_prefill_tc_q4k_swiglu_q8_1(dx, dw, dw2, dq_tc, M, N, K, nullptr) == ULT_OK);
+        for (int m0 = 0; m0 < M && ok; m0 += 16) {
+            const int bm = (M - m0 < 16) ? (M - m0) : 16;
+            ok = (ult_quant_gemv_q4k_m16(dw,  dx + static_cast<size_t>(m0) * nb32,
+                                         dy_ref  + static_cast<size_t>(m0) * N, N, K, bm, nullptr) == ULT_OK) &&
+                 (ult_quant_gemv_q4k_m16(dw2, dx + static_cast<size_t>(m0) * nb32,
+                                         dy_ref2 + static_cast<size_t>(m0) * N, N, K, bm, nullptr) == ULT_OK);
+        }
+        ult::runtime::ops::launch_silu_mul_q8_1_batch(dy_ref, dy_ref2, dq_ref, M, N, nullptr);
+        std::vector<BlockQ8_1> ht(static_cast<size_t>(M) * n_q8_i), hr(static_cast<size_t>(M) * n_q8_i);
+        cudaMemcpy(ht.data(), dq_tc,  ht.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), dq_ref, hr.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t b = 0; b < ht.size(); ++b) {
+            const double dt = ult::f16_to_f32(ht[b].d_f16);
+            const double dr = ult::f16_to_f32(hr[b].d_f16);
+            for (int j = 0; j < 32; ++j) {
+                const double a = dt * ht[b].qs[j];
+                const double c = dr * hr[b].qs[j];
+                dot += a * c; na += a * a; nb += c * c;
+            }
+        }
+        cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+        cudaFree(dw2); cudaFree(dq_tc); cudaFree(dq_ref); cudaFree(dy_ref); cudaFree(dy_ref2);
+    }
+    cudaFree(dw); cudaFree(dx);
+    if (!ok || cos < 0.9999) {
+        std::fprintf(stderr, "  FAIL wave30 tiny_dmin swiglu=%d M=%d N=%d K=%d cos=%.7f\n", int(swiglu), M, N, K, cos);
+        return false;
+    }
+    return true;
+}
+
+void run_wave30_prefill_v8_exact_tests(int& pass, int& fail) {
+    bool ok_q6 = true;
+    for (int M : {32, 64, 128, 256, 1024}) {
+        ok_q6 = ok_q6 && run_wave17_tc_q6k_case(M, 1024, 2048, false);
+        ok_q6 = ok_q6 && run_wave17_tc_q6k_case(M, 1024, 2048, true);
+    }
+    ok_q6 = ok_q6 && run_wave17_tc_q6k_case(2048, 1024, 4608, false);
+    ok_q6 = ok_q6 && run_wave17_tc_q6k_case(1024, 2048, 7680, false);
+    check_op(ok_q6, "wave30_q6k_soa_prescale_cmagic_exact", pass, fail);
+
+    bool ok_q4 = true;
+    for (int M : {32, 64, 1024, 2048}) {
+        ok_q4 = ok_q4 && run_wave17_tc_q4k_case(M, 1024, 2048, false);
+    }
+    ok_q4 = ok_q4 && run_wave17_tc_q4k_case(1024, 2048, 7680, true);
+    ok_q4 = ok_q4 && run_wave30_q4k_tiny_dmin_case(64, 512, 2048, false);
+    ok_q4 = ok_q4 && run_wave30_q4k_tiny_dmin_case(1024, 2048, 2048, false);
+    check_op(ok_q4, "wave30_q4k_hmma_bias_and_tiny_dmin_exact", pass, fail);
+
+    bool ok_swi = true;
+    for (int M : {32, 64, 512, 1024}) {
+        ok_swi = ok_swi && run_wave17_tc_swiglu_case(M, 2048, 2048, false);
+    }
+    ok_swi = ok_swi && run_wave17_tc_swiglu_case(1024, 2048, 2048, true);
+    ok_swi = ok_swi && run_wave30_q4k_tiny_dmin_case(64, 512, 2048, true);
+    ok_swi = ok_swi && run_wave30_q4k_tiny_dmin_case(512, 2048, 2048, true);
+    check_op(ok_swi, "wave30_swiglu_hmma_bias_and_tiny_dmin_exact", pass, fail);
+
+    bool ok_qkvg = true;
+    for (int M : {32, 64, 1024}) {
+        ok_qkvg = ok_qkvg && run_wave17_tc_qkv_gate_case(M, 2048, 512, 16, 2048);
+    }
+    ok_qkvg = ok_qkvg && run_wave17_tc_qkv_gate_case(1024, 2048, 512, 0, 2048);
+    check_op(ok_qkvg, "wave30_qkv_gate_128x128_hmma_bias_exact", pass, fail);
+}

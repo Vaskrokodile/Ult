@@ -274,6 +274,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
     layers_.resize(static_cast<size_t>(cfg_.n_layers));
     const int H = cfg_.n_embd;
     const int L = cfg_.conv_l_cache;
+    prefill_chunk_cap_ = std::max(1, std::min(kPrefillChunk, max_ctx_));
+    int max_n_kv = 0;
+    bool all_q4k_gu = ((cfg_.n_ff & 31) == 0) && ((H & 255) == 0);
 
     auto alloc_zero = [&](size_t bytes) -> void* {
         void* p = nullptr;
@@ -314,8 +317,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
             lw.q_norm = static_cast<float*>(upload_tensor(pfx + "attn_q_norm.weight", nullptr, true, false));
             lw.k_norm = static_cast<float*>(upload_tensor(pfx + "attn_k_norm.weight", nullptr, true, false));
             lw.wgate  = upload_tensor(pfx + "attn_gate.weight", &lw.wgate_t, false, true);
-            compute_swa_kv_ring(max_ctx_, lw.is_swa ? cfg_.sliding_window : 0, kPrefillChunk, kMaxTree,
+            compute_swa_kv_ring(max_ctx_, lw.is_swa ? cfg_.sliding_window : 0, prefill_chunk_cap_, kMaxTree,
                                 lw.kv_cap, lw.kv_ring_mask);
+            max_n_kv = std::max(max_n_kv, n_kv);
             if (kv_type_ == KvCacheType::Q8_0) {
                 const size_t q8_bytes = static_cast<size_t>(lw.kv_cap) * static_cast<size_t>(n_kv) *
                                         static_cast<size_t>(cfg_.head_dim) * sizeof(int8_t);
@@ -352,6 +356,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         lw.ffn_gate = upload_tensor(pfx + "ffn_gate.weight", &lw.fg_t, true, true);
         lw.ffn_up   = upload_tensor(pfx + "ffn_up.weight",   &lw.fu_t, true, true);
         lw.ffn_down = upload_tensor(pfx + "ffn_down.weight", &lw.fd_t, true, true);
+        if (lw.fg_t != GgmlType::Q4_K || lw.fu_t != GgmlType::Q4_K) all_q4k_gu = false;
         if (!lw.attn_norm || !lw.ffn_norm || !lw.ffn_gate || !lw.ffn_up || !lw.ffn_down) return false;
     }
 
@@ -524,15 +529,21 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         }
     }
 
-    d_x64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
-    d_tmp64_        = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(max_tmp) * 2));
-    d_q64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
-    d_k64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
-    d_v64_          = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(H) * 2));
-    d_gate64_       = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(cfg_.n_head) * 2));
-    d_ff64_         = static_cast<uint16_t*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>(cfg_.n_ff) * 2));
-    d_xq8_64_       = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
-    d_ff_q8_64_     = static_cast<BlockQ8_1*>(alloc_zero(static_cast<size_t>(kPrefillChunk) * static_cast<size_t>((max_tmp + 31) / 32) * sizeof(BlockQ8_1)));
+    const size_t pc_sz    = static_cast<size_t>(prefill_chunk_cap_);
+    const int kv64_w      = std::max(1, max_n_kv * cfg_.head_dim);
+    const size_t ff_rows  = all_q4k_gu ? static_cast<size_t>(std::min(prefill_chunk_cap_, 7)) : pc_sz;
+    const size_t tmp_el   = all_q4k_gu
+        ? std::max(pc_sz * static_cast<size_t>(3 * H), ff_rows * static_cast<size_t>(cfg_.n_ff))
+        : pc_sz * static_cast<size_t>(max_tmp);
+    d_x64_          = static_cast<uint16_t*>(alloc_zero(pc_sz * static_cast<size_t>(H) * 2));
+    d_tmp64_        = static_cast<uint16_t*>(alloc_zero(tmp_el * 2));
+    d_q64_          = static_cast<uint16_t*>(alloc_zero(pc_sz * static_cast<size_t>(H) * 2));
+    d_k64_          = static_cast<uint16_t*>(alloc_zero(pc_sz * static_cast<size_t>(kv64_w) * 2));
+    d_v64_          = static_cast<uint16_t*>(alloc_zero(pc_sz * static_cast<size_t>(kv64_w) * 2));
+    d_gate64_       = static_cast<uint16_t*>(alloc_zero(pc_sz * static_cast<size_t>(std::max(1, cfg_.n_head)) * 2));
+    d_ff64_         = static_cast<uint16_t*>(alloc_zero(ff_rows * static_cast<size_t>(cfg_.n_ff) * 2));
+    d_xq8_64_       = static_cast<BlockQ8_1*>(alloc_zero(pc_sz * static_cast<size_t>((H + 31) / 32) * sizeof(BlockQ8_1)));
+    d_ff_q8_64_     = static_cast<BlockQ8_1*>(alloc_zero(pc_sz * static_cast<size_t>((cfg_.n_ff + 31) / 32) * sizeof(BlockQ8_1)));
     d_toks_prefill_ = static_cast<int32_t*>(alloc_zero(static_cast<size_t>(max_ctx_) * sizeof(int32_t)));
 
     if (!d_x_ || !d_tmp_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ || !d_ff_ || !d_logits_ ||
@@ -1182,7 +1193,7 @@ bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8,
 }
 
 bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok) {
-    if (M < 1 || M > kPrefillChunk || base_pos < 0 || base_pos + M > max_ctx_) return false;
+    if (M < 1 || M > prefill_chunk_cap_ || base_pos < 0 || base_pos + M > max_ctx_) return false;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
     const int I = cfg_.n_ff;
@@ -1572,8 +1583,8 @@ int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
     }
 
     int32_t last_tok = cfg_.bos_id;
-    for (int idx = 0; idx < n; idx += kPrefillChunk) {
-        const int chunk = std::min(kPrefillChunk, n - idx);
+    for (int idx = 0; idx < n; idx += prefill_chunk_cap_) {
+        const int chunk = std::min(prefill_chunk_cap_, n - idx);
         const bool is_last = (idx + chunk == n);
         if (!step_prefill_chunk(d_toks_prefill_ + idx, chunk, base0 + idx, is_last, is_last ? &last_tok : nullptr)) {
             if (idx == 0) {
