@@ -867,4 +867,27 @@ theorem prefill_chunk2048_covers_swa_ring_and_unlocks_lfm2_128x128 (n i : Nat) (
     (ceilDiv 1024 128 * ceilDiv 2048 128 = 128) ∧ (128 ≥ 112) := by
   refine ⟨by omega, by omega, by omega, by decide, by decide, by decide, by decide⟩
 
+/-! === Wave 31 (v0.2.32) Single-Launch vec4 ShortConv Ping-Pong === -/
+
+/-- Wave 31: Alternating `(state, snap)` ping-pong across `c` prefill chunks guarantees disjoint
+    `(state_in, state_out)` per chunk (0 WAR race between `by = 0` and `by = gy - 1`), lands the
+    final state in `state` (`false`) for even `c` and `snap` (`true`) for odd `c`, and
+    `subwarp8` (`8 lanes × 4 elems`) bijectively covers one `BlockQ8_1` (`32` elems). -/
+theorem shortconv_vec4_pingpong_war_free (c lane8 elem : Nat)
+    (hl : lane8 < 8) (he : elem < 4) :
+    let inSnap := fun (k : Nat) => k % 2 = 1
+    (inSnap c ≠ inSnap (c + 1)) ∧
+    (c % 2 = 0 → ¬ inSnap c) ∧
+    (c % 2 = 1 → inSnap c) ∧
+    (lane8 * 4 + elem < 32) ∧
+    (4 * 32 = 128) := by
+  intro inSnap
+  refine ⟨?_, ?_, ?_, by omega, by decide⟩
+  · intro h
+    dsimp [inSnap] at h
+    have h1 : c % 2 = 1 ↔ (c + 1) % 2 = 1 := by rw [h]
+    omega
+  · intro hev hodd; dsimp [inSnap] at hodd; omega
+  · intro hodd; dsimp [inSnap]; exact hodd
+
 end Ult.Formal.PrefillTcQuants

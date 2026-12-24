@@ -50,7 +50,8 @@ __global__ __launch_bounds__(64, 8)
 void shortconv_gated_q8_1_ring_chunk_fixed_kernel(
     const uint16_t* __restrict__ bcx,
     const float*    __restrict__ w_conv,
-    float*          __restrict__ state,
+    const float*    __restrict__ state_in,
+    float*          __restrict__ state_out,
     BlockQ8_1*      __restrict__ out_q8,
     int                          base_pos,
     int                          H,
@@ -90,7 +91,7 @@ void shortconv_gated_q8_1_ring_chunk_fixed_kernel(
                 r[k] = bg * xv;
             } else {
                 const int slot = (cur0 + k) % HistLen;
-                r[k] = state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i];
+                r[k] = state_in[static_cast<size_t>(slot) * static_cast<size_t>(H) + i];
             }
         }
     }
@@ -121,12 +122,12 @@ void shortconv_gated_q8_1_ring_chunk_fixed_kernel(
     }
 
     if constexpr (HistLen > 0) {
-        if (gridDim.y == 1u && by == 0) {
+        if ((gridDim.y == 1u && by == 0) || (state_out != state_in && by == static_cast<int>(gridDim.y) - 1)) {
             const int cur_end = (((base_pos + M) % HistLen) + HistLen) % HistLen;
 #pragma unroll
             for (int k = 0; k < HistLen; ++k) {
                 const int slot = (cur_end + k) % HistLen;
-                state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i] = r[k];
+                state_out[static_cast<size_t>(slot) * static_cast<size_t>(H) + i] = r[k];
             }
         }
     }
@@ -153,6 +154,133 @@ void shortconv_commit_state_from_bcx_kernel(
         const float xv = ult::bf16_to_f32(__ldg(bcx_s + 2 * H + i));
         const int slot = (cur_end + k) % HistLen;
         state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i] = bg * xv;
+    }
+}
+
+/* Wave 31 (P5): Single-launch vec4 ShortConv prefill with disjoint (state_in, state_out) ping-pong.
+ * 1 warp (32t) = 128 channels = 4 BlockQ8_1s (sub = lid >> 3, lane8 = lid & 7).
+ * Uses uint2 (BF16x4 LDG.64) for bcx, float4 (LDG/STG.128) for state, and converged full-mask
+ * subwarp8_quantize_q8_1_vec4_prefill (STG.32, ZERO masked redux.sync!). */
+template <int HistLen, int kBm>
+__global__ __launch_bounds__(32, 16)
+void shortconv_gated_q8_1_ring_chunk_vec4_kernel(
+    const uint16_t* __restrict__ bcx,
+    const float*    __restrict__ w_conv,
+    const float*    __restrict__ state_in,
+    float*          __restrict__ state_out,
+    BlockQ8_1*      __restrict__ out_q8,
+    int                          base_pos,
+    int                          H,
+    int                          M
+) {
+    static_assert(HistLen > 0 && HistLen <= 7, "vec4 ShortConv supports HistLen in [1..7]");
+    const int lid   = static_cast<int>(threadIdx.x);
+    const int sub   = lid >> 3; /* 0..3 (which BlockQ8_1 inside the 128-ch warp) */
+    const int lane8 = lid & 7;  /* 0..7 (4 elements per lane -> 32 elems/block) */
+    const int blk   = static_cast<int>(blockIdx.x) * 4 + sub;
+    const int i0    = (blk << 5) + (lane8 << 2);
+    if (i0 >= H) return;
+
+    const int by = static_cast<int>(blockIdx.y);
+    const int m0 = by * kBm;
+    const int m1 = min(m0 + kBm, M);
+    if (m0 >= m1) return;
+
+    const int n_q8 = H >> 5;
+    constexpr int L = HistLen + 1;
+    float wc[4][L];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float* wp = w_conv + static_cast<size_t>(i0 + c) * static_cast<size_t>(L);
+#pragma unroll
+        for (int k = 0; k < L; ++k) {
+            wc[c][k] = __ldg(wp + k);
+        }
+    }
+
+    auto unpack_bf16x4 = [](uint2 u, float (&out)[4]) {
+        out[0] = ult::bf16_to_f32(static_cast<uint16_t>(u.x & 0xFFFFu));
+        out[1] = ult::bf16_to_f32(static_cast<uint16_t>(u.x >> 16));
+        out[2] = ult::bf16_to_f32(static_cast<uint16_t>(u.y & 0xFFFFu));
+        out[3] = ult::bf16_to_f32(static_cast<uint16_t>(u.y >> 16));
+    };
+
+    const size_t stride_bcx = static_cast<size_t>(3 * H);
+    float r[4][HistLen];
+    const int cur0 = (((base_pos + m0) % HistLen) + HistLen) % HistLen;
+#pragma unroll
+    for (int k = 0; k < HistLen; ++k) {
+        const int src_m = m0 - HistLen + k;
+        if (by > 0 && src_m >= 0) {
+            const uint16_t* bs = bcx + static_cast<size_t>(src_m) * stride_bcx;
+            float bg[4], xv[4];
+            unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bs + i0)), bg);
+            unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bs + 2 * H + i0)), xv);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) r[c][k] = bg[c] * xv[c];
+        } else {
+            const int slot = (cur0 + k) % HistLen;
+            const float4 stv = *reinterpret_cast<const float4*>(state_in + static_cast<size_t>(slot) * static_cast<size_t>(H) + i0);
+            r[0][k] = stv.x; r[1][k] = stv.y; r[2][k] = stv.z; r[3][k] = stv.w;
+        }
+    }
+
+    for (int m = m0; m < m1; ++m) {
+        const uint16_t* bm = bcx + static_cast<size_t>(m) * stride_bcx;
+        float bg[4], cg[4], xv[4];
+        unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + i0)), bg);
+        unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + H + i0)), cg);
+        unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + 2 * H + i0)), xv);
+        float y[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float bx = bg[c] * xv[c];
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < HistLen; ++k) {
+                acc = fmaf(r[c][k], wc[c][k], acc);
+            }
+            acc = fmaf(bx, wc[c][HistLen], acc);
+#pragma unroll
+            for (int k = 0; k < HistLen - 1; ++k) {
+                r[c][k] = r[c][k + 1];
+            }
+            r[c][HistLen - 1] = bx;
+            y[c] = cg[c] * acc;
+        }
+        ult::quant::subwarp8_quantize_q8_1_vec4_prefill(y, lane8, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
+    }
+
+    /* Single-launch commit: caller guarantees state_out != state_in whenever gridDim.y > 1. */
+    if (by == static_cast<int>(gridDim.y) - 1) {
+        const int cur_end = (((base_pos + M) % HistLen) + HistLen) % HistLen;
+#pragma unroll
+        for (int k = 0; k < HistLen; ++k) {
+            const int slot = (cur_end + k) % HistLen;
+            *reinterpret_cast<float4*>(state_out + static_cast<size_t>(slot) * static_cast<size_t>(H) + i0) =
+                make_float4(r[0][k], r[1][k], r[2][k], r[3][k]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void copy_conv_state_all_kernel(
+    float* const* __restrict__ src_ptrs,
+    float* const* __restrict__ dst_ptrs,
+    int                        n_conv,
+    int                        H,
+    int                        hist_len
+) {
+    const int c  = static_cast<int>(blockIdx.y);
+    const int i4 = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= n_conv || (i4 << 2) >= H) return;
+    const float* src = src_ptrs[c];
+    float*       dst = dst_ptrs[c];
+    if (!src || !dst || src == dst) return;
+    const int h4 = H >> 2;
+    for (int k = 0; k < hist_len; ++k) {
+        const size_t off = static_cast<size_t>(k) * static_cast<size_t>(h4) + i4;
+        reinterpret_cast<float4*>(dst)[off] = reinterpret_cast<const float4*>(src)[off];
     }
 }
 
@@ -1069,14 +1197,14 @@ void launch_shortconv_gated_q8_1_ring_chunk(
     if (gy_sc > 65535) return;
     const dim3 grid_sc(static_cast<unsigned int>(gx_sc), static_cast<unsigned int>(gy_sc));
     switch (L) {
-        case 1: shortconv_gated_q8_1_ring_chunk_fixed_kernel<0><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 2: shortconv_gated_q8_1_ring_chunk_fixed_kernel<1><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 3: shortconv_gated_q8_1_ring_chunk_fixed_kernel<2><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 4: shortconv_gated_q8_1_ring_chunk_fixed_kernel<3><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 5: shortconv_gated_q8_1_ring_chunk_fixed_kernel<4><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 6: shortconv_gated_q8_1_ring_chunk_fixed_kernel<5><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 7: shortconv_gated_q8_1_ring_chunk_fixed_kernel<6><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
-        case 8: shortconv_gated_q8_1_ring_chunk_fixed_kernel<7><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, M); break;
+        case 1: shortconv_gated_q8_1_ring_chunk_fixed_kernel<0><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 2: shortconv_gated_q8_1_ring_chunk_fixed_kernel<1><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 3: shortconv_gated_q8_1_ring_chunk_fixed_kernel<2><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 4: shortconv_gated_q8_1_ring_chunk_fixed_kernel<3><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 5: shortconv_gated_q8_1_ring_chunk_fixed_kernel<4><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 6: shortconv_gated_q8_1_ring_chunk_fixed_kernel<5><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 7: shortconv_gated_q8_1_ring_chunk_fixed_kernel<6><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
+        case 8: shortconv_gated_q8_1_ring_chunk_fixed_kernel<7><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state, state, out_q8, base_pos, H, M); break;
         default: {
             const int gx = (H + 255) / 256;
             shortconv_gated_q8_1_ring_chunk_generic_kernel<<<gx, 256, 0, s>>>(bcx, w_conv, state, out_q8, base_pos, H, L, M);
@@ -1087,6 +1215,75 @@ void launch_shortconv_gated_q8_1_ring_chunk(
         const int gx_c = (H + 255) / 256;
         shortconv_commit_state_from_bcx_kernel<<<gx_c, 256, 0, s>>>(bcx, state, base_pos, H, L - 1, M);
     }
+}
+
+void launch_shortconv_gated_q8_1_ring_chunk_inout(
+    const uint16_t* bcx,
+    const float*    w_conv,
+    const float*    state_in,
+    float*          state_out,
+    BlockQ8_1*      out_q8,
+    int             base_pos,
+    int             H,
+    int             L,
+    int             M,
+    cudaStream_t    s
+) {
+    if (M <= 0 || H <= 0 || (H & 31) != 0 || L <= 0 || !state_in || !state_out) return;
+    if (state_in == state_out) {
+        launch_shortconv_gated_q8_1_ring_chunk(bcx, w_conv, state_out, out_q8, base_pos, H, L, M, s);
+        return;
+    }
+    /* Wave 31 Option 1: Gate vec4<2,64> strictly on L==3 && M>=1024 (1.214x cudaEvent win on LFM2 M=2048).
+     * All other L in [1..8] use single-launch disjoint (state_in, state_out) on the low-reg 64t fixed kernel
+     * (eliminates 2nd commit launch with ZERO register/CTA loss!). */
+    const bool vec4_ok = (L == 3 && M >= 1024 && (H & 127) == 0 &&
+                          ((reinterpret_cast<uintptr_t>(bcx) & 7u) == 0u) &&
+                          (((reinterpret_cast<uintptr_t>(state_in) | reinterpret_cast<uintptr_t>(state_out)) & 15u) == 0u));
+    if (vec4_ok) {
+        const int gx_v = H >> 7;
+        const int gy_v = (M + 63) / 64;
+        if (gy_v <= 65535) {
+            shortconv_gated_q8_1_ring_chunk_vec4_kernel<2, 64><<<dim3(gx_v, gy_v), 32, 0, s>>>(
+                bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M);
+            return;
+        }
+    }
+    const int gx_sc = (H + 63) / 64;
+    const int gy_sc = (M + 63) / 64;
+    if (gy_sc <= 65535 && L >= 1 && L <= 8) {
+        const dim3 grid_sc(static_cast<unsigned int>(gx_sc), static_cast<unsigned int>(gy_sc));
+        switch (L) {
+            case 1: shortconv_gated_q8_1_ring_chunk_fixed_kernel<0><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 2: shortconv_gated_q8_1_ring_chunk_fixed_kernel<1><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 3: shortconv_gated_q8_1_ring_chunk_fixed_kernel<2><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 4: shortconv_gated_q8_1_ring_chunk_fixed_kernel<3><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 5: shortconv_gated_q8_1_ring_chunk_fixed_kernel<4><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 6: shortconv_gated_q8_1_ring_chunk_fixed_kernel<5><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 7: shortconv_gated_q8_1_ring_chunk_fixed_kernel<6><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+            case 8: shortconv_gated_q8_1_ring_chunk_fixed_kernel<7><<<grid_sc, 64, 0, s>>>(bcx, w_conv, state_in, state_out, out_q8, base_pos, H, M); break;
+        }
+        return;
+    }
+    if (L > 1) {
+        cudaMemcpyAsync(state_out, state_in,
+                        static_cast<size_t>(L - 1) * static_cast<size_t>(H) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, s);
+    }
+    launch_shortconv_gated_q8_1_ring_chunk(bcx, w_conv, state_out, out_q8, base_pos, H, L, M, s);
+}
+
+void launch_copy_conv_state_all(
+    float* const* d_src_ptrs,
+    float* const* d_dst_ptrs,
+    int           n_conv,
+    int           H,
+    int           hist_len,
+    cudaStream_t  s
+) {
+    if (n_conv <= 0 || H <= 0 || (H & 3) != 0 || hist_len <= 0 || !d_src_ptrs || !d_dst_ptrs) return;
+    const int gx = ((H >> 2) + 255) / 256;
+    copy_conv_state_all_kernel<<<dim3(gx, n_conv), 256, 0, s>>>(d_src_ptrs, d_dst_ptrs, n_conv, H, hist_len);
 }
 
 bool launch_gqa_prefill_flash_f16_q8_1(

@@ -126,7 +126,7 @@ private:
     bool build_decode_graph();
     bool build_tree_verify_graphs();
     bool record_tree_verify_ops(int M);
-    bool step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok);
+    bool step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok, bool conv_in_snap = false);
     bool launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int N, int K);
     void cleanup();
     bool record_decode_ops(bool chain_gpu);
@@ -203,6 +203,7 @@ private:
     /* Device pointer arrays for fused 1-launch multi-layer commit graphs */
     float**    d_conv_bx_ptrs_    = nullptr;
     float**    d_conv_state_ptrs_ = nullptr;
+    float**    d_conv_snap_ptrs_  = nullptr;
     uint16_t** d_k_cache_ptrs_    = nullptr;
     uint16_t** d_v_cache_ptrs_    = nullptr;
     int8_t**   d_k_q8_ptrs_       = nullptr;

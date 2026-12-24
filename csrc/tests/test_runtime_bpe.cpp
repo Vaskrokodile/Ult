@@ -433,6 +433,8 @@ int main(int argc, char** argv) {
     run_wave29_tcb_warp_and_vec8_norm_exact_tests(g_pass, g_fail);
     extern void run_wave30_prefill_v8_exact_tests(int& pass, int& fail);
     run_wave30_prefill_v8_exact_tests(g_pass, g_fail);
+    extern void run_wave31_prefill_v8b_tree_ops_tests(int& pass, int& fail);
+    run_wave31_prefill_v8b_tree_ops_tests(g_pass, g_fail);
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

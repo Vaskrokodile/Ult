@@ -32,6 +32,31 @@ void launch_shortconv_gated_q8_1_ring_chunk(
     cudaStream_t    s
 );
 
+/* Wave 31: Single-launch vectorized ShortConv prefill with disjoint (state_in, state_out) ping-pong
+ * (eliminates second commit kernel launch when gridDim.y > 1; safe when state_out != state_in). */
+void launch_shortconv_gated_q8_1_ring_chunk_inout(
+    const uint16_t* bcx,
+    const float*    w_conv,
+    const float*    state_in,
+    float*          state_out,
+    BlockQ8_1*      out_q8,
+    int             base_pos,
+    int             H,
+    int             L,
+    int             M,
+    cudaStream_t    s
+);
+
+/* Wave 31: Fused multi-layer ShortConv state copy (1 launch for odd chunk counts in prefill). */
+void launch_copy_conv_state_all(
+    float* const* d_src_ptrs,
+    float* const* d_dst_ptrs,
+    int           n_conv,
+    int           H,
+    int           hist_len,
+    cudaStream_t  s
+);
+
 /* Tiled Flash-Style Causal GQA Prefill (Bq=8 query warps sharing Bkv=32 FP16 K/V tiles in SMEM)
  * with SWA, optional attn_gate, and fused BlockQ8_1 epilogue. Returns false if hd not in {64, 128}. */
 bool launch_gqa_prefill_flash_f16_q8_1(

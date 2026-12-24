@@ -225,6 +225,55 @@ __device__ __forceinline__ void subwarp4_quantize_q8_1_vec8(
     }
 }
 
+/* Wave 31: Sub-warp-8 vectorized Group-32 BlockQ8_1 quantization (8 lanes x 4 elements = 32).
+ * Uses FULL converged mask 0xffffffffu __shfl_xor_sync with width=8 (NEVER masked redux.sync!).
+ * All 32 lanes in the warp MUST execute collectively. */
+__device__ __forceinline__ void subwarp8_quantize_q8_1_vec4_prefill(
+    const float (&vals)[4],
+    int        lane8,
+    BlockQ8_1* dst_blk
+) {
+    float v[4];
+    float local_amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ult::finite_or_zero(vals[i]);
+        local_amax = fmaxf(local_amax, fabsf(v[i]));
+    }
+
+    constexpr unsigned FULL_MASK = 0xffffffffu;
+    float amax = local_amax;
+    amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, 1, 8));
+
+    const float d = amax * (1.0f / 127.0f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float inv_d = (amax > 0.0f) ? (127.0f * ult::ptx::rcp_approx_ftz_f32(amax)) : 0.0f;
+#else
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#endif
+
+    int q[4];
+    int local_sum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q[i] = clamp_q8(v[i] * inv_d);
+        local_sum += q[i];
+    }
+
+    int q_sum = local_sum;
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 4, 8);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 2, 8);
+    q_sum += __shfl_xor_sync(FULL_MASK, q_sum, 1, 8);
+
+    if (lane8 == 0) {
+        const __half2 ds = __floats2half2_rn(d, d * static_cast<float>(q_sum));
+        *reinterpret_cast<uint32_t*>(&dst_blk->d_f16) = *reinterpret_cast<const uint32_t*>(&ds);
+    }
+    reinterpret_cast<uint32_t*>(dst_blk->qs)[lane8] = pack_i8x4(q[0], q[1], q[2], q[3]);
+}
+
 /* Coherent (non-.nc) 8-element BF16 load for buffers mutated within the same kernel launch. */
 __device__ __forceinline__ void load_bf16x8_coherent(const uint16_t* ptr, float (&out)[8]) {
     if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
