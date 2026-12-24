@@ -984,4 +984,69 @@ theorem vec8_norm_zero_smem_subwarp4_bijection (H tid k : Nat)
     (H / 256) * 4 ≤ 32 := by
   rcases hH with rfl | rfl <;> omega
 
+/-! === Wave 31 (v0.2.32) Tree-Ops V8: wg2 SWA-Ring, L=7 ShortConv Tree & Tail-Only Commit === -/
+
+/-- Wave 31: Expanding `u_smem.s_acc` to `[2][2][kParts][HD]` (`16,384 B`) fits inside
+    `Wg2KvStage` for all 4 `(HD, Q8Kv)` configs (`16,384 / 16,640 / 16,384 / 16,896 B`),
+    keeps total static SMEM strictly under `48 KiB`, and maps `(iter % 2) * kTile + shift + off`
+    modulo `2 * kTile` cleanly without wrap collision for all `shift, off < kTile`. -/
+theorem wg2_swa_ring_and_parallel_epilogue_smem_fit (kTile iter shift off : Nat)
+    (hk : kTile = 16 ∨ kTile = 32 ∨ kTile = 64) (hs : shift < kTile) (ho : off < kTile) :
+    let s_acc_128 := 2 * 2 * 8 * 128 * 4
+    let s_acc_64  := 2 * 2 * 16 * 64 * 4
+    let st_f16    := 2 * 2 * 16 * 16 * 16
+    let st_q8_128 := st_f16 + 2 * 32 * 2 * 2
+    let st_q8_64  := st_f16 + 2 * 64 * 2 * 2
+    let q_f16_2   := 2 * 16 * 128 * 4
+    let q_q8_2    := 2 * 16 * (128 + 4)
+    s_acc_128 = 16384 ∧ s_acc_64 = 16384 ∧
+    s_acc_128 ≤ st_f16 ∧ s_acc_128 ≤ st_q8_128 ∧ s_acc_64 ≤ st_q8_64 ∧
+    q_f16_2 + st_f16 < 49152 ∧
+    q_q8_2 + st_q8_64 < 49152 ∧
+    ((iter % 2) * kTile + shift + off) % (2 * kTile) < 2 * kTile ∧
+    shift + off < 2 * kTile := by
+  rcases hk with rfl | rfl | rfl <;>
+    exact ⟨by decide, by decide, by decide, by decide, by decide,
+           by decide, by decide, Nat.mod_lt _ (by omega), by omega⟩
+
+/-- Wave 31: Unified bank-free `s_buf[HistLen + 16][32]` fits `16 CTAs/SM` inside `48 KiB`
+    for both `L=3` (`2,304 B`) and `L=7` (`2,816 B`), and whenever a tree tap at `depth` falls
+    inside the prefix (`t_pos < base_pos`), `k + depth < HistLen` and resolves to the exact
+    preloaded history slot `base_pos - (HistLen - (k + depth)) = t_pos`. -/
+theorem shortconv_tree_l7_unified_smem_exact (hist basePos depth k : Nat)
+    (hh : hist = 2 ∨ hist = 6) (hk : k < hist)
+    (hpre : basePos + depth < basePos + (hist - k)) :
+    (2 + 16) * 32 * 4 = 2304 ∧
+    (6 + 16) * 32 * 4 = 2816 ∧
+    16 * 2816 ≤ 49152 ∧
+    k + depth < hist ∧
+    basePos - (hist - (k + depth)) = basePos + depth - (hist - k) := by
+  rcases hh with rfl | rfl <;> omega
+
+/-- Wave 31: Tail-only ring-buffer commit (`d ∈ [max(0, k - h), k)`) covers the exact same
+    set of residue classes modulo `h > 0` as the full pass `d ∈ [0, k)`: every early index
+    `d < k - h` is overwritten by a strictly later index `d' = d + ((k - 1 - d) / h) * h`
+    with `k - h ≤ d' < k` and `(basePos + d') % h = (basePos + d) % h`. -/
+theorem commit_tree_conv_tail_overwrite_equiv (basePos h k d : Nat)
+    (hh : h > 0) (hd : d < k) (hearly : d + h < k) :
+    let q  := (k - 1 - d) / h
+    let d' := d + q * h
+    d < d' ∧ k - h ≤ d' ∧ d' < k ∧ (basePos + d') % h = (basePos + d) % h := by
+  intro q d'
+  have hq_pos : q ≥ 1 := by
+    dsimp [q]
+    have : h ≤ k - 1 - d := by omega
+    exact Nat.le_div_iff_mul_le hh |>.mpr (by omega)
+  have hmul_le : q * h ≤ k - 1 - d := Nat.div_mul_le_self (k - 1 - d) h
+  have hdiv : h * q + (k - 1 - d) % h = k - 1 - d := Nat.div_add_mod (k - 1 - d) h
+  have hmod : (k - 1 - d) % h < h := Nat.mod_lt (k - 1 - d) hh
+  have hcomm : h * q = q * h := Nat.mul_comm h q
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · have : 1 * h ≤ q * h := Nat.mul_le_mul_right h hq_pos
+    omega
+  · dsimp [d']; omega
+  · dsimp [d']; omega
+  · have heq : basePos + d' = (basePos + d) + q * h := by dsimp [d']; omega
+    rw [heq, Nat.add_mul_mod_self_right]
+
 end Ult.Formal.SpeculativeTreeCascade

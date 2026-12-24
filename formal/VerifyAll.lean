@@ -319,3 +319,7 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.q4k_hmma_m_fp16_magic_exact_and_bank_free
 #print axioms Ult.Formal.PrefillTcQuants.q4k_hmma_bias_smem_shrinks_and_fits_sm86
 #print axioms Ult.Formal.PrefillTcQuants.prefill_chunk2048_covers_swa_ring_and_unlocks_lfm2_128x128
+#print axioms Ult.Formal.PrefillTcQuants.shortconv_vec4_pingpong_war_free
+#print axioms Ult.Formal.SpeculativeTreeCascade.wg2_swa_ring_and_parallel_epilogue_smem_fit
+#print axioms Ult.Formal.SpeculativeTreeCascade.shortconv_tree_l7_unified_smem_exact
+#print axioms Ult.Formal.SpeculativeTreeCascade.commit_tree_conv_tail_overwrite_equiv

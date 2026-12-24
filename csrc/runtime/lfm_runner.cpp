@@ -138,7 +138,7 @@ void LfmRunner::cleanup() {
     d_lm_pv8_ = nullptr; d_lm_pi8_ = nullptr;
     d_tree_meta_ = nullptr;
     d_commit_meta_ = nullptr;
-    d_conv_bx_ptrs_ = nullptr; d_conv_state_ptrs_ = nullptr;
+    d_conv_bx_ptrs_ = nullptr; d_conv_state_ptrs_ = nullptr; d_conv_snap_ptrs_ = nullptr;
     d_k_cache_ptrs_ = nullptr; d_v_cache_ptrs_ = nullptr;
     d_k_q8_ptrs_ = nullptr; d_v_q8_ptrs_ = nullptr;
     d_k_scale_ptrs_ = nullptr; d_v_scale_ptrs_ = nullptr;
@@ -452,7 +452,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
     std::memset(h_arg_pinned_, 0, static_cast<size_t>(kMaxTree) * sizeof(int32_t));
 
     /* Build compact device pointer tables for 1-launch multi-layer commit graphs. */
-    std::vector<float*>    h_conv_bx, h_conv_state;
+    std::vector<float*>    h_conv_bx, h_conv_state, h_conv_snap;
     std::vector<uint16_t*> h_k_ptrs, h_v_ptrs;
     std::vector<int8_t*>   h_k_q8_ptrs, h_v_q8_ptrs;
     std::vector<uint16_t*> h_k_sc_ptrs, h_v_sc_ptrs;
@@ -463,6 +463,7 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         if (!lw.is_attn) {
             h_conv_bx.push_back(lw.conv_bx);
             h_conv_state.push_back(lw.conv_state);
+            h_conv_snap.push_back(lw.conv_snap);
         } else {
             h_k_ptrs.push_back(lw.k_cache);
             h_v_ptrs.push_back(lw.v_cache);
@@ -483,9 +484,11 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         const size_t cb = static_cast<size_t>(n_conv_layers_) * sizeof(float*);
         d_conv_bx_ptrs_    = static_cast<float**>(alloc_zero(cb));
         d_conv_state_ptrs_ = static_cast<float**>(alloc_zero(cb));
-        if (!d_conv_bx_ptrs_ || !d_conv_state_ptrs_ ||
+        d_conv_snap_ptrs_  = static_cast<float**>(alloc_zero(cb));
+        if (!d_conv_bx_ptrs_ || !d_conv_state_ptrs_ || !d_conv_snap_ptrs_ ||
             cudaMemcpy(d_conv_bx_ptrs_, h_conv_bx.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_conv_state_ptrs_, h_conv_state.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaMemcpy(d_conv_state_ptrs_, h_conv_state.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_conv_snap_ptrs_, h_conv_snap.data(), cb, cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "[LfmRunner] Failed uploading conv commit pointer tables\n");
             return false;
         }
@@ -1192,7 +1195,7 @@ bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8,
     return true;
 }
 
-bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok) {
+bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, bool compute_last_logit, int32_t* out_last_tok, bool conv_in_snap) {
     if (M < 1 || M > prefill_chunk_cap_ || base_pos < 0 || base_pos + M > max_ctx_) return false;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     const int H = cfg_.n_embd;
@@ -1280,8 +1283,15 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
             if (!launch_tc_gemm(lw.wo, lw.wo_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;
         } else {
             if (!launch_tc_gemm(lw.conv_in, lw.conv_in_t, d_xq8_64_, d_tmp64_, M, 3 * H, H)) return false;
-            ops::launch_shortconv_gated_q8_1_ring_chunk(d_tmp64_, lw.conv_w, lw.conv_state, d_xq8_64_,
-                                                        base_pos, H, cfg_.conv_l_cache, M, st);
+            if (lw.conv_snap && cfg_.conv_l_cache > 1) {
+                const float* sc_in  = conv_in_snap ? lw.conv_snap : lw.conv_state;
+                float*       sc_out = conv_in_snap ? lw.conv_state : lw.conv_snap;
+                ops::launch_shortconv_gated_q8_1_ring_chunk_inout(d_tmp64_, lw.conv_w, sc_in, sc_out, d_xq8_64_,
+                                                                  base_pos, H, cfg_.conv_l_cache, M, st);
+            } else {
+                ops::launch_shortconv_gated_q8_1_ring_chunk(d_tmp64_, lw.conv_w, lw.conv_state, d_xq8_64_,
+                                                            base_pos, H, cfg_.conv_l_cache, M, st);
+            }
             if (!launch_tc_gemm(lw.conv_out, lw.conv_out_t, d_xq8_64_, d_tmp64_, M, H, H)) return false;
         }
 
@@ -1583,16 +1593,22 @@ int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
     }
 
     int32_t last_tok = cfg_.bos_id;
+    bool conv_in_snap = false;
     for (int idx = 0; idx < n; idx += prefill_chunk_cap_) {
         const int chunk = std::min(prefill_chunk_cap_, n - idx);
         const bool is_last = (idx + chunk == n);
-        if (!step_prefill_chunk(d_toks_prefill_ + idx, chunk, base0 + idx, is_last, is_last ? &last_tok : nullptr)) {
+        if (!step_prefill_chunk(d_toks_prefill_ + idx, chunk, base0 + idx, is_last, is_last ? &last_tok : nullptr, conv_in_snap)) {
             if (idx == 0) {
                 return prefill_m4(prompt_ids);
             }
             state_dirty_ = true;
             return cfg_.eos_id;
         }
+        conv_in_snap = !conv_in_snap;
+    }
+    if (conv_in_snap && n_conv_layers_ > 0 && cfg_.conv_l_cache > 1 && d_conv_snap_ptrs_ && d_conv_state_ptrs_) {
+        ops::launch_copy_conv_state_all(d_conv_snap_ptrs_, d_conv_state_ptrs_, n_conv_layers_, cfg_.n_embd,
+                                        cfg_.conv_l_cache - 1, st);
     }
     host_pos_ = base0 + n;
     const int32_t new_pos = host_pos_;

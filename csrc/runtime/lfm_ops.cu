@@ -713,6 +713,211 @@ void qk_norm_rope_lut_kv_write_kernel(
     }
 }
 
+/* 4b. Wave 31 (T3): Paired vectorized B=1 QK RMSNorm + NEOX RoPE LUT + FP16/Q8_0 KV write.
+ * Uses identical lane order/math to lfm_ops_batch.cu & lfm_ops_tree.cu (kv_diff == 0!). */
+template <int HD, bool Q8Kv = false>
+__global__ __launch_bounds__(32, 16)
+void qk_norm_rope_lut_kv_write_vec_kernel(
+    uint16_t*       __restrict__ q_bf16,
+    const uint16_t* __restrict__ k_bf16,
+    const uint16_t* __restrict__ v_bf16,
+    const float*    __restrict__ q_norm_w,
+    const float*    __restrict__ k_norm_w,
+    const float2*   __restrict__ rope_lut,
+    void*           __restrict__ k_cache_v,
+    void*           __restrict__ v_cache_v,
+    uint16_t*       __restrict__ k_scale_f16,
+    uint16_t*       __restrict__ v_scale_f16,
+    const int32_t*  __restrict__ d_pos,
+    int                          max_ctx,
+    int                          n_q,
+    int                          n_kv,
+    float                        eps,
+    int                          kv_cap,
+    int                          kv_ring_mask
+) {
+    static_assert(HD == 64 || HD == 128, "Vectorized B=1 QK norm/RoPE supports HD in {64, 128}");
+    constexpr int kHalf = HD >> 1;
+    const int pos = *d_pos;
+    if (pos < 0 || pos >= max_ctx) return;
+
+    const int h   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (h >= n_q + n_kv) return;
+
+    const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(kHalf);
+    auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        return ult::ptx::cvt_rn_bf16x2_f32(lo, hi);
+#else
+        return static_cast<uint32_t>(ult::f32_to_bf16(lo)) |
+               (static_cast<uint32_t>(ult::f32_to_bf16(hi)) << 16);
+#endif
+    };
+    auto pack_f16x2 = [](float lo, float hi) -> uint32_t {
+        const __half2 h2 = __floats2half2_rn(lo, hi);
+        return *reinterpret_cast<const uint32_t*>(&h2);
+    };
+    auto pack_i8x2 = [](int8_t a, int8_t b) -> uint16_t {
+        return static_cast<uint16_t>(static_cast<uint8_t>(a)) |
+               (static_cast<uint16_t>(static_cast<uint8_t>(b)) << 8);
+    };
+
+    if constexpr (HD == 128) {
+        const int i0 = tid * 2;
+        if (h < n_q) {
+            uint16_t* qh = q_bf16 + h * HD;
+            const uint32_t q_lo = *reinterpret_cast<const uint32_t*>(qh + i0);
+            const uint32_t q_hi = *reinterpret_cast<const uint32_t*>(qh + 64 + i0);
+            const float q0 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo & 0xFFFFu));
+            const float q1 = ult::bf16_to_f32(static_cast<uint16_t>(q_lo >> 16));
+            const float q2 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi & 0xFFFFu));
+            const float q3 = ult::bf16_to_f32(static_cast<uint16_t>(q_hi >> 16));
+            float sq = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, eps));
+            const float2 w_lo = __ldg(reinterpret_cast<const float2*>(q_norm_w + i0));
+            const float2 w_hi = __ldg(reinterpret_cast<const float2*>(q_norm_w + 64 + i0));
+            const float4 cs   = __ldg(reinterpret_cast<const float4*>(cs_row) + tid);
+            const float x0 = q0 * inv * w_lo.x;
+            const float x2 = q2 * inv * w_hi.x;
+            const float x1 = q1 * inv * w_lo.y;
+            const float x3 = q3 * inv * w_hi.y;
+            const float r0 = fmaf(x0, cs.x, -x2 * cs.y);
+            const float r2 = fmaf(x0, cs.y,  x2 * cs.x);
+            const float r1 = fmaf(x1, cs.z, -x3 * cs.w);
+            const float r3 = fmaf(x1, cs.w,  x3 * cs.z);
+            *reinterpret_cast<uint32_t*>(qh + i0)      = pack_bf16x2(r0, r1);
+            *reinterpret_cast<uint32_t*>(qh + 64 + i0) = pack_bf16x2(r2, r3);
+        } else {
+            const int kv = h - n_q;
+            const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+            const int slot = kv_ring_slot(pos, kv_ring_mask);
+            const uint16_t* kh = k_bf16 + kv * HD;
+            const uint16_t* vh = v_bf16 + kv * HD;
+            const size_t kv_tok_idx = static_cast<size_t>(kv) * stride_kv + slot;
+
+            const uint32_t k_lo = __ldg(reinterpret_cast<const uint32_t*>(kh + i0));
+            const uint32_t k_hi = __ldg(reinterpret_cast<const uint32_t*>(kh + 64 + i0));
+            const float k0 = ult::bf16_to_f32(static_cast<uint16_t>(k_lo & 0xFFFFu));
+            const float k1 = ult::bf16_to_f32(static_cast<uint16_t>(k_lo >> 16));
+            const float k2 = ult::bf16_to_f32(static_cast<uint16_t>(k_hi & 0xFFFFu));
+            const float k3 = ult::bf16_to_f32(static_cast<uint16_t>(k_hi >> 16));
+            float sq = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, k3 * k3)));
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, eps));
+            const float2 w_lo = __ldg(reinterpret_cast<const float2*>(k_norm_w + i0));
+            const float2 w_hi = __ldg(reinterpret_cast<const float2*>(k_norm_w + 64 + i0));
+            const float4 cs   = __ldg(reinterpret_cast<const float4*>(cs_row) + tid);
+            const float x0 = k0 * inv * w_lo.x;
+            const float x2 = k2 * inv * w_hi.x;
+            const float x1 = k1 * inv * w_lo.y;
+            const float x3 = k3 * inv * w_hi.y;
+            const float rk0 = fmaf(x0, cs.x, -x2 * cs.y);
+            const float rk2 = fmaf(x0, cs.y,  x2 * cs.x);
+            const float rk1 = fmaf(x1, cs.z, -x3 * cs.w);
+            const float rk3 = fmaf(x1, cs.w,  x3 * cs.z);
+
+            const uint32_t v_lo = __ldg(reinterpret_cast<const uint32_t*>(vh + i0));
+            const uint32_t v_hi = __ldg(reinterpret_cast<const uint32_t*>(vh + 64 + i0));
+            const float rv0 = ult::bf16_to_f32(static_cast<uint16_t>(v_lo & 0xFFFFu));
+            const float rv1 = ult::bf16_to_f32(static_cast<uint16_t>(v_lo >> 16));
+            const float rv2 = ult::bf16_to_f32(static_cast<uint16_t>(v_hi & 0xFFFFu));
+            const float rv3 = ult::bf16_to_f32(static_cast<uint16_t>(v_hi >> 16));
+
+            if constexpr (!Q8Kv) {
+                uint16_t* kd = static_cast<uint16_t*>(k_cache_v) + kv_tok_idx * HD;
+                uint16_t* vd = static_cast<uint16_t*>(v_cache_v) + kv_tok_idx * HD;
+                *reinterpret_cast<uint32_t*>(kd + i0)      = pack_f16x2(rk0, rk1);
+                *reinterpret_cast<uint32_t*>(kd + 64 + i0) = pack_f16x2(rk2, rk3);
+                *reinterpret_cast<uint32_t*>(vd + i0)      = pack_f16x2(rv0, rv1);
+                *reinterpret_cast<uint32_t*>(vd + 64 + i0) = pack_f16x2(rv2, rv3);
+            } else {
+                const float k_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1))),
+                                          fmaxf(fabsf(ult::finite_or_zero(rk2)), fabsf(ult::finite_or_zero(rk3))));
+                const float v_loc = fmaxf(fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1))),
+                                          fmaxf(fabsf(ult::finite_or_zero(rv2)), fabsf(ult::finite_or_zero(rv3))));
+                float inv_k = 0.0f, inv_v = 0.0f;
+                const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                int8_t* kdq = static_cast<int8_t*>(k_cache_v) + kv_tok_idx * HD;
+                int8_t* vdq = static_cast<int8_t*>(v_cache_v) + kv_tok_idx * HD;
+                *reinterpret_cast<uint16_t*>(kdq + i0)      = pack_i8x2(kv_q8_pack_i8(rk0, inv_k), kv_q8_pack_i8(rk1, inv_k));
+                *reinterpret_cast<uint16_t*>(kdq + 64 + i0) = pack_i8x2(kv_q8_pack_i8(rk2, inv_k), kv_q8_pack_i8(rk3, inv_k));
+                *reinterpret_cast<uint16_t*>(vdq + i0)      = pack_i8x2(kv_q8_pack_i8(rv0, inv_v), kv_q8_pack_i8(rv1, inv_v));
+                *reinterpret_cast<uint16_t*>(vdq + 64 + i0) = pack_i8x2(kv_q8_pack_i8(rv2, inv_v), kv_q8_pack_i8(rv3, inv_v));
+                if (tid == 0) {
+                    k_scale_f16[kv_tok_idx] = ks_u;
+                    v_scale_f16[kv_tok_idx] = vs_u;
+                }
+            }
+        }
+    } else {
+        if (h < n_q) {
+            uint16_t* qh = q_bf16 + h * HD;
+            const float q0 = ult::bf16_to_f32(qh[tid]);
+            const float q1 = ult::bf16_to_f32(qh[tid + 32]);
+            float sq = fmaf(q0, q0, q1 * q1);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(fmaf(sq, 1.0f / 64.0f, eps));
+            const float x0 = q0 * inv * __ldg(q_norm_w + tid);
+            const float x1 = q1 * inv * __ldg(q_norm_w + tid + 32);
+            const float2 cs = __ldg(cs_row + tid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            qh[tid]      = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.x, -x1 * cs.y));
+            qh[tid + 32] = ult::ptx::cvt_rn_bf16_f32(fmaf(x0, cs.y,  x1 * cs.x));
+#else
+            qh[tid]      = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
+            qh[tid + 32] = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+#endif
+        } else {
+            const int kv = h - n_q;
+            const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
+            const int slot = kv_ring_slot(pos, kv_ring_mask);
+            const uint16_t* kh = k_bf16 + kv * HD;
+            const uint16_t* vh = v_bf16 + kv * HD;
+            const size_t kv_tok_idx = static_cast<size_t>(kv) * stride_kv + slot;
+
+            const float k0 = ult::bf16_to_f32(__ldg(kh + tid));
+            const float k1 = ult::bf16_to_f32(__ldg(kh + tid + 32));
+            float sq = fmaf(k0, k0, k1 * k1);
+            sq = ult::warp_reduce_sum(sq);
+            const float inv = rsqrtf(fmaf(sq, 1.0f / 64.0f, eps));
+            const float x0 = k0 * inv * __ldg(k_norm_w + tid);
+            const float x1 = k1 * inv * __ldg(k_norm_w + tid + 32);
+            const float2 cs = __ldg(cs_row + tid);
+            const float rk0 = fmaf(x0, cs.x, -x1 * cs.y);
+            const float rk1 = fmaf(x0, cs.y,  x1 * cs.x);
+            const float rv0 = ult::bf16_to_f32(__ldg(vh + tid));
+            const float rv1 = ult::bf16_to_f32(__ldg(vh + tid + 32));
+            if constexpr (!Q8Kv) {
+                uint16_t* kd = static_cast<uint16_t*>(k_cache_v) + kv_tok_idx * HD;
+                uint16_t* vd = static_cast<uint16_t*>(v_cache_v) + kv_tok_idx * HD;
+                kd[tid]      = ult::f32_to_f16(rk0);
+                kd[tid + 32] = ult::f32_to_f16(rk1);
+                vd[tid]      = ult::f32_to_f16(rv0);
+                vd[tid + 32] = ult::f32_to_f16(rv1);
+            } else {
+                const float k_loc = fmaxf(fabsf(ult::finite_or_zero(rk0)), fabsf(ult::finite_or_zero(rk1)));
+                const float v_loc = fmaxf(fabsf(ult::finite_or_zero(rv0)), fabsf(ult::finite_or_zero(rv1)));
+                float inv_k = 0.0f, inv_v = 0.0f;
+                const uint16_t ks_u = kv_q8_quant_scale(kv_q8_warp_max_abs(k_loc), inv_k);
+                const uint16_t vs_u = kv_q8_quant_scale(kv_q8_warp_max_abs(v_loc), inv_v);
+                int8_t* kdq = static_cast<int8_t*>(k_cache_v) + kv_tok_idx * HD;
+                int8_t* vdq = static_cast<int8_t*>(v_cache_v) + kv_tok_idx * HD;
+                kdq[tid]      = kv_q8_pack_i8(rk0, inv_k);
+                kdq[tid + 32] = kv_q8_pack_i8(rk1, inv_k);
+                vdq[tid]      = kv_q8_pack_i8(rv0, inv_v);
+                vdq[tid + 32] = kv_q8_pack_i8(rv1, inv_v);
+                if (tid == 0) {
+                    k_scale_f16[kv_tok_idx] = ks_u;
+                    v_scale_f16[kv_tok_idx] = vs_u;
+                }
+            }
+        }
+    }
+}
+
 /* 5. GQA-Shared Head-Major Split-KV FP16 Decode Attention (Wave 2A):
  *    - Head-major KV cache [n_kv, max_ctx, head_dim]: 100% contiguous tokens per KV head.
  *    - One CTA per (kvh, sid) shares K/V reads across ALL G = n_q/n_kv Q-heads (4x HBM cut on LFM3, 2x on LFM2!).
@@ -2344,9 +2549,27 @@ void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float
     shortconv_gated_q8_1_ring_kernel<<<H >> 5, 32, 0, s>>>(bcx, w, st, out_q8, d_pos, H, L);
 }
 void launch_qk_norm_rope_lut_kv(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, uint16_t* kc, uint16_t* vc, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s, int kv_cap, int kv_ring_mask) {
+    const uintptr_t align_f16 = (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+                                 reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(qn) |
+                                 reinterpret_cast<uintptr_t>(kn) | reinterpret_cast<uintptr_t>(kc) |
+                                 reinterpret_cast<uintptr_t>(vc));
+    if ((hd == 64 || hd == 128) && (align_f16 & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u) {
+        if (hd == 128) qk_norm_rope_lut_kv_write_vec_kernel<128, false><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, d_pos, max_ctx, n_q, n_kv, eps, kv_cap, kv_ring_mask);
+        else           qk_norm_rope_lut_kv_write_vec_kernel<64, false><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, d_pos, max_ctx, n_q, n_kv, eps, kv_cap, kv_ring_mask);
+        return;
+    }
     qk_norm_rope_lut_kv_write_kernel<false><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc, vc, nullptr, nullptr, d_pos, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
 }
 void launch_qk_norm_rope_lut_kv_q8(uint16_t* q, const uint16_t* k, const uint16_t* v, const float* qn, const float* kn, const float2* rope_lut, int8_t* kc_q8, int8_t* vc_q8, uint16_t* k_scale, uint16_t* v_scale, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, float eps, cudaStream_t s, int kv_cap, int kv_ring_mask) {
+    const uintptr_t align_q8 = (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+                                reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(qn) |
+                                reinterpret_cast<uintptr_t>(kn) | reinterpret_cast<uintptr_t>(kc_q8) |
+                                reinterpret_cast<uintptr_t>(vc_q8));
+    if ((hd == 64 || hd == 128) && (align_q8 & 7u) == 0u && (reinterpret_cast<uintptr_t>(rope_lut) & 15u) == 0u) {
+        if (hd == 128) qk_norm_rope_lut_kv_write_vec_kernel<128, true><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, d_pos, max_ctx, n_q, n_kv, eps, kv_cap, kv_ring_mask);
+        else           qk_norm_rope_lut_kv_write_vec_kernel<64, true><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, d_pos, max_ctx, n_q, n_kv, eps, kv_cap, kv_ring_mask);
+        return;
+    }
     qk_norm_rope_lut_kv_write_kernel<true><<<n_q + n_kv, 32, 0, s>>>(q, k, v, qn, kn, rope_lut, kc_q8, vc_q8, k_scale, v_scale, d_pos, max_ctx, n_q, n_kv, hd, eps, kv_cap, kv_ring_mask);
 }
 void launch_gqa_splitk_f16_q8_1(const uint16_t* q, const uint16_t* kc, const uint16_t* vc, float* part_acc, float* part_m, float* part_l, const uint16_t* gate, BlockQ8_1* out_q8, const int32_t* d_pos, int max_ctx, int n_q, int n_kv, int hd, int swa_window, float scale, cudaStream_t s, int kv_cap, int kv_ring_mask) {

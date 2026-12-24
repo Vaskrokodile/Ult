@@ -1,0 +1,144 @@
+{
+  "wave": 31,
+  "version": "0.2.32",
+  "date": "2026-12-24",
+  "title": "Tree-Ops V8 (wg2 Cooperative SWA-Ring + Parallel Epilogue, L=7 ShortConv Tree, Paired 128t vec QK-Norm/RoPE, uint4/float4 Commit) & Single-Launch ShortConv Ping-Pong (Option 1)",
+  "hardware": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2, 100 KiB SMEM carveout)",
+  "baseline_backup": "scratch/w30_ab (v0.2.31, ult-desktop=d5a2584, main=b664d88)",
+  "ship_gates": {
+    "cuobjdump_zero_spills": {
+      "total_functions": 402,
+      "spills": 0,
+      "binaries": [
+        "ult_kernels.dll",
+        "ult_run.exe",
+        "ult_serve.exe",
+        "ult_hot_sm86.cubin"
+      ],
+      "key_resources": {
+        "gqa_tree_splitk_stage1_wg2_kernel<128,4,4,*,*>": { "reg": "113-122", "stack": 0, "local": 0, "smem": "21232 / 33136 B" },
+        "gqa_tree_splitk_stage1_wg2_kernel<64,2,8,*,*>":  { "reg": "127-128", "stack": 0, "local": 0, "smem": "19792 / 25296 B" },
+        "shortconv_tree_q8_1_fixed_kernel<7>":            { "reg": 44, "stack": 0, "local": 0, "smem": "2816 B" },
+        "shortconv_tree_q8_1_fixed_kernel<3>":            { "reg": 37, "stack": 0, "local": 0, "smem": "2304 B" },
+        "qk_norm_rope_tree_kv_vec_kernel<64|128>":        { "reg": "26-32", "stack": 0, "local": 0, "smem": "0 B" },
+        "qk_norm_rope_lut_kv_write_vec_kernel<64|128>":   { "reg": "22-28", "stack": 0, "local": 0, "smem": "0 B" },
+        "commit_tree_conv_all_kernel":                    { "reg": 36, "stack": 0, "local": 0, "smem": "0 B" },
+        "commit_tree_kv_all_vec_kernel":                  { "reg": 34, "stack": 0, "local": 0, "smem": "0 B" },
+        "commit_tree_kv_all_q8_vec_kernel":               { "reg": 44, "stack": 0, "local": 0, "smem": "0 B" },
+        "shortconv_gated_q8_1_ring_chunk_vec4_kernel<2,64>": { "reg": 48, "stack": 0, "local": 0, "smem": "0 B" }
+      }
+    },
+    "lean_4_34_1": {
+      "modules": 14,
+      "theorems": 306,
+      "new_theorems": [
+        "Ult.Formal.PrefillTcQuants.shortconv_vec4_pingpong_war_free",
+        "Ult.Formal.SpeculativeTreeCascade.wg2_swa_ring_and_parallel_epilogue_smem_fit",
+        "Ult.Formal.SpeculativeTreeCascade.shortconv_tree_l7_unified_smem_exact",
+        "Ult.Formal.SpeculativeTreeCascade.commit_tree_conv_tail_overwrite_equiv"
+      ],
+      "sorry": 0,
+      "warnings": 0,
+      "custom_axioms": 0,
+      "verify_seconds": 65.17
+    },
+    "test_suites": {
+      "ult_tests": "27/27 PASS",
+      "ult_runtime_tests": "107/107 PASS (incl. 5 Wave 31 GPU suites: wg2 SWA-ring diff=0, q_diff=0/kv_diff=0, commit_tree diff=0)",
+      "ult_server_tests": "17/17 PASS",
+      "pytest": "32/32 PASS",
+      "cargo_test": "10/10 PASS",
+      "total": "193/193 PASS"
+    },
+    "live_decode_parity_n128": {
+      "result": "12/12 EXACT",
+      "configs": [
+        "lfm3_ctx0_f16", "lfm3_ctx0_q8_0", "lfm3_ctx4096_f16", "lfm3_ctx4096_q8_0",
+        "lfm3_ctx16384_f16", "lfm3_ctx16384_q8_0",
+        "lfm2_ctx0_f16", "lfm2_ctx0_q8_0", "lfm2_ctx4096_f16", "lfm2_ctx4096_q8_0",
+        "lfm2_ctx16384_f16", "lfm2_ctx16384_q8_0"
+      ]
+    }
+  },
+  "shipped_components": {
+    "T1": "gqa_tree_splitk_stage1_wg2_kernel<HD, G, MT_WG, Q8Kv, IsSwa>: templated Path A2 512t cp.async.cg.16 cooperative SWA-ring (reusing u_smem.stage, 0 extra SMEM) + deadlock-free parallel 2-WG epilogue reusing s_acc[2][2][kParts][HD] (16,384 B <= sizeof(stage), 16 -> 8 barriers).",
+    "T2": "shortconv_tree_q8_1_fixed_kernel<L_FIXED> (L in {3, 7}): single-pass unified bank-free s_buf[HistLen+16][32] (2,304 B / 2,816 B) hoisting wc[L_FIXED] and ring history once before the m loop (eliminating 16x redundant weight loads and per-step modulo divisions).",
+    "T3": "Paired vectorized qk_norm_rope_tree_kv_vec_kernel<HD, Q8Kv> (128t, 4 heads/CTA -> 0% wasted warps) + qk_norm_rope_lut_kv_write_vec_kernel<HD, Q8Kv> (32t, B=1) sharing identical lane order/math (kv_diff == 0 across B=1, Batch, and Tree).",
+    "T4": "Vectorized commit_tree_conv_all_kernel (float4 + verified tail-only d0 ring skip), commit_tree_kv_all_vec_kernel (uint4, 64t, d0 skip when win_path[0]==0), and commit_tree_kv_all_q8_vec_kernel (uint4, 32t, d0 skip).",
+    "P5_option1": "Single-launch disjoint (state_in, state_out) ShortConv ping-pong via conv_snap (never mutates captured lw.conv_state pointer; 1 fused copy_conv_state_all_kernel for odd chunk counts). vec4<2,64> (converged 0xffffffffu __shfl_xor_sync sub-warp-8 Q8_1) strictly gated on L==3 && M>=1024; all other L in [1..8] use disjoint single-launch low-reg 64t fixed_kernel."
+  },
+  "reverted_and_gated_ablations": {
+    "P3_flash_tc_v8_gqa_256t_reverted": {
+      "reason": "1 CTA/SM (256t, REG:234-236, 8 warps/SM) lost 18/18 configs in isolated cudaEvent microbench vs V7 (128t, 2-3 CTAs/SM, 12 warps/SM). Cleanly reverted kernel, dispatch, and flash_tc_v8_gqa_l2_smem_fit Lean theorem.",
+      "isolated_cuda_event_ms": [
+        { "cfg": "LFM3 hd=128 M=512  base=0    swa=0   f16",  "v7": 0.0983, "p3": 0.1475, "v7_over_p3": 0.667 },
+        { "cfg": "LFM3 hd=128 M=2048 base=0    swa=0   f16",  "v7": 0.9472, "p3": 1.2134, "v7_over_p3": 0.781 },
+        { "cfg": "LFM3 hd=128 M=2048 base=2048 swa=0   f16",  "v7": 3.0043, "p3": 3.2788, "v7_over_p3": 0.916 },
+        { "cfg": "LFM3 hd=128 M=512  base=0    swa=256 f16",  "v7": 0.0870, "p3": 0.1239, "v7_over_p3": 0.702 },
+        { "cfg": "LFM3 hd=128 M=2048 base=0    swa=256 f16",  "v7": 0.3203, "p3": 0.4854, "v7_over_p3": 0.660 },
+        { "cfg": "LFM3 hd=128 M=2048 base=2048 swa=256 f16",  "v7": 0.3409, "p3": 0.5274, "v7_over_p3": 0.646 },
+        { "cfg": "LFM3 hd=128 M=512  base=0    swa=0   q8_0", "v7": 0.0973, "p3": 0.1434, "v7_over_p3": 0.679 },
+        { "cfg": "LFM3 hd=128 M=2048 base=0    swa=0   q8_0", "v7": 0.9134, "p3": 1.1510, "v7_over_p3": 0.794 },
+        { "cfg": "LFM3 hd=128 M=2048 base=2048 swa=0   q8_0", "v7": 2.4863, "p3": 3.3526, "v7_over_p3": 0.742 },
+        { "cfg": "LFM3 hd=128 M=512  base=0    swa=256 q8_0", "v7": 0.0920, "p3": 0.1184, "v7_over_p3": 0.777 },
+        { "cfg": "LFM3 hd=128 M=2048 base=0    swa=256 q8_0", "v7": 0.3533, "p3": 0.4901, "v7_over_p3": 0.721 },
+        { "cfg": "LFM3 hd=128 M=2048 base=2048 swa=256 q8_0", "v7": 0.3820, "p3": 0.5405, "v7_over_p3": 0.707 },
+        { "cfg": "LFM2 hd=64  M=512  base=0    swa=0   f16",  "v7": 0.0501, "p3": 0.0788, "v7_over_p3": 0.635 },
+        { "cfg": "LFM2 hd=64  M=2048 base=0    swa=0   f16",  "v7": 0.4032, "p3": 0.6339, "v7_over_p3": 0.636 },
+        { "cfg": "LFM2 hd=64  M=2048 base=2048 swa=0   f16",  "v7": 1.1469, "p3": 1.7142, "v7_over_p3": 0.669 },
+        { "cfg": "LFM2 hd=64  M=512  base=0    swa=0   q8_0", "v7": 0.0502, "p3": 0.0799, "v7_over_p3": 0.628 },
+        { "cfg": "LFM2 hd=64  M=2048 base=0    swa=0   q8_0", "v7": 0.4393, "p3": 0.6676, "v7_over_p3": 0.658 },
+        { "cfg": "LFM2 hd=64  M=2048 base=2048 swa=0   q8_0", "v7": 1.3076, "p3": 1.7838, "v7_over_p3": 0.733 }
+      ]
+    },
+    "P5_vec4_ungated_replaced_with_option1": {
+      "reason": "Ungated vec4 (32t=128ch, REG:48/80) cut CTAs 4x and regressed L=3 M=512 (0.675x) and L=7 (0.415x/0.973x) while winning L=3 M=2048 (1.214x). Gating vec4<2,64> to L==3 && M>=1024 and running single-launch disjoint-state on low-reg 64t fixed_kernel elsewhere achieved 4/4 wins.",
+      "p5_option1_cuda_event_ms": [
+        { "cfg": "SC H=1024 L=3 M=512",  "w30": 0.0369, "p5_opt1": 0.0287, "speedup": 1.286 },
+        { "cfg": "SC H=1024 L=3 M=2048", "w30": 0.0799, "p5_opt1": 0.0686, "speedup": 1.164 },
+        { "cfg": "SC H=2048 L=7 M=512",  "w30": 0.0430, "p5_opt1": 0.0420, "speedup": 1.024 },
+        { "cfg": "SC H=2048 L=7 M=2048", "w30": 0.1341, "p5_opt1": 0.1280, "speedup": 1.048 }
+      ]
+    }
+  },
+  "live_ab_decode_pulse_vs_w30": {
+    "smi_start": "17 %, 2350 MiB, 1777 MHz, 7501 MHz, 56C, 60.44 W",
+    "smi_end": "20 %, 2445 MiB, 1905 MHz, 7501 MHz, 64C, 136.96 W",
+    "n_gen": 128,
+    "pairs": 3,
+    "cases_total": 50,
+    "b1_median_ratio": 1.0038,
+    "b1_wins": "32/50",
+    "pulse_median_ratio": 1.0100,
+    "pulse_wins": "31/50",
+    "pulse_diff": 0,
+    "m4_diff": 0,
+    "configs": [
+      { "key": "lfm3_ctx0_f16",     "b1_w30": 188.8, "b1_w31": 188.6, "b1_med": 0.9993, "pulse_w30": 723.2,  "pulse_w31": 720.0,  "pulse_med": 1.0080 },
+      { "key": "lfm3_ctx0_q8_0",    "b1_w30": 187.7, "b1_w31": 191.1, "b1_med": 1.0082, "pulse_w30": 735.6,  "pulse_w31": 740.0,  "pulse_med": 1.0264 },
+      { "key": "lfm3_ctx4096_f16",  "b1_w30": 180.1, "b1_w31": 181.3, "b1_med": 1.0084, "pulse_w30": 474.0,  "pulse_w31": 453.8,  "pulse_med": 0.9760 },
+      { "key": "lfm3_ctx4096_q8_0", "b1_w30": 182.0, "b1_w31": 183.2, "b1_med": 1.0057, "pulse_w30": 512.5,  "pulse_w31": 515.6,  "pulse_med": 1.0044 },
+      { "key": "lfm3_ctx16384_f16", "b1_w30": 161.1, "b1_w31": 161.4, "b1_med": 1.0007, "pulse_w30": 280.8,  "pulse_w31": 285.2,  "pulse_med": 1.0121 },
+      { "key": "lfm3_ctx16384_q8",  "b1_w30": 167.8, "b1_w31": 164.4, "b1_med": 0.9918, "pulse_w30": 316.3,  "pulse_w31": 324.2,  "pulse_med": 1.0508 },
+      { "key": "lfm2_ctx0_f16",     "b1_w30": 775.6, "b1_w31": 806.8, "b1_med": 1.0115, "pulse_w30": 1264.4, "pulse_w31": 1297.5, "pulse_med": 1.0037 },
+      { "key": "lfm2_ctx0_q8_0",    "b1_w30": 774.8, "b1_w31": 755.0, "b1_med": 0.9933, "pulse_w30": 1321.2, "pulse_w31": 1275.4, "pulse_med": 1.0295 },
+      { "key": "lfm2_ctx4096_f16",  "b1_w30": 627.5, "b1_w31": 632.3, "b1_med": 1.0128, "pulse_w30": 1199.9, "pulse_w31": 1240.7, "pulse_med": 1.0415 },
+      { "key": "lfm2_ctx4096_q8",   "b1_w30": 672.1, "b1_w31": 676.6, "b1_med": 1.0031, "pulse_w30": 1299.6, "pulse_w31": 1272.2, "pulse_med": 0.9647 }
+    ]
+  },
+  "live_ab_prefill_vs_w30_post_p3_revert": {
+    "smi_start": "15 %, 2332 MiB, 1777 MHz, 7501 MHz, 57C, 58.81 W",
+    "smi_end": "83 %, 2456 MiB, 1920 MHz, 7301 MHz, 61C, 117.95 W",
+    "note": "Background GPU activity spiked 15%->83% during pp512/pp2048 runs; W30 vs W31 pairs were interleaved.",
+    "configs": [
+      { "key": "lfm3_pp512_f16",   "w30_ms": 53.32,  "w31_ms": 65.75,  "pct": -18.90, "wins": "1/3", "match": "EXACT",         "cos": 0.999783 },
+      { "key": "lfm3_pp512_q8_0",  "w30_ms": 69.39,  "w31_ms": 66.54,  "pct":  +4.28, "wins": "1/3", "match": "EXACT",         "cos": 0.999757 },
+      { "key": "lfm3_pp2048_f16",  "w30_ms": 247.19, "w31_ms": 248.51, "pct":  -0.53, "wins": "1/3", "match": "EXACT",         "cos": 0.999909 },
+      { "key": "lfm3_pp2048_q8_0", "w30_ms": 245.62, "w31_ms": 218.47, "pct": +12.43, "wins": "2/3", "match": "EXACT",         "cos": 0.999894 },
+      { "key": "lfm2_pp512_f16",   "w30_ms": 12.65,  "w31_ms": 13.03,  "pct":  -2.92, "wins": "1/3", "match": "HIGH_COS_DIFF", "cos": 0.999478 },
+      { "key": "lfm2_pp512_q8_0",  "w30_ms": 12.59,  "w31_ms": 14.75,  "pct": -14.64, "wins": "0/3", "match": "EXACT",         "cos": 0.999241 },
+      { "key": "lfm2_pp2048_f16",  "w30_ms": 45.96,  "w31_ms": 44.27,  "pct":  +3.82, "wins": "3/3", "match": "EXACT",         "cos": 0.998852 },
+      { "key": "lfm2_pp2048_q8_0", "w30_ms": 55.83,  "w31_ms": 44.05,  "pct": +26.74, "wins": "2/3", "match": "EXACT",         "cos": 0.998910 }
+    ]
+  }
+}

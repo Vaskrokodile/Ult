@@ -4903,3 +4903,596 @@ void run_wave30_prefill_v8_exact_tests(int& pass, int& fail) {
     ok_qkvg = ok_qkvg && run_wave17_tc_qkv_gate_case(1024, 2048, 512, 0, 2048);
     check_op(ok_qkvg, "wave30_qkv_gate_128x128_hmma_bias_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 31 (v0.2.32): FlashAttn TC V8 GQA-4/2, Single-Launch vec4 ShortConv
+ * Ping-Pong, wg2 Cooperative SWA-Ring, L=7 Tree ShortConv, Paired 128t
+ * QK-Norm/RoPE (F16 + Q8_0 kv_diff==0), and Vectorized commit_tree_*
+ * ========================================================================= */
+static bool run_w31_flash_tc_gqa_case(int n_q, int n_kv, int hd, int M, int base_pos, int swa_window, bool q8_kv) {
+    const int max_ctx = base_pos + M + 64;
+    const int kv_cap = (swa_window > 0) ? 512 : max_ctx;
+    const int kv_ring_mask = (swa_window > 0) ? (kv_cap - 1) : 0;
+    const int n_q8_head = hd >> 5;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(31100 + n_q * 7 + n_kv * 13 + hd + M + base_pos + swa_window + int(q8_kv)));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+
+    std::vector<uint16_t> hq(static_cast<size_t>(M) * n_q * hd);
+    std::vector<uint16_t> hgate(static_cast<size_t>(M) * n_q);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hgate) v = ult::f32_to_bf16(fd(rng));
+
+    const size_t kv_toks = static_cast<size_t>(n_kv) * kv_cap;
+    const size_t kv_elems = kv_toks * hd;
+    std::vector<uint16_t> hk_f16(kv_elems, 0), hv_f16(kv_elems, 0);
+    std::vector<int8_t>   hk_q8(kv_elems, 0),  hv_q8(kv_elems, 0);
+    std::vector<uint16_t> hk_sc(kv_toks, 0),   hv_sc(kv_toks, 0);
+    for (int kvh = 0; kvh < n_kv; ++kvh) {
+        for (int t = 0; t < base_pos + M; ++t) {
+            const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+            const size_t tb = static_cast<size_t>(kvh) * kv_cap + ts;
+            float kam = 0.0f, vam = 0.0f;
+            std::vector<float> kf(hd), vf(hd);
+            for (int d = 0; d < hd; ++d) {
+                kf[d] = fd(rng); vf[d] = fd(rng);
+                hk_f16[tb * hd + d] = ult::f32_to_f16(kf[d]);
+                hv_f16[tb * hd + d] = ult::f32_to_f16(vf[d]);
+                kam = std::max(kam, std::fabs(kf[d]));
+                vam = std::max(vam, std::fabs(vf[d]));
+            }
+            const float ks = std::max(kam / 127.0f, 1e-4f);
+            const float vs = std::max(vam / 127.0f, 1e-4f);
+            hk_sc[tb] = ult::f32_to_f16(ks);
+            hv_sc[tb] = ult::f32_to_f16(vs);
+            const float ik = 1.0f / ult::f16_to_f32(hk_sc[tb]);
+            const float iv = 1.0f / ult::f16_to_f32(hv_sc[tb]);
+            for (int d = 0; d < hd; ++d) {
+                hk_q8[tb * hd + d] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrint(kf[d] * ik)))));
+                hv_q8[tb * hd + d] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrint(vf[d] * iv)))));
+            }
+        }
+    }
+
+    uint16_t *dq = nullptr, *dg = nullptr, *dkf = nullptr, *dvf = nullptr, *dks = nullptr, *dvs = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr;
+    BlockQ8_1* dout = nullptr;
+    const size_t out_blks = static_cast<size_t>(M) * n_q * n_q8_head;
+    cudaMalloc(&dq, hq.size() * 2);
+    cudaMalloc(&dg, hgate.size() * 2);
+    cudaMalloc(&dout, out_blks * sizeof(BlockQ8_1));
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, hgate.data(), hgate.size() * 2, cudaMemcpyHostToDevice);
+
+    bool ok = false;
+    if (q8_kv) {
+        cudaMalloc(&dkq, kv_elems); cudaMalloc(&dvq, kv_elems);
+        cudaMalloc(&dks, kv_toks * 2); cudaMalloc(&dvs, kv_toks * 2);
+        cudaMemcpy(dkq, hk_q8.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvq, hv_q8.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dks, hk_sc.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvs, hv_sc.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        ok = ult::runtime::ops::launch_gqa_prefill_flash_q8_q8_1(
+            dq, dkq, dvq, dks, dvs, dg, dout, base_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, M, nullptr, kv_cap, kv_ring_mask);
+    } else {
+        cudaMalloc(&dkf, kv_elems * 2); cudaMalloc(&dvf, kv_elems * 2);
+        cudaMemcpy(dkf, hk_f16.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvf, hv_f16.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        ok = ult::runtime::ops::launch_gqa_prefill_flash_f16_q8_1(
+            dq, dkf, dvf, dg, dout, base_pos, max_ctx, n_q, n_kv, hd, swa_window, scale, M, nullptr, kv_cap, kv_ring_mask);
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> hout_q8(out_blks);
+    cudaMemcpy(hout_q8.data(), dout, out_blks * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    std::vector<float> got;
+    dequant_q8_1(hout_q8, got);
+
+    /* Sampled exact FP32 reference across representative tokens/heads. */
+    const int G = n_q / n_kv;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    std::vector<float> scores;
+    for (int m : {0, 15, 31, 63, M / 2, M - 1}) {
+        if (m < 0 || m >= M) continue;
+        const int seq_len = base_pos + m + 1;
+        const int t_start = (swa_window > 0 && seq_len > swa_window) ? (seq_len - swa_window) : 0;
+        scores.resize(seq_len - t_start);
+        for (int qh = 0; qh < n_q; qh += (G > 2 ? 2 : 1)) {
+            const int kvh = qh / G;
+            const size_t q_off = (static_cast<size_t>(m) * n_q + qh) * hd;
+            float smax = -1e30f;
+            for (int t = t_start; t < seq_len; ++t) {
+                const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                const size_t tb = static_cast<size_t>(kvh) * kv_cap + ts;
+                const float ks = q8_kv ? ult::f16_to_f32(hk_sc[tb]) : 1.0f;
+                float s = 0.0f;
+                for (int d = 0; d < hd; ++d) {
+                    const float kv = q8_kv ? (static_cast<float>(hk_q8[tb * hd + d]) * ks) : ult::f16_to_f32(hk_f16[tb * hd + d]);
+                    s += ult::bf16_to_f32(hq[q_off + d]) * kv;
+                }
+                s *= scale;
+                scores[t - t_start] = s;
+                smax = std::max(smax, s);
+            }
+            float lsum = 0.0f;
+            for (auto& s : scores) { s = std::exp(s - smax); lsum += s; }
+            const float gv = ult::bf16_to_f32(hgate[static_cast<size_t>(m) * n_q + qh]);
+            const float gate = 1.0f / (1.0f + std::exp(-gv));
+            const float mult = gate / lsum;
+            for (int d = 0; d < hd; ++d) {
+                float acc = 0.0f;
+                for (int t = t_start; t < seq_len; ++t) {
+                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
+                    const size_t tb = static_cast<size_t>(kvh) * kv_cap + ts;
+                    const float vv = q8_kv ? (static_cast<float>(hv_q8[tb * hd + d]) * ult::f16_to_f32(hv_sc[tb]))
+                                           : ult::f16_to_f32(hv_f16[tb * hd + d]);
+                    acc += scores[t - t_start] * vv;
+                }
+                const double g = got[q_off + d];
+                const double r = acc * mult;
+                dot += g * r; na += g * g; nb += r * r;
+            }
+        }
+    }
+    const double cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+    cudaFree(dq); cudaFree(dg); cudaFree(dout);
+    if (q8_kv) { cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs); }
+    else       { cudaFree(dkf); cudaFree(dvf); }
+    if (!ok || err != cudaSuccess || cos < 0.999) {
+        std::fprintf(stderr, "  FAIL w31 flash_tc_gqa n_q=%d n_kv=%d hd=%d M=%d base=%d swa=%d q8=%d cos=%.6f\n",
+                     n_q, n_kv, hd, M, base_pos, swa_window, int(q8_kv), cos);
+        return false;
+    }
+    return true;
+}
+
+static bool run_w31_shortconv_vec4_pingpong_case(int H, int L, int M) {
+    const int hist = L - 1;
+    const int base_pos = 17;
+    std::mt19937 rng(static_cast<uint32_t>(31200 + H + L * 31 + M));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+    std::vector<uint16_t> hbcx(static_cast<size_t>(M) * 3 * H);
+    std::vector<float> hwc(static_cast<size_t>(H) * L), hst0(static_cast<size_t>(hist) * H);
+    for (auto& v : hbcx) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hwc) v = fd(rng);
+    for (auto& v : hst0) v = fd(rng);
+
+    uint16_t* dbcx = nullptr;
+    float *dwc = nullptr, *dst_in = nullptr, *dst_out = nullptr, *dst_ref = nullptr, *dst_cp = nullptr;
+    BlockQ8_1 *dq_new = nullptr, *dq_ref = nullptr;
+    const size_t q8_sz = static_cast<size_t>(M) * (H >> 5);
+    cudaMalloc(&dbcx, hbcx.size() * 2);
+    cudaMalloc(&dwc, hwc.size() * 4);
+    cudaMalloc(&dst_in, hst0.size() * 4);
+    cudaMalloc(&dst_out, hst0.size() * 4);
+    cudaMalloc(&dst_ref, hst0.size() * 4);
+    cudaMalloc(&dst_cp, hst0.size() * 4);
+    cudaMalloc(&dq_new, q8_sz * sizeof(BlockQ8_1));
+    cudaMalloc(&dq_ref, q8_sz * sizeof(BlockQ8_1));
+    cudaMemcpy(dbcx, hbcx.data(), hbcx.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dwc, hwc.data(), hwc.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dst_in, hst0.data(), hst0.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dst_ref, hst0.data(), hst0.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemset(dst_out, 0, hst0.size() * 4);
+    cudaMemset(dst_cp, 0, hst0.size() * 4);
+
+    ult::runtime::ops::launch_shortconv_gated_q8_1_ring_chunk_inout(
+        dbcx, dwc, dst_in, dst_out, dq_new, base_pos, H, L, M, nullptr);
+    ult::runtime::ops::launch_shortconv_gated_q8_1_ring_chunk(
+        dbcx, dwc, dst_ref, dq_ref, base_pos, H, L, M, nullptr);
+    /* Verify fused multi-layer state copy too */
+    float** d_src_arr = nullptr; float** d_dst_arr = nullptr;
+    cudaMalloc(&d_src_arr, sizeof(float*)); cudaMalloc(&d_dst_arr, sizeof(float*));
+    cudaMemcpy(d_src_arr, &dst_out, sizeof(float*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dst_arr, &dst_cp, sizeof(float*), cudaMemcpyHostToDevice);
+    ult::runtime::ops::launch_copy_conv_state_all(d_src_arr, d_dst_arr, 1, H, hist, nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+
+    std::vector<float> hst_new(hst0.size()), hst_ref(hst0.size()), hst_cp(hst0.size());
+    cudaMemcpy(hst_new.data(), dst_out, hst0.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hst_ref.data(), dst_ref, hst0.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hst_cp.data(), dst_cp, hst0.size() * 4, cudaMemcpyDeviceToHost);
+    int st_diff = 0, cp_diff = 0;
+    for (size_t i = 0; i < hst_new.size(); ++i) {
+        if (std::memcmp(&hst_new[i], &hst_ref[i], 4) != 0) ++st_diff;
+        if (std::memcmp(&hst_new[i], &hst_cp[i], 4) != 0) ++cp_diff;
+    }
+    std::vector<BlockQ8_1> hq_new(q8_sz), hq_ref(q8_sz);
+    cudaMemcpy(hq_new.data(), dq_new, q8_sz * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hq_ref.data(), dq_ref, q8_sz * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    std::vector<float> f_new, f_ref;
+    dequant_q8_1(hq_new, f_new); dequant_q8_1(hq_ref, f_ref);
+    const double cos = cosine_f32(f_new, f_ref);
+
+    cudaFree(dbcx); cudaFree(dwc); cudaFree(dst_in); cudaFree(dst_out);
+    cudaFree(dst_ref); cudaFree(dst_cp); cudaFree(dq_new); cudaFree(dq_ref);
+    cudaFree(d_src_arr); cudaFree(d_dst_arr);
+    if (err != cudaSuccess || st_diff != 0 || cp_diff != 0 || cos < 0.9999) {
+        std::fprintf(stderr, "  FAIL w31 shortconv_vec4 H=%d L=%d M=%d st_diff=%d cp_diff=%d cos=%.7f\n",
+                     H, L, M, st_diff, cp_diff, cos);
+        return false;
+    }
+    return true;
+}
+
+static bool run_w31_wg2_swa_ring_case(int M, int base_pos, bool q8_kv) {
+    constexpr int n_q = 16, n_kv = 4, hd = 128, swa_window = 256, kv_cap = 512, kv_ring_mask = 511;
+    const int max_ctx = base_pos + M + 64;
+    const int n_q8_head = hd >> 5;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(static_cast<uint32_t>(31300 + M * 17 + base_pos + int(q8_kv)));
+    std::uniform_real_distribution<float> fd(-0.5f, 0.5f);
+
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = base_pos;
+    meta.parent[0] = -1; meta.depth[0] = 0; meta.path_slot[0][0] = 0;
+    for (int m = 1; m < M; ++m) {
+        const int p = (m < 8) ? (m - 1) : ((m - 1) / 2);
+        meta.parent[m] = static_cast<int8_t>(p);
+        meta.depth[m]  = static_cast<int8_t>(meta.depth[p] + 1);
+        for (int d = 0; d < meta.depth[m]; ++d) meta.path_slot[m][d] = meta.path_slot[p][d];
+        meta.path_slot[m][meta.depth[m]] = static_cast<int8_t>(m);
+    }
+
+    const size_t kv_toks = static_cast<size_t>(n_kv) * kv_cap;
+    const size_t kv_elems = kv_toks * hd;
+    std::vector<uint16_t> hq(static_cast<size_t>(M) * n_q * hd), hgate(static_cast<size_t>(M) * n_q);
+    std::vector<uint16_t> hk_f16(kv_elems, 0), hv_f16(kv_elems, 0), hk_sc(kv_toks, 0), hv_sc(kv_toks, 0);
+    std::vector<int8_t>   hk_q8(kv_elems, 0),  hv_q8(kv_elems, 0);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hgate) v = ult::f32_to_bf16(fd(rng));
+    for (int kvh = 0; kvh < n_kv; ++kvh) {
+        for (int t = 0; t < base_pos + M; ++t) {
+            const int ts = t & kv_ring_mask;
+            const size_t tb = static_cast<size_t>(kvh) * kv_cap + ts;
+            float kam = 0.0f, vam = 0.0f;
+            std::vector<float> kf(hd), vf(hd);
+            for (int d = 0; d < hd; ++d) {
+                kf[d] = fd(rng); vf[d] = fd(rng);
+                hk_f16[tb * hd + d] = ult::f32_to_f16(kf[d]);
+                hv_f16[tb * hd + d] = ult::f32_to_f16(vf[d]);
+                kam = std::max(kam, std::fabs(kf[d]));
+                vam = std::max(vam, std::fabs(vf[d]));
+            }
+            const float ks = std::max(kam / 127.0f, 1e-4f);
+            const float vs = std::max(vam / 127.0f, 1e-4f);
+            hk_sc[tb] = ult::f32_to_f16(ks); hv_sc[tb] = ult::f32_to_f16(vs);
+            const float ik = 1.0f / ult::f16_to_f32(hk_sc[tb]);
+            const float iv = 1.0f / ult::f16_to_f32(hv_sc[tb]);
+            for (int d = 0; d < hd; ++d) {
+                hk_q8[tb * hd + d] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrint(kf[d] * ik)))));
+                hv_q8[tb * hd + d] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrint(vf[d] * iv)))));
+            }
+        }
+    }
+
+    uint16_t *dq = nullptr, *dg = nullptr, *dkf = nullptr, *dvf = nullptr, *dks = nullptr, *dvs = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr;
+    float *dacc = nullptr, *dm_a = nullptr, *dl_a = nullptr, *db_acc = nullptr, *db_m = nullptr, *db_l = nullptr;
+    BlockQ8_1 *dout_t = nullptr, *dout_b = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dm = nullptr;
+    int32_t* dpos = nullptr;
+    const size_t q8_m = static_cast<size_t>(M) * n_q * n_q8_head;
+    const int kSplits = 28;
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dg, hgate.size() * 2);
+    cudaMalloc(&dout_t, q8_m * sizeof(BlockQ8_1)); cudaMalloc(&dout_b, q8_m * sizeof(BlockQ8_1));
+    cudaMalloc(&dacc, static_cast<size_t>(M) * n_q * kSplits * hd * 4);
+    cudaMalloc(&dm_a, static_cast<size_t>(M) * n_q * kSplits * 4);
+    cudaMalloc(&dl_a, static_cast<size_t>(M) * n_q * kSplits * 4);
+    cudaMalloc(&db_acc, static_cast<size_t>(n_q) * kSplits * hd * 4);
+    cudaMalloc(&db_m, static_cast<size_t>(n_q) * kSplits * 4);
+    cudaMalloc(&db_l, static_cast<size_t>(n_q) * kSplits * 4);
+    cudaMalloc(&dm, sizeof(meta)); cudaMalloc(&dpos, 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, hgate.data(), hgate.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dm, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+
+    bool ok = false;
+    if (q8_kv) {
+        cudaMalloc(&dkq, kv_elems); cudaMalloc(&dvq, kv_elems);
+        cudaMalloc(&dks, kv_toks * 2); cudaMalloc(&dvs, kv_toks * 2);
+        cudaMemcpy(dkq, hk_q8.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvq, hv_q8.data(), kv_elems, cudaMemcpyHostToDevice);
+        cudaMemcpy(dks, hk_sc.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvs, hv_sc.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+        ok = ult::runtime::ops::launch_gqa_tree_splitk_q8_q8_1(
+            dq, dkq, dvq, dks, dvs, dg, dacc, dm_a, dl_a, dout_t, dm,
+            max_ctx, kSplits, n_q, n_kv, hd, swa_window, scale, M, nullptr, kv_cap, kv_ring_mask);
+    } else {
+        cudaMalloc(&dkf, kv_elems * 2); cudaMalloc(&dvf, kv_elems * 2);
+        cudaMemcpy(dkf, hk_f16.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvf, hv_f16.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+        ok = ult::runtime::ops::launch_gqa_tree_splitk_f16_q8_1(
+            dq, dkf, dvf, dg, dacc, dm_a, dl_a, dout_t, dm,
+            max_ctx, kSplits, n_q, n_kv, hd, swa_window, scale, M, nullptr, kv_cap, kv_ring_mask);
+    }
+    /* Compare bit-exact against B=1 for every node m by copying its ancestor KV slots to [base_pos..base_pos+depth]. */
+    std::vector<BlockQ8_1> ht(q8_m), hb(n_q * n_q8_head);
+    cudaMemcpy(ht.data(), dout_t, q8_m * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    int diff = 0;
+    uint16_t *dkf_b = nullptr, *dvf_b = nullptr, *dks_b = nullptr, *dvs_b = nullptr;
+    int8_t *dkq_b = nullptr, *dvq_b = nullptr;
+    if (q8_kv) { cudaMalloc(&dkq_b, kv_elems); cudaMalloc(&dvq_b, kv_elems); cudaMalloc(&dks_b, kv_toks * 2); cudaMalloc(&dvs_b, kv_toks * 2); }
+    else       { cudaMalloc(&dkf_b, kv_elems * 2); cudaMalloc(&dvf_b, kv_elems * 2); }
+    for (int m = 0; m < M && ok; ++m) {
+        const int dm_m = static_cast<int>(meta.depth[m]);
+        const int32_t pos_b = base_pos + dm_m;
+        cudaMemcpy(dpos, &pos_b, 4, cudaMemcpyHostToDevice);
+        if (q8_kv) {
+            auto ckh = hk_q8, cvh = hv_q8; auto cks = hk_sc, cvs = hv_sc;
+            for (int d = 0; d <= dm_m; ++d) {
+                const int src = (base_pos + meta.path_slot[m][d]) & kv_ring_mask;
+                const int dst = (base_pos + d) & kv_ring_mask;
+                for (int kvh = 0; kvh < n_kv; ++kvh) {
+                    const size_t sb = static_cast<size_t>(kvh) * kv_cap + src;
+                    const size_t db = static_cast<size_t>(kvh) * kv_cap + dst;
+                    std::copy_n(&hk_q8[sb * hd], hd, &ckh[db * hd]);
+                    std::copy_n(&hv_q8[sb * hd], hd, &cvh[db * hd]);
+                    cks[db] = hk_sc[sb]; cvs[db] = hv_sc[sb];
+                }
+            }
+            cudaMemcpy(dkq_b, ckh.data(), kv_elems, cudaMemcpyHostToDevice);
+            cudaMemcpy(dvq_b, cvh.data(), kv_elems, cudaMemcpyHostToDevice);
+            cudaMemcpy(dks_b, cks.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dvs_b, cvs.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+            ult::runtime::ops::launch_gqa_splitk_q8_q8_1(
+                dq + static_cast<size_t>(m) * n_q * hd, dkq_b, dvq_b, dks_b, dvs_b,
+                db_acc, db_m, db_l, dg + static_cast<size_t>(m) * n_q, dout_b,
+                dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr, kv_cap, kv_ring_mask);
+        } else {
+            auto ckh = hk_f16, cvh = hv_f16;
+            for (int d = 0; d <= dm_m; ++d) {
+                const int src = (base_pos + meta.path_slot[m][d]) & kv_ring_mask;
+                const int dst = (base_pos + d) & kv_ring_mask;
+                for (int kvh = 0; kvh < n_kv; ++kvh) {
+                    const size_t sb = static_cast<size_t>(kvh) * kv_cap + src;
+                    const size_t db = static_cast<size_t>(kvh) * kv_cap + dst;
+                    std::copy_n(&hk_f16[sb * hd], hd, &ckh[db * hd]);
+                    std::copy_n(&hv_f16[sb * hd], hd, &cvh[db * hd]);
+                }
+            }
+            cudaMemcpy(dkf_b, ckh.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dvf_b, cvh.data(), kv_elems * 2, cudaMemcpyHostToDevice);
+            ult::runtime::ops::launch_gqa_splitk_f16_q8_1(
+                dq + static_cast<size_t>(m) * n_q * hd, dkf_b, dvf_b,
+                db_acc, db_m, db_l, dg + static_cast<size_t>(m) * n_q, dout_b,
+                dpos, max_ctx, n_q, n_kv, hd, swa_window, scale, nullptr, kv_cap, kv_ring_mask);
+        }
+        cudaMemcpy(hb.data(), dout_b, hb.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        const size_t off = static_cast<size_t>(m) * n_q * n_q8_head;
+        for (size_t b = 0; b < hb.size(); ++b) {
+            if (std::memcmp(&ht[off + b], &hb[b], sizeof(BlockQ8_1)) != 0) ++diff;
+        }
+    }
+    const cudaError_t err = cudaDeviceSynchronize();
+    cudaFree(dq); cudaFree(dg); cudaFree(dout_t); cudaFree(dout_b);
+    cudaFree(dacc); cudaFree(dm_a); cudaFree(dl_a); cudaFree(db_acc); cudaFree(db_m); cudaFree(db_l);
+    cudaFree(dm); cudaFree(dpos);
+    if (q8_kv) { cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs); cudaFree(dkq_b); cudaFree(dvq_b); cudaFree(dks_b); cudaFree(dvs_b); }
+    else       { cudaFree(dkf); cudaFree(dvf); cudaFree(dkf_b); cudaFree(dvf_b); }
+    if (!ok || err != cudaSuccess || diff != 0) {
+        std::fprintf(stderr, "  FAIL w31 wg2_swa_ring M=%d base=%d q8=%d diff=%d\n", M, base_pos, int(q8_kv), diff);
+        return false;
+    }
+    return true;
+}
+
+static bool run_w31_commit_vec_exact_case(int accept_k, int L, int base_pos) {
+    constexpr int H = 1024, n_kv = 4, hd = 128, kv_cap = 512, kv_mask = 511, max_ctx = 1024;
+    const int hist = L - 1;
+    std::mt19937 rng(static_cast<uint32_t>(31400 + accept_k * 19 + L * 7 + base_pos));
+    ult::runtime::ops::DeviceCommitMeta cm{};
+    cm.base_pos = base_pos;
+    cm.accept_k = accept_k;
+    for (int d = 0; d < accept_k; ++d) cm.win_path[d] = d + ((d > 0) ? 1 : 0);
+    /* Clamp win_path strictly inside [0, 15] and monotonic */
+    for (int d = 0; d < accept_k; ++d) {
+        if (d == 0) cm.win_path[d] = 0;
+        else cm.win_path[d] = std::min(15, std::max(d, (d * 15) / std::max(1, accept_k - 1)));
+    }
+
+    std::vector<float> hbx(16 * H), hst_init(static_cast<size_t>(hist) * H);
+    for (size_t i = 0; i < hbx.size(); ++i) hbx[i] = static_cast<float>(rng() & 0xFFFF) * 1e-3f;
+    for (size_t i = 0; i < hst_init.size(); ++i) hst_init[i] = static_cast<float>(rng() & 0xFFFF) * 1e-3f;
+    auto hst_ref = hst_init;
+    for (int d = 0; d < accept_k; ++d) {
+        const int slot = (((base_pos + d) % hist) + hist) % hist;
+        std::copy_n(&hbx[static_cast<size_t>(cm.win_path[d]) * H], H, &hst_ref[static_cast<size_t>(slot) * H]);
+    }
+
+    const size_t kv_toks = static_cast<size_t>(n_kv) * kv_cap;
+    const size_t kv_el = kv_toks * hd;
+    std::vector<uint16_t> hkf(kv_el), hvf(kv_el), hks(kv_toks), hvs(kv_toks);
+    std::vector<int8_t> hkq(kv_el), hvq(kv_el);
+    for (size_t i = 0; i < kv_el; ++i) {
+        hkf[i] = static_cast<uint16_t>(rng()); hvf[i] = static_cast<uint16_t>(rng());
+        hkq[i] = static_cast<int8_t>(rng());   hvq[i] = static_cast<int8_t>(rng());
+    }
+    for (size_t i = 0; i < kv_toks; ++i) { hks[i] = static_cast<uint16_t>(rng()); hvs[i] = static_cast<uint16_t>(rng()); }
+    auto hkf_ref = hkf, hvf_ref = hvf, hks_ref = hks, hvs_ref = hvs;
+    auto hkq_ref = hkq, hvq_ref = hvq;
+    for (int d = 0; d < accept_k; ++d) {
+        const int node = cm.win_path[d];
+        if (node == d) continue;
+        const int ds = (base_pos + d) & kv_mask;
+        const int ss = (base_pos + node) & kv_mask;
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            const size_t doff = (static_cast<size_t>(kvh) * kv_cap + ds) * hd;
+            const size_t soff = (static_cast<size_t>(kvh) * kv_cap + ss) * hd;
+            std::copy_n(&hkf_ref[soff], hd, &hkf_ref[doff]);
+            std::copy_n(&hvf_ref[soff], hd, &hvf_ref[doff]);
+            std::copy_n(&hkq_ref[soff], hd, &hkq_ref[doff]);
+            std::copy_n(&hvq_ref[soff], hd, &hvq_ref[doff]);
+            hks_ref[static_cast<size_t>(kvh) * kv_cap + ds] = hks_ref[static_cast<size_t>(kvh) * kv_cap + ss];
+            hvs_ref[static_cast<size_t>(kvh) * kv_cap + ds] = hvs_ref[static_cast<size_t>(kvh) * kv_cap + ss];
+        }
+    }
+
+    float *dbx = nullptr, *dst = nullptr; float **dbxp = nullptr, **dstp = nullptr;
+    uint16_t *dkf = nullptr, *dvf = nullptr, *dks = nullptr, *dvs = nullptr;
+    uint16_t **dkfp = nullptr, **dvfp = nullptr, **dksp = nullptr, **dvsp = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr; int8_t **dkqp = nullptr, **dvqp = nullptr;
+    int32_t *dnkv = nullptr, *dcap = nullptr, *dmsk = nullptr, *dpos = nullptr;
+    ult::runtime::ops::DeviceCommitMeta* dcm = nullptr;
+    const int32_t h_nkv = n_kv, h_cap = kv_cap, h_msk = kv_mask;
+    cudaMalloc(&dbx, hbx.size() * 4); cudaMalloc(&dst, hst_init.size() * 4);
+    cudaMalloc(&dbxp, 8); cudaMalloc(&dstp, 8);
+    cudaMalloc(&dkf, kv_el * 2); cudaMalloc(&dvf, kv_el * 2); cudaMalloc(&dkfp, 8); cudaMalloc(&dvfp, 8);
+    cudaMalloc(&dkq, kv_el); cudaMalloc(&dvq, kv_el); cudaMalloc(&dkqp, 8); cudaMalloc(&dvqp, 8);
+    cudaMalloc(&dks, kv_toks * 2); cudaMalloc(&dvs, kv_toks * 2); cudaMalloc(&dksp, 8); cudaMalloc(&dvsp, 8);
+    cudaMalloc(&dnkv, 4); cudaMalloc(&dcap, 4); cudaMalloc(&dmsk, 4); cudaMalloc(&dpos, 4);
+    cudaMalloc(&dcm, sizeof(cm));
+    cudaMemcpy(dbx, hbx.data(), hbx.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dst, hst_init.data(), hst_init.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dbxp, &dbx, 8, cudaMemcpyHostToDevice); cudaMemcpy(dstp, &dst, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkf, hkf.data(), kv_el * 2, cudaMemcpyHostToDevice); cudaMemcpy(dvf, hvf.data(), kv_el * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkfp, &dkf, 8, cudaMemcpyHostToDevice); cudaMemcpy(dvfp, &dvf, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkq, hkq.data(), kv_el, cudaMemcpyHostToDevice); cudaMemcpy(dvq, hvq.data(), kv_el, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkqp, &dkq, 8, cudaMemcpyHostToDevice); cudaMemcpy(dvqp, &dvq, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dks, hks.data(), kv_toks * 2, cudaMemcpyHostToDevice); cudaMemcpy(dvs, hvs.data(), kv_toks * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dksp, &dks, 8, cudaMemcpyHostToDevice); cudaMemcpy(dvsp, &dvs, 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dnkv, &h_nkv, 4, cudaMemcpyHostToDevice); cudaMemcpy(dcap, &h_cap, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dmsk, &h_msk, 4, cudaMemcpyHostToDevice); cudaMemcpy(dcm, &cm, sizeof(cm), cudaMemcpyHostToDevice);
+
+    ult::runtime::ops::launch_commit_tree_conv_all(dbxp, dstp, dcm, dpos, 1, H, L, nullptr);
+    ult::runtime::ops::launch_commit_tree_kv_all(dkfp, dvfp, dnkv, dcm, 1, max_ctx, n_kv, hd, nullptr, dcap, dmsk);
+    ult::runtime::ops::launch_commit_tree_kv_all_q8(dkqp, dvqp, dksp, dvsp, dnkv, dcm, 1, max_ctx, n_kv, hd, nullptr, dcap, dmsk);
+    const cudaError_t err = cudaDeviceSynchronize();
+
+    int32_t got_pos = -1;
+    cudaMemcpy(&got_pos, dpos, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hst_init.data(), dst, hst_init.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hkf.data(), dkf, kv_el * 2, cudaMemcpyDeviceToHost); cudaMemcpy(hvf.data(), dvf, kv_el * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hkq.data(), dkq, kv_el, cudaMemcpyDeviceToHost);     cudaMemcpy(hvq.data(), dvq, kv_el, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hks.data(), dks, kv_toks * 2, cudaMemcpyDeviceToHost); cudaMemcpy(hvs.data(), dvs, kv_toks * 2, cudaMemcpyDeviceToHost);
+
+    const bool ok = (err == cudaSuccess) && (got_pos == base_pos + accept_k) &&
+                    (hst_init == hst_ref) && (hkf == hkf_ref) && (hvf == hvf_ref) &&
+                    (hkq == hkq_ref) && (hvq == hvq_ref) && (hks == hks_ref) && (hvs == hvs_ref);
+    cudaFree(dbx); cudaFree(dst); cudaFree(dbxp); cudaFree(dstp);
+    cudaFree(dkf); cudaFree(dvf); cudaFree(dkfp); cudaFree(dvfp);
+    cudaFree(dkq); cudaFree(dvq); cudaFree(dkqp); cudaFree(dvqp);
+    cudaFree(dks); cudaFree(dvs); cudaFree(dksp); cudaFree(dvsp);
+    cudaFree(dnkv); cudaFree(dcap); cudaFree(dmsk); cudaFree(dpos); cudaFree(dcm);
+    if (!ok) std::fprintf(stderr, "  FAIL w31 commit_vec accept_k=%d L=%d base=%d\n", accept_k, L, base_pos);
+    return ok;
+}
+
+static bool run_w31_qk_norm_rope_q8_parity_case(int n_q, int n_kv, int hd, int M, int base_pos) {
+    const int max_ctx = base_pos + M + 32;
+    const int half = hd >> 1;
+    const float eps = 1e-5f;
+    std::mt19937 rng(static_cast<uint32_t>(31500 + n_q + hd * 3 + M + base_pos));
+    std::uniform_real_distribution<float> fd(-1.0f, 1.0f);
+    std::vector<uint16_t> hq(static_cast<size_t>(M) * n_q * hd);
+    std::vector<uint16_t> hk(static_cast<size_t>(M) * n_kv * hd);
+    std::vector<uint16_t> hv(static_cast<size_t>(M) * n_kv * hd);
+    std::vector<float> hqn(hd), hkn(hd);
+    std::vector<float2> hrope(static_cast<size_t>(max_ctx) * half);
+    for (auto& v : hq) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hk) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hv) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : hqn) v = 0.5f + std::fabs(fd(rng));
+    for (auto& v : hkn) v = 0.5f + std::fabs(fd(rng));
+    for (int p = 0; p < max_ctx; ++p)
+        for (int i = 0; i < half; ++i) {
+            const float a = static_cast<float>(p) * 0.02f / static_cast<float>(i + 1);
+            hrope[static_cast<size_t>(p) * half + i] = make_float2(std::cos(a), std::sin(a));
+        }
+    ult::runtime::ops::DeviceTreeMeta meta{};
+    meta.base_pos = base_pos;
+    meta.parent[0] = -1; meta.depth[0] = 0;
+    for (int m = 1; m < M; ++m) { meta.parent[m] = static_cast<int8_t>((m - 1) / 2); meta.depth[m] = static_cast<int8_t>(meta.depth[meta.parent[m]] + 1); }
+
+    const size_t kv_t = static_cast<size_t>(n_kv) * max_ctx, kv_e = kv_t * hd;
+    uint16_t *dq0 = nullptr, *dq1 = nullptr, *dk = nullptr, *dv = nullptr, *ks0 = nullptr, *vs0 = nullptr, *ks1 = nullptr, *vs1 = nullptr;
+    int8_t *kq0 = nullptr, *vq0 = nullptr, *kq1 = nullptr, *vq1 = nullptr;
+    float *dqn = nullptr, *dkn = nullptr; float2* dr = nullptr; int32_t* dpos = nullptr;
+    ult::runtime::ops::DeviceTreeMeta* dm = nullptr;
+    cudaMalloc(&dq0, hq.size() * 2); cudaMalloc(&dq1, hq.size() * 2); cudaMalloc(&dk, hk.size() * 2); cudaMalloc(&dv, hv.size() * 2);
+    cudaMalloc(&kq0, kv_e); cudaMalloc(&vq0, kv_e); cudaMalloc(&kq1, kv_e); cudaMalloc(&vq1, kv_e);
+    cudaMalloc(&ks0, kv_t * 2); cudaMalloc(&vs0, kv_t * 2); cudaMalloc(&ks1, kv_t * 2); cudaMalloc(&vs1, kv_t * 2);
+    cudaMalloc(&dqn, hd * 4); cudaMalloc(&dkn, hd * 4); cudaMalloc(&dr, hrope.size() * sizeof(float2)); cudaMalloc(&dpos, 4); cudaMalloc(&dm, sizeof(meta));
+    cudaMemcpy(dq0, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dq1, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dqn, hqn.data(), hd * 4, cudaMemcpyHostToDevice); cudaMemcpy(dkn, hkn.data(), hd * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dr, hrope.data(), hrope.size() * sizeof(float2), cudaMemcpyHostToDevice); cudaMemcpy(dm, &meta, sizeof(meta), cudaMemcpyHostToDevice);
+    cudaMemset(kq0, 0, kv_e); cudaMemset(vq0, 0, kv_e); cudaMemset(kq1, 0, kv_e); cudaMemset(vq1, 0, kv_e);
+    cudaMemset(ks0, 0, kv_t * 2); cudaMemset(vs0, 0, kv_t * 2); cudaMemset(ks1, 0, kv_t * 2); cudaMemset(vs1, 0, kv_t * 2);
+
+    ult::runtime::ops::launch_qk_norm_rope_tree_kv_q8(dq0, dk, dv, dqn, dkn, dr, kq0, vq0, ks0, vs0, dm, max_ctx, n_q, n_kv, hd, eps, M, nullptr);
+    std::vector<int8_t> hkq0(kv_e), hvq0(kv_e), hkq1(kv_e), hvq1(kv_e);
+    std::vector<uint16_t> hks0(kv_t), hvs0(kv_t), hks1(kv_t), hvs1(kv_t);
+    cudaMemcpy(hkq0.data(), kq0, kv_e, cudaMemcpyDeviceToHost); cudaMemcpy(hvq0.data(), vq0, kv_e, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hks0.data(), ks0, kv_t * 2, cudaMemcpyDeviceToHost); cudaMemcpy(hvs0.data(), vs0, kv_t * 2, cudaMemcpyDeviceToHost);
+    int kv_diff = 0;
+    for (int m = 0; m < M; ++m) {
+        const int32_t rp = base_pos + static_cast<int32_t>(meta.depth[m]);
+        cudaMemcpy(dpos, &rp, 4, cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_qk_norm_rope_lut_kv_q8(
+            dq1 + static_cast<size_t>(m) * n_q * hd, dk + static_cast<size_t>(m) * n_kv * hd, dv + static_cast<size_t>(m) * n_kv * hd,
+            dqn, dkn, dr, kq1, vq1, ks1, vs1, dpos, max_ctx, n_q, n_kv, hd, eps, nullptr);
+        cudaMemcpy(hkq1.data(), kq1, kv_e, cudaMemcpyDeviceToHost); cudaMemcpy(hvq1.data(), vq1, kv_e, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hks1.data(), ks1, kv_t * 2, cudaMemcpyDeviceToHost); cudaMemcpy(hvs1.data(), vs1, kv_t * 2, cudaMemcpyDeviceToHost);
+        const int sp = base_pos + m;
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            const size_t t0 = static_cast<size_t>(kvh) * max_ctx + sp;
+            const size_t t1 = static_cast<size_t>(kvh) * max_ctx + rp;
+            if (hks0[t0] != hks1[t1] || hvs0[t0] != hvs1[t1]) ++kv_diff;
+            for (int d = 0; d < hd; ++d) {
+                if (hkq0[t0 * hd + d] != hkq1[t1 * hd + d] || hvq0[t0 * hd + d] != hvq1[t1 * hd + d]) ++kv_diff;
+            }
+        }
+    }
+    std::vector<uint16_t> hq0(hq.size()), hq1(hq.size());
+    cudaMemcpy(hq0.data(), dq0, hq.size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(hq1.data(), dq1, hq.size() * 2, cudaMemcpyDeviceToHost);
+    const int q_diff = (hq0 == hq1) ? 0 : 1;
+    const cudaError_t err = cudaDeviceSynchronize();
+    cudaFree(dq0); cudaFree(dq1); cudaFree(dk); cudaFree(dv);
+    cudaFree(kq0); cudaFree(vq0); cudaFree(kq1); cudaFree(vq1);
+    cudaFree(ks0); cudaFree(vs0); cudaFree(ks1); cudaFree(vs1);
+    cudaFree(dqn); cudaFree(dkn); cudaFree(dr); cudaFree(dpos); cudaFree(dm);
+    if (err != cudaSuccess || q_diff != 0 || kv_diff != 0) {
+        std::fprintf(stderr, "  FAIL w31 qk_norm_rope_q8 parity hd=%d q_diff=%d kv_diff=%d\n", hd, q_diff, kv_diff);
+        return false;
+    }
+    return true;
+}
+
+void run_wave31_prefill_v8b_tree_ops_tests(int& pass, int& fail) {
+    bool ok_fa = true;
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 4, 128, 256, 0,   0,   false);
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 4, 128, 256, 128, 0,   true);
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 4, 128, 256, 300, 256, false);
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 4, 128, 300, 500, 256, true);
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 8, 64,  256, 0,   0,   false);
+    ok_fa = ok_fa && run_w31_flash_tc_gqa_case(16, 8, 64,  256, 100, 0,   true);
+    check_op(ok_fa, "wave31_flash_tc_v7_gqa_regression_guard", pass, fail);
+
+    bool ok_sc = true;
+    ok_sc = ok_sc && run_w31_shortconv_vec4_pingpong_case(1024, 3, 64);
+    ok_sc = ok_sc && run_w31_shortconv_vec4_pingpong_case(1024, 3, 512);
+    ok_sc = ok_sc && run_w31_shortconv_vec4_pingpong_case(2048, 7, 130);
+    ok_sc = ok_sc && run_w31_shortconv_vec4_pingpong_case(2048, 7, 2048);
+    check_op(ok_sc, "wave31_shortconv_vec4_pingpong_exact", pass, fail);
+
+    bool ok_wg2 = true;
+    ok_wg2 = ok_wg2 && run_w31_wg2_swa_ring_case(8,  300, false);
+    ok_wg2 = ok_wg2 && run_w31_wg2_swa_ring_case(16, 300, false);
+    ok_wg2 = ok_wg2 && run_w31_wg2_swa_ring_case(8,  508, true);
+    ok_wg2 = ok_wg2 && run_w31_wg2_swa_ring_case(16, 508, true);
+    check_op(ok_wg2, "wave31_wg2_swa_ring_parallel_epilogue_bitexact", pass, fail);
+
+    bool ok_t2 = true;
+    ok_t2 = ok_t2 && run_wave11_shortconv_and_qknorm_tree_case(2048, 7, 128, 16, 4, 8);
+    ok_t2 = ok_t2 && run_wave11_shortconv_and_qknorm_tree_case(1024, 7, 128, 16, 4, 2);
+    ok_t2 = ok_t2 && run_w31_qk_norm_rope_q8_parity_case(16, 8, 64,  16, 12);
+    ok_t2 = ok_t2 && run_w31_qk_norm_rope_q8_parity_case(16, 4, 128, 16, 12);
+    check_op(ok_t2, "wave31_shortconv_tree_l7_and_qknorm_vec_parity", pass, fail);
+
+    bool ok_t4 = true;
+    for (int ak : {1, 2, 7, 12, 16}) {
+        ok_t4 = ok_t4 && run_w31_commit_vec_exact_case(ak, 3, 506);
+        ok_t4 = ok_t4 && run_w31_commit_vec_exact_case(ak, 7, 506);
+    }
+    check_op(ok_t4, "wave31_commit_tree_vec4_tail_exact", pass, fail);
+}
