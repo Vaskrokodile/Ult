@@ -1412,9 +1412,9 @@ __global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_soa_k1024_reg_kernel
             const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
             const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
             const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-            const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + byte_off);
-            const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
-            const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + byte_off);
+            const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + byte_off);
+            const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
+            const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64  + n * 32 + byte_off);
             int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             uint32_t l0, l1, h0;
             l0 = ql0.x; l1 = ql1.x; h0 = qh.x;
@@ -1450,8 +1450,8 @@ __global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_soa_k1024_reg_kernel
     }
 }
 
-/* Wave 6: Zero-SMEM Register-Pinned Q6_K_SoA for K<=2048 (5 <= n_blocks <= 8, 20 regs!). */
-__global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_k2048_reg_kernel(
+/* Wave 6/33: Zero-SMEM Register-Pinned Q6_K_SoA for K<=2048 (8 CTAs/SM, .cs streaming weights). */
+__global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_soa_k2048_reg_kernel(
     const uint8_t*   __restrict__ weights_soa,
     const BlockQ8_1* __restrict__ activations,
     uint16_t*        __restrict__ out_bf16,
@@ -1491,9 +1491,9 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_k2048_reg_kernel
             const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
             const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
             const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-            const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + byte_off);
-            const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
-            const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + byte_off);
+            const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + byte_off);
+            const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
+            const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64  + n * 32 + byte_off);
             int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             uint32_t l0, l1, h0;
             l0 = ql0.x; l1 = ql1.x; h0 = qh.x;
@@ -1588,9 +1588,9 @@ __global__ __launch_bounds__(kGemvThreads, 6) void gemv_q6k_soa_global_kernel(
         const int x_off    = sub * 4;
 
         for (int b = b_lane; b < n_blocks; b += 8) {
-            const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + byte_off);
-            const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
-            const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + byte_off);
+            const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + byte_off);
+            const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + byte_off);
+            const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64  + n * 32 + byte_off);
             const BlockQ8_1* bq = activations + (b << 3) + n * 4;
             const int32_t* x0 = reinterpret_cast<const int32_t*>(bq[0].qs) + x_off;
             const int32_t* x1 = reinterpret_cast<const int32_t*>(bq[1].qs) + x_off;

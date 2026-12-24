@@ -5496,3 +5496,107 @@ void run_wave31_prefill_v8b_tree_ops_tests(int& pass, int& fail) {
     }
     check_op(ok_t4, "wave31_commit_tree_vec4_tail_exact", pass, fail);
 }
+
+/* ============================================================================
+ * Wave 33 (v0.2.34) Prefill V9 + Decode D4 Exactness Tests
+ *   (Reverted D1/D2/D3<256> after isolated cudaEvent regressions.)
+ * ============================================================================ */
+namespace ult::runtime::ops {
+void launch_shortconv_gated_q8_1_ring(const uint16_t* bcx, const float* w, float* st, BlockQ8_1* out_q8,
+                                      const int32_t* d_pos, int H, int L, cudaStream_t s);
+}
+
+static bool run_w33_shortconv_b1_fixed_exact_case(int H, int L) {
+    const int hist = L - 1;
+    std::mt19937 rng(33700 + H + L);
+    std::uniform_real_distribution<float> fd(-1.0f, 1.0f);
+    std::vector<uint16_t> h_bcx(static_cast<size_t>(3) * H);
+    std::vector<float> h_w(static_cast<size_t>(H) * L);
+    std::vector<float> h_st0(static_cast<size_t>(hist) * H);
+    for (auto& v : h_bcx) v = ult::f32_to_bf16(fd(rng));
+    for (auto& v : h_w) v = fd(rng);
+    for (auto& v : h_st0) v = fd(rng);
+
+    uint16_t* d_bcx = nullptr; float *d_w = nullptr, *d_st = nullptr; BlockQ8_1* d_q8 = nullptr; int32_t* d_pos = nullptr;
+    cudaMalloc(&d_bcx, h_bcx.size() * 2);
+    cudaMalloc(&d_w, h_w.size() * 4);
+    cudaMalloc(&d_st, h_st0.size() * 4);
+    cudaMalloc(&d_q8, static_cast<size_t>(H / 32) * sizeof(BlockQ8_1));
+    cudaMalloc(&d_pos, sizeof(int32_t));
+    cudaMemcpy(d_bcx, h_bcx.data(), h_bcx.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice);
+
+    std::vector<float> h_st_ref = h_st0, h_st_gpu(h_st0.size());
+    std::vector<BlockQ8_1> h_q8_gpu(H / 32);
+    bool ok = true;
+    for (int pos : {0, 1, 5, 6, 17, 1023}) {
+        cudaMemcpy(d_st, h_st_ref.data(), h_st_ref.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice);
+        ult::runtime::ops::launch_shortconv_gated_q8_1_ring(d_bcx, d_w, d_st, d_q8, d_pos, H, L, nullptr);
+        cudaError_t err = cudaDeviceSynchronize();
+        cudaMemcpy(h_st_gpu.data(), d_st, h_st_gpu.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_q8_gpu.data(), d_q8, h_q8_gpu.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+        const int cur_slot = pos % hist;
+        std::vector<float> ref_y(H);
+        for (int i = 0; i < H; ++i) {
+            const float b_g = ult::bf16_to_f32(h_bcx[i]);
+            const float c_g = ult::bf16_to_f32(h_bcx[H + i]);
+            const float x_v = ult::bf16_to_f32(h_bcx[2 * H + i]);
+            const float bx = b_g * x_v;
+            float acc = 0.0f;
+            for (int k = 0; k < hist; ++k) {
+                const int slot = (cur_slot + k) % hist;
+                acc = std::fma(h_st_ref[static_cast<size_t>(slot) * H + i], h_w[static_cast<size_t>(i) * L + k], acc);
+            }
+            acc = std::fma(bx, h_w[static_cast<size_t>(i) * L + hist], acc);
+            ref_y[i] = c_g * acc;
+            if (h_st_gpu[static_cast<size_t>(cur_slot) * H + i] != bx) ok = false;
+        }
+        double dot = 0, na = 0, nb = 0;
+        for (int blk = 0; blk < H / 32; ++blk) {
+            const float d = ult::f16_to_f32(h_q8_gpu[blk].d_f16);
+            for (int j = 0; j < 32; ++j) {
+                const float gv = d * static_cast<float>(h_q8_gpu[blk].qs[j]);
+                const float rv = ref_y[blk * 32 + j];
+                dot += double(gv) * double(rv); na += double(gv) * double(gv); nb += double(rv) * double(rv);
+            }
+        }
+        const double cosv = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        if (err != cudaSuccess || cosv < 0.9999) {
+            std::fprintf(stderr, "  FAIL w33 shortconv_b1 H=%d L=%d pos=%d cos=%.7f ok=%d\n", H, L, pos, cosv, ok ? 1 : 0);
+            ok = false;
+        }
+    }
+    cudaFree(d_bcx); cudaFree(d_w); cudaFree(d_st); cudaFree(d_q8); cudaFree(d_pos);
+    return ok;
+}
+
+void run_wave33_decode_tree_v9_exact_tests(int& pass, int& fail) {
+    /* P1: FlashAttn <128, 64, 64, false> kSub=32 3-CTA/SM across aligned, tail, SWA, gated/ungated */
+    bool ok_fa = true;
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 128,   0,  64,   0, false);
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 128,   0,  64,   0, true);
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 512,   0, 256,   0, true);
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 512, 128, 137, 256, true);
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 768, 128, 512, 256, true);
+    ok_fa = ok_fa && run_flash_tc_case(16, 4, 128, 768, 128, 512,   0, false);
+    /* P2: SwiGLU 128x128 register-direct subwarp4 epilogue + fused dual bias */
+    bool ok_sw = true;
+    for (int M : {128, 137, 256, 512}) {
+        ok_sw = ok_sw && run_wave17_tc_swiglu_case(M, 4608, 1024, false);
+        ok_sw = ok_sw && run_wave17_tc_swiglu_case(M, 7680, 2048, false);
+    }
+    /* P3: Q6_K_SoA 128x128 IADD3 + shift fold */
+    bool ok_q6 = true;
+    for (int M : {64, 128, 256, 512}) {
+        ok_q6 = ok_q6 && run_wave17_tc_q6k_case(M, 1024, 2048, false);
+        ok_q6 = ok_q6 && run_wave17_tc_q6k_case(M, 2048, 2048, false);
+    }
+    ok_q6 = ok_q6 && run_wave17_tc_q6k_case(137, 1024, 1024, true);
+    check_op(ok_fa && ok_sw && ok_q6, "wave33_prefill_v9_flash_swiglu_q6k_exact", pass, fail);
+
+    bool ok_sc = true;
+    ok_sc = ok_sc && run_w33_shortconv_b1_fixed_exact_case(1024, 3);
+    ok_sc = ok_sc && run_w33_shortconv_b1_fixed_exact_case(2048, 7);
+    check_op(ok_sc, "wave33_shortconv_b1_fixed_l3_l7_exact", pass, fail);
+}
