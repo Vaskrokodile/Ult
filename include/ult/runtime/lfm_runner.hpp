@@ -2,6 +2,7 @@
 #define ULT_RUNTIME_LFM_RUNNER_HPP
 
 #include "ult/runtime/bpe_tokenizer.hpp"
+#include "ult/runtime/conv_checkpoint.hpp"
 #include "ult/runtime/gguf_loader.hpp"
 #include "ult/runtime/kv_q8_helpers.cuh"
 #include "ult/runtime/lfm_ops_tree.cuh"
@@ -79,21 +80,32 @@ public:
     void reset_state();
 
     int32_t step_token(int32_t token_id, bool use_graph = true);
+    /* Zero-alloc single-sync BF16 logits step (writes into pinned host buffer). */
+    bool    step_token_logits_bf16(int32_t token_id, const uint16_t*& out_bf16, int& out_vocab, bool use_graph = true);
+    bool    get_logits_bf16_pinned(const uint16_t*& out_bf16, int& out_vocab);
+    /* ShortConv-checkpoint arbitrary-LCP rewind helpers (exact SWA ring-wrap invariant). */
+    size_t  conv_state_floats() const;
+    bool    can_rewind_kv_to(int target_pos) const;
+    bool    capture_conv_checkpoint(ConvCheckpoint& out) const;
+    bool    restore_conv_checkpoint(const ConvCheckpoint& ckpt);
     /* Batched M in [1..4] forward pass starting at current host_pos_.
      * When compute_logits == false, skips LM head and returns true with valid KV/conv state.
      * When compute_logits == true, computes [M, vocab_size] logits and writes argmax tokens to out_argmax. */
     bool    step_batch(const int32_t* tokens, int M, bool compute_logits, int32_t* out_argmax, bool save_conv_snap = false);
     /* Rolls back KV/conv state from a speculative verify batch of length M at base_pos to accept_k in [0..M]. */
     void    rollback_after_batch(int base_pos, int accept_k);
-    /* Chunked M=256 INT8 Tensor-Core Flash Prefill (v0.2.1). */
-    int32_t prefill(const std::vector<int32_t>& prompt_ids);
+    /* Chunked INT8 Tensor-Core Flash Prefill (v0.2.1+). Optional on_chunk_ckpt runs at non-final chunk boundaries. */
+    int32_t prefill(const std::vector<int32_t>& prompt_ids,
+                    const std::function<void(int, const ConvCheckpoint&)>& on_chunk_ckpt = nullptr);
     /* Legacy v0.2 M=4 prefill kept for paired A/B comparison in --bench-prefill. */
     int32_t prefill_m4(const std::vector<int32_t>& prompt_ids);
     int32_t prefill_token_by_token(const std::vector<int32_t>& prompt_ids);
     using TokenCallback = std::function<bool(int32_t)>;
 
     int32_t generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens, int chunk_size = 0,
-                                  const TokenCallback& on_token = nullptr);
+                                  const TokenCallback& on_token = nullptr,
+                                  void* ev_start = nullptr, void* ev_end = nullptr,
+                                  bool* out_eos_recovered = nullptr);
     /* Lossless M=4 suffix-trie speculative greedy decode with O(1) ShortConv rollback and B=1 fallback on miss. */
     int32_t generate_spec_suffix(const std::vector<int32_t>& prompt_ids, int32_t first_tok, int n_gen,
                                  std::vector<int32_t>& out_tokens, SpecStats* stats = nullptr,
@@ -117,7 +129,10 @@ public:
     const BpeTokenizer& tokenizer() const { return tok_; }
     const LfmConfig&    config() const { return cfg_; }
     int                 position() const { return host_pos_; }
+    int                 kv_hwm() const { return kv_hwm_; }
     bool                state_dirty() const { return state_dirty_; }
+    bool                cuda_error() const { return cuda_error_; }
+    bool                last_logits_valid() const { return last_d_logits_valid_; }
     double              vram_mb() const { return static_cast<double>(vram_bytes_) / (1024.0 * 1024.0); }
     double              load_ms() const { return load_ms_; }
     KvCacheType         kv_type() const { return kv_type_; }
@@ -134,9 +149,14 @@ private:
     bool launch_gemv_m4(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     bool launch_gemv_m8(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
     bool launch_gemv_m16(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int out_features, int K, int num_tokens);
+    bool capture_conv_checkpoint_impl(ConvCheckpoint& out, int pos, bool from_snap) const;
     void* upload_tensor(const std::string& name, GgmlType* out_type, bool required = true, bool repack_q6k_soa = true);
 
-    bool              state_dirty_ = false; /* True after EOS mid-batch; cleared by reset_state() */
+    bool              state_dirty_ = false; /* True after EOS mid-batch; cleared by reset_state() or exact rewind */
+    bool              cuda_error_  = false; /* Fatal CUDA API failure; cleared ONLY by cleanup()/load() */
+    bool              last_d_logits_valid_ = false; /* True iff d_logits_ reflects current host_pos_ */
+    int               kv_hwm_      = 0;     /* Monotonic high-water mark of KV slots written since reset_state() */
+    int               min_swa_kv_cap_ = 0;  /* Minimum kv_cap across active SWA ring layers (0 = no ring) */
     GgufFile     gguf_;
     BpeTokenizer tok_;
     LfmConfig    cfg_;
@@ -199,6 +219,8 @@ private:
     ops::DeviceTreeMeta*   h_tree_meta_[2]   = {nullptr, nullptr}; /* Double-buffered pinned verify staging */
     ops::DeviceCommitMeta* h_commit_meta_[2] = {nullptr, nullptr}; /* Double-buffered pinned commit staging */
     int32_t*               h_arg_pinned_     = nullptr;            /* Pinned argmax readback (eliminates WDDM staging) */
+    float*                 h_conv_stage_pinned_ = nullptr;         /* Pinned bounce buffer for ShortConv checkpoint D2H/H2D */
+    uint16_t*              h_logits_pinned_  = nullptr;            /* Pinned BF16 logits buffer (zero-alloc sampling) */
 
     /* Device pointer arrays for fused 1-launch multi-layer commit graphs */
     float**    d_conv_bx_ptrs_    = nullptr;

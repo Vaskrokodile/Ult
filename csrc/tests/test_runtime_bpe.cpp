@@ -5,6 +5,7 @@
 #include "ult/runtime/suffix_trie.hpp"
 
 #include <cstdint>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -435,6 +436,82 @@ int main(int argc, char** argv) {
     run_wave30_prefill_v8_exact_tests(g_pass, g_fail);
     extern void run_wave31_prefill_v8b_tree_ops_tests(int& pass, int& fail);
     run_wave31_prefill_v8b_tree_ops_tests(g_pass, g_fail);
+
+    /* Wave 32 (v0.2.33): Zero-alloc Sampler::sample_bf16 exact parity & Ult-Pulse v5 backoff/n1 gate */
+    {
+        auto f32_to_bf16_bits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf16_round = [&](float f) -> float {
+            const uint32_t u = static_cast<uint32_t>(f32_to_bf16_bits(f)) << 16;
+            float out = 0.0f;
+            std::memcpy(&out, &u, sizeof(out));
+            return out;
+        };
+
+        const int V = 512;
+        std::vector<uint16_t> bf(static_cast<size_t>(V));
+        std::vector<float>    fp(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) {
+            const float raw = static_cast<float>((i * 73) % 97 - 48) * 0.25f;
+            bf[static_cast<size_t>(i)] = f32_to_bf16_bits(raw);
+            fp[static_cast<size_t>(i)] = bf16_round(raw);
+        }
+        /* Plant deterministic top cluster + tie + repeated token */
+        bf[42] = f32_to_bf16_bits(8.0f);  fp[42] = bf16_round(8.0f);
+        bf[17] = f32_to_bf16_bits(7.5f);  fp[17] = bf16_round(7.5f);
+        bf[99] = f32_to_bf16_bits(7.5f);  fp[99] = bf16_round(7.5f);
+        bf[200] = f32_to_bf16_bits(6.5f); fp[200] = bf16_round(6.5f);
+        std::vector<int32_t> rec = {42, 42, 17, 200};
+
+        auto same_sample = [&](const SamplerConfig& cfg, bool use_rec) -> bool {
+            Sampler s1(cfg), s2(cfg);
+            const auto& r = use_rec ? rec : std::vector<int32_t>{};
+            return s1.sample(fp, r) == s2.sample_bf16(bf.data(), V, r);
+        };
+        SamplerConfig c_greedy; c_greedy.temperature = 0.0f;
+        SamplerConfig c_pen;    c_pen.temperature = 0.0f; c_pen.repeat_penalty = 1.25f;
+        SamplerConfig c_topk;   c_topk.temperature = 0.8f; c_topk.top_k = 16; c_topk.seed = 123;
+        SamplerConfig c_minp;   c_minp.temperature = 0.8f; c_minp.min_p = 0.05f; c_minp.seed = 456;
+        SamplerConfig c_topp;   c_topp.temperature = 0.8f; c_topp.top_p = 0.90f; c_topp.seed = 789;
+        SamplerConfig c_comb;   c_comb.temperature = 0.8f; c_comb.min_p = 0.05f; c_comb.top_p = 0.90f; c_comb.repeat_penalty = 1.15f; c_comb.seed = 999;
+
+        check(same_sample(c_greedy, false) && same_sample(c_pen, true), "w32_sampler_bf16_greedy_and_penalty_parity");
+        check(same_sample(c_topk, false) && same_sample(c_topk, true),  "w32_sampler_bf16_topk_parity");
+        check(same_sample(c_minp, false) && same_sample(c_topp, false) && same_sample(c_comb, true),
+              "w32_sampler_bf16_minp_topp_parity");
+
+        /* Ult-Pulse v5 (post-ablation): flat 8/16 M=4 miss backoff (avoids multi_branch_code overshoot) & reset on hit */
+        UltPulseOracle orc;
+        orc.update_telemetry(1, 1, 1.0);
+        orc.update_telemetry(4, 1, 1.4); /* miss #1 */
+        const bool m1 = (orc.consec_miss_m4() == 1 && orc.skip_budget() == 0);
+        orc.update_telemetry(4, 1, 1.4); /* miss #2 */
+        const bool m2 = (orc.consec_miss_m4() == 2 && orc.skip_budget() == 8);
+        orc.update_telemetry(4, 1, 1.4); /* miss #3 (stays flat 8) */
+        const bool m3 = (orc.consec_miss_m4() == 3 && orc.skip_budget() == 8);
+        orc.update_telemetry(4, 1, 1.4); /* miss #4 (stays flat 8) */
+        const bool m4 = (orc.consec_miss_m4() == 4 && orc.skip_budget() == 8);
+        orc.update_telemetry(4, 3, 1.4); /* strong hit resets */
+        const bool mr = (orc.consec_miss_m4() == 0 && orc.skip_budget() == 0);
+        check(m1 && m2 && m3 && m4 && mr, "w32_pulse_v5_flat_m4_backoff");
+
+        /* Ult-Pulse v5: peek_best_match_n ignores n=1-only bigrams while build_tree preserves n=1 expansion */
+        UltPulseOracle o_n1;
+        std::vector<int32_t> h_n1 = {77, 10};
+        for (int i = 0; i < 4; ++i) {
+            int32_t ctx1[1] = {10};
+            o_n1.harvest_transition(ctx1, 1, 500 + i);
+            o_n1.harvest_transition(ctx1, 1, 500 + i);
+            o_n1.harvest_transition(ctx1, 1, 500 + i);
+        }
+        ops::DeviceTreeMeta meta{};
+        const int peek_n = o_n1.peek_best_match_n(h_n1);
+        const int n_built = o_n1.build_tree(h_n1, 10, 2, 16, 15, meta, nullptr, nullptr);
+        check(peek_n == 0 && n_built > 1, "w32_pulse_v5_peek_no_n1_inflate");
+    }
 
     std::printf("========================================\n");
     std::printf("ult_runtime_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

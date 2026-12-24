@@ -1,4 +1,5 @@
 #include "ult/runtime/kv_q8_helpers.cuh"
+#include "ult/server/conv_ckpt_ring.hpp"
 #include "ult/server/decode_mode.hpp"
 #include "ult/server/http_server.hpp"
 #include "ult/server/json_lite.hpp"
@@ -91,6 +92,47 @@ int main() {
           !ult::runtime::parse_kv_cache_type("q4_0", kvt) &&
           !ult::runtime::parse_kv_cache_type("", kvt),
           "kv_cache_type_parse_and_name");
+
+    /* 7. Wave 32 ConvCheckpointRing sorted dedup, truncate, rewind, and gap-preserving kCap eviction */
+    {
+        ConvCheckpointRing ring;
+        auto mk = [](int p, float v) {
+            ult::runtime::ConvCheckpoint c;
+            c.pos = p;
+            c.state = {v};
+            return c;
+        };
+        ring.push_or_replace(mk(0, 0.0f)); /* ignored (pos <= 0) */
+        ring.push_or_replace(mk(2048, 2.0f));
+        ring.push_or_replace(mk(512, 0.5f));
+        ring.push_or_replace(mk(1024, 1.0f));
+        ring.push_or_replace(mk(1024, 1.5f)); /* replace in place */
+        bool sorted_dedup = (ring.entries.size() == 3 &&
+                             ring.entries[0].pos == 512 &&
+                             ring.entries[1].pos == 1024 && ring.entries[1].state[0] == 1.5f &&
+                             ring.entries[2].pos == 2048);
+        check(sorted_dedup, "conv_ckpt_ring_sorted_dedup");
+
+        const auto* b1 = ring.find_best_if(1500, [](int p) { return p >= 512; });
+        const auto* b2 = ring.find_best_if(1500, [](int p) { return p <= 600; });
+        const auto* b3 = ring.find_best_if(400,  [](int) { return true; });
+        check(b1 && b1->pos == 1024 && b2 && b2->pos == 512 && b3 == nullptr, "conv_ckpt_ring_find_best_if");
+
+        ring.truncate_after(1024);
+        check(ring.entries.size() == 2 && ring.entries.back().pos == 1024, "conv_ckpt_ring_truncate_after");
+
+        ring.clear();
+        for (int i = 1; i <= static_cast<int>(ConvCheckpointRing::kCap) + 10; ++i) {
+            ring.push_or_replace(mk(i * 100, static_cast<float>(i)));
+        }
+        bool cap_ok = (ring.entries.size() == ConvCheckpointRing::kCap &&
+                       ring.entries.front().pos == 100 &&
+                       ring.entries.back().pos == (static_cast<int>(ConvCheckpointRing::kCap) + 10) * 100);
+        for (size_t i = 1; i < ring.entries.size(); ++i) {
+            if (ring.entries[i].pos <= ring.entries[i - 1].pos) cap_ok = false;
+        }
+        check(cap_ok, "conv_ckpt_ring_kcap_eviction");
+    }
 
     std::printf("========================================\n");
     std::printf("ult_server_tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

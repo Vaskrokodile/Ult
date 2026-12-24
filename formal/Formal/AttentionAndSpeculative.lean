@@ -797,4 +797,46 @@ theorem q8_wave25_smem_occupancy_sm86 :
     2 * (tree128_q_q8 + union_smem + 512) ≤ 49152 := by
   decide
 
+/-! === Wave 32 (v0.2.33) SWA Ring-Wrap Rewind IFF & Ult-Pulse v5 Backoff Proofs === -/
+
+/-- Wave 32: Exact necessary-and-sufficient SWA ring-wrap rewind invariant.
+    After speculative/async writes up to high-water mark `hwm`, rewinding to `r ≤ hwm`
+    preserves every live prior KV slot `t ∈ [max(0, r + 1 - swaWindow), r)` modulo `kvCap`
+    against clobbering by any future/overwritten slot `u ∈ [r, hwm)` iff
+    `hwm ≤ ((r + 1) - swaWindow) + kvCap`. -/
+theorem swa_ring_rewind_no_clobber_iff
+    (r hwm swaWindow kvCap : Nat)
+    (hr_pos : 0 < r) (_hr_le : r ≤ hwm)
+    (hswa : 2 ≤ swaWindow) (hcap : swaWindow < kvCap) :
+    let t_min := (r + 1) - swaWindow
+    (∀ t u, t_min ≤ t → t < r → r ≤ u → u < hwm → t % kvCap ≠ u % kvCap) ↔
+    hwm ≤ t_min + kvCap := by
+  intro t_min
+  constructor
+  · intro hno
+    by_cases hle : hwm ≤ t_min + kvCap
+    · exact hle
+    · have hgt : t_min + kvCap < hwm := by omega
+      have ht_lt : t_min < r := by omega
+      have hu_lt : t_min + kvCap < hwm := hgt
+      have hu_ge : r ≤ t_min + kvCap := by omega
+      have hne := hno t_min (t_min + kvCap) (Nat.le_refl _) ht_lt hu_ge hu_lt
+      have hmod : (t_min + kvCap) % kvCap = t_min % kvCap := Nat.add_mod_right t_min kvCap
+      exact absurd hmod.symm hne
+  · intro hle t u ht1 ht2 hu1 hu2
+    exact mod_ne_of_lt_diff (by omega) (by omega)
+
+/-- Wave 32: Ping-pong CUDA event slot isolation for GPU-event-normalized `B=1` telemetry:
+    choosing `b1Slot = if hasPrev then prevSlot ^^^ 1 else 0` guarantees `b1Slot < 2` and
+    `b1Slot ≠ prevSlot` whenever a prior verify step has an unread `ev_step_end_[prevSlot]`. -/
+theorem pulse_v5_b1_event_slot_disjoint (prevSlot : Nat) (hasPrev : Bool) (hp : prevSlot < 2) :
+    let b1Slot := if hasPrev then prevSlot ^^^ 1 else 0
+    b1Slot < 2 ∧ (hasPrev = true → b1Slot ≠ prevSlot) := by
+  cases hasPrev
+  · simp
+  · by_cases h0 : prevSlot = 0
+    · subst h0; decide
+    · have h1 : prevSlot = 1 := by omega
+      subst h1; decide
+
 end Ult.Formal.AttentionAndSpeculative

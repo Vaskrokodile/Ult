@@ -27,13 +27,26 @@ public:
 
     /* Sample next token from vocab_size FP32 logits; recent_tokens may be empty. */
     int32_t sample(const std::vector<float>& logits, const std::vector<int32_t>& recent_tokens);
+    /* Zero-alloc sample next token directly from BF16 logits pointer (no FP32 conversion alloc). */
+    int32_t sample_bf16(const uint16_t* logits_bf16, int vocab, const std::vector<int32_t>& recent_tokens);
 
 private:
+    struct Cand {
+        float   logit = 0.0f;
+        int32_t id    = 0;
+    };
+
+    template <typename FetchFn>
+    int32_t sample_impl(int vocab, FetchFn&& fetch, const std::vector<int32_t>& recent_tokens);
+
     uint64_t next_u64();
     float    next_f32_01();
 
-    SamplerConfig cfg_;
-    uint64_t s_[4] = {};
+    SamplerConfig      cfg_;
+    uint64_t           s_[4] = {};
+    std::vector<Cand>  cand_buf_;
+    std::vector<float> prob_buf_;
+    std::vector<uint8_t> pen_cnt_buf_;
 };
 
 } /* namespace ult::runtime */

@@ -153,12 +153,18 @@ void LfmRunner::cleanup() {
         if (h_tree_meta_[s])   { cudaFreeHost(h_tree_meta_[s]);   h_tree_meta_[s]   = nullptr; }
         if (h_commit_meta_[s]) { cudaFreeHost(h_commit_meta_[s]); h_commit_meta_[s] = nullptr; }
     }
-    if (h_arg_pinned_) { cudaFreeHost(h_arg_pinned_); h_arg_pinned_ = nullptr; }
+    if (h_arg_pinned_)        { cudaFreeHost(h_arg_pinned_);        h_arg_pinned_        = nullptr; }
+    if (h_conv_stage_pinned_) { cudaFreeHost(h_conv_stage_pinned_); h_conv_stage_pinned_ = nullptr; }
+    if (h_logits_pinned_)     { cudaFreeHost(h_logits_pinned_);     h_logits_pinned_     = nullptr; }
     layers_.clear();
     if (stream_) { cudaStreamDestroy(static_cast<cudaStream_t>(stream_)); stream_ = nullptr; }
     host_pos_ = 0;
+    kv_hwm_ = 0;
+    min_swa_kv_cap_ = 0;
     vram_bytes_ = 0;
     state_dirty_ = false;
+    cuda_error_ = false;
+    last_d_logits_valid_ = false;
 }
 
 LfmRunner::~LfmRunner() {
@@ -319,6 +325,11 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
             lw.wgate  = upload_tensor(pfx + "attn_gate.weight", &lw.wgate_t, false, true);
             compute_swa_kv_ring(max_ctx_, lw.is_swa ? cfg_.sliding_window : 0, prefill_chunk_cap_, kMaxTree,
                                 lw.kv_cap, lw.kv_ring_mask);
+            if (lw.is_swa && lw.kv_ring_mask != 0) {
+                if (min_swa_kv_cap_ == 0 || lw.kv_cap < min_swa_kv_cap_) {
+                    min_swa_kv_cap_ = lw.kv_cap;
+                }
+            }
             max_n_kv = std::max(max_n_kv, n_kv);
             if (kv_type_ == KvCacheType::Q8_0) {
                 const size_t q8_bytes = static_cast<size_t>(lw.kv_cap) * static_cast<size_t>(n_kv) *
@@ -450,6 +461,11 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
         return false;
     }
     std::memset(h_arg_pinned_, 0, static_cast<size_t>(kMaxTree) * sizeof(int32_t));
+    if (cudaHostAlloc(&h_logits_pinned_, static_cast<size_t>(cfg_.vocab_size) * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
+        std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for h_logits_pinned_\n");
+        return false;
+    }
+    std::memset(h_logits_pinned_, 0, static_cast<size_t>(cfg_.vocab_size) * sizeof(uint16_t));
 
     /* Build compact device pointer tables for 1-launch multi-layer commit graphs. */
     std::vector<float*>    h_conv_bx, h_conv_state, h_conv_snap;
@@ -480,6 +496,14 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
     }
     n_conv_layers_ = static_cast<int>(h_conv_bx.size());
     n_attn_layers_ = static_cast<int>(h_k_ptrs.size());
+    const size_t conv_floats = conv_state_floats();
+    if (conv_floats > 0) {
+        if (cudaHostAlloc(&h_conv_stage_pinned_, conv_floats * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            std::fprintf(stderr, "[LfmRunner] cudaHostAlloc failed for h_conv_stage_pinned_\n");
+            return false;
+        }
+        std::memset(h_conv_stage_pinned_, 0, conv_floats * sizeof(float));
+    }
     if (n_conv_layers_ > 0) {
         const size_t cb = static_cast<size_t>(n_conv_layers_) * sizeof(float*);
         d_conv_bx_ptrs_    = static_cast<float**>(alloc_zero(cb));
@@ -576,7 +600,9 @@ bool LfmRunner::load(const std::string& gguf_path, int max_ctx, KvCacheType kv_t
 void LfmRunner::reset_state() {
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     host_pos_ = 0;
+    kv_hwm_ = 0;
     state_dirty_ = false;
+    last_d_logits_valid_ = false;
     cudaMemsetAsync(d_pos_, 0, sizeof(int32_t), st);
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& lw = layers_[l];
@@ -585,7 +611,88 @@ void LfmRunner::reset_state() {
             cudaMemsetAsync(lw.conv_state, 0, sb, st);
         }
     }
-    cudaStreamSynchronize(st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
+        state_dirty_ = true;
+    }
+}
+
+size_t LfmRunner::conv_state_floats() const {
+    if (n_conv_layers_ <= 0 || cfg_.conv_l_cache <= 1 || cfg_.n_embd <= 0) return 0;
+    return static_cast<size_t>(n_conv_layers_) * static_cast<size_t>(cfg_.conv_l_cache - 1) * static_cast<size_t>(cfg_.n_embd);
+}
+
+bool LfmRunner::can_rewind_kv_to(int target_pos) const {
+    if (cuda_error_ || target_pos < 0 || target_pos > host_pos_) return false;
+    if (target_pos == 0 || min_swa_kv_cap_ <= 0 || cfg_.sliding_window <= 1) return true;
+    const int t_min = std::max(0, target_pos + 1 - cfg_.sliding_window);
+    return kv_hwm_ <= t_min + min_swa_kv_cap_;
+}
+
+bool LfmRunner::capture_conv_checkpoint_impl(ConvCheckpoint& out, int pos, bool from_snap) const {
+    if (cuda_error_) return false;
+    out.pos = pos;
+    const size_t total = conv_state_floats();
+    if (total == 0) {
+        out.state.clear();
+        return true;
+    }
+    if (!h_conv_stage_pinned_) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const size_t layer_floats = static_cast<size_t>(cfg_.conv_l_cache - 1) * static_cast<size_t>(cfg_.n_embd);
+    const size_t layer_bytes  = layer_floats * sizeof(float);
+    size_t off = 0;
+    for (const auto& lw : layers_) {
+        if (lw.is_attn) continue;
+        const float* src = from_snap ? lw.conv_snap : lw.conv_state;
+        if (!src) return false;
+        if (cudaMemcpyAsync(h_conv_stage_pinned_ + off, src, layer_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            return false;
+        }
+        off += layer_floats;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    out.state.assign(h_conv_stage_pinned_, h_conv_stage_pinned_ + total);
+    return true;
+}
+
+bool LfmRunner::capture_conv_checkpoint(ConvCheckpoint& out) const {
+    if (state_dirty_) return false;
+    return capture_conv_checkpoint_impl(out, host_pos_, false);
+}
+
+bool LfmRunner::restore_conv_checkpoint(const ConvCheckpoint& ckpt) {
+    const size_t total = conv_state_floats();
+    if (!can_rewind_kv_to(ckpt.pos) || ckpt.state.size() != total) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    if (total > 0) {
+        if (!h_conv_stage_pinned_) return false;
+        std::memcpy(h_conv_stage_pinned_, ckpt.state.data(), total * sizeof(float));
+        const size_t layer_floats = static_cast<size_t>(cfg_.conv_l_cache - 1) * static_cast<size_t>(cfg_.n_embd);
+        const size_t layer_bytes  = layer_floats * sizeof(float);
+        size_t off = 0;
+        for (auto& lw : layers_) {
+            if (lw.is_attn) continue;
+            if (!lw.conv_state) return false;
+            if (cudaMemcpyAsync(lw.conv_state, h_conv_stage_pinned_ + off, layer_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                cuda_error_ = true;
+                state_dirty_ = true;
+                return false;
+            }
+            off += layer_floats;
+        }
+    }
+    h_arg_pinned_[0] = static_cast<int32_t>(ckpt.pos);
+    if (cudaMemcpyAsync(d_pos_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
+        state_dirty_ = true;
+        return false;
+    }
+    host_pos_ = ckpt.pos;
+    state_dirty_ = false;
+    last_d_logits_valid_ = false;
+    return true;
 }
 
 bool LfmRunner::launch_gemv(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int K) {
@@ -851,41 +958,103 @@ bool LfmRunner::build_decode_graph() {
 }
 
 int32_t LfmRunner::step_token(int32_t token_id, bool use_graph) {
-    if (state_dirty_) return cfg_.eos_id;
+    if (state_dirty_ || cuda_error_) return cfg_.eos_id;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
     if (host_pos_ >= max_ctx_ - 1) return cfg_.eos_id;
-    if (cudaMemcpyAsync(d_tok_in_, &token_id, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+    h_arg_pinned_[0] = token_id;
+    if (cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        cuda_error_ = true;
         state_dirty_ = true;
         return cfg_.eos_id;
     }
     if (use_graph && gexec_) {
         if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st) != cudaSuccess) {
+            cuda_error_ = true;
             state_dirty_ = true;
             return cfg_.eos_id;
         }
     } else {
         if (!record_decode_ops(false)) {
+            cuda_error_ = true;
             state_dirty_ = true;
             return cfg_.eos_id;
         }
     }
-    int32_t next_tok = 0;
-    if (cudaMemcpyAsync(&next_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-        state_dirty_ = true;
-        return cfg_.eos_id;
-    }
-    if (cudaStreamSynchronize(st) != cudaSuccess) {
+    if (cudaMemcpyAsync(h_arg_pinned_, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
         state_dirty_ = true;
         return cfg_.eos_id;
     }
     ++host_pos_;
-    return next_tok;
+    kv_hwm_ = std::max(kv_hwm_, host_pos_);
+    last_d_logits_valid_ = true;
+    return h_arg_pinned_[0];
+}
+
+bool LfmRunner::step_token_logits_bf16(int32_t token_id, const uint16_t*& out_bf16, int& out_vocab, bool use_graph) {
+    out_bf16 = nullptr;
+    out_vocab = 0;
+    if (state_dirty_ || cuda_error_ || !h_logits_pinned_ || !d_logits_) return false;
+    if (host_pos_ >= max_ctx_ - 1) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    h_arg_pinned_[0] = token_id;
+    if (cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        cuda_error_ = true;
+        state_dirty_ = true;
+        return false;
+    }
+    if (use_graph && gexec_) {
+        if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_), st) != cudaSuccess) {
+            cuda_error_ = true;
+            state_dirty_ = true;
+            return false;
+        }
+    } else {
+        if (!record_decode_ops(false)) {
+            cuda_error_ = true;
+            state_dirty_ = true;
+            return false;
+        }
+    }
+    const size_t nbytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(uint16_t);
+    if (cudaMemcpyAsync(h_logits_pinned_, d_logits_, nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
+        state_dirty_ = true;
+        return false;
+    }
+    ++host_pos_;
+    kv_hwm_ = std::max(kv_hwm_, host_pos_);
+    last_d_logits_valid_ = true;
+    out_bf16 = h_logits_pinned_;
+    out_vocab = cfg_.vocab_size;
+    return true;
+}
+
+bool LfmRunner::get_logits_bf16_pinned(const uint16_t*& out_bf16, int& out_vocab) {
+    out_bf16 = nullptr;
+    out_vocab = 0;
+    if (cuda_error_ || !last_d_logits_valid_ || !h_logits_pinned_ || !d_logits_) return false;
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    const size_t nbytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(uint16_t);
+    if (cudaMemcpyAsync(h_logits_pinned_, d_logits_, nbytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
+        state_dirty_ = true;
+        return false;
+    }
+    out_bf16 = h_logits_pinned_;
+    out_vocab = cfg_.vocab_size;
+    return true;
 }
 
 int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vector<int32_t>& out_tokens,
-                                         int chunk_size, const TokenCallback& on_token) {
+                                         int chunk_size, const TokenCallback& on_token,
+                                         void* ev_start, void* ev_end, bool* out_eos_recovered) {
     out_tokens.clear();
-    if (state_dirty_) return cfg_.eos_id;
+    if (out_eos_recovered) *out_eos_recovered = false;
+    if (state_dirty_ || cuda_error_) return cfg_.eos_id;
     if (n_gen <= 0) return first_tok;
     if (!gexec_chain_) {
         int32_t tok = first_tok;
@@ -898,58 +1067,108 @@ int32_t LfmRunner::generate_greedy_async(int32_t first_tok, int n_gen, std::vect
         return tok;
     }
 
+    last_d_logits_valid_ = false;
     cudaStream_t st = static_cast<cudaStream_t>(stream_);
-    if (cudaMemcpyAsync(d_tok_in_, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+    h_arg_pinned_[0] = first_tok;
+    if (cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        cuda_error_ = true;
         state_dirty_ = true;
         return cfg_.eos_id;
     }
 
     const int eff_chunk = (chunk_size > 0) ? std::min(chunk_size, kGenRingCap) : std::min(n_gen, kGenRingCap);
-    std::vector<int32_t> h_ring(static_cast<size_t>(eff_chunk));
+    std::vector<int32_t> h_ring;
+    if (eff_chunk > kMaxTree) h_ring.resize(static_cast<size_t>(eff_chunk));
     out_tokens.reserve(static_cast<size_t>(n_gen));
 
+    const bool can_snap_conv = (chunk_size > 0 && n_conv_layers_ > 0 && cfg_.conv_l_cache > 1 &&
+                                d_conv_snap_ptrs_ && d_conv_state_ptrs_);
+    bool timed_once = false;
     int32_t cur_tok = first_tok;
     int produced = 0;
     while (produced < n_gen && host_pos_ < max_ctx_ - 1) {
         const int batch = std::min({eff_chunk, n_gen - produced, max_ctx_ - 1 - host_pos_});
+        const int batch_base_pos = host_pos_;
+        const int32_t batch_first_tok = cur_tok;
+        const bool did_conv_snap = (can_snap_conv && batch > 1);
+        if (did_conv_snap) {
+            ops::launch_copy_conv_state_all(d_conv_state_ptrs_, d_conv_snap_ptrs_,
+                                            n_conv_layers_, cfg_.n_embd, cfg_.conv_l_cache - 1, st);
+        }
         if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess) {
+            cuda_error_ = true;
             state_dirty_ = true;
             return cfg_.eos_id;
         }
+        const bool record_ev = (!timed_once && ev_start != nullptr && ev_end != nullptr);
+        if (record_ev) {
+            cudaEventRecord(static_cast<cudaEvent_t>(ev_start), st);
+        }
         for (int i = 0; i < batch; ++i) {
             if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) != cudaSuccess) {
+                cuda_error_ = true;
                 state_dirty_ = true;
                 return cfg_.eos_id;
             }
         }
-        if (cudaMemcpyAsync(h_ring.data(), d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-            state_dirty_ = true;
-            return cfg_.eos_id;
+        if (record_ev) {
+            cudaEventRecord(static_cast<cudaEvent_t>(ev_end), st);
+            timed_once = true;
         }
-        if (cudaStreamSynchronize(st) != cudaSuccess) {
+        int32_t* read_dst = (batch <= kMaxTree && h_arg_pinned_) ? h_arg_pinned_ : h_ring.data();
+        if (cudaMemcpyAsync(read_dst, d_gen_ring_, static_cast<size_t>(batch) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            cuda_error_ = true;
             state_dirty_ = true;
             return cfg_.eos_id;
         }
         host_pos_ += batch;
+        kv_hwm_ = std::max(kv_hwm_, host_pos_);
 
         bool hit_eos = false;
         bool aborted = false;
+        int early_k = batch;
         for (int i = 0; i < batch; ++i) {
             const int32_t emitted = cur_tok;
             out_tokens.push_back(emitted);
-            cur_tok = h_ring[static_cast<size_t>(i)];
+            cur_tok = read_dst[i];
             ++produced;
             if (on_token && !on_token(emitted)) {
-                if (i + 1 < batch) state_dirty_ = true;
+                if (i + 1 < batch) early_k = i + 1;
                 aborted = true;
                 break;
             }
             if (chunk_size > 0 && cur_tok == cfg_.eos_id) {
-                /* GPU already stepped full `batch` tokens; require reset_state() before reuse. */
-                if (i + 1 < batch) state_dirty_ = true;
+                if (i + 1 < batch) early_k = i + 1;
                 hit_eos = true;
                 break;
+            }
+        }
+        if ((hit_eos || aborted) && early_k < batch) {
+            if (did_conv_snap && can_rewind_kv_to(batch_base_pos)) {
+                ops::launch_copy_conv_state_all(d_conv_snap_ptrs_, d_conv_state_ptrs_,
+                                                n_conv_layers_, cfg_.n_embd, cfg_.conv_l_cache - 1, st);
+                h_arg_pinned_[0] = static_cast<int32_t>(batch_base_pos);
+                bool ok = (cudaMemcpyAsync(d_pos_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
+                if (ok) {
+                    h_arg_pinned_[0] = batch_first_tok;
+                    ok = (cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+                          cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) == cudaSuccess);
+                }
+                for (int r = 0; ok && r < early_k; ++r) {
+                    ok = (cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) == cudaSuccess);
+                }
+                if (ok && cudaStreamSynchronize(st) == cudaSuccess) {
+                    host_pos_ = batch_base_pos + early_k;
+                    state_dirty_ = false;
+                    if (out_eos_recovered) *out_eos_recovered = true;
+                } else {
+                    cuda_error_ = true;
+                    state_dirty_ = true;
+                }
+            } else {
+                state_dirty_ = true;
             }
         }
         if (hit_eos || aborted) break;
@@ -1144,9 +1363,17 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
     }
 
     host_pos_ = base_pos + M;
+    kv_hwm_ = std::max(kv_hwm_, host_pos_);
+    last_d_logits_valid_ = false;
     const int32_t new_pos = host_pos_;
-    if (cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        cuda_error_ = true;
+        return false;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
+        return false;
+    }
     return true;
 }
 
@@ -1578,9 +1805,10 @@ bool LfmRunner::build_tree_verify_graphs() {
     return capture_commit(true, graph_commit_conv_kv_, gexec_commit_conv_kv_);
 }
 
-int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
+int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids,
+                           const std::function<void(int, const ConvCheckpoint&)>& on_chunk_ckpt) {
     if (prompt_ids.empty()) return cfg_.bos_id;
-    if (state_dirty_) return cfg_.eos_id;
+    if (state_dirty_ || cuda_error_) return cfg_.eos_id;
     const int n = static_cast<int>(prompt_ids.size());
     if (n <= 4 || host_pos_ + n > max_ctx_ || (cfg_.head_dim != 64 && cfg_.head_dim != 128)) {
         return prefill_m4(prompt_ids);
@@ -1601,25 +1829,41 @@ int32_t LfmRunner::prefill(const std::vector<int32_t>& prompt_ids) {
             if (idx == 0) {
                 return prefill_m4(prompt_ids);
             }
+            kv_hwm_ = std::max(kv_hwm_, base0 + idx + chunk);
+            cuda_error_ = true;
             state_dirty_ = true;
+            last_d_logits_valid_ = false;
             return cfg_.eos_id;
         }
         conv_in_snap = !conv_in_snap;
+        kv_hwm_ = std::max(kv_hwm_, base0 + idx + chunk);
+        if (on_chunk_ckpt && !is_last) {
+            ConvCheckpoint ck;
+            if (capture_conv_checkpoint_impl(ck, base0 + idx + chunk, conv_in_snap)) {
+                on_chunk_ckpt(ck.pos, ck);
+            }
+        }
     }
     if (conv_in_snap && n_conv_layers_ > 0 && cfg_.conv_l_cache > 1 && d_conv_snap_ptrs_ && d_conv_state_ptrs_) {
         ops::launch_copy_conv_state_all(d_conv_snap_ptrs_, d_conv_state_ptrs_, n_conv_layers_, cfg_.n_embd,
                                         cfg_.conv_l_cache - 1, st);
     }
     host_pos_ = base0 + n;
+    kv_hwm_ = std::max(kv_hwm_, host_pos_);
     const int32_t new_pos = host_pos_;
     if (cudaMemcpyAsync(d_pos_, &new_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        cuda_error_ = true;
         state_dirty_ = true;
+        last_d_logits_valid_ = false;
         return cfg_.eos_id;
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) {
+        cuda_error_ = true;
         state_dirty_ = true;
+        last_d_logits_valid_ = false;
         return cfg_.eos_id;
     }
+    last_d_logits_valid_ = true;
     return last_tok;
 }
 
@@ -1857,74 +2101,101 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
             oracle.index_last(history);
             /* Zero-sync burst fallback runs on the same stream st, so CUDA stream ordering
              * guarantees any prior pending commit graph completes BEFORE gexec_chain_/gexec_.
-             * Wave 11 (Bug D fix): cap burst at 4 so LFM3 multi-branch prompts re-probe quickly. */
+             * Wave 32 (Pulse v5): exact skip_budget cap (no forced 4-tok overshoot) + GPU-event B=1 timing. */
             if (bandit_w == 1 && oracle.in_skip_cooldown() && gexec_chain_ != nullptr && rem_gen > 1 && rem_ctx > 1) {
-                const int burst = std::min({8, std::max(4, oracle.skip_budget()), rem_gen, rem_ctx});
-                std::vector<int32_t> burst_ids;
-                const auto sb0 = std::chrono::steady_clock::now();
-                const int32_t after = generate_greedy_async(cur_tok, burst, burst_ids, burst);
-                const auto sb1 = std::chrono::steady_clock::now();
-                if (!state_dirty_) {
-                    flush_prev_telemetry();
-                    pending_commit_sync = false;
-                }
-                const int emitted_b = static_cast<int>(burst_ids.size());
-                if (stats) stats->fallback_steps += emitted_b;
-                bool hit_eos = false;
-                bool aborted = false;
-                for (int i = 0; i < emitted_b; ++i) {
-                    const int32_t tk = burst_ids[static_cast<size_t>(i)];
-                    if (i > 0) {
-                        harvest_ctx_tail(tk);
-                        history.push_back(tk);
-                        oracle.index_last(history);
+                const int max_burst = (oracle.consec_miss_m4() >= 4) ? 16 : 8;
+                const int burst = std::min({max_burst, oracle.skip_budget(), rem_gen, rem_ctx});
+                if (burst > 1) {
+                    const int b1_slot = has_prev_verify ? (prev_slot ^ 1) : 0;
+                    std::vector<int32_t> burst_ids;
+                    const int32_t after = generate_greedy_async(
+                        cur_tok, burst, burst_ids, burst, nullptr,
+                        ev_step_start_[b1_slot], ev_step_end_[b1_slot], nullptr);
+                    if (!state_dirty_) {
+                        flush_prev_telemetry();
+                        pending_commit_sync = false;
                     }
-                    out_tokens.push_back(tk);
-                    ++produced;
-                    if (on_token && !on_token(tk)) {
-                        if (i + 1 < emitted_b) state_dirty_ = true;
-                        aborted = true;
-                        break;
+                    const int emitted_b = static_cast<int>(burst_ids.size());
+                    if (stats) stats->fallback_steps += emitted_b;
+                    bool hit_eos = false;
+                    bool aborted = false;
+                    for (int i = 0; i < emitted_b; ++i) {
+                        const int32_t tk = burst_ids[static_cast<size_t>(i)];
+                        if (i > 0) {
+                            harvest_ctx_tail(tk);
+                            history.push_back(tk);
+                            oracle.index_last(history);
+                        }
+                        out_tokens.push_back(tk);
+                        ++produced;
+                        if (on_token && !on_token(tk)) {
+                            if (i + 1 < emitted_b) state_dirty_ = true;
+                            aborted = true;
+                            break;
+                        }
                     }
+                    if (!aborted && emitted_b > 0 && after != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(after);
+                    float b1_ms = 0.0f;
+                    if (!cuda_error_ && emitted_b > 0 &&
+                        cudaEventElapsedTime(&b1_ms,
+                                             static_cast<cudaEvent_t>(ev_step_start_[b1_slot]),
+                                             static_cast<cudaEvent_t>(ev_step_end_[b1_slot])) == cudaSuccess &&
+                        b1_ms > 0.0f) {
+                        oracle.update_telemetry(1, 1, static_cast<double>(b1_ms) / static_cast<double>(burst), emitted_b);
+                    }
+                    cur_tok = after;
+                    if (cur_tok == cfg_.eos_id || state_dirty_) hit_eos = true;
+                    if (hit_eos || aborted) break;
+                    continue;
                 }
-                if (!aborted && emitted_b > 0 && after != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(after);
-                const double bms = std::chrono::duration<double, std::milli>(sb1 - sb0).count();
-                if (emitted_b > 0) oracle.update_telemetry(1, 1, bms / static_cast<double>(emitted_b), emitted_b);
-                cur_tok = after;
-                if (cur_tok == cfg_.eos_id || state_dirty_) hit_eos = true;
-                if (hit_eos || aborted) break;
-                continue;
             }
-            const auto sb0 = std::chrono::steady_clock::now();
             out_tokens.push_back(cur_tok);
             ++produced;
             if (stats) ++stats->fallback_steps;
             if (on_token && !on_token(cur_tok)) break;
-            if (gexec_chain_ && !state_dirty_ && host_pos_ < max_ctx_ - 1) {
-                /* Wave 11: Pinned scalar + no-logits gexec_chain_ single-token B=1 fallback! */
+            double b1_step_ms = 0.0;
+            if (gexec_chain_ && !state_dirty_ && !cuda_error_ && host_pos_ < max_ctx_ - 1) {
+                /* Wave 32: Pinned scalar + GPU-event-timed gexec_chain_ single-token B=1 fallback! */
+                const int b1_slot = has_prev_verify ? (prev_slot ^ 1) : 0;
                 h_arg_pinned_[0] = cur_tok;
                 if (cudaMemsetAsync(d_gen_idx_, 0, sizeof(int32_t), st) != cudaSuccess ||
                     cudaMemcpyAsync(d_tok_in_, h_arg_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaEventRecord(static_cast<cudaEvent_t>(ev_step_start_[b1_slot]), st) != cudaSuccess ||
                     cudaGraphLaunch(static_cast<cudaGraphExec_t>(gexec_chain_), st) != cudaSuccess ||
+                    cudaEventRecord(static_cast<cudaEvent_t>(ev_step_end_[b1_slot]), st) != cudaSuccess ||
                     cudaMemcpyAsync(h_arg_pinned_, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                     cudaStreamSynchronize(st) != cudaSuccess) {
+                    cuda_error_ = true;
                     state_dirty_ = true;
                     break;
                 }
                 ++host_pos_;
+                kv_hwm_ = std::max(kv_hwm_, host_pos_);
+                last_d_logits_valid_ = false;
                 cur_tok = h_arg_pinned_[0];
-            } else {
-                cur_tok = step_token(cur_tok, true);
-            }
-            const auto sb1 = std::chrono::steady_clock::now();
-            if (!state_dirty_) {
                 flush_prev_telemetry();
                 pending_commit_sync = false;
+                float ev_ms = 0.0f;
+                if (cudaEventElapsedTime(&ev_ms,
+                                         static_cast<cudaEvent_t>(ev_step_start_[b1_slot]),
+                                         static_cast<cudaEvent_t>(ev_step_end_[b1_slot])) == cudaSuccess &&
+                    ev_ms > 0.0f) {
+                    b1_step_ms = static_cast<double>(ev_ms);
+                }
             } else {
-                break;
+                const auto sb0 = std::chrono::steady_clock::now();
+                cur_tok = step_token(cur_tok, true);
+                const auto sb1 = std::chrono::steady_clock::now();
+                b1_step_ms = std::chrono::duration<double, std::milli>(sb1 - sb0).count();
+                if (!state_dirty_) {
+                    flush_prev_telemetry();
+                    pending_commit_sync = false;
+                } else {
+                    break;
+                }
             }
             if (cur_tok != cfg_.eos_id && !state_dirty_) harvest_ctx_tail(cur_tok);
-            oracle.update_telemetry(1, 1, std::chrono::duration<double, std::milli>(sb1 - sb0).count());
+            if (b1_step_ms > 0.0) oracle.update_telemetry(1, 1, b1_step_ms);
             if (cur_tok == cfg_.eos_id) break;
             continue;
         }
@@ -1963,7 +2234,9 @@ int32_t LfmRunner::generate_spec_pulse(const std::vector<int32_t>& prompt_ids, i
         /* Overlap root automaton indexing with GPU tree verify execution! */
         oracle.index_last(history);
         /* SYNC #1 — the ONLY host-device sync per verify step! */
-        if (cudaStreamSynchronize(st) != cudaSuccess) { state_dirty_ = true; return cfg_.eos_id; }
+        if (cudaStreamSynchronize(st) != cudaSuccess) { cuda_error_ = true; state_dirty_ = true; return cfg_.eos_id; }
+        kv_hwm_ = std::max(kv_hwm_, base_pos + graph_m);
+        last_d_logits_valid_ = false;
 
         /* Prior step's ev_step_end_[prev_slot] is provably complete now; update bandit telemetry cleanly. */
         flush_prev_telemetry();
@@ -2095,14 +2368,14 @@ int32_t LfmRunner::generate_sampled(int32_t first_tok, int n_gen, const SamplerC
     }
     Sampler sampler(scfg);
     std::vector<int32_t> recent = prompt_history;
-    std::vector<float> logits;
     int32_t cur = first_tok;
     for (int i = 0; i < n_gen && host_pos_ < max_ctx_ - 1; ++i) {
         out_tokens.push_back(cur);
         recent.push_back(cur);
-        step_token(cur, true);
-        if (!get_logits_f32(logits)) break;
-        cur = sampler.sample(logits, recent);
+        const uint16_t* bf16_logits = nullptr;
+        int vocab = 0;
+        if (!step_token_logits_bf16(cur, bf16_logits, vocab, true)) break;
+        cur = sampler.sample_bf16(bf16_logits, vocab, recent);
         if (cur == cfg_.eos_id) break;
     }
     return cur;
@@ -2119,10 +2392,22 @@ std::string LfmRunner::decode_token_bytes(int32_t id) const {
 }
 
 bool LfmRunner::get_logits_f32(std::vector<float>& out) {
-    std::vector<uint16_t> h(static_cast<size_t>(cfg_.vocab_size));
-    if (cudaMemcpy(h.data(), d_logits_, h.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    out.resize(h.size());
-    for (size_t i = 0; i < h.size(); ++i) out[i] = bf16_to_f32_host(h[i]);
+    const uint16_t* bf16_ptr = nullptr;
+    int vocab = 0;
+    if (!get_logits_bf16_pinned(bf16_ptr, vocab)) {
+        if (cuda_error_ || !d_logits_ || !h_logits_pinned_) return false;
+        cudaStream_t st = static_cast<cudaStream_t>(stream_);
+        if (cudaMemcpyAsync(h_logits_pinned_, d_logits_, static_cast<size_t>(cfg_.vocab_size) * 2,
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            cuda_error_ = true;
+            return false;
+        }
+        bf16_ptr = h_logits_pinned_;
+        vocab = cfg_.vocab_size;
+    }
+    out.resize(static_cast<size_t>(vocab));
+    for (int i = 0; i < vocab; ++i) out[static_cast<size_t>(i)] = bf16_to_f32_host(bf16_ptr[i]);
     return true;
 }
 

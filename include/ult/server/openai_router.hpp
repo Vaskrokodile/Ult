@@ -2,6 +2,7 @@
 #define ULT_SERVER_OPENAI_ROUTER_HPP
 
 #include "ult/runtime/lfm_runner.hpp"
+#include "ult/server/conv_ckpt_ring.hpp"
 #include "ult/server/decode_mode.hpp"
 #include "ult/server/http_server.hpp"
 
@@ -23,6 +24,9 @@ struct OpenAiRouterState {
     int64_t     requests    = 0;
     DecodeMode  decode_mode = DecodeMode::Pulse;
     std::string kv_type = "f16";
+    ConvCheckpointRing conv_ckpts;
+    int64_t     prefix_rewinds = 0;
+    int64_t     eos_recoveries = 0;
 };
 
 HttpResponse handle_openai_request(OpenAiRouterState& st, const HttpRequest& req, const StreamWriteFn& write_sse);
