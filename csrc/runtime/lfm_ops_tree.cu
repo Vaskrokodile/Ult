@@ -2658,11 +2658,21 @@ void gqa_tree_splitk_stage1_wg2_kernel(
                 pts = kv_ring_mask ? (t & kv_ring_mask) : t;
                 const size_t u2_off = static_cast<size_t>(pts) * kU2Row + lane_u2;
                 if constexpr (!Q8Kv) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    pku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
+                    pvu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
+#else
                     pku = __ldg(k_u2 + u2_off);
                     pvu = __ldg(v_u2 + u2_off);
+#endif
                 } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    pk1 = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
+                    pv1 = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
+#else
                     pk1 = __ldg(k_u1 + u2_off);
                     pv1 = __ldg(v_u1 + u2_off);
+#endif
                     const uint16_t pk_sc_u = __ldg(k_sc_head + pts);
                     const uint16_t pv_sc_u = __ldg(v_sc_head + pts);
                     pk_sc = ult::f16_to_f32(pk_sc_u);
@@ -2715,26 +2725,43 @@ void gqa_tree_splitk_stage1_wg2_kernel(
         const int st_tok  = tid_wg / kU4PerTok;
         const int st_u4   = tid_wg % kU4PerTok;
         const bool is_v   = (wg == 1);
+        const uint4* src_kv_base = is_v ? v_u4 : k_u4;
+        const uint4* src_kv_p    = src_kv_base + static_cast<size_t>(first_lo + st_tok) * kU4PerTok + st_u4;
+        const int    sc_lt       = (tid < kTile) ? tid : (tid - kTile);
+        const uint16_t* sc_p     = (Q8Kv && tid < 2 * kTile)
+            ? (((tid < kTile) ? k_sc_head : v_sc_head) + first_lo + sc_lt)
+            : nullptr;
 
         auto issue_tile_async = [&](int buf, int t_tile_base) {
-            const int t_ld = t_tile_base + st_tok;
-            const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-            const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
-            if (!is_v) {
-                wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
+            if (kv_ring_mask == 0) {
+                wg2_cp_async_16(is_v ? &u_smem.stage.v[buf][st_tok][st_u4] : &u_smem.stage.k[buf][st_tok][st_u4], src_kv_p);
+                src_kv_p += 256;
+                if constexpr (Q8Kv) {
+                    if (tid < kTile) {
+                        u_smem.stage.ks[buf][tid] = __ldg(sc_p);
+                        sc_p += kTile;
+                    } else if (tid < 2 * kTile) {
+                        u_smem.stage.vs[buf][sc_lt] = __ldg(sc_p);
+                        sc_p += kTile;
+                    }
+                }
             } else {
-                wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
-            }
-            if constexpr (Q8Kv) {
-                if (tid < kTile) {
-                    const int t_s = t_tile_base + tid;
-                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                    u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
-                } else if (tid < 2 * kTile) {
-                    const int lt  = tid - kTile;
-                    const int t_s = t_tile_base + lt;
-                    const int rs  = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                    u_smem.stage.vs[buf][lt] = __ldg(v_sc_head + rs);
+                const int t_ld = t_tile_base + st_tok;
+                const int ts = t_ld & kv_ring_mask;
+                const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
+                if (!is_v) {
+                    wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
+                } else {
+                    wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+                }
+                if constexpr (Q8Kv) {
+                    if (tid < kTile) {
+                        const int rs = (t_tile_base + tid) & kv_ring_mask;
+                        u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
+                    } else if (tid < 2 * kTile) {
+                        const int rs = (t_tile_base + sc_lt) & kv_ring_mask;
+                        u_smem.stage.vs[buf][sc_lt] = __ldg(v_sc_head + rs);
+                    }
                 }
             }
             wg2_cp_async_commit();
@@ -2818,31 +2845,56 @@ void gqa_tree_splitk_stage1_wg2_kernel(
             const int st_tok = tid_wg / kU4PerTok;
             const int st_u4  = tid_wg % kU4PerTok;
             const bool is_v  = (wg == 1);
+            const uint4* src_kv_base = is_v ? v_u4 : k_u4;
+            const uint4* src_kv_p    = src_kv_base + static_cast<size_t>(first_lo + st_tok) * kU4PerTok + st_u4;
+            const int    sc_lt       = (tid < kTile) ? tid : (tid - kTile);
+            const uint16_t* sc_p     = (Q8Kv && tid < 2 * kTile)
+                ? (((tid < kTile) ? k_sc_head : v_sc_head) + first_lo + sc_lt)
+                : nullptr;
 
             auto issue_ring_tile = [&](int buf, int t_tile_base) {
                 const int t_ld = t_tile_base + st_tok;
-                if (t_ld >= 0 && t_ld < shared_end_max) {
-                    const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-                    const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
-                    if (!is_v) {
-                        wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
-                    } else {
-                        wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+                if (kv_ring_mask == 0) {
+                    if (t_ld >= 0 && t_ld < shared_end_max) {
+                        wg2_cp_async_16(is_v ? &u_smem.stage.v[buf][st_tok][st_u4] : &u_smem.stage.k[buf][st_tok][st_u4], src_kv_p);
                     }
-                }
-                if constexpr (Q8Kv) {
-                    if (tid < kTile) {
-                        const int t_s = t_tile_base + tid;
-                        if (t_s >= 0 && t_s < shared_end_max) {
-                            const int rs = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                            u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + rs);
+                    src_kv_p += 256;
+                    if constexpr (Q8Kv) {
+                        if (tid < kTile) {
+                            const int t_s = t_tile_base + tid;
+                            if (t_s >= 0 && t_s < shared_end_max) {
+                                u_smem.stage.ks[buf][tid] = __ldg(sc_p);
+                            }
+                            sc_p += kTile;
+                        } else if (tid < 2 * kTile) {
+                            const int t_s = t_tile_base + sc_lt;
+                            if (t_s >= 0 && t_s < shared_end_max) {
+                                u_smem.stage.vs[buf][sc_lt] = __ldg(sc_p);
+                            }
+                            sc_p += kTile;
                         }
-                    } else if (tid < 2 * kTile) {
-                        const int lt  = tid - kTile;
-                        const int t_s = t_tile_base + lt;
-                        if (t_s >= 0 && t_s < shared_end_max) {
-                            const int rs = kv_ring_mask ? (t_s & kv_ring_mask) : t_s;
-                            u_smem.stage.vs[buf][lt] = __ldg(v_sc_head + rs);
+                    }
+                } else {
+                    if (t_ld >= 0 && t_ld < shared_end_max) {
+                        const int ts = t_ld & kv_ring_mask;
+                        const size_t off = static_cast<size_t>(ts) * kU4PerTok + st_u4;
+                        if (!is_v) {
+                            wg2_cp_async_16(&u_smem.stage.k[buf][st_tok][st_u4], k_u4 + off);
+                        } else {
+                            wg2_cp_async_16(&u_smem.stage.v[buf][st_tok][st_u4], v_u4 + off);
+                        }
+                    }
+                    if constexpr (Q8Kv) {
+                        if (tid < kTile) {
+                            const int t_s = t_tile_base + tid;
+                            if (t_s >= 0 && t_s < shared_end_max) {
+                                u_smem.stage.ks[buf][tid] = __ldg(k_sc_head + (t_s & kv_ring_mask));
+                            }
+                        } else if (tid < 2 * kTile) {
+                            const int t_s = t_tile_base + sc_lt;
+                            if (t_s >= 0 && t_s < shared_end_max) {
+                                u_smem.stage.vs[buf][sc_lt] = __ldg(v_sc_head + (t_s & kv_ring_mask));
+                            }
                         }
                     }
                 }
