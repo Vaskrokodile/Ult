@@ -1470,7 +1470,11 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 const uint16_t* vsp = v_sc_head + t0;
 #pragma unroll 2
                 for (; t_base + 1 < hi; t_base += 16, kp += 256, vp += 256, ksp += 16, vsp += 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
+#else
                     step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
+#endif
                 }
             } else {
 #pragma unroll 2

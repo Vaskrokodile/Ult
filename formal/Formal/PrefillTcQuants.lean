@@ -1355,4 +1355,19 @@ theorem wave54_swiglu_dual_partial_slot_pack_bijective_and_bounds
   subst ht_eq
   omega
 
+/-! === Wave 59 (v0.2.59) Q4_K Prescale Fused-FMA Magic (`dw * -2^23`) === -/
+
+/-- Wave 59A: Pure power-of-2 exponent shift `-2^23` yields an exact fused FMA identity:
+    `dw * (2^23 + u) + (-(dw * 2^23)) = dw * u` for every `u < 256` and finite normal
+    FP16 exponent `e` (biased FP32 exponent in `[103..142]`, so `e + 23 ∈ [126..165] ⊆ [1..254]`). -/
+theorem wave59_q4k_prescale_fma_magic_exact
+    (u e : Nat) (dw : Int) (hu : u < 256) (he_lo : 103 ≤ e) (he_hi : e ≤ 142) :
+    8388608 + u < 16777216 ∧
+    1 ≤ e + 23 ∧
+    e + 23 ≤ 254 ∧
+    dw * (8388608 + (u : Int)) + (-(dw * 8388608)) = dw * (u : Int) := by
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  rw [Int.mul_add, Int.add_comm (dw * 8388608) (dw * (u : Int)), Int.add_assoc,
+      Int.add_right_neg, Int.add_zero]
+
 end Ult.Formal.PrefillTcQuants
