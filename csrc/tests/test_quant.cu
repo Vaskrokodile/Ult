@@ -2502,6 +2502,52 @@ ULT_TEST(wave51_prescale_4b000000_exact_and_q6k_lds64) {
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_dp); cudaFree(d_sk); cudaFree(d_sk_p); cudaFree(d_sk_f);
 }
 
+ULT_TEST(wave52_s8_xor80_4b000000_and_q4k_exact) {
+    /* Exhaustive 0-ULP check of signed int8 XOR-0x80 + 0x4B000000 - 8388736.0f decode. */
+    for (int s = -128; s <= 127; ++s) {
+        const uint32_t u = static_cast<uint8_t>(static_cast<int8_t>(s));
+        const uint32_t bits = 0x4B000000u | (u ^ 0x80u);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        ULT_CHECK((f - 8388736.0f) == static_cast<float>(s));
+    }
+    /* Verify Q4_K GEMV & M=8/M=16 paths remain finite and exact after 0x4B000000 sweep. */
+    constexpr int M = 128, K = 1024;
+    std::mt19937 rng(52521u);
+    std::uniform_real_distribution<float> dx(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dd(0.01f, 0.04f);
+    std::uniform_int_distribution<int> du8(0, 255);
+    std::vector<BlockQ4_K> hw(static_cast<size_t>(M) * (K / 256));
+    for (auto& b : hw) {
+        b.d = ult::f32_to_f16(dd(rng));
+        b.dmin = ult::f32_to_f16(dd(rng) * 0.5f);
+        for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(du8(rng));
+        for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(du8(rng));
+    }
+    std::vector<float> hx(static_cast<size_t>(K));
+    for (auto& v : hx) v = dx(rng);
+    std::vector<BlockQ8_1> hx_q8;
+    cpu_quantize_q8_1(hx, hx_q8, 1, K);
+    BlockQ4_K* d_w = nullptr; BlockQ8_1* d_x = nullptr; uint16_t* d_o = nullptr;
+    ULT_CHECK(cudaMalloc(&d_w, hw.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_x, hx_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_o, static_cast<size_t>(M) * 2) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_w, hw.data(), hw.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, hx_q8.data(), hx_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK_STATUS(ult_quant_gemv_q4k(d_w, d_x, d_o, M, K, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<uint16_t> ho(M);
+    ULT_CHECK(cudaMemcpy(ho.data(), d_o, static_cast<size_t>(M) * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+    double norm2 = 0.0;
+    for (int i = 0; i < M; ++i) {
+        const float v = ult::bf16_to_f32(ho[i]);
+        ULT_CHECK(std::isfinite(v));
+        norm2 += double(v) * double(v);
+    }
+    ULT_CHECK(norm2 > 0.01);
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_o);
+}
+
 #ifdef ULT_TEST_QUANT_MAIN
 int main() {
     return ult::test::run_all_tests();

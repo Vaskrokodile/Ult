@@ -2529,31 +2529,90 @@ void gqa_tree_splitk_stage1_wg2_kernel(
             }
         }
         int t_base = t_start_c + part_base;
-        for (; t_base + kSubMax < c_sh_min; t_base += kParts) {
-            const int t = t_base + sub;
-            const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-            const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
+        /* Wave 52D: kv_ring_mask==0 pointer-increment + .cs streaming loads + unroll 2 (matching stage1 Loop 1A). */
+        if (kv_ring_mask == 0) {
+            constexpr size_t kStepU2 = static_cast<size_t>(kParts) * kU2Row;
             if constexpr (!Q8Kv) {
-                float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
-                float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
-                unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                const uint2* kp = k_u2 + static_cast<size_t>(t_base + sub) * kU2Row + lane_u2;
+                const uint2* vp = v_u2 + static_cast<size_t>(t_base + sub) * kU2Row + lane_u2;
+#pragma unroll 2
+                for (; t_base + kSubMax < c_sh_min; t_base += kParts, kp += kStepU2, vp += kStepU2) {
+                    float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
+                    float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    unpack_kv(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#else
+                    unpack_kv(__ldg(kp), __ldg(vp), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#endif
 #pragma unroll
-                for (int i = 0; i < MT_WG; ++i) {
-                    if (cmask & (1u << i)) {
+                    for (int i = 0; i < MT_WG; ++i) {
+                        if (cmask & (1u << i)) {
 #pragma unroll
-                        for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                            for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        }
                     }
                 }
             } else {
-                const uint32_t ku = __ldg(k_u1 + u2_off);
-                const uint32_t vu = __ldg(v_u1 + u2_off);
-                const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
-                const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
+                const uint32_t* kp  = k_u1 + static_cast<size_t>(t_base + sub) * kU2Row + lane_u2;
+                const uint32_t* vp  = v_u1 + static_cast<size_t>(t_base + sub) * kU2Row + lane_u2;
+                const uint16_t* ksp = k_sc_head + (t_base + sub);
+                const uint16_t* vsp = v_sc_head + (t_base + sub);
+#pragma unroll 2
+                for (; t_base + kSubMax < c_sh_min; t_base += kParts, kp += kStepU2, vp += kStepU2, ksp += kParts, vsp += kParts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t ku = ult::ptx::ldg_u32_cs(kp);
+                    const uint32_t vu = ult::ptx::ldg_u32_cs(vp);
+#else
+                    const uint32_t ku = __ldg(kp);
+                    const uint32_t vu = __ldg(vp);
+#endif
+                    const float k_sc = ult::f16_to_f32(__ldg(ksp));
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(vsp));
 #pragma unroll
-                for (int i = 0; i < MT_WG; ++i) {
-                    if (cmask & (1u << i)) {
+                    for (int i = 0; i < MT_WG; ++i) {
+                        if (cmask & (1u << i)) {
 #pragma unroll
-                        for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                            for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (; t_base + kSubMax < c_sh_min; t_base += kParts) {
+                const int t = t_base + sub;
+                const int ts = t & kv_ring_mask;
+                const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lane_u2;
+                if constexpr (!Q8Kv) {
+                    float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
+                    float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    unpack_kv(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#else
+                    unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#endif
+#pragma unroll
+                    for (int i = 0; i < MT_WG; ++i) {
+                        if (cmask & (1u << i)) {
+#pragma unroll
+                            for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+                        }
+                    }
+                } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t ku = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
+                    const uint32_t vu = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
+#else
+                    const uint32_t ku = __ldg(k_u1 + u2_off);
+                    const uint32_t vu = __ldg(v_u1 + u2_off);
+#endif
+                    const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
+#pragma unroll
+                    for (int i = 0; i < MT_WG; ++i) {
+                        if (cmask & (1u << i)) {
+#pragma unroll
+                            for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                        }
                     }
                 }
             }
@@ -2804,16 +2863,16 @@ void gqa_tree_splitk_stage1_wg2_kernel(
 #pragma unroll
                                         for (int g = 0; g < G; ++g) update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                                     } else {
-                                        uint32_t k1 = 0u, v1 = 0u;
-                                        uint16_t k_sc_u = 0u, v_sc_u = 0u;
+                                        uint32_t k1 = 0u;
+                                        float k_sc = 0.0f;
+                                        float4 vf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                                         if (valid) {
                                             k1 = reinterpret_cast<const uint32_t*>(u_smem.stage.k[r_buf][r_loc])[lane_u2];
-                                            v1 = reinterpret_cast<const uint32_t*>(u_smem.stage.v[r_buf][r_loc])[lane_u2];
-                                            k_sc_u = u_smem.stage.ks[r_buf][r_loc];
-                                            v_sc_u = u_smem.stage.vs[r_buf][r_loc];
+                                            const uint32_t v1 = reinterpret_cast<const uint32_t*>(u_smem.stage.v[r_buf][r_loc])[lane_u2];
+                                            k_sc = ult::f16_to_f32(u_smem.stage.ks[r_buf][r_loc]);
+                                            vf   = kv_q8_unpack_f4_scaled(v1, u_smem.stage.vs[r_buf][r_loc]);
                                         }
-                                        const float k_sc = ult::f16_to_f32(k_sc_u);
-                                        const float4 vf  = kv_q8_unpack_f4_scaled(v1, v_sc_u);
+                                        /* Keep update_one_pair_q8 unconditional: subwarp16 shuffle uses 0xffffffffu. */
 #pragma unroll
                                         for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, valid, k1, k_sc, vf);
                                     }

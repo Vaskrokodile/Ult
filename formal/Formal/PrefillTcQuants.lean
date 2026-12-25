@@ -1278,4 +1278,25 @@ theorem wave51_prescale_4b000000_exact_u8 (x : Nat) (hx : x < 256) :
     x < two23 := by
   refine ⟨by omega, by omega, by omega, by omega⟩
 
+/-! === Wave 52 (v0.2.52) Signed int8 XOR-0x80 + 0x4B000000 Magic Decode === -/
+
+/-- Wave 52C: For any two's-complement byte `u < 256` representing signed `s ∈ [-128..127]`
+    via `u = (s + 256) % 256`, `u ^^^ 0x80 = s + 128 ∈ [0..255]`, and subtracting
+    `8388736 = 2^23 + 128` from `2^23 + (u ^^^ 0x80)` recovers `s` exactly with zero rounding. -/
+theorem wave52_s8_xor80_4b000000_exact (u : Nat) (hu : u < 256) :
+    let ux := u ^^^ 0x80
+    let s : Int := if u < 128 then (u : Int) else (u : Int) - 256
+    ux < 256 ∧
+    ((8388608 + ux : Int) - 8388736 = s) ∧
+    (0x4B000000 + ux) / 0x00800000 = 0x96 := by
+  have htable : ∀ a : Fin 16, ∀ b : Fin 16,
+      let n := a.val * 16 + b.val
+      n ^^^ 0x80 = if n < 128 then n + 128 else n - 128 := by
+    decide
+  have h1 := htable ⟨u / 16, by omega⟩ ⟨u % 16, by omega⟩
+  have heq : (u / 16) * 16 + (u % 16) = u := by omega
+  simp only [heq] at h1
+  simp only [h1]
+  split <;> refine ⟨by omega, by omega, by omega⟩
+
 end Ult.Formal.PrefillTcQuants

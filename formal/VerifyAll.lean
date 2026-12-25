@@ -367,3 +367,4 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave50_balanced_nsplits_slot_pack_bijective_and_bounds
 #print axioms Ult.Formal.PrefillTcQuants.wave50_flash_hd128_kqheads2_l2_and_kv_tiles
 #print axioms Ult.Formal.PrefillTcQuants.wave51_prescale_4b000000_exact_u8
+#print axioms Ult.Formal.PrefillTcQuants.wave52_s8_xor80_4b000000_exact

@@ -1210,14 +1210,23 @@ void gqa_splitk_f16_stage1_fast_kernel(
                 int t = lo + wid;
                 const uint32_t* kp = k_u1 + static_cast<size_t>(t) * 32u + lid;
                 const uint32_t* vp = v_u1 + static_cast<size_t>(t) * 32u + lid;
+#pragma unroll 2
                 for (; t < hi; t += 8, kp += 256, vp += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(k_sc_head + t), __ldg(v_sc_head + t));
+#else
                     step_tok_q8(__ldg(kp), __ldg(vp), __ldg(k_sc_head + t), __ldg(v_sc_head + t));
+#endif
                 }
             } else {
                 for (int t = lo + wid; t < hi; t += 8) {
                     const int slot = kv_ring_slot(t, kv_ring_mask);
                     const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_q8(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + slot), __ldg(v_sc_head + slot));
+#else
                     step_tok_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + slot), __ldg(v_sc_head + slot));
+#endif
                 }
             }
         }
@@ -1993,7 +2002,11 @@ void gqa_splitk_fused_fast_kernel(
                     for (int t = lo + wid; t < hi_old; t += 8) {
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_tok_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
+#else
                         step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+#endif
                     }
                 }
                 if (has_cur && ((pos - lo) & 7) == wid) {
@@ -2059,10 +2072,17 @@ void gqa_splitk_fused_fast_kernel(
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t tok_i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx) + static_cast<size_t>(slot);
                         const size_t u1_i  = tok_i * 32u + (static_cast<int>(threadIdx.x) & 31);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_tok_q8(ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
+                                    ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
+                                    __ldg(k_scale_f16 + tok_i),
+                                    __ldg(v_scale_f16 + tok_i));
+#else
                         step_tok_q8(__ldg(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
                                     __ldg(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
                                     __ldg(k_scale_f16 + tok_i),
                                     __ldg(v_scale_f16 + tok_i));
+#endif
                     }
                 }
                 if (s_meta[1] <= s_meta[0] && s_meta[0] < s_meta[2] && ((s_meta[0] - s_meta[1]) & 7) == (static_cast<int>(threadIdx.x) >> 5)) {
@@ -2199,8 +2219,13 @@ void gqa_splitk_fused_fast_kernel(
                         const int t = t_base + sub;
                         const int slot = kv_ring_slot(t, kv_ring_mask);
                         const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        const uint2 ku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
+                        const uint2 vu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
+#else
                         const uint2 ku = __ldg(k_u2 + u2_off);
                         const uint2 vu = __ldg(v_u2 + u2_off);
+#endif
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                         const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                         const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
