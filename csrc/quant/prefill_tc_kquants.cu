@@ -1125,10 +1125,11 @@ __device__ __forceinline__ void prescale_q4k_bn16_t16(
     const uint32_t m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float sc_lo     = dw * static_cast<float>((d03 >> (j * 8)) & 0xFFu);
+        /* Wave 52C: 0-ULP exact 0x4B000000 magic byte_perm replaces XU-pipe I2F. */
+        const float sc_lo     = dw * (__uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_lo_odd = __shfl_down_sync(0x0000FFFFu, sc_lo, 1);
         if ((r & 1) == 0) sm_wsg[j][r >> 1] = make_float2(sc_lo, sc_lo_odd);
-        const float sc_hi     = dw * static_cast<float>((d47 >> (j * 8)) & 0xFFu);
+        const float sc_hi     = dw * (__uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_hi_odd = __shfl_down_sync(0x0000FFFFu, sc_hi, 1);
         if ((r & 1) == 0) sm_wsg[j + 4][r >> 1] = make_float2(sc_hi, sc_hi_odd);
     }
@@ -3208,11 +3209,14 @@ void prefill_tc_q6k_soa_kernel(
                 sc_u2 = __ldg(reinterpret_cast<const uint2*>(row_p + sc_plane_off + static_cast<size_t>(kb_idx) * 16u + s0));
                 dw    = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx));
             }
-            const uint8_t* sb = reinterpret_cast<const uint8_t*>(&sc_u2);
+            const uint32_t sc_x0 = sc_u2.x ^ 0x80808080u;
+            const uint32_t sc_x1 = sc_u2.y ^ 0x80808080u;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const float w0  = dw * static_cast<float>(static_cast<int8_t>(sb[k * 2 + 0]));
-                const float w1  = dw * static_cast<float>(static_cast<int8_t>(sb[k * 2 + 1]));
+                const uint32_t wx = (k < 2) ? sc_x0 : sc_x1;
+                const uint32_t bi = static_cast<uint32_t>((k & 1) * 2);
+                const float w0  = dw * (__uint_as_float(__byte_perm(wx, 0x4B000000u, 0x7650u + bi)) - 8388736.0f);
+                const float w1  = dw * (__uint_as_float(__byte_perm(wx, 0x4B000000u, 0x7651u + bi)) - 8388736.0f);
                 const float w0o = __shfl_down_sync(0xffffffffu, w0, 1);
                 const float w1o = __shfl_down_sync(0xffffffffu, w1, 1);
                 if ((r & 1) == 0) {
@@ -3228,10 +3232,12 @@ void prefill_tc_q6k_soa_kernel(
                 sc_u1 = __ldg(reinterpret_cast<const uint32_t*>(row_p + sc_plane_off + static_cast<size_t>(kb_idx) * 16u + s0));
                 dw    = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx));
             }
+            const uint32_t sc_x = sc_u1 ^ 0x80808080u;
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
-                const float w0  = dw * static_cast<float>(static_cast<int8_t>((sc_u1 >> (k * 16 + 0)) & 0xFFu));
-                const float w1  = dw * static_cast<float>(static_cast<int8_t>((sc_u1 >> (k * 16 + 8)) & 0xFFu));
+                const uint32_t bi = static_cast<uint32_t>(k * 2);
+                const float w0  = dw * (__uint_as_float(__byte_perm(sc_x, 0x4B000000u, 0x7650u + bi)) - 8388736.0f);
+                const float w1  = dw * (__uint_as_float(__byte_perm(sc_x, 0x4B000000u, 0x7651u + bi)) - 8388736.0f);
                 const float w0o = __shfl_down_sync(0xffffffffu, w0, 1);
                 const float w1o = __shfl_down_sync(0xffffffffu, w1, 1);
                 if ((r & 1) == 0) {

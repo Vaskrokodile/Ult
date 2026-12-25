@@ -3373,7 +3373,7 @@ void launch_gqa_causal_batch_q8_q8_1(const uint16_t* q_bf16, const int8_t* k_cac
         return;
     }
     if (u1_ok && hd == 128) {
-        enable_max_smem_carveout_once_b<4>(gqa_causal_batch_f16_exact_q8_1_kernel<128, true>);
+        enable_max_smem_carveout_once_b<6>(gqa_causal_batch_f16_exact_q8_1_kernel<128, true>);
         gqa_causal_batch_f16_exact_q8_1_kernel<128, true><<<dim3(n_q, M), 256, 0, s>>>(
             q_bf16, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, kv_cap, kv_ring_mask);
         return;

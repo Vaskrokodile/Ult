@@ -1812,7 +1812,9 @@ bool launch_gqa_prefill_flash_q8_q8_1(
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, true><<<dim3(n_q, gy_tc), 64, kSm, s>>>(
                     q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
-            } else if (M >= 1024 && gqa_pair && (n_q & 1) == 0) {
+            } else if (M >= 2048 && gqa_pair && (n_q & 1) == 0) {
+                /* Wave 52A isolated A/B (0-ULP): tag 6 (kQHeadsLoop=1, 3 CTAs/SM) beats tag 16
+                 * by 1.8654x (5/5) at M=512 and 1.0880x (4/5) at M=1024; tag 16 wins M=4096 (0.9683x). */
                 constexpr size_t kSm = sizeof(FlashTcSmemU<64, 64, 64, true>);
                 enable_max_smem_carveout_once_pf<16>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, true, 1, 2>, kSm);
                 const int gy_tc = (M + 63) / 64;
