@@ -252,6 +252,8 @@ private:
     BlockQ8_1* d_xq8_64_      = nullptr;
     BlockQ8_1* d_ff_q8_64_    = nullptr;
     int32_t*   d_toks_prefill_= nullptr;
+    float*     d_sk_partial_  = nullptr; /* Wave 42: [32, 128, 128] FP32 Tail-Stream-K workspace (2 MiB) */
+    uint32_t*  d_sk_flags_    = nullptr; /* Wave 42: [32] zero-init once, self-reset to 0u per launch */
 
     void*      d_hot_arena_     = nullptr; /* Contiguous L2-persistent decode hot scratch arena */
     size_t     hot_arena_bytes_ = 0;
