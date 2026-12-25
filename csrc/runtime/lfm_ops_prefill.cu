@@ -678,7 +678,10 @@ union FlashTcSmemU {
  * (HD=64,kBq=64,kBkv=64 -> 27,648 B = 3 CTAs/SM), sound interior-tile unmasked fast path,
  * conditional rescale skip, ex2.approx.ftz.f32 + __frcp_rn call-free epilogue, and
  * warp_quantize_q8_1_prefill. */
-template <int HD, int kBq, int kBkv = 32, bool Q8Kv = false>
+/* Wave 44: Added kQHeads in {1, 2, 4} for GQA-grouped FlashAttn TC.
+ * Dispatched on HD=128 Q8Kv (kQHeads=4): identical FlashTcSmemU (49,408 B, 2 CTAs/SM),
+ * shrinks per-CTA query height 64->16 for tighter causal-tail masking & Q8Kv L2 locality. */
+template <int HD, int kBq, int kBkv = 32, bool Q8Kv = false, int kQHeads = 1>
 __global__ __launch_bounds__((kBq / 16) * 32, ((HD == 64 && kBq == 64 && kBkv == 64) || (HD == 128 && kBq == 64 && kBkv == 32)) ? 3 : 2)
 void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const uint16_t* __restrict__ q_bf16,
@@ -706,6 +709,10 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     static_assert(HD == 64 || HD == 128, "TC FlashAttention supports HD in {64, 128}");
     static_assert(kBq == 32 || kBq == 64, "TC FlashAttention supports kBq in {32, 64}");
     static_assert(kBkv == 32 || kBkv == 64, "TC FlashAttention supports kBkv in {32, 64}");
+    static_assert(kQHeads == 1 || kQHeads == 2 || kQHeads == 4, "kQHeads must be 1, 2, or 4");
+    static_assert((kBq % (kQHeads * 16)) == 0, "kBq must divide evenly into kQHeads * 16");
+    constexpr int kHeadRows     = kBq / kQHeads;
+    constexpr int kWarpsPerHead = kHeadRows / 16;
     constexpr int kThreads = (kBq / 16) * 32; /* 64 or 128 */
     constexpr int kNtTotal = kBkv / 8;        /* 4 or 8 */
     constexpr int kNtPairs = kBkv / 16;       /* 2 or 4 */
@@ -721,20 +728,25 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     extern __shared__ alignas(16) uint8_t smem_raw[];
     auto& smem_u = *reinterpret_cast<FlashTcSmemU<HD, kBq, kBkv, Q8Kv>*>(smem_raw);
 
-    const int qh     = static_cast<int>(blockIdx.x);
-    const int by_rev = static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y);
-    const int m_base = by_rev * kBq;
-    if (qh >= n_q || m_base >= M || n_kv <= 0 || n_q < n_kv || (n_q % n_kv) != 0) return;
+    const int qh_group = static_cast<int>(blockIdx.x);
+    const int qh_base  = qh_group * kQHeads;
+    const int by_rev   = static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y);
+    const int m_base   = by_rev * kHeadRows;
+    if (qh_base + kQHeads > n_q || m_base >= M || n_kv <= 0 || n_q < n_kv ||
+        (n_q % n_kv) != 0 || ((n_q / n_kv) % kQHeads) != 0) return;
 
     const int tid        = static_cast<int>(threadIdx.x);
     const int wid        = tid >> 5;
     const int lid        = tid & 31;
     const int group_id   = lid >> 2;
     const int tid_in_grp = lid & 3;
-    const int m_warp     = m_base + wid * 16;
+    const int w_head     = (kQHeads == 1) ? 0 : (wid / kWarpsPerHead);
+    const int w_row      = (kQHeads == 1) ? wid : (wid & (kWarpsPerHead - 1));
+    const int qh         = qh_base + w_head;
+    const int m_warp     = m_base + w_row * 16;
     const int m_loc_base = wid * 16;
 
-    const int kvh = qh / (n_q / n_kv);
+    const int kvh = qh_base / (n_q / n_kv);
     const int stride_kv = (kv_cap > 0) ? kv_cap : max_ctx;
     const size_t kv_tok_base     = static_cast<size_t>(kvh) * static_cast<size_t>(stride_kv);
     const size_t kv_u4_head_base = kv_tok_base * static_cast<size_t>(kU4Row);
@@ -743,7 +755,7 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
     const uint4* k_q8_u4 = Q8Kv ? reinterpret_cast<const uint4*>(k_cache_q8) : nullptr;
     const uint4* v_q8_u4 = Q8Kv ? reinterpret_cast<const uint4*>(v_cache_q8) : nullptr;
 
-    const int m_hi       = min(m_base + kBq - 1, M - 1);
+    const int m_hi       = min(m_base + kHeadRows - 1, M - 1);
     const int seq_len_hi = base_pos + m_hi + 1;
     const int seq_len_lo = base_pos + m_base + 1;
     const int t_min_cta  = (swa_window > 0 && seq_len_lo > swa_window) ? (seq_len_lo - swa_window) : 0;
@@ -770,10 +782,11 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
         constexpr int kWarps = kBq / 16;
         constexpr int kHalf  = HD >> 1;
         for (int ml = wid; ml < kBq; ml += kWarps) {
-            const int mg = m_base + ml;
+            const int qh_ml = (kQHeads == 1) ? qh_base : (qh_base + (ml / kHeadRows));
+            const int mg    = (kQHeads == 1) ? (m_base + ml) : (m_base + (ml & (kHeadRows - 1)));
             if (mg < M) {
                 const int pos = base_pos + mg;
-                const uint16_t* qh_p = q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD;
+                const uint16_t* qh_p = q_bf16 + (static_cast<size_t>(mg) * n_q + qh_ml) * HD;
                 const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(kHalf);
                 if constexpr (HD == 128) {
                     const int i0 = lid * 2;
@@ -823,10 +836,11 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
         for (int idx = tid; idx < kQU4Total; idx += kThreads) {
             const int ml = idx / kU4Row;
             const int c4 = idx - ml * kU4Row;
-            const int mg = m_base + ml;
+            const int qh_ml = (kQHeads == 1) ? qh_base : (qh_base + (ml / kHeadRows));
+            const int mg    = (kQHeads == 1) ? (m_base + ml) : (m_base + (ml & (kHeadRows - 1)));
             uint4* dst = reinterpret_cast<uint4*>(smem_u.q_init[ml]) + swiz_c4(ml, c4);
             if (mg < M) {
-                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_bf16 + (static_cast<size_t>(mg) * n_q + qh) * HD) + c4);
+                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_bf16 + (static_cast<size_t>(mg) * n_q + qh_ml) * HD) + c4);
                 auto cvt_pair = [&](uint32_t pair) -> uint32_t {
                     const float f0 = ult::bf16_to_f32(static_cast<uint16_t>(pair & 0xFFFFu)) * q_scale_log2e;
                     const float f1 = ult::bf16_to_f32(static_cast<uint16_t>(pair >> 16)) * q_scale_log2e;
@@ -1516,6 +1530,12 @@ bool launch_gqa_prefill_flash_q8_q8_1(
                 enable_max_smem_carveout_once_pf<7>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true>, kSm);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, true><<<dim3(n_q, gy_tc), 64, kSm, s>>>(
+                    q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
+            } else if (((n_q / n_kv) % 4) == 0 && (n_q % 4) == 0) {
+                constexpr size_t kSm = sizeof(FlashTcSmemU<128, 64, 64, true>);
+                enable_max_smem_carveout_once_pf<14>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true, 4>, kSm);
+                const int gy_tc = (M + 15) / 16;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, true, 4><<<dim3(n_q / 4, gy_tc), 128, kSm, s>>>(
                     q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 constexpr size_t kSm = sizeof(FlashTcSmemU<128, 64, 64, true>);
