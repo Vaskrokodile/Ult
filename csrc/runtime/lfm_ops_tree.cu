@@ -1856,7 +1856,11 @@ void gqa_tree_splitk_stage1_kernel(
                 if constexpr (!Q8Kv) {
                     float kx0 = 0.f, ky0 = 0.f, kx1 = 0.f, ky1 = 0.f;
                     float vx0 = 0.f, vy0 = 0.f, vx1 = 0.f, vy1 = 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    unpack_kv(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#else
                     unpack_kv(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off), kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
+#endif
 #pragma unroll
                     for (int i = 0; i < MT; ++i) {
                         if (cmask & (1u << i)) {
@@ -1867,8 +1871,13 @@ void gqa_tree_splitk_stage1_kernel(
                         }
                     }
                 } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t ku = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
+                    const uint32_t vu = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
+#else
                     const uint32_t ku = __ldg(k_u1 + u2_off);
                     const uint32_t vu = __ldg(v_u1 + u2_off);
+#endif
                     const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
                     const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
 #pragma unroll
@@ -1896,11 +1905,21 @@ void gqa_tree_splitk_stage1_kernel(
                 pts = kv_ring_mask ? (t & kv_ring_mask) : t;
                 const size_t u2_off = static_cast<size_t>(pts) * kU2Row + lane_u2;
                 if constexpr (!Q8Kv) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    pku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
+                    pvu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
+#else
                     pku = __ldg(k_u2 + u2_off);
                     pvu = __ldg(v_u2 + u2_off);
+#endif
                 } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    pk1 = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
+                    pv1 = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
+#else
                     pk1 = __ldg(k_u1 + u2_off);
                     pv1 = __ldg(v_u1 + u2_off);
+#endif
                     const uint16_t pk_sc_u = __ldg(k_sc_head + pts);
                     const uint16_t pv_sc_u = __ldg(v_sc_head + pts);
                     pk_sc = ult::f16_to_f32(pk_sc_u);

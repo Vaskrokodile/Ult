@@ -1824,14 +1824,23 @@ void prefill_tc_q4k_128x128_sk_kernel(
 static inline int choose_pure_rem_splits(int R, int nb_k256, int num_sms) {
     if (R <= 0 || nb_k256 < 2 || num_sms < 2) return 0;
     /* Wave 50B isolated A/B: R=12, nb_k256=4 (K=1024) ns=2 regressed 0.9887x (1/5);
-     * R=4 ns=4 (1.0370x), R=8 ns=3 (1.0140x 4/5), and K=2048 R=12 ns=2 (1.0191x 5/5) all win. */
+     * R=4 ns=4 (1.0370x), R=8 ns=3 (1.0140x 4/5), and K=2048 R=12 ns=2 (1.0191x 5/5) all win.
+     * Wave 56A: Pick smallest ns tying min ceil(nb_k256 / ns) within R*(ns-1) <= 32
+     * (trims (R=4, nbK=8) 7->4 = -50% merge traffic & spin-waits: 1.5 MiB -> 768 KiB). */
     if (nb_k256 <= 4 && R > 8) return 0;
     int ns_max = num_sms / R;
     if (ns_max > nb_k256) ns_max = nb_k256;
-    for (int ns = ns_max; ns >= 2; --ns) {
-        if (R * (ns - 1) <= 32) return ns;
+    int best_ns = 0;
+    int best_ceil = nb_k256 + 1;
+    for (int ns = 2; ns <= ns_max; ++ns) {
+        if (R * (ns - 1) > 32) break;
+        const int c = (nb_k256 + ns - 1) / ns;
+        if (c < best_ceil) {
+            best_ceil = c;
+            best_ns = ns;
+        }
     }
-    return 0;
+    return best_ns;
 }
 
 template <bool Aligned16>
@@ -4217,7 +4226,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
     const size_t sc_plane_off = static_cast<size_t>(nb_k256) * 192u;
     const size_t d_plane_off  = static_cast<size_t>(nb_k256) * 208u;
 
-    auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
+    auto issue_load_q6_b = [&](int buf_idx, int kb_idx, bool load_d = true) {
         for (int c = tid; c < BN * 8; c += NTHREADS) {
             const int r       = c >> 3;
             const int ch      = c & 7;
@@ -4266,10 +4275,14 @@ void prefill_tc_q6k_soa_128x128_kernel(
 #else
                 *reinterpret_cast<uint4*>(dst_sc) = *reinterpret_cast<const uint4*>(src_sc);
 #endif
-                sm_d[buf_idx][tid] = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx);
+                if (load_d) {
+                    sm_d[buf_idx][tid] = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx);
+                }
             } else {
                 *reinterpret_cast<uint4*>(dst_sc) = make_uint4(0u, 0u, 0u, 0u);
-                sm_d[buf_idx][tid] = 0u;
+                if (load_d) {
+                    sm_d[buf_idx][tid] = 0u;
+                }
             }
         }
     };
@@ -4295,8 +4308,16 @@ void prefill_tc_q6k_soa_128x128_kernel(
 #endif
             __syncthreads();
 
+            uint16_t d_nxt = 0u;
             if (kb + 1 < nb_k256) {
-                issue_load_q6_b(nxt, kb + 1);
+                issue_load_q6_b(nxt, kb + 1, false);
+                if (tid < BN) {
+                    const int gn = bn_base + tid;
+                    if (gn < N) {
+                        const uint8_t* row_p = weights_soa + static_cast<size_t>(gn) * row_stride;
+                        d_nxt = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + (kb + 1));
+                    }
+                }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
@@ -4304,6 +4325,9 @@ void prefill_tc_q6k_soa_128x128_kernel(
             compute_q6k_half_mma_reuse_m4_raw<0>(
                 sm_a[0], sm_ql[cur], sm_qh[cur], sm_sc[cur], sm_d[cur], acc,
                 row0_base, warp_n, group_id, tid_in_grp);
+            if (kb + 1 < nb_k256 && tid < BN) {
+                sm_d[nxt][tid] = d_nxt;
+            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (kb + 1 < nb_k256) ult::ptx::cp_async_wait_group<1>();
             else                  ult::ptx::cp_async_wait_all();
