@@ -6697,3 +6697,80 @@ void run_wave48_exact_tests(int& pass, int& fail) {
     ok_hd64 = ok_hd64 && run_wave46_flash_hd64_q8_gqa2_case(2048, 0, 0, true, false);
     check_op(ok_hd64, "wave48_flash_tc_hd64_shared_bk_and_tanh_gate_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 50 (v0.2.50): HD=64 hoist + HD=128 Q8Kv kQHeads=2 (tag 9, G=2)
+ * ========================================================================= */
+void run_wave50_exact_tests(int& pass, int& fail) {
+    bool ok = true;
+    ok = ok && run_wave46_flash_hd64_q8_gqa2_case(1024, 512, 256, true, true);
+    /* Exercise kQHeads=2 fallback (n_q=8, n_kv=4 -> G=2, G%4!=0, tag 9) */
+    constexpr int n_q = 8, n_kv = 4, hd = 128, M = 256, g_ratio = 2;
+    const int max_ctx = M;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::mt19937 rng(50901u);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::vector<uint16_t> q_bf16(static_cast<size_t>(M) * n_q * hd);
+    std::vector<float> q_f32(q_bf16.size());
+    for (size_t i = 0; i < q_bf16.size(); ++i) { q_bf16[i] = ult::f32_to_bf16(dist(rng)); q_f32[i] = ult::bf16_to_f32(q_bf16[i]); }
+    const size_t kv_toks = static_cast<size_t>(n_kv) * max_ctx;
+    std::vector<int8_t> k_q8(kv_toks * hd), v_q8(kv_toks * hd);
+    std::vector<uint16_t> k_sc(kv_toks), v_sc(kv_toks);
+    std::vector<float> k_f32(kv_toks * hd), v_f32(kv_toks * hd);
+    for (size_t t = 0; t < kv_toks; ++t) {
+        k_sc[t] = ult::f32_to_f16(0.01f + 0.002f * (t & 7));
+        v_sc[t] = ult::f32_to_f16(0.01f + 0.002f * ((t + 5) & 7));
+        const float ksf = ult::f16_to_f32(k_sc[t]), vsf = ult::f16_to_f32(v_sc[t]);
+        for (int d = 0; d < hd; ++d) {
+            const int8_t kb = static_cast<int8_t>(((t * 13 + d * 7) % 127) - 63);
+            const int8_t vb = static_cast<int8_t>(((t * 17 + d * 11) % 127) - 63);
+            k_q8[t * hd + d] = kb; v_q8[t * hd + d] = vb;
+            k_f32[t * hd + d] = ksf * kb; v_f32[t * hd + d] = vsf * vb;
+        }
+    }
+    const size_t n_q8 = static_cast<size_t>(M) * n_q * (hd / 32);
+    uint16_t *dq = nullptr, *dks = nullptr, *dvs = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr; BlockQ8_1* dout = nullptr;
+    cudaMalloc(&dq, q_bf16.size() * 2); cudaMalloc(&dkq, k_q8.size()); cudaMalloc(&dvq, v_q8.size());
+    cudaMalloc(&dks, k_sc.size() * 2); cudaMalloc(&dvs, v_sc.size() * 2); cudaMalloc(&dout, n_q8 * sizeof(BlockQ8_1));
+    cudaMemcpy(dq, q_bf16.data(), q_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkq, k_q8.data(), k_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dvq, v_q8.data(), v_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dks, k_sc.data(), k_sc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dvs, v_sc.data(), v_sc.size() * 2, cudaMemcpyHostToDevice);
+    const bool ok_l = ult::runtime::ops::launch_gqa_prefill_flash_q8_q8_1(
+        dq, dkq, dvq, dks, dvs, nullptr, dout, 0, max_ctx, n_q, n_kv, hd, 0, scale, M, nullptr);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> h_out(n_q8);
+    cudaMemcpy(h_out.data(), dout, n_q8 * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaFree(dq); cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs); cudaFree(dout);
+    if (!ok_l || err != cudaSuccess) { ok = false; }
+    else {
+        std::vector<float> got_all, sub_got, sub_ref;
+        dequant_q8_1(h_out, got_all);
+        for (int m = 0; m < M; m += 19) {
+            for (int qh = 0; qh < n_q; ++qh) {
+                const int kvh = qh / g_ratio;
+                const float* qp = q_f32.data() + (static_cast<size_t>(m) * n_q + qh) * hd;
+                std::vector<double> sc(m + 1); double mx = -1e300;
+                for (int t = 0; t <= m; ++t) {
+                    const float* kp = k_f32.data() + (static_cast<size_t>(kvh) * max_ctx + t) * hd;
+                    double s = 0.0; for (int d = 0; d < hd; ++d) s += qp[d] * kp[d];
+                    s *= scale; sc[t] = s; if (s > mx) mx = s;
+                }
+                double dn = 0.0; for (double& s : sc) { s = std::exp(s - mx); dn += s; }
+                const double inv = dn > 0.0 ? 1.0 / dn : 0.0;
+                for (int d = 0; d < hd; ++d) {
+                    double acc = 0.0;
+                    for (int t = 0; t <= m; ++t) acc += sc[t] * v_f32[(static_cast<size_t>(kvh) * max_ctx + t) * hd + d];
+                    sub_ref.push_back(static_cast<float>(acc * inv));
+                    sub_got.push_back(got_all[(static_cast<size_t>(m) * n_q + qh) * hd + d]);
+                }
+            }
+        }
+        const double cos = cosine_f32(sub_got, sub_ref);
+        std::printf("  [w50d flash_q8 hd=128 kQHeads=2 G=2 M=%d] cos=%.6f\n", M, cos);
+        ok = ok && (cos >= 0.999);
+    }
+    check_op(ok, "wave50_flash_tc_hd64_hoist_and_hd128_kqheads2_exact", pass, fail);
+}

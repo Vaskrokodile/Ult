@@ -1167,14 +1167,10 @@ __device__ __forceinline__ float q6k_soa_sub_u4_dot(
     auto step_k = [](uint32_t l0, uint32_t l1, uint32_t h0,
                      const int32_t* x0, const int32_t* x1, const int32_t* x2, const int32_t* x3,
                      int k, int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3) {
-        const uint32_t w0 = (l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4);
-        const uint32_t w1 = (l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4);
-        const uint32_t w2 = ((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4);
-        const uint32_t w3 = ((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4);
-        d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w0), x0[k], d0);
-        d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w1), x1[k], d1);
-        d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w2), x2[k], d2);
-        d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w3), x3[k], d3);
+        d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), x0[k], d0);
+        d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), x1[k], d1);
+        d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), x2[k], d2);
+        d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), x3[k], d3);
     };
 
     const int32_t* x0 = s_q8[q8_base + 0].qs + x_off;
@@ -1947,10 +1943,8 @@ __global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_kernel(
                 for (int k = 0; k < 4; ++k) {
                     const uint32_t ql0 = ult::quant::load_u32_a2(ql_base + k * 4);
                     const uint32_t qh0 = ult::quant::load_u32_a2(qh_base + k * 4);
-                    const uint32_t w0  = (ql0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
-                    const uint32_t w2  = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 4) & 0x03030303u) << 4);
-                    dot0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w0), __ldg(x0 + k), dot0);
-                    dot2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w2), __ldg(x2 + k), dot2);
+                    dot0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0, qh0)), __ldg(x0 + k), dot0);
+                    dot2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0, qh0)), __ldg(x2 + k), dot2);
                 }
             }
 
@@ -1971,10 +1965,8 @@ __global__ __launch_bounds__(kGemvThreads, 8) void gemv_q6k_kernel(
                 for (int k = 0; k < 4; ++k) {
                     const uint32_t ql1 = ult::quant::load_u32_a2(ql_base + 32 + k * 4);
                     const uint32_t qh0 = ult::quant::load_u32_a2(qh_base + k * 4);
-                    const uint32_t w1  = (ql1 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
-                    const uint32_t w3  = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qh0 >> 6) & 0x03030303u) << 4);
-                    dot1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w1), __ldg(x1 + k), dot1);
-                    dot3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(w3), __ldg(x3 + k), dot3);
+                    dot1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1, qh0)), __ldg(x1 + k), dot1);
+                    dot3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1, qh0)), __ldg(x3 + k), dot3);
                 }
             }
 
@@ -2893,13 +2885,32 @@ __device__ __forceinline__ void q6k_unpack_qb_group(
     const uint4& ql0, const uint4& ql1, const uint4& qh, int g,
     int32_t& wg0, int32_t& wg1, int32_t& wg2, int32_t& wg3
 ) {
-    const uint4& ql = (g & 1) ? ql1 : ql0;
-    const int ls = (g & 2) ? 4 : 0;
-    const int hs = g * 2;
-    wg0 = ult::quant::q6_sub32_i8x4(((ql.x >> ls) & 0x0F0F0F0Fu) | (((qh.x >> hs) & 0x03030303u) << 4));
-    wg1 = ult::quant::q6_sub32_i8x4(((ql.y >> ls) & 0x0F0F0F0Fu) | (((qh.y >> hs) & 0x03030303u) << 4));
-    wg2 = ult::quant::q6_sub32_i8x4(((ql.z >> ls) & 0x0F0F0F0Fu) | (((qh.z >> hs) & 0x03030303u) << 4));
-    wg3 = ult::quant::q6_sub32_i8x4(((ql.w >> ls) & 0x0F0F0F0Fu) | (((qh.w >> hs) & 0x03030303u) << 4));
+    switch (g) {
+        case 0:
+            wg0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
+            wg1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.y, qh.y));
+            wg2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.z, qh.z));
+            wg3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.w, qh.w));
+            break;
+        case 1:
+            wg0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
+            wg1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.y, qh.y));
+            wg2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.z, qh.z));
+            wg3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.w, qh.w));
+            break;
+        case 2:
+            wg0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.x, qh.x));
+            wg1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.y, qh.y));
+            wg2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.z, qh.z));
+            wg3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.w, qh.w));
+            break;
+        default:
+            wg0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.x, qh.x));
+            wg1 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.y, qh.y));
+            wg2 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.z, qh.z));
+            wg3 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1.w, qh.w));
+            break;
+    }
 }
 
 /* Wave 10 (restored for Q6_K): 128-Thread 2-Rows/Warp (8 rows/CTA) K-Tiled Q6_K_SoA M=1..4 GEMV.

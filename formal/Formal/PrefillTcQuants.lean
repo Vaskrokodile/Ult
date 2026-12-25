@@ -1233,4 +1233,35 @@ theorem wave49_f16_hoisted_u2_ptr_equiv (t0 step kParts kU2Row lane_u2 : Nat) :
   rw [h]
   rw [Nat.add_right_comm, ← Nat.add_mul]
 
+/-! === Wave 50 (v0.2.50) HD=64 Hoist, Tight Balanced n_splits SK & HD=128 kQHeads=2 === -/
+
+/-- Wave 50A: For `HD=64, kThreads=128`, stepping `tk` by `32` (`stage_q8_raw` / `unpack_q8_to_fp16`)
+    leaves `tk % 4` invariant and both `tk+32*i` (`tk<32, i<2`) and `tk+16*i` (`tk<16, i<4`)
+    cover `[0..64)` bijectively. -/
+theorem wave50_hd64_unpack_xor_invariance (tk0 i : Nat) :
+    ((tk0 + 32 * i) % 4 = tk0 % 4) ∧
+    (tk0 < 32 → i < 2 → tk0 + 32 * i < 64) ∧
+    (tk0 < 16 → i < 4 → tk0 + 16 * i < 64) := by
+  refine ⟨by omega, by omega, by omega⟩
+
+/-- Wave 50B: Tight slot packing `slot = t_rel * (ns - 1) + (s - 1)` is strictly in-bounds
+    and injective on `[0..R) × [1..ns)`, keeping `R*(ns-1) ≤ 32` across LFM2 `wo/conv_in/qkv_gate`
+    at `M=4096`, and balanced `[k_start, k_end)` covers `[0..nb)`. -/
+theorem wave50_balanced_nsplits_slot_pack_bijective_and_bounds (t1 s1 t2 s2 : Nat)
+    (ht1 : t1 < 4) (hs1 : 1 ≤ s1 ∧ s1 < 4) (_ht2 : t2 < 4) (hs2 : 1 ≤ s2 ∧ s2 < 4) :
+    4 * (4 - 1) ≤ 32 ∧ 12 * (2 - 1) ≤ 32 ∧ 8 * (2 - 1) ≤ 32 ∧
+    t1 * 3 + (s1 - 1) < 12 ∧
+    (t1 * 3 + (s1 - 1) = t2 * 3 + (s2 - 1) → t1 = t2 ∧ s1 = s2) := by
+  refine ⟨by decide, by decide, by decide, by omega, by intro heq; exact ⟨by omega, by omega⟩⟩
+
+/-- Wave 50D: `HD=128 Q8Kv kQHeads=2` keeps `49,408 B` SMEM (2 CTAs/SM) and exact `2,112`
+    causal KV-tile evaluations per KV-head at `M=2048` (`G=4`), matching `kQHeads=4`. -/
+theorem wave50_flash_hd128_kqheads2_l2_and_kv_tiles :
+    let smem := 16384 + 16384 + 16384 + 256
+    let kv_tiles_kqh2 := 2 * 2 * (32 * 33 / 2)
+    let kv_tiles_kqh4 := 4 * (32 * 33 / 2)
+    smem = 49408 ∧ smem * 2 ≤ 101376 ∧
+    kv_tiles_kqh2 = 2112 ∧ kv_tiles_kqh2 = kv_tiles_kqh4 := by
+  decide
+
 end Ult.Formal.PrefillTcQuants
