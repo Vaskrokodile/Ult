@@ -1657,7 +1657,7 @@ void launch_shortconv_gated_q8_1_ring_chunk_inout(
     /* Wave 31 Option 1: Gate vec4<2,64> strictly on L==3 && M>=1024 (1.214x cudaEvent win on LFM2 M=2048).
      * All other L in [1..8] use single-launch disjoint (state_in, state_out) on the low-reg 64t fixed kernel
      * (eliminates 2nd commit launch with ZERO register/CTA loss!). */
-    const bool vec4_ok = (L == 3 && M >= 512 && (H & 127) == 0 &&
+    const bool vec4_ok = (L == 3 && M >= 1024 && (H & 127) == 0 &&
                           ((reinterpret_cast<uintptr_t>(bcx) & 7u) == 0u) &&
                           (((reinterpret_cast<uintptr_t>(state_in) | reinterpret_cast<uintptr_t>(state_out)) & 15u) == 0u));
     if (vec4_ok) {

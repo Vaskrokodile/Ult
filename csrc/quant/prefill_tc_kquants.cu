@@ -4221,19 +4221,24 @@ void prefill_tc_q6k_soa_128x128_kernel(
         }
     }
     const int row0_base = warp_m * 64 + group_id;
+    const int r0_ld     = Aligned16 ? (tid / 9) : 0;
+    const int ch0_ld    = Aligned16 ? (tid - r0_ld * 9) : 0;
+    const bool full_m   = Aligned16 ? (bm_base + BM <= M) : false;
+    const bool full_n   = Aligned16 ? (bn_base + BN <= N) : false;
 
-    const size_t qh_plane_off = static_cast<size_t>(nb_k256) * 128u;
-    const size_t sc_plane_off = static_cast<size_t>(nb_k256) * 192u;
-    const size_t d_plane_off  = static_cast<size_t>(nb_k256) * 208u;
-
+    /* Wave 58E: Plane offsets as uint32_t inside lambda (frees live regs vs size_t) + CTA-uniform full_n fast path (Aligned16 only). */
     auto issue_load_q6_b = [&](int buf_idx, int kb_idx, bool load_d = true) {
-        for (int c = tid; c < BN * 8; c += NTHREADS) {
-            const int r       = c >> 3;
-            const int ch      = c & 7;
-            const int ch_swiz = ch ^ (r & 7);
-            const int gn      = bn_base + r;
-            uint8_t* dst      = sm_ql[buf_idx][r] + ch_swiz * 16;
-            if (gn < N) {
+        const uint32_t qh_plane_off = static_cast<uint32_t>(nb_k256) * 128u;
+        const uint32_t sc_plane_off = static_cast<uint32_t>(nb_k256) * 192u;
+        const uint32_t d_plane_off  = static_cast<uint32_t>(nb_k256) * 208u;
+        if (Aligned16 && full_n) {
+#pragma unroll
+            for (int c = tid; c < BN * 8; c += NTHREADS) {
+                const int r       = c >> 3;
+                const int ch      = c & 7;
+                const int ch_swiz = ch ^ (r & 7);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_ql[buf_idx][r] + ch_swiz * 16;
                 const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
                                      static_cast<size_t>(kb_idx) * 128u + ch * 16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -4241,18 +4246,15 @@ void prefill_tc_q6k_soa_128x128_kernel(
 #else
                 *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
             }
-        }
-        for (int c = tid; c < BN * 4; c += NTHREADS) {
-            const int r       = c >> 2;
-            const int ch      = c & 3;
-            const int p       = r >> 1;
-            const int c8_swiz = (((r & 1) << 2) | ch) ^ (p & 3);
-            const int gn      = bn_base + r;
-            uint8_t* dst      = sm_qh[buf_idx][p] + c8_swiz * 16;
-            if (gn < N) {
+#pragma unroll
+            for (int c = tid; c < BN * 4; c += NTHREADS) {
+                const int r       = c >> 2;
+                const int ch      = c & 3;
+                const int p       = r >> 1;
+                const int c8_swiz = (((r & 1) << 2) | ch) ^ (p & 3);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_qh[buf_idx][p] + c8_swiz * 16;
                 const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
                                      qh_plane_off + static_cast<size_t>(kb_idx) * 64u + ch * 16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -4260,14 +4262,10 @@ void prefill_tc_q6k_soa_128x128_kernel(
 #else
                 *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
-            } else {
-                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
             }
-        }
-        if (tid < BN) {
-            const int gn = bn_base + tid;
-            int8_t* dst_sc = sm_sc[buf_idx][tid];
-            if (gn < N) {
+            if (tid < BN) {
+                const int gn = bn_base + tid;
+                int8_t* dst_sc = sm_sc[buf_idx][tid];
                 const uint8_t* row_p = weights_soa + static_cast<size_t>(gn) * row_stride;
                 const uint8_t* src_sc = row_p + sc_plane_off + static_cast<size_t>(kb_idx) * 16u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -4278,10 +4276,64 @@ void prefill_tc_q6k_soa_128x128_kernel(
                 if (load_d) {
                     sm_d[buf_idx][tid] = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx);
                 }
-            } else {
-                *reinterpret_cast<uint4*>(dst_sc) = make_uint4(0u, 0u, 0u, 0u);
-                if (load_d) {
-                    sm_d[buf_idx][tid] = 0u;
+            }
+        } else {
+            for (int c = tid; c < BN * 8; c += NTHREADS) {
+                const int r       = c >> 3;
+                const int ch      = c & 7;
+                const int ch_swiz = ch ^ (r & 7);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_ql[buf_idx][r] + ch_swiz * 16;
+                if (gn < N) {
+                    const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
+                                         static_cast<size_t>(kb_idx) * 128u + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            for (int c = tid; c < BN * 4; c += NTHREADS) {
+                const int r       = c >> 2;
+                const int ch      = c & 3;
+                const int p       = r >> 1;
+                const int c8_swiz = (((r & 1) << 2) | ch) ^ (p & 3);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_qh[buf_idx][p] + c8_swiz * 16;
+                if (gn < N) {
+                    const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
+                                         qh_plane_off + static_cast<size_t>(kb_idx) * 64u + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            if (tid < BN) {
+                const int gn = bn_base + tid;
+                int8_t* dst_sc = sm_sc[buf_idx][tid];
+                if (gn < N) {
+                    const uint8_t* row_p = weights_soa + static_cast<size_t>(gn) * row_stride;
+                    const uint8_t* src_sc = row_p + sc_plane_off + static_cast<size_t>(kb_idx) * 16u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst_sc, src_sc);
+#else
+                    *reinterpret_cast<uint4*>(dst_sc) = *reinterpret_cast<const uint4*>(src_sc);
+#endif
+                    if (load_d) {
+                        sm_d[buf_idx][tid] = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(dst_sc) = make_uint4(0u, 0u, 0u, 0u);
+                    if (load_d) {
+                        sm_d[buf_idx][tid] = 0u;
+                    }
                 }
             }
         }
@@ -4290,7 +4342,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
     if (nb_k256 > 0) {
         issue_load_q6_b(0, 0);
         if constexpr (Aligned16) {
-            load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid);
+            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         ult::ptx::cp_async_commit();
@@ -4301,7 +4353,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
         const int cur = kb & 1;
         const int nxt = cur ^ 1;
         if constexpr (Aligned16) {
-            load_a_half_q8<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_group<1>();
@@ -4313,7 +4365,8 @@ void prefill_tc_q6k_soa_128x128_kernel(
                 issue_load_q6_b(nxt, kb + 1, false);
                 if (tid < BN) {
                     const int gn = bn_base + tid;
-                    if (gn < N) {
+                    if (full_n || gn < N) {
+                        const uint32_t d_plane_off = static_cast<uint32_t>(nb_k256) * 208u;
                         const uint8_t* row_p = weights_soa + static_cast<size_t>(gn) * row_stride;
                         d_nxt = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + (kb + 1));
                     }
@@ -4335,7 +4388,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
             __syncthreads();
 
             if (kb + 1 < nb_k256) {
-                load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid);
+                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
