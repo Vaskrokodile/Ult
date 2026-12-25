@@ -1831,6 +1831,8 @@ void gqa_tree_splitk_stage1_kernel(
             const bool t_in_prefix = (t < base_pos);
             uint2 pku = make_uint2(0u, 0u), pvu = make_uint2(0u, 0u);
             uint32_t pk1 = 0u, pv1 = 0u;
+            float pk_sc = 0.0f;
+            float4 pvf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             int pts = 0;
             if (t_in_prefix && t < c_hi_max) {
                 pts = kv_ring_mask ? (t & kv_ring_mask) : t;
@@ -1841,6 +1843,10 @@ void gqa_tree_splitk_stage1_kernel(
                 } else {
                     pk1 = __ldg(k_u1 + u2_off);
                     pv1 = __ldg(v_u1 + u2_off);
+                    const uint16_t pk_sc_u = __ldg(k_sc_head + pts);
+                    const uint16_t pv_sc_u = __ldg(v_sc_head + pts);
+                    pk_sc = ult::f16_to_f32(pk_sc_u);
+                    pvf   = kv_q8_unpack_f4_scaled(pv1, pv_sc_u);
                 }
             }
 #pragma unroll
@@ -1863,22 +1869,20 @@ void gqa_tree_splitk_stage1_kernel(
                             update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                         }
                     } else {
-                        uint32_t k1 = pk1, v1 = pv1;
-                        int rs_sc = pts;
+                        uint32_t k1 = pk1;
+                        float k_sc  = pk_sc;
+                        float4 vf   = pvf;
                         if (valid && !t_in_prefix) {
                             const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_base + i][t - base_pos]);
-                            rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const int rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
                             const size_t u2_off = static_cast<size_t>(rs_sc) * kU2Row + lane_u2;
                             k1 = __ldg(k_u1 + u2_off);
-                            v1 = __ldg(v_u1 + u2_off);
+                            const uint32_t v1 = __ldg(v_u1 + u2_off);
+                            const uint16_t k_sc_u = __ldg(k_sc_head + rs_sc);
+                            const uint16_t v_sc_u = __ldg(v_sc_head + rs_sc);
+                            k_sc = ult::f16_to_f32(k_sc_u);
+                            vf   = kv_q8_unpack_f4_scaled(v1, v_sc_u);
                         }
-                        uint16_t k_sc_u = 0u, v_sc_u = 0u;
-                        if (valid) {
-                            k_sc_u = __ldg(k_sc_head + rs_sc);
-                            v_sc_u = __ldg(v_sc_head + rs_sc);
-                        }
-                        const float k_sc = ult::f16_to_f32(k_sc_u);
-                        const float4 vf  = kv_q8_unpack_f4_scaled(v1, v_sc_u);
 #pragma unroll
                         for (int g = 0; g < G; ++g) {
                             update_one_pair_q8(i, g, valid, k1, k_sc, vf);
@@ -2497,6 +2501,8 @@ void gqa_tree_splitk_stage1_wg2_kernel(
             const bool t_in_prefix = (t < base_pos);
             uint2 pku = make_uint2(0u, 0u), pvu = make_uint2(0u, 0u);
             uint32_t pk1 = 0u, pv1 = 0u;
+            float pk_sc = 0.0f;
+            float4 pvf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             int pts = 0;
             if (t_in_prefix && t < c_hi_max) {
                 pts = kv_ring_mask ? (t & kv_ring_mask) : t;
@@ -2507,6 +2513,10 @@ void gqa_tree_splitk_stage1_wg2_kernel(
                 } else {
                     pk1 = __ldg(k_u1 + u2_off);
                     pv1 = __ldg(v_u1 + u2_off);
+                    const uint16_t pk_sc_u = __ldg(k_sc_head + pts);
+                    const uint16_t pv_sc_u = __ldg(v_sc_head + pts);
+                    pk_sc = ult::f16_to_f32(pk_sc_u);
+                    pvf   = kv_q8_unpack_f4_scaled(pv1, pv_sc_u);
                 }
             }
 #pragma unroll
@@ -2527,22 +2537,20 @@ void gqa_tree_splitk_stage1_wg2_kernel(
 #pragma unroll
                         for (int g = 0; g < G; ++g) update_one_pair(i, g, valid, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                     } else {
-                        uint32_t k1 = pk1, v1 = pv1;
-                        int rs_sc = pts;
+                        uint32_t k1 = pk1;
+                        float k_sc  = pk_sc;
+                        float4 vf   = pvf;
                         if (valid && !t_in_prefix) {
                             const int slot_pos = base_pos + static_cast<int>(d_meta->path_slot[m_wg + i][t - base_pos]);
-                            rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
+                            const int rs_sc = kv_ring_mask ? (slot_pos & kv_ring_mask) : slot_pos;
                             const size_t u2_off = static_cast<size_t>(rs_sc) * kU2Row + lane_u2;
                             k1 = __ldg(k_u1 + u2_off);
-                            v1 = __ldg(v_u1 + u2_off);
+                            const uint32_t v1 = __ldg(v_u1 + u2_off);
+                            const uint16_t k_sc_u = __ldg(k_sc_head + rs_sc);
+                            const uint16_t v_sc_u = __ldg(v_sc_head + rs_sc);
+                            k_sc = ult::f16_to_f32(k_sc_u);
+                            vf   = kv_q8_unpack_f4_scaled(v1, v_sc_u);
                         }
-                        uint16_t k_sc_u = 0u, v_sc_u = 0u;
-                        if (valid) {
-                            k_sc_u = __ldg(k_sc_head + rs_sc);
-                            v_sc_u = __ldg(v_sc_head + rs_sc);
-                        }
-                        const float k_sc = ult::f16_to_f32(k_sc_u);
-                        const float4 vf  = kv_q8_unpack_f4_scaled(v1, v_sc_u);
 #pragma unroll
                         for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, valid, k1, k_sc, vf);
                     }
@@ -2881,8 +2889,8 @@ void gqa_tree_splitk_stage1_wg2_kernel(
     }
 }
 
-template <int HD>
-__global__ __launch_bounds__((HD >> 5) * 32, 8)
+template <int HD, int HeadsPerCta = (HD == 64 ? 4 : 2)>
+__global__ __launch_bounds__(HeadsPerCta * (HD >> 5) * 32, 4)
 void gqa_tree_splitk_stage2_q8_1_kernel(
     const float*          __restrict__ part_acc,
     const float*          __restrict__ part_m,
@@ -2897,16 +2905,19 @@ void gqa_tree_splitk_stage2_q8_1_kernel(
     int                                swa_window
 ) {
     constexpr int n_q8_head = HD >> 5;
-    const int qh  = static_cast<int>(blockIdx.x);
-    const int m   = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lid = tid & 31;
-    if (qh >= n_q || wid >= n_q8_head) return;
+    const int m     = static_cast<int>(blockIdx.y);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int wid   = tid >> 5;
+    const int lid   = tid & 31;
+    const int h_loc = wid / n_q8_head;
+    const int hw    = wid - h_loc * n_q8_head;
+    const int qh    = static_cast<int>(blockIdx.x) * HeadsPerCta + h_loc;
 
     const int base_pos = d_meta->base_pos;
     if (base_pos < 0 || base_pos >= max_ctx) {
-        ult::quant::warp_quantize_q8_1(0.0f, lid, out_q8 + (m * n_q + qh) * n_q8_head + wid);
+        if (qh < n_q) {
+            ult::quant::warp_quantize_q8_1(0.0f, lid, out_q8 + (m * n_q + qh) * n_q8_head + hw);
+        }
         return;
     }
     const int depth_m = static_cast<int>(d_meta->depth[m]);
@@ -2916,15 +2927,15 @@ void gqa_tree_splitk_stage2_q8_1_kernel(
     const int active  = choose_active_splits_exact_tree(span, n_kv);
     if (active == 1) return; /* Direct-to-Q8_1 already written by Stage 1 fast path! */
 
-    __shared__ float s_sc[kTreeMaxAttnSplits];
-    __shared__ float s_l_buf[kTreeMaxAttnSplits];
-    __shared__ float s_mult;
+    __shared__ float s_sc[HeadsPerCta][kTreeMaxAttnSplits];
+    __shared__ float s_l_buf[HeadsPerCta][kTreeMaxAttnSplits];
+    __shared__ float s_mult[HeadsPerCta];
 
     const size_t base = (static_cast<size_t>(m) * n_q + qh) * max_splits;
-    if (wid == 0) {
+    if (hw == 0 && qh < n_q) {
         const float ls = (lid < active) ? part_l[base + lid] : 0.0f;
         const float ms = (lid < active) ? part_m[base + lid] : -FLT_MAX;
-        if (lid < active) s_l_buf[lid] = ls;
+        if (lid < active) s_l_buf[h_loc][lid] = ls;
         float gm = (ls > 0.0f) ? ms : -FLT_MAX;
         gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 16));
         gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 8));
@@ -2932,14 +2943,14 @@ void gqa_tree_splitk_stage2_q8_1_kernel(
         gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
         gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
         if (lid < active) {
-            s_sc[lid] = (ls > 0.0f) ? __expf(ms - gm) : 0.0f;
+            s_sc[h_loc][lid] = (ls > 0.0f) ? __expf(ms - gm) : 0.0f;
         }
         __syncwarp();
         if (lid == 0) {
             float gl = 0.0f;
             for (int s = 0; s < active; ++s) {
-                const float slv = s_l_buf[s];
-                if (slv > 0.0f) gl += slv * s_sc[s];
+                const float slv = s_l_buf[h_loc][s];
+                if (slv > 0.0f) gl += slv * s_sc[h_loc][s];
             }
             const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
             float gate = 1.0f;
@@ -2947,20 +2958,21 @@ void gqa_tree_splitk_stage2_q8_1_kernel(
                 const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
                 gate = 1.0f / (1.0f + __expf(-gv));
             }
-            s_mult = inv_l * gate;
+            s_mult[h_loc] = inv_l * gate;
         }
     }
     __syncthreads();
-    const float mult = s_mult;
+    if (qh >= n_q) return;
+    const float mult = s_mult[h_loc];
 
-    const int d = (wid << 5) + lid;
+    const int d = (hw << 5) + lid;
     float v = 0.0f;
     for (int s = 0; s < active; ++s) {
-        if (s_l_buf[s] > 0.0f) {
-            v = fmaf(part_acc[(base + s) * static_cast<size_t>(HD) + d], s_sc[s], v);
+        if (s_l_buf[h_loc][s] > 0.0f) {
+            v = fmaf(part_acc[(base + s) * static_cast<size_t>(HD) + d], s_sc[h_loc][s], v);
         }
     }
-    ult::quant::warp_quantize_q8_1(v * mult, lid, out_q8 + (m * n_q + qh) * n_q8_head + wid);
+    ult::quant::warp_quantize_q8_1(v * mult, lid, out_q8 + (m * n_q + qh) * n_q8_head + hw);
 }
 
 } /* anonymous namespace */
@@ -3019,7 +3031,7 @@ bool launch_gqa_tree_splitk_f16_q8_1(
                 q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
-        gqa_tree_splitk_stage2_q8_1_kernel<64><<<dim3(n_q, M), 64, 0, s>>>(
+        gqa_tree_splitk_stage2_q8_1_kernel<64, 4><<<dim3((n_q + 3) / 4, M), 256, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
     }
@@ -3045,7 +3057,7 @@ bool launch_gqa_tree_splitk_f16_q8_1(
                 q_bf16, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
-        gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
+        gqa_tree_splitk_stage2_q8_1_kernel<128, 2><<<dim3((n_q + 1) / 2, M), 256, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
     }
@@ -3110,7 +3122,7 @@ bool launch_gqa_tree_splitk_q8_q8_1(
                 q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
-        gqa_tree_splitk_stage2_q8_1_kernel<64><<<dim3(n_q, M), 64, 0, s>>>(
+        gqa_tree_splitk_stage2_q8_1_kernel<64, 4><<<dim3((n_q + 3) / 4, M), 256, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
     }
@@ -3136,7 +3148,7 @@ bool launch_gqa_tree_splitk_q8_q8_1(
                 q_bf16, nullptr, nullptr, k_cache_q8, v_cache_q8, k_scale, v_scale, attn_gate_bf16, out_q8, part_acc, part_m, part_l, d_meta,
                 max_ctx, max_splits, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask);
         }
-        gqa_tree_splitk_stage2_q8_1_kernel<128><<<dim3(n_q, M), 128, 0, s>>>(
+        gqa_tree_splitk_stage2_q8_1_kernel<128, 2><<<dim3((n_q + 1) / 2, M), 256, 0, s>>>(
             part_acc, part_m, part_l, attn_gate_bf16, out_q8, d_meta, max_ctx, max_splits, n_q, n_kv, swa_window);
         return true;
     }
@@ -3211,21 +3223,26 @@ void commit_tree_conv_all_kernel(
         if (tid_x >= h4) return;
         const float4* bx4 = reinterpret_cast<const float4*>(bx_in);
         float4*       st4 = reinterpret_cast<float4*>(state);
+        int slot = (((base_pos + d0) % hist_len) + hist_len) % hist_len;
         for (int d = d0; d < k_lim; ++d) {
             const int node = d_cmeta->win_path[d];
-            if (node < 0 || node >= kMaxTreeNodes) continue;
-            const int slot = (((base_pos + d) % hist_len) + hist_len) % hist_len;
-            st4[static_cast<size_t>(slot) * static_cast<size_t>(h4) + tid_x] =
-                bx4[static_cast<size_t>(node) * static_cast<size_t>(h4) + tid_x];
+            if (node >= 0 && node < kMaxTreeNodes) {
+                st4[static_cast<size_t>(slot) * static_cast<size_t>(h4) + tid_x] =
+                    bx4[static_cast<size_t>(node) * static_cast<size_t>(h4) + tid_x];
+            }
+            if (++slot == hist_len) slot = 0;
         }
     } else {
+        const int slot0 = (((base_pos + d0) % hist_len) + hist_len) % hist_len;
         for (int i = tid_x; i < H; i += static_cast<int>(gridDim.x) * 256) {
+            int slot = slot0;
             for (int d = d0; d < k_lim; ++d) {
                 const int node = d_cmeta->win_path[d];
-                if (node < 0 || node >= kMaxTreeNodes) continue;
-                const int slot = (((base_pos + d) % hist_len) + hist_len) % hist_len;
-                state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i] =
-                    bx_in[static_cast<size_t>(node) * static_cast<size_t>(H) + i];
+                if (node >= 0 && node < kMaxTreeNodes) {
+                    state[static_cast<size_t>(slot) * static_cast<size_t>(H) + i] =
+                        bx_in[static_cast<size_t>(node) * static_cast<size_t>(H) + i];
+                }
+                if (++slot == hist_len) slot = 0;
             }
         }
     }

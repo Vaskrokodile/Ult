@@ -3858,12 +3858,15 @@ void gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel(
         activations, n_q8, M, static_cast<int>(threadIdx.x), s_a_qs, s_a_ds);
     __syncthreads();
 
-    for (int tile_base = static_cast<int>(blockIdx.x) * kTileRows;
-         tile_base < out_features;
-         tile_base += static_cast<int>(gridDim.x) * kTileRows) {
+    const int wid0     = static_cast<int>(threadIdx.x) >> 5;
+    const int row_bias = SmallK ? 0 : ((wid0 >= 4) ? (static_cast<int>(gridDim.x) * 32) : 0);
+    const int loop_lim = out_features + row_bias;
+    const int n_step   = static_cast<int>(gridDim.x) * kTileRows;
+    for (int n_base = static_cast<int>(blockIdx.x) * 32 + row_bias + (wid0 & 3) * 8;
+         n_base < loop_lim;
+         n_base += n_step) {
         const int wid_l  = static_cast<int>(threadIdx.x) >> 5;
         const int lane_l = static_cast<int>(threadIdx.x) & 31;
-        const int n_base = tile_base + wid_l * 8;
         float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
         float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
 
@@ -3977,23 +3980,22 @@ void gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel(
         }
         __syncthreads();
 
+        const int ep_blk = n_base >> 5;
         if constexpr (SmallK) {
-            const int blk0 = tile_base >> 5;
             for (int m = wid; m < M; m += 4) {
                 ult::quant::warp_quantize_q8_1(u.s_out[m][lane], lane,
-                    out_q8 + static_cast<size_t>(m) * n_out_blks + blk0);
+                    out_q8 + static_cast<size_t>(m) * n_out_blks + ep_blk);
             }
         } else {
-            const int sub_blk = wid >> 2;
-            const int blk     = (tile_base >> 5) + sub_blk;
-            if (blk < n_out_blks) {
+            const int ep_sub = wid >> 2;
+            if (ep_blk < n_out_blks) {
                 for (int m = (wid & 3); m < M; m += 4) {
-                    ult::quant::warp_quantize_q8_1(u.s_out[m][sub_blk * 32 + lane], lane,
-                        out_q8 + static_cast<size_t>(m) * n_out_blks + blk);
+                    ult::quant::warp_quantize_q8_1(u.s_out[m][ep_sub * 32 + lane], lane,
+                        out_q8 + static_cast<size_t>(m) * n_out_blks + ep_blk);
                 }
             }
         }
-        if (tile_base + static_cast<int>(gridDim.x) * kTileRows < out_features) __syncthreads();
+        if (n_base + n_step < loop_lim) __syncthreads();
     }
 }
 
@@ -4057,7 +4059,7 @@ void fused_qkv_gate_gemv_m16_tcb_warp_kernel(
     __syncthreads();
 
     WarpSmemU& sm = smem.s_w[wid];
-    for (int n_base = static_cast<int>(blockIdx.x) * kTileRows + wid * 8; n_base < t_end; n_base += step) {
+    for (int n_base = (wid * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x)) * 8; n_base < t_end; n_base += step) {
         const BlockQ4_K* w4  = nullptr;
         const uint8_t*   w6  = nullptr;
         uint16_t*        dst = nullptr;
@@ -4179,9 +4181,9 @@ void launch_fused_qkv_gate_gemv_m16(const BlockQ4_K* wq, const BlockQ4_K* wk, co
     if (n_blocks <= 4) {
         if (use_tcb) {
             constexpr int kDynSmem = 25152; /* 16384 + 2048 + 4 * 1680 */
-            const int raw_gx = (total_rows + 31) / 32;
+            const int raw_gx8 = (total_rows + 7) / 8;
             const int cap = sms * 4;
-            const int gx = (raw_gx < cap) ? raw_gx : cap;
+            const int gx = (raw_gx8 < cap) ? raw_gx8 : cap;
             enable_max_smem_carveout_once_b<25>(fused_qkv_gate_gemv_m16_tcb_warp_kernel<true>, kDynSmem);
             fused_qkv_gate_gemv_m16_tcb_warp_kernel<true><<<gx, 128, kDynSmem, s>>>(
                 wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks, M);
@@ -4196,9 +4198,9 @@ void launch_fused_qkv_gate_gemv_m16(const BlockQ4_K* wq, const BlockQ4_K* wk, co
     } else {
         if (use_tcb) {
             constexpr int kDynSmem = 50304; /* 32768 + 4096 + 8 * 1680 */
-            const int raw_gx = (total_rows + 63) / 64;
+            const int raw_gx8 = (total_rows + 7) / 8;
             const int cap = sms * 2;
-            const int gx = (raw_gx < cap) ? raw_gx : cap;
+            const int gx = (raw_gx8 < cap) ? raw_gx8 : cap;
             enable_max_smem_carveout_once_b<26>(fused_qkv_gate_gemv_m16_tcb_warp_kernel<false>, kDynSmem);
             fused_qkv_gate_gemv_m16_tcb_warp_kernel<false><<<gx, 256, kDynSmem, s>>>(
                 wq, wk, wv, wv_is_q6k_soa, wgate, xq, out_q, out_k, out_v, out_gate, dim_q, dim_kv, dim_gate, n_blocks, M);
@@ -4239,17 +4241,9 @@ void launch_q4k_swiglu_q8_1_m16(const BlockQ4_K* wg, const BlockQ4_K* wu, const 
     } else {
         if (out_features >= 1024) {
             constexpr int kDynSmem = 50176; /* 32768 + 4096 + 9216 + 4096 (2x = 100,352 B <= 101,376 B) */
-            static bool attr_set = false;
-            if (!attr_set) {
-                cudaFuncSetAttribute(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmem);
-                cudaFuncSetAttribute(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                attr_set = true;
-            }
+            enable_max_smem_carveout_once_b<27>(gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false>, kDynSmem);
             const int cap = sms * 2;
-            const int n_t64 = (out_features + 63) / 64;
-            const int gx = (n_t64 < cap) ? n_t64 : cap;
+            const int gx = (n_out_blks < cap) ? n_out_blks : cap;
             gemv_q4k_swiglu_q8_1_m16_tcb_warp_kernel<false><<<gx, 256, kDynSmem, s>>>(wg, wu, xq, out_q8, out_features, n_blocks, M);
         } else {
             const int cap = sms * 2;

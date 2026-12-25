@@ -6166,3 +6166,81 @@ void run_wave40_exact_tests(int& pass, int& fail) {
     ok_b = ok_b && run_wave17_tc_qkv_gate_case(2048, 2048, 512, 16, 2048);
     check_op(ok_b, "wave40b_snake_swizzle_bijection_and_prefill_exact", pass, fail);
 }
+
+static bool run_wave41d_conv_commit_hole_case() {
+    const int H = 1024, L = 7, hist = L - 1, base_pos = 10, accept_k = 5;
+    ult::runtime::ops::DeviceCommitMeta hcm{};
+    hcm.base_pos = base_pos;
+    hcm.accept_k = accept_k;
+    /* Deliberate invalid entry at d=2 to verify hoisted ring slot still advances identically. */
+    hcm.win_path[0] = 0; hcm.win_path[1] = 3; hcm.win_path[2] = -1; hcm.win_path[3] = 7; hcm.win_path[4] = 12;
+    std::vector<float> hbx(static_cast<size_t>(ult::runtime::ops::kMaxTreeNodes) * H);
+    std::vector<float> hst_init(static_cast<size_t>(hist) * H);
+    for (size_t i = 0; i < hbx.size(); ++i) hbx[i] = static_cast<float>((i % 97) + 1) * 0.125f;
+    for (size_t i = 0; i < hst_init.size(); ++i) hst_init[i] = -static_cast<float>((i % 53) + 1) * 0.25f;
+
+    std::vector<float> href = hst_init;
+    for (int d = 0; d < accept_k; ++d) {
+        const int node = hcm.win_path[d];
+        if (node < 0 || node >= ult::runtime::ops::kMaxTreeNodes) continue;
+        const int slot = (((base_pos + d) % hist) + hist) % hist;
+        std::copy_n(&hbx[static_cast<size_t>(node) * H], H, &href[static_cast<size_t>(slot) * H]);
+    }
+
+    float *dbx = nullptr, *dst = nullptr;
+    float **dbxp = nullptr, **dstp = nullptr;
+    ult::runtime::ops::DeviceCommitMeta* dcm = nullptr;
+    int32_t* dpos = nullptr;
+    cudaMalloc(&dbx, hbx.size() * sizeof(float));
+    cudaMalloc(&dst, hst_init.size() * sizeof(float));
+    cudaMalloc(&dbxp, sizeof(float*));
+    cudaMalloc(&dstp, sizeof(float*));
+    cudaMalloc(&dcm, sizeof(hcm));
+    cudaMalloc(&dpos, sizeof(int32_t));
+    cudaMemcpy(dbx, hbx.data(), hbx.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dst, hst_init.data(), hst_init.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dbxp, &dbx, sizeof(float*), cudaMemcpyHostToDevice);
+    cudaMemcpy(dstp, &dst, sizeof(float*), cudaMemcpyHostToDevice);
+    cudaMemcpy(dcm, &hcm, sizeof(hcm), cudaMemcpyHostToDevice);
+    cudaMemset(dpos, 0, sizeof(int32_t));
+
+    ult::runtime::ops::launch_commit_tree_conv_all(dbxp, dstp, dcm, dpos, 1, H, L, nullptr);
+    const cudaError_t ce = cudaDeviceSynchronize();
+    std::vector<float> hgot(hst_init.size());
+    int32_t pos_got = -1;
+    cudaMemcpy(hgot.data(), dst, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&pos_got, dpos, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaFree(dbx); cudaFree(dst); cudaFree(dbxp); cudaFree(dstp); cudaFree(dcm); cudaFree(dpos);
+    return ce == cudaSuccess && pos_got == base_pos + accept_k &&
+           std::memcmp(hgot.data(), href.data(), href.size() * sizeof(float)) == 0;
+}
+
+void run_wave41_exact_tests(int& pass, int& fail) {
+    /* 41A: M=16 warp-interleaved slot rebalancing (0-ULP bit-exact vs B=1, incl. non-mult-64 & tail pass). */
+    bool ok_a = true;
+    ok_a = ok_a && run_wave13_q4k_m16_case(2048, 2048, 16);
+    ok_a = ok_a && run_wave13_q4k_m16_case(6144, 2048, 16);
+    ok_a = ok_a && run_wave13_q4k_m16_case(2050, 2048, 16);
+    ok_a = ok_a && run_wave13_q4k_m16_case(3072, 1024, 16);
+    ok_a = ok_a && run_wave13_q6k_m16_case(2048, 2048, 16);
+    ok_a = ok_a && run_wave13_q6k_m16_case(1024, 1024, 16);
+    ok_a = ok_a && run_wave13_q6k_m16_case(1030, 2048, 16);
+    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 7680, 16, true);
+    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(1024, 512,  0, 4608, 16, false);
+    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 2048, 16, false);
+    ok_a = ok_a && run_wave13_qkv_and_swiglu_m16_case(2048, 512, 16, 1024, 16, true);
+    check_op(ok_a, "wave41a_m16_warp_interleaved_exact", pass, fail);
+
+    /* 41B/C/D: Loop 1B Q8_0 scale hoist + packed multi-head Tree Stage 2 + hoisted conv ring slot. */
+    bool ok_bcd = true;
+    ok_bcd = ok_bcd && run_wave14_gqa_tree_splitk_case(16, 8,  64, 16, 512,   0, false, true);
+    ok_bcd = ok_bcd && run_wave14_gqa_tree_splitk_case(16, 8,  64, 16, 512, 256, false, true);
+    ok_bcd = ok_bcd && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 512,   0, true,  true);
+    ok_bcd = ok_bcd && run_wave14_gqa_tree_splitk_case(16, 4, 128, 16, 512, 256, true,  true);
+    ok_bcd = ok_bcd && run_wave27_wg2_q8_tree_vs_b1_case(16, 8,  64, 16, 512,   0, false);
+    ok_bcd = ok_bcd && run_wave27_wg2_q8_tree_vs_b1_case(16, 8,  64, 16, 512, 256, false);
+    ok_bcd = ok_bcd && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 16, 512,   0, true);
+    ok_bcd = ok_bcd && run_wave27_wg2_q8_tree_vs_b1_case(16, 4, 128, 16, 512, 256, true);
+    ok_bcd = ok_bcd && run_wave41d_conv_commit_hole_case();
+    check_op(ok_bcd, "wave41bcd_tree_q8_hoist_packed_stage2_and_conv_commit_exact", pass, fail);
+}
