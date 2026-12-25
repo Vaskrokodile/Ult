@@ -591,7 +591,11 @@ void gqa_prefill_flash_f16_q8_1_kernel(
             float gate = 1.0f;
             if (attn_gate_bf16 != nullptr) {
                 const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh0));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
                 gate = 1.0f / (1.0f + __expf(-gv));
+#endif
             }
             const float mult = inv_l * gate;
             smem_u.o[wid][lid * 2 + 0] = o0x * mult;
@@ -614,7 +618,11 @@ void gqa_prefill_flash_f16_q8_1_kernel(
             float gate = 1.0f;
             if (attn_gate_bf16 != nullptr) {
                 const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
                 gate = 1.0f / (1.0f + __expf(-gv));
+#endif
             }
             const float mult = inv_l * gate;
             smem_u.o[wid][lid * 2 + 0] = r0x * mult;
@@ -1032,6 +1040,148 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
                 return *reinterpret_cast<const uint32_t*>(&h2);
             };
             const bool full_valid = (t0 >= warp_t_lo_max) && (t0 + kBkv <= warp_seq_lo) && (m_warp + 15 < M);
+            constexpr bool kShareBk = (HD == 64 && kQHeadsLoop == 2);
+            if constexpr (kShareBk) {
+                float s_acc2[2][kNtTotal][4];
+#pragma unroll
+                for (int h_q = 0; h_q < 2; ++h_q) {
+#pragma unroll
+                    for (int nt = 0; nt < kNtTotal; ++nt) {
+                        s_acc2[h_q][nt][0] = 0.0f; s_acc2[h_q][nt][1] = 0.0f; s_acc2[h_q][nt][2] = 0.0f; s_acc2[h_q][nt][3] = 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int kt = 0; kt < kKTiles; ++kt) {
+                    const int k_c4 = kt * 2 + k_c4_l;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+                    for (int nt_pair = 0; nt_pair < kNtPairs; ++nt_pair) {
+                        uint32_t bk[4];
+                        const int k_r = nt_pair * 16 + k_ld_r;
+                        ult::ptx::ldmatrix_x4(bk, &k_src[k_r][swiz_c4(k_r, k_c4) * 8]);
+                        const uint32_t b0[2] = { bk[0], bk[1] };
+                        const uint32_t b1[2] = { bk[2], bk[3] };
+                        ult::ptx::mma_m16n8k16_f16(s_acc2[0][nt_pair * 2 + 0], qa[0][kt], b0, s_acc2[0][nt_pair * 2 + 0]);
+                        ult::ptx::mma_m16n8k16_f16(s_acc2[0][nt_pair * 2 + 1], qa[0][kt], b1, s_acc2[0][nt_pair * 2 + 1]);
+                        ult::ptx::mma_m16n8k16_f16(s_acc2[1][nt_pair * 2 + 0], qa[1][kt], b0, s_acc2[1][nt_pair * 2 + 0]);
+                        ult::ptx::mma_m16n8k16_f16(s_acc2[1][nt_pair * 2 + 1], qa[1][kt], b1, s_acc2[1][nt_pair * 2 + 1]);
+                    }
+#else
+                    (void)k_c4; (void)k_ld_r; (void)k_src;
+#endif
+                }
+#pragma unroll
+                for (int h_q = 0; h_q < 2; ++h_q) {
+                    float r0_max = -1e30f;
+                    float r1_max = -1e30f;
+                    if (full_valid) {
+#pragma unroll
+                        for (int nt = 0; nt < kNtTotal; ++nt) {
+                            r0_max = fmaxf(r0_max, fmaxf(s_acc2[h_q][nt][0], s_acc2[h_q][nt][1]));
+                            r1_max = fmaxf(r1_max, fmaxf(s_acc2[h_q][nt][2], s_acc2[h_q][nt][3]));
+                        }
+                    } else {
+#pragma unroll
+                        for (int nt = 0; nt < kNtTotal; ++nt) {
+                            const int kp0 = t0 + nt * 8 + tid_in_grp * 2;
+                            const int kp1 = kp0 + 1;
+                            if (kp0 < t0_s || kp0 >= seq0) s_acc2[h_q][nt][0] = -1e30f;
+                            if (kp1 < t0_s || kp1 >= seq0) s_acc2[h_q][nt][1] = -1e30f;
+                            if (kp0 < t1_s || kp0 >= seq1) s_acc2[h_q][nt][2] = -1e30f;
+                            if (kp1 < t1_s || kp1 >= seq1) s_acc2[h_q][nt][3] = -1e30f;
+                            r0_max = fmaxf(r0_max, fmaxf(s_acc2[h_q][nt][0], s_acc2[h_q][nt][1]));
+                            r1_max = fmaxf(r1_max, fmaxf(s_acc2[h_q][nt][2], s_acc2[h_q][nt][3]));
+                        }
+                    }
+                    r0_max = fmaxf(r0_max, __shfl_xor_sync(0xffffffffu, r0_max, 1));
+                    r0_max = fmaxf(r0_max, __shfl_xor_sync(0xffffffffu, r0_max, 2));
+                    r1_max = fmaxf(r1_max, __shfl_xor_sync(0xffffffffu, r1_max, 1));
+                    r1_max = fmaxf(r1_max, __shfl_xor_sync(0xffffffffu, r1_max, 2));
+
+                    float m0_new = m0[h_q];
+                    if (r0_max > -1e29f) {
+                        if (m0[h_q] <= -1e29f) {
+                            m0_new = r0_max;
+                            l0[h_q] = 0.0f;
+                        } else if (r0_max > m0[h_q]) {
+                            const float alpha0 = fast_ex2(m0[h_q] - r0_max);
+                            l0[h_q] *= alpha0;
+#pragma unroll
+                            for (int dt = 0; dt < kDTiles; ++dt) {
+                                o_acc[h_q][dt][0] *= alpha0;
+                                o_acc[h_q][dt][1] *= alpha0;
+                            }
+                            m0_new = r0_max;
+                        }
+                    }
+                    float m1_new = m1[h_q];
+                    if (r1_max > -1e29f) {
+                        if (m1[h_q] <= -1e29f) {
+                            m1_new = r1_max;
+                            l1[h_q] = 0.0f;
+                        } else if (r1_max > m1[h_q]) {
+                            const float alpha1 = fast_ex2(m1[h_q] - r1_max);
+                            l1[h_q] *= alpha1;
+#pragma unroll
+                            for (int dt = 0; dt < kDTiles; ++dt) {
+                                o_acc[h_q][dt][2] *= alpha1;
+                                o_acc[h_q][dt][3] *= alpha1;
+                            }
+                            m1_new = r1_max;
+                        }
+                    }
+
+                    float sum0 = 0.0f, sum1 = 0.0f;
+                    if (full_valid) {
+#pragma unroll
+                        for (int p = 0; p < kNtPairs; ++p) {
+                            const int nt0 = p * 2;
+                            const int nt1 = nt0 + 1;
+                            float p00 = fast_ex2(s_acc2[h_q][nt0][0] - m0_new);
+                            float p01 = fast_ex2(s_acc2[h_q][nt0][1] - m0_new);
+                            float p10 = fast_ex2(s_acc2[h_q][nt0][2] - m1_new);
+                            float p11 = fast_ex2(s_acc2[h_q][nt0][3] - m1_new);
+                            sum0 += p00 + p01; sum1 += p10 + p11;
+                            pa[h_q][p][0] = pack_h2(p00, p01); pa[h_q][p][1] = pack_h2(p10, p11);
+
+                            p00 = fast_ex2(s_acc2[h_q][nt1][0] - m0_new);
+                            p01 = fast_ex2(s_acc2[h_q][nt1][1] - m0_new);
+                            p10 = fast_ex2(s_acc2[h_q][nt1][2] - m1_new);
+                            p11 = fast_ex2(s_acc2[h_q][nt1][3] - m1_new);
+                            sum0 += p00 + p01; sum1 += p10 + p11;
+                            pa[h_q][p][2] = pack_h2(p00, p01); pa[h_q][p][3] = pack_h2(p10, p11);
+                        }
+                    } else {
+#pragma unroll
+                        for (int p = 0; p < kNtPairs; ++p) {
+                            const int nt0 = p * 2;
+                            const int nt1 = nt0 + 1;
+                            float p00 = (s_acc2[h_q][nt0][0] > -1e29f) ? fast_ex2(s_acc2[h_q][nt0][0] - m0_new) : 0.0f;
+                            float p01 = (s_acc2[h_q][nt0][1] > -1e29f) ? fast_ex2(s_acc2[h_q][nt0][1] - m0_new) : 0.0f;
+                            float p10 = (s_acc2[h_q][nt0][2] > -1e29f) ? fast_ex2(s_acc2[h_q][nt0][2] - m1_new) : 0.0f;
+                            float p11 = (s_acc2[h_q][nt0][3] > -1e29f) ? fast_ex2(s_acc2[h_q][nt0][3] - m1_new) : 0.0f;
+                            sum0 += p00 + p01; sum1 += p10 + p11;
+                            pa[h_q][p][0] = pack_h2(p00, p01); pa[h_q][p][1] = pack_h2(p10, p11);
+
+                            p00 = (s_acc2[h_q][nt1][0] > -1e29f) ? fast_ex2(s_acc2[h_q][nt1][0] - m0_new) : 0.0f;
+                            p01 = (s_acc2[h_q][nt1][1] > -1e29f) ? fast_ex2(s_acc2[h_q][nt1][1] - m0_new) : 0.0f;
+                            p10 = (s_acc2[h_q][nt1][2] > -1e29f) ? fast_ex2(s_acc2[h_q][nt1][2] - m1_new) : 0.0f;
+                            p11 = (s_acc2[h_q][nt1][3] > -1e29f) ? fast_ex2(s_acc2[h_q][nt1][3] - m1_new) : 0.0f;
+                            sum0 += p00 + p01; sum1 += p10 + p11;
+                            pa[h_q][p][2] = pack_h2(p00, p01); pa[h_q][p][3] = pack_h2(p10, p11);
+                        }
+                    }
+
+                    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+                    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+                    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+                    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+                    l0[h_q] += sum0;
+                    l1[h_q] += sum1;
+                    m0[h_q] = m0_new;
+                    m1[h_q] = m1_new;
+                }
+            } else {
 #pragma unroll
             for (int h_q = 0; h_q < kQHeadsLoop; ++h_q) {
                 float s_acc[kNtTotal][4];
@@ -1168,6 +1318,7 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
                 m0[h_q] = m0_new;
                 m1[h_q] = m1_new;
             }
+            } /* else !kShareBk */
         }
         /* Step 3 (Barrier A): wait K(next) [Q8Kv] or V(t0) [!Q8Kv] and confirm Q*K^T done. */
         if constexpr (!Q8Kv) {
@@ -1252,19 +1403,19 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             if (attn_gate_bf16 != nullptr) {
                 if (r0_m < M) {
                     const float gv0 = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(r0_m) * n_q + qh_out));
-                    const float neg_g0 = -gv0 * 1.4426950408889634f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    g0 = (neg_g0 > 88.0f) ? 0.0f : ult::ptx::rcp_approx_ftz_f32(1.0f + ult::ptx::ex2_approx_ftz_f32(neg_g0));
+                    g0 = ult::ptx::sigmoid_approx_f32(gv0);
 #else
+                    const float neg_g0 = -gv0 * 1.4426950408889634f;
                     g0 = (neg_g0 > 88.0f) ? 0.0f : (1.0f / (1.0f + exp2f(neg_g0)));
 #endif
                 }
                 if (r1_m < M) {
                     const float gv1 = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(r1_m) * n_q + qh_out));
-                    const float neg_g1 = -gv1 * 1.4426950408889634f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    g1 = (neg_g1 > 88.0f) ? 0.0f : ult::ptx::rcp_approx_ftz_f32(1.0f + ult::ptx::ex2_approx_ftz_f32(neg_g1));
+                    g1 = ult::ptx::sigmoid_approx_f32(gv1);
 #else
+                    const float neg_g1 = -gv1 * 1.4426950408889634f;
                     g1 = (neg_g1 > 88.0f) ? 0.0f : (1.0f / (1.0f + exp2f(neg_g1)));
 #endif
                 }

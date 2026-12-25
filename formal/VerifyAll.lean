@@ -358,3 +358,6 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave46_flash_gqa_true_reuse_hd64_bounds
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave46_lm_head_m16_last_cta_coverage
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave47_lmhead_m4_m8_fused_stage2_last_cta
+#print axioms Ult.Formal.PrefillTcQuants.wave48_hd64_shared_bk_ldsm_cut
+#print axioms Ult.Formal.PrefillTcQuants.wave48_lfm2_qkvg_pure_remainder_4way_sk
+#print axioms Ult.Formal.PrefillTcQuants.wave48_q6k_l1_u2sc_iadd3_exact

@@ -104,6 +104,30 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
     void*            stream
 );
 
+/* Wave 48D: Pure-remainder multi-split persistent Stream-K QKV(+Gate) 128x128.
+ * Splits R tail tiles across all nb_k256 K-blocks when 1 <= R and R*nb_k256 <= min(num_sms, 32).
+ * Falls back cleanly to ult_prefill_tc_q4k_qkv_gate when preconditions are not met. */
+ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate_sk(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* wq,
+    const BlockQ4_K* wk,
+    const BlockQ4_K* wv_opt,
+    const BlockQ4_K* wgate_opt,
+    uint16_t*        out_q,
+    uint16_t*        out_k,
+    uint16_t*        out_v_opt,
+    uint16_t*        out_gate_opt,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              dim_q,
+    int              dim_kv,
+    int              dim_gate,
+    int              K,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

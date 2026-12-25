@@ -51,6 +51,13 @@ __device__ __forceinline__ float rcp_approx_ftz_f32(float x) {
     return out;
 }
 
+/* Wave 48E: 1-SFU Ampere sigmoid via tanh.approx.f32 (0.5 + 0.5 * tanh(0.5 * x)). */
+__device__ __forceinline__ float sigmoid_approx_f32(float x) {
+    float th;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(0.5f * x));
+    return fmaf(0.5f, th, 0.5f);
+}
+
 /* Wave 23: Hardware Ampere (sm_80+) single-instruction warp reductions. */
 __device__ __forceinline__ uint32_t redux_sync_max_u32(uint32_t v) {
     uint32_t out;

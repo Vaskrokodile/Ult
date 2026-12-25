@@ -6683,3 +6683,17 @@ void run_wave47_exact_tests(int& pass, int& fail) {
     ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 1024, 8, true);
     check_op(ok_lm, "wave47_lm_head_m4_m8_fused_exact_and_100launch_stress", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 48 (v0.2.48): Shared-bk HD=64 FlashAttn, ctx2048 Q8_0 HD=128 & 48E ALU
+ * ========================================================================= */
+void run_wave48_exact_tests(int& pass, int& fail) {
+    bool ok_hd64 = true;
+    ok_hd64 = ok_hd64 && run_flash_tc_case(16, 8, 64, 1024, 0, 1024, 0, false);
+    ok_hd64 = ok_hd64 && run_flash_tc_case(16, 8, 64, 1037, 0, 1037, 256, true);
+    ok_hd64 = ok_hd64 && run_flash_tc_case(16, 8, 64, 2048, 0, 2048, 0, true);
+    ok_hd64 = ok_hd64 && run_wave46_flash_hd64_q8_gqa2_case(1024, 0, 0, false, false);
+    ok_hd64 = ok_hd64 && run_wave46_flash_hd64_q8_gqa2_case(1037, 0, 256, true, true);
+    ok_hd64 = ok_hd64 && run_wave46_flash_hd64_q8_gqa2_case(2048, 0, 0, true, false);
+    check_op(ok_hd64, "wave48_flash_tc_hd64_shared_bk_and_tanh_gate_exact", pass, fail);
+}

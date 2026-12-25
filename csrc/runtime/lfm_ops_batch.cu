@@ -2,6 +2,7 @@
 #include "ult/runtime/fused_norm_vec8.cuh"
 
 #include "ult/core/ult_math.cuh"
+#include "ult/core/ult_ptx.cuh"
 #include "ult/quant/ggml_vecdotq.cuh"
 #include "ult/quant/q8_1.cuh"
 #include "ult/quant/tcb_m16.cuh"
@@ -1913,7 +1914,11 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
         float gate = 1.0f;
         if (attn_gate_bf16 != nullptr) {
             const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
             gate = 1.0f / (1.0f + __expf(-gv));
+#endif
         }
         const float mult = inv_l * gate;
         const int d = (wid << 5) + lid;
@@ -2108,7 +2113,11 @@ void gqa_causal_batch_f16_q8_1_kernel(
         float gate = 1.0f;
         if (attn_gate_bf16 != nullptr) {
             const float gv = ult::bf16_to_f32(attn_gate_bf16[static_cast<size_t>(m) * n_q + qh]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
             gate = 1.0f / (1.0f + __expf(-gv));
+#endif
         }
         const float mult = inv_l * gate;
         const int d = (wid << 5) + lid;

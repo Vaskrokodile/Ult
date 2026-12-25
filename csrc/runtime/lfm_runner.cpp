@@ -1484,16 +1484,28 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
                                           (!lw.wgate || lw.wgate_t == GgmlType::Q4_K) && (H & 255) == 0);
             if (can_fuse_qkv_tc) {
                 const bool v_is_q4k = (lw.wv_t == GgmlType::Q4_K);
-                if (ult_prefill_tc_q4k_qkv_gate(
-                        d_xq8_64_,
-                        static_cast<const BlockQ4_K*>(lw.wq),
-                        static_cast<const BlockQ4_K*>(lw.wk),
-                        v_is_q4k ? static_cast<const BlockQ4_K*>(lw.wv) : nullptr,
-                        lw.wgate ? static_cast<const BlockQ4_K*>(lw.wgate) : nullptr,
-                        d_q64_, d_k64_,
-                        v_is_q4k ? d_v64_ : nullptr,
-                        lw.wgate ? d_gate64_ : nullptr,
-                        M, n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, stream_) != ULT_OK) {
+                if (((d_sk_partial_ && d_sk_flags_)
+                        ? ult_prefill_tc_q4k_qkv_gate_sk(
+                              d_xq8_64_,
+                              static_cast<const BlockQ4_K*>(lw.wq),
+                              static_cast<const BlockQ4_K*>(lw.wk),
+                              v_is_q4k ? static_cast<const BlockQ4_K*>(lw.wv) : nullptr,
+                              lw.wgate ? static_cast<const BlockQ4_K*>(lw.wgate) : nullptr,
+                              d_q64_, d_k64_,
+                              v_is_q4k ? d_v64_ : nullptr,
+                              lw.wgate ? d_gate64_ : nullptr,
+                              d_sk_partial_, d_sk_flags_, 0,
+                              M, n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, stream_)
+                        : ult_prefill_tc_q4k_qkv_gate(
+                              d_xq8_64_,
+                              static_cast<const BlockQ4_K*>(lw.wq),
+                              static_cast<const BlockQ4_K*>(lw.wk),
+                              v_is_q4k ? static_cast<const BlockQ4_K*>(lw.wv) : nullptr,
+                              lw.wgate ? static_cast<const BlockQ4_K*>(lw.wgate) : nullptr,
+                              d_q64_, d_k64_,
+                              v_is_q4k ? d_v64_ : nullptr,
+                              lw.wgate ? d_gate64_ : nullptr,
+                              M, n_q * hd, n_kv * hd, lw.wgate ? n_q : 0, H, stream_)) != ULT_OK) {
                     return false;
                 }
                 if (!v_is_q4k && !launch_tc_gemm(lw.wv, lw.wv_t, d_xq8_64_, d_v64_, M, n_kv * hd, H)) return false;
