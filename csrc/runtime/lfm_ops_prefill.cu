@@ -230,8 +230,9 @@ void shortconv_gated_q8_1_ring_chunk_vec4_kernel(
         }
     }
 
-    for (int m = m0; m < m1; ++m) {
-        const uint16_t* bm = bcx + static_cast<size_t>(m) * stride_bcx;
+    const uint16_t* bm = bcx + static_cast<size_t>(m0) * stride_bcx;
+    BlockQ8_1* out_p   = out_q8 + static_cast<size_t>(m0) * n_q8 + blk;
+    for (int m = m0; m < m1; ++m, bm += stride_bcx, out_p += n_q8) {
         float bg[4], cg[4], xv[4];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bm + i0)), bg);
@@ -259,7 +260,7 @@ void shortconv_gated_q8_1_ring_chunk_vec4_kernel(
             r[c][HistLen - 1] = bx;
             y[c] = cg[c] * acc;
         }
-        ult::quant::subwarp8_quantize_q8_1_vec4_prefill(y, lane8, out_q8 + static_cast<size_t>(m) * n_q8 + blk);
+        ult::quant::subwarp8_quantize_q8_1_vec4_prefill(y, lane8, out_p);
     }
 
     /* Single-launch commit: caller guarantees state_out != state_in whenever gridDim.y > 1. */

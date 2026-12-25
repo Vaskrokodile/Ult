@@ -88,7 +88,7 @@ __device__ __forceinline__ void safe_mma_m16n8k8_f16(
 
 /* Load one K=128 half (4 BlockQ8_1 = 144 B/row) with L1-cached cp.async.ca.L2::256B.
  * Wave 34: Div9-free precomputed (r0, ch0) + CTA-uniform full_rows fast path. */
-template <int BM, bool Aligned16, int NTHREADS = 128>
+template <int BM, bool Aligned16, int NTHREADS = 128, bool UseStepU32 = true>
 __device__ __forceinline__ void load_a_half_q8_pre(
     SmemAHalfRow*    sm_a_slot,
     const BlockQ8_1* activations,
@@ -115,29 +115,61 @@ __device__ __forceinline__ void load_a_half_q8_pre(
         const uint8_t* src_base  = reinterpret_cast<const uint8_t*>(
             activations + static_cast<int64_t>(bm_base) * nb_k32 + sb_off);
         if (full_rows) {
-            int r = r0, ch = ch0;
+            if constexpr (UseStepU32) {
+                const uint32_t row_stride_u32 = static_cast<uint32_t>(nb_k32) * static_cast<uint32_t>(sizeof(BlockQ8_1));
+                const uint32_t step_nw = static_cast<uint32_t>(kRStep) * row_stride_u32 + static_cast<uint32_t>(kChStep * 16);
+                const uint32_t step_w  = static_cast<uint32_t>(kRStep + 1) * row_stride_u32 - static_cast<uint32_t>((kAChunksPerRow - kChStep) * 16);
+                uint32_t off = static_cast<uint32_t>(r0) * row_stride_u32 + static_cast<uint32_t>(ch0 * 16);
+                int ch = ch0;
 #pragma unroll
-            for (int s = 0; s < kFullIters; ++s) {
-                uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
-                const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
+                for (int s = 0; s < kFullIters; ++s) {
+                    uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
+                    const uint8_t* src = src_base + off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                ult::ptx::cp_async_ca_16_l2_256(dst, src);
+                    ult::ptx::cp_async_ca_16_l2_256(dst, src);
 #else
-                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
-                ch += kChStep;
-                if (ch >= kAChunksPerRow) { ch -= kAChunksPerRow; r += kRStep + 1; }
-                else                      { r += kRStep; }
-            }
-            if constexpr (kRem > 0) {
-                if (tid < kRem) {
-                    uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                    ch += kChStep;
+                    if (ch >= kAChunksPerRow) { ch -= kAChunksPerRow; off += step_w; }
+                    else                      { off += step_nw; }
+                }
+                if constexpr (kRem > 0) {
+                    if (tid < kRem) {
+                        uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                        const uint8_t* src = src_base + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_ca_16_l2_256(dst, src);
+#else
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                    }
+                }
+            } else {
+                int r = r0, ch = ch0;
+#pragma unroll
+                for (int s = 0; s < kFullIters; ++s) {
+                    uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
                     const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     ult::ptx::cp_async_ca_16_l2_256(dst, src);
 #else
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
+                    ch += kChStep;
+                    if (ch >= kAChunksPerRow) { ch -= kAChunksPerRow; r += kRStep + 1; }
+                    else                      { r += kRStep; }
+                }
+                if constexpr (kRem > 0) {
+                    if (tid < kRem) {
+                        uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                        const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_ca_16_l2_256(dst, src);
+#else
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                    }
                 }
             }
         } else {
@@ -233,7 +265,7 @@ __device__ __forceinline__ void load_a_half_q8(
     }
 }
 
-template <bool Aligned16, int BN = 64, int NTHREADS = 128>
+template <bool Aligned16, int BN = 64, int NTHREADS = 128, bool UseStepU32 = true>
 __device__ __forceinline__ void load_b_tile_q4k_pre(
     BlockQ4_K*       sm_b_slot,
     const BlockQ4_K* weights,
@@ -258,29 +290,61 @@ __device__ __forceinline__ void load_b_tile_q4k_pre(
         const uint8_t* src_base  = reinterpret_cast<const uint8_t*>(
             weights + static_cast<int64_t>(bn_base) * nb_k256 + kb_idx);
         if (full_rows) {
-            int r = r0, ch = ch0;
+            if constexpr (UseStepU32) {
+                const uint32_t row_stride_u32 = static_cast<uint32_t>(nb_k256) * static_cast<uint32_t>(sizeof(BlockQ4_K));
+                const uint32_t step_nw = static_cast<uint32_t>(kRStep) * row_stride_u32 + static_cast<uint32_t>(kChStep * 16);
+                const uint32_t step_w  = static_cast<uint32_t>(kRStep + 1) * row_stride_u32 - static_cast<uint32_t>((kBChunksPerRow - kChStep) * 16);
+                uint32_t off = static_cast<uint32_t>(r0) * row_stride_u32 + static_cast<uint32_t>(ch0 * 16);
+                int ch = ch0;
 #pragma unroll
-            for (int s = 0; s < kFullIters; ++s) {
-                uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
-                const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
+                for (int s = 0; s < kFullIters; ++s) {
+                    uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
+                    const uint8_t* src = src_base + off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                ult::ptx::cp_async_cg_16_l2_256(dst, src);
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
-                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
-                ch += kChStep;
-                if (ch >= kBChunksPerRow) { ch -= kBChunksPerRow; r += kRStep + 1; }
-                else                      { r += kRStep; }
-            }
-            if constexpr (kRem > 0) {
-                if (tid < kRem) {
-                    uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                    ch += kChStep;
+                    if (ch >= kBChunksPerRow) { ch -= kBChunksPerRow; off += step_w; }
+                    else                      { off += step_nw; }
+                }
+                if constexpr (kRem > 0) {
+                    if (tid < kRem) {
+                        uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                        const uint8_t* src = src_base + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                    }
+                }
+            } else {
+                int r = r0, ch = ch0;
+#pragma unroll
+                for (int s = 0; s < kFullIters; ++s) {
+                    uint8_t* dst       = dst_base + (s * NTHREADS) * 16;
                     const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     ult::ptx::cp_async_cg_16_l2_256(dst, src);
 #else
                     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
+                    ch += kChStep;
+                    if (ch >= kBChunksPerRow) { ch -= kBChunksPerRow; r += kRStep + 1; }
+                    else                      { r += kRStep; }
+                }
+                if constexpr (kRem > 0) {
+                    if (tid < kRem) {
+                        uint8_t* dst       = dst_base + (kFullIters * NTHREADS) * 16;
+                        const uint8_t* src = src_base + static_cast<int64_t>(r) * row_stride_b + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                    }
                 }
             }
         } else {
@@ -1457,8 +1521,8 @@ void prefill_tc_q4k_128x128_kernel(
 
     if constexpr (Aligned16) {
         if (nb_k256 > 0) {
-            load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[0], weights, bn_base, 0, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_b_tile_q4k_pre<true, BN, NTHREADS, false>(sm_b[0], weights, bn_base, 0, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_all();
@@ -1470,9 +1534,9 @@ void prefill_tc_q4k_128x128_kernel(
         for (int kb = 0; kb < nb_k256; ++kb) {
             const int cur = kb & 1;
             const int nxt = cur ^ 1;
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
             if (kb + 1 < nb_k256) {
-                load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[nxt], weights, bn_base, kb + 1, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+                load_b_tile_q4k_pre<true, BN, NTHREADS, false>(sm_b[nxt], weights, bn_base, kb + 1, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
             }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
@@ -1487,7 +1551,7 @@ void prefill_tc_q4k_128x128_kernel(
             __syncthreads();
 
             if (kb + 1 < nb_k256) {
-                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+                load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
@@ -2931,8 +2995,8 @@ void prefill_tc_q4k_swiglu_128x128_q8_1_kernel(
 
     if constexpr (Aligned16) {
         if (nb_k256 > 0) {
-            load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[0], w_gate, bn_base, 0, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_b_tile_q4k_pre<true, BN, NTHREADS, false>(sm_b[0], w_gate, bn_base, 0, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_all();
@@ -2942,8 +3006,8 @@ void prefill_tc_q4k_swiglu_128x128_q8_1_kernel(
             __syncthreads();
         }
         for (int kb = 0; kb < nb_k256; ++kb) {
-            load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[1], w_up, bn_base, kb, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_b_tile_q4k_pre<true, BN, NTHREADS, false>(sm_b[1], w_up, bn_base, kb, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
 #endif
@@ -2961,7 +3025,7 @@ void prefill_tc_q4k_swiglu_128x128_q8_1_kernel(
 
             /* Wave 34: Hoist w_gate(kb+1) prefetch BEFORE fused dual bias (+20% overlap!). */
             if (kb + 1 < nb_k256) {
-                load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[0], w_gate, bn_base, kb + 1, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
+                load_b_tile_q4k_pre<true, BN, NTHREADS, false>(sm_b[0], w_gate, bn_base, kb + 1, I, nb_k256, tid, r0_ld, ch0_ld, full_n);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
@@ -2982,7 +3046,7 @@ void prefill_tc_q4k_swiglu_128x128_q8_1_kernel(
             __syncthreads(); /* Bar 3: w_gate(kb+1) ready; sm_a[0] free */
 
             if (kb + 1 < nb_k256) {
-                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+                load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
@@ -3626,10 +3690,13 @@ void prefill_tc_q6k_soa_kernel(
         }
     }
     const int row0_base = warp_m * (kMTiles * 16) + group_id;
+    const int r0_ld     = (kAStages == 2 && Aligned16) ? (tid / 9) : 0;
+    const int ch0_ld    = (kAStages == 2 && Aligned16) ? (tid - r0_ld * 9) : 0;
+    const bool full_m   = (kAStages == 2 && Aligned16) ? (bm_base + BM <= M) : false;
 
-    const size_t qh_plane_off = static_cast<size_t>(nb_k256) * 128u;
-    const size_t sc_plane_off = static_cast<size_t>(nb_k256) * 192u;
-    const size_t d_plane_off  = static_cast<size_t>(nb_k256) * 208u;
+    const uint32_t qh_plane_off = static_cast<uint32_t>(nb_k256) * 128u;
+    const uint32_t sc_plane_off = static_cast<uint32_t>(nb_k256) * 192u;
+    const uint32_t d_plane_off  = static_cast<uint32_t>(nb_k256) * 208u;
 
     auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
         for (int c = tid; c < BN * 8; c += NTHREADS) {
@@ -3725,7 +3792,7 @@ void prefill_tc_q6k_soa_kernel(
     if (nb_k256 > 0) {
         issue_load_q6_b(0, 0);
         if constexpr (kAStages == 2 && Aligned16) {
-            load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid);
+            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         ult::ptx::cp_async_commit();
@@ -3759,7 +3826,7 @@ void prefill_tc_q6k_soa_kernel(
                 row0_base, warp_n, group_id, tid_in_grp);
             __syncthreads();
         } else if constexpr (Aligned16) {
-            load_a_half_q8<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_group<1>();
@@ -3785,7 +3852,7 @@ void prefill_tc_q6k_soa_kernel(
             __syncthreads();
 
             if (kb + 1 < nb_k256) {
-                load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid);
+                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
@@ -4349,7 +4416,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
     if (nb_k256 > 0) {
         issue_load_q6_b(0, 0);
         if constexpr (Aligned16) {
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         ult::ptx::cp_async_commit();
@@ -4360,7 +4427,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
         const int cur = kb & 1;
         const int nxt = cur ^ 1;
         if constexpr (Aligned16) {
-            load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+            load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
             ult::ptx::cp_async_wait_group<1>();
@@ -4395,7 +4462,7 @@ void prefill_tc_q6k_soa_128x128_kernel(
             __syncthreads();
 
             if (kb + 1 < nb_k256) {
-                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+                load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
