@@ -4579,7 +4579,6 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
     }
 }
 
-
 inline ult_status_t err_to_status(cudaError_t err) {
     if (err == cudaSuccess) return ULT_OK;
     if (err == cudaErrorMemoryAllocation) return ULT_ERR_OOM;
@@ -4871,7 +4870,7 @@ ULT_API ult_status_t ult_prefill_tc_q4k_sk(
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool aligned16 = (((reinterpret_cast<uintptr_t>(activations) | reinterpret_cast<uintptr_t>(weights)) & 15u) == 0u);
     const size_t sm = ult::quant::tc::q4k_smem_bytes(128, 128);
-    if (K == 1024) {
+    if (K == 1024 || (K == 2048 && total_tiles >= 512)) {
         const int R_rem = static_cast<int>(total_tiles % num_sms);
         const int ns = ult::quant::tc::choose_pure_rem_splits(R_rem, K >> 8, num_sms);
         if (ns < 2) {
