@@ -1395,4 +1395,38 @@ theorem wave60_q6k_soa_cpasync_swizzle_step_invariant
   refine ⟨by omega, by omega, by omega, by omega, by omega,
           by omega, by omega, by omega, by omega, by omega⟩
 
+/-! === Wave 61 (v0.2.61) Stepped `uint32_t` Offsets for `load_a_half_q8_pre` / `load_b_tile_q4k_pre` === -/
+
+/-- Wave 61C: For any 9-chunk (`144 B`) row layout with `row_stride ≥ 144`, `ch < 9`, and
+    `kChStep < 9`, both the non-wrapping and wrapping offset updates reproduce the exact byte
+    offset `(r' * row_stride + ch' * 16)` without unsigned underflow. -/
+theorem wave61_load_ab_pre_step_offset_exact
+    (r ch kRStep kChStep row_stride : Nat)
+    (hrs : 144 ≤ row_stride) (hch : ch < 9) (hcs : kChStep < 9) :
+    (ch + kChStep < 9 →
+      (r + kRStep) * row_stride + (ch + kChStep) * 16 =
+      (r * row_stride + ch * 16) + (kRStep * row_stride + kChStep * 16)) ∧
+    (9 ≤ ch + kChStep →
+      ch + kChStep - 9 < 9 ∧
+      (9 - kChStep) * 16 ≤ (kRStep + 1) * row_stride ∧
+      (r + kRStep + 1) * row_stride + (ch + kChStep - 9) * 16 =
+      (r * row_stride + ch * 16) + ((kRStep + 1) * row_stride - (9 - kChStep) * 16)) := by
+  constructor
+  · intro _
+    rw [Nat.add_mul, Nat.add_mul]
+    omega
+  · intro hwrap
+    have hsub_le : (9 - kChStep) * 16 ≤ (kRStep + 1) * row_stride := by
+      have h1 : (9 - kChStep) * 16 ≤ 144 := by omega
+      have h2 : 144 ≤ 1 * row_stride := by omega
+      have h3 : 1 * row_stride ≤ (kRStep + 1) * row_stride := Nat.mul_le_mul_right row_stride (by omega)
+      omega
+    refine ⟨by omega, hsub_le, ?_⟩
+    have hL : (r + kRStep + 1) * row_stride = r * row_stride + kRStep * row_stride + row_stride := by
+      rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+    have hR : (kRStep + 1) * row_stride = kRStep * row_stride + row_stride := by
+      rw [Nat.add_mul, Nat.one_mul]
+    rw [hL, hR]
+    omega
+
 end Ult.Formal.PrefillTcQuants

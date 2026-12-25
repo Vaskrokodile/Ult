@@ -38,10 +38,9 @@ __device__ __forceinline__ void q4k_row_dot_m4_sub16_partials(
     const int c = sl & 3;
     if (b >= n_blocks) return;
     const BlockQ4_K* blk = row_w + b;
-    const float d    = ult::f16_to_f32(__ldg(&blk->d));
-    const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+    float d = 0.0f, dmin = 0.0f;
     uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-    ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+    ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
     const int sh0 = (c & 1) * 16;
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
@@ -119,8 +118,8 @@ __device__ __forceinline__ void q6k_soa_row_dot_m4_sub16_partials(
     const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + bo);
     const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + bo);
     const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n * 32 + bo);
-    const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-    const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+    int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+    ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
     const float db = ult::f16_to_f32(__ldg(d_row + b));
     const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
     const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -187,10 +186,9 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
         const int half = sub & 1;
         if (b < n_blocks) {
             const BlockQ4_K* blk = row_w + b;
-            const float d    = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
@@ -232,10 +230,9 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
         const int sh0    = (c & 1) * 16;
         for (int b = b_lane; b < n_blocks; b += 8) {
             const BlockQ4_K* blk = row_w + b;
-            const float d    = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
             const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
@@ -305,11 +302,8 @@ __device__ __forceinline__ float q6k_soa_row_dot_m4_int4_swiz(
             const uint2 ql1 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + 32 + bo));
             const uint2 qh  = __ldg(reinterpret_cast<const uint2*>(qh_row + b * 64 + n * 32 + bo));
             const int qb = (b << 3) + n * 4;
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            const int32_t sc0 = static_cast<int32_t>(__ldg(sc + 0));
-            const int32_t sc1 = static_cast<int32_t>(__ldg(sc + 2));
-            const int32_t sc2 = static_cast<int32_t>(__ldg(sc + 4));
-            const int32_t sc3 = static_cast<int32_t>(__ldg(sc + 6));
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
             const float db = ult::f16_to_f32(__ldg(d_row + b));
 
             auto eval_m = [&](int m, float& a) {
@@ -347,11 +341,8 @@ __device__ __forceinline__ float q6k_soa_row_dot_m4_int4_swiz(
             const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + bo);
             const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n * 32 + bo);
             const int qb = (b << 3) + n * 4;
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            const int32_t sc0 = static_cast<int32_t>(__ldg(sc + 0));
-            const int32_t sc1 = static_cast<int32_t>(__ldg(sc + 2));
-            const int32_t sc2 = static_cast<int32_t>(__ldg(sc + 4));
-            const int32_t sc3 = static_cast<int32_t>(__ldg(sc + 6));
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
             const float db = ult::f16_to_f32(__ldg(d_row + b));
 
             auto eval_m = [&](int m, float& a) {
@@ -2566,10 +2557,9 @@ __device__ __forceinline__ void q4k_row_dot_m8_sub16_partials(
     const int m0 = (M > 4) ? 4 : M;
     const int m1 = (M > 4) ? (M - 4) : 0;
     const BlockQ4_K* blk = row_w + b;
-    const float d = ult::f16_to_f32(__ldg(&blk->d));
-    const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+    float d = 0.0f, dmin = 0.0f;
     uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-    ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+    ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
     const int sh0 = (c & 1) * 16;
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
@@ -2650,8 +2640,8 @@ __device__ __forceinline__ void q6k_soa_row_dot_m8_sub16_partials(
     const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + bo);
     const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + bo);
     const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n * 32 + bo);
-    const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-    const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+    int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+    ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
     const float db = ult::f16_to_f32(__ldg(d_row + b));
     const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
     const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -2722,10 +2712,9 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
         const int b = lane >> 3, sub = lane & 7, c = sub >> 1, half = sub & 1;
         if (b < n_blocks) {
             const BlockQ4_K* blk = row_w + b;
-            const float d = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
@@ -2766,10 +2755,9 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
         const int b_lane = lane >> 2, c = lane & 3, sh0 = (c & 1) * 16;
         for (int b = b_lane; b < n_blocks; b += 8) {
             const BlockQ4_K* blk = row_w + b;
-            const float d = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
             const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
@@ -2845,8 +2833,8 @@ __device__ __forceinline__ float q6k_soa_row_dot_m8_soa(
             const uint2 ql0 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + bo));
             const uint2 ql1 = __ldg(reinterpret_cast<const uint2*>(ql_row + b * 128 + n * 64 + 32 + bo));
             const uint2 qh  = __ldg(reinterpret_cast<const uint2*>(qh_row + b * 64 + n * 32 + bo));
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
             const float db = ult::f16_to_f32(__ldg(d_row + b));
             const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
             const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -2891,8 +2879,8 @@ __device__ __forceinline__ float q6k_soa_row_dot_m8_soa(
             const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + bo);
             const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + bo);
             const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n * 32 + bo);
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            const int32_t sc0 = __ldg(sc + 0), sc1 = __ldg(sc + 2), sc2 = __ldg(sc + 4), sc3 = __ldg(sc + 6);
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
             const float db = ult::f16_to_f32(__ldg(d_row + b));
             const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
             const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));

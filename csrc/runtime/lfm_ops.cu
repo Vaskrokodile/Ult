@@ -55,10 +55,9 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
         const int half = sub & 1;
         if (b < n_blocks) {
             const BlockQ4_K* blk = row_w + b;
-            const float d    = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4(blk, d, dmin, d03, m03, d47, m47);
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
@@ -94,10 +93,9 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
         const int sh0    = (c & 1) * 16;
         for (int b = b_lane; b < n_blocks; b += 8) {
             const BlockQ4_K* blk = row_w + b;
-            const float d    = ult::f16_to_f32(__ldg(&blk->d));
-            const float dmin = ult::f16_to_f32(__ldg(&blk->dmin));
+            float d = 0.0f, dmin = 0.0f;
             uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
-            ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
+            ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
             const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
@@ -177,11 +175,12 @@ __device__ __forceinline__ float q6k_soa_row_dot_int4_swiz(
             d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.y), d1);
             d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.y), d2);
             d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.y), d3);
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            float ss = s_q8[0].load_d(qb + 0) * static_cast<float>(static_cast<int32_t>(__ldg(sc + 0)) * d0);
-            ss = fmaf(s_q8[0].load_d(qb + 1), static_cast<float>(static_cast<int32_t>(__ldg(sc + 2)) * d1), ss);
-            ss = fmaf(s_q8[0].load_d(qb + 2), static_cast<float>(static_cast<int32_t>(__ldg(sc + 4)) * d2), ss);
-            ss = fmaf(s_q8[0].load_d(qb + 3), static_cast<float>(static_cast<int32_t>(__ldg(sc + 6)) * d3), ss);
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
+            float ss = s_q8[0].load_d(qb + 0) * static_cast<float>(sc0 * d0);
+            ss = fmaf(s_q8[0].load_d(qb + 1), static_cast<float>(sc1 * d1), ss);
+            ss = fmaf(s_q8[0].load_d(qb + 2), static_cast<float>(sc2 * d2), ss);
+            ss = fmaf(s_q8[0].load_d(qb + 3), static_cast<float>(sc3 * d3), ss);
             acc = ult::f16_to_f32(__ldg(d_row + b)) * ss;
         }
     } else {
@@ -220,11 +219,12 @@ __device__ __forceinline__ float q6k_soa_row_dot_int4_swiz(
             d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.w), d1);
             d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.w), d2);
             d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.w), d3);
-            const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
-            float ss = sc_s.load_d(qb + 0) * static_cast<float>(static_cast<int32_t>(__ldg(sc + 0)) * d0);
-            ss = fmaf(sc_s.load_d(qb + 1), static_cast<float>(static_cast<int32_t>(__ldg(sc + 2)) * d1), ss);
-            ss = fmaf(sc_s.load_d(qb + 2), static_cast<float>(static_cast<int32_t>(__ldg(sc + 4)) * d2), ss);
-            ss = fmaf(sc_s.load_d(qb + 3), static_cast<float>(static_cast<int32_t>(__ldg(sc + 6)) * d3), ss);
+            int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+            ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
+            float ss = sc_s.load_d(qb + 0) * static_cast<float>(sc0 * d0);
+            ss = fmaf(sc_s.load_d(qb + 1), static_cast<float>(sc1 * d1), ss);
+            ss = fmaf(sc_s.load_d(qb + 2), static_cast<float>(sc2 * d2), ss);
+            ss = fmaf(sc_s.load_d(qb + 3), static_cast<float>(sc3 * d3), ss);
             acc = fmaf(ult::f16_to_f32(__ldg(d_row + b)), ss, acc);
         }
     }
@@ -3119,10 +3119,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
             const uint4 vg = ult::quant::ldg_u4_exact(bg->qs + c * 32 + half * 16);
             const uint4 vu = ult::quant::ldg_u4_exact(bu->qs + c * 32 + half * 16);
             {
-                const float d = ult::f16_to_f32(__ldg(&bg->d));
-                const float dmin = ult::f16_to_f32(__ldg(&bg->dmin));
-                uint32_t d03, m03, d47, m47;
-                ult::quant::get_scales_mins_k4_branchless(bg->scales, d03, m03, d47, m47);
+                float d = 0.0f, dmin = 0.0f;
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::q4k_load_header_u4(bg, d, dmin, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
                 int32_t dt0 = 0, dt1 = 0;
@@ -3139,10 +3138,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 if (half == 0) acc_g = fmaf(-dmin, fmaf(ult::quant::q4k_u8_to_f32_shift(mp, sh0), sx0, ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8)) * sx1), acc_g);
             }
             {
-                const float d = ult::f16_to_f32(__ldg(&bu->d));
-                const float dmin = ult::f16_to_f32(__ldg(&bu->dmin));
-                uint32_t d03, m03, d47, m47;
-                ult::quant::get_scales_mins_k4_branchless(bu->scales, d03, m03, d47, m47);
+                float d = 0.0f, dmin = 0.0f;
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::q4k_load_header_u4(bu, d, dmin, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
                 int32_t dt0 = 0, dt1 = 0;
@@ -3214,10 +3212,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
             const float dx0 = sc_s.load_d(q0), sx0 = sc_s.load_s(q0);
             const float dx1 = sc_s.load_d(q1), sx1 = sc_s.load_s(q1);
             {
-                const float d = ult::f16_to_f32(__ldg(&bg->d));
-                const float dmin = ult::f16_to_f32(__ldg(&bg->dmin));
-                uint32_t d03, m03, d47, m47;
-                ult::quant::get_scales_mins_k4_branchless(bg->scales, d03, m03, d47, m47);
+                float d = 0.0f, dmin = 0.0f;
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::q4k_load_header_u4_cs(bg, d, dmin, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
                 const float sd = fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(dg0),
@@ -3227,10 +3224,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 acc_g += fmaf(d, sd, -dmin * sm);
             }
             {
-                const float d = ult::f16_to_f32(__ldg(&bu->d));
-                const float dmin = ult::f16_to_f32(__ldg(&bu->dmin));
-                uint32_t d03, m03, d47, m47;
-                ult::quant::get_scales_mins_k4_branchless(bu->scales, d03, m03, d47, m47);
+                float d = 0.0f, dmin = 0.0f;
+                uint32_t d03 = 0u, m03 = 0u, d47 = 0u, m47 = 0u;
+                ult::quant::q4k_load_header_u4_cs(bu, d, dmin, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
                 const float sd = fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(du0),
@@ -3279,15 +3275,16 @@ void gemv_q4k_swiglu_q8_1_k1024_reg_kernel(
         dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16)); sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
     }
 
+    const BlockQ4_K* wg_p = w_gate + static_cast<size_t>(base_row + sub_id * 4) * static_cast<size_t>(n_blocks) + b;
+    const BlockQ4_K* wu_p = w_up   + static_cast<size_t>(base_row + sub_id * 4) * static_cast<size_t>(n_blocks) + b;
 #pragma unroll 1
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < 4; ++iter, wg_p += n_blocks, wu_p += n_blocks) {
         const int local_r = sub_id * 4 + iter;
         const int row     = base_row + local_r;
         float acc_g = 0.0f, acc_u = 0.0f;
         if (row < out_features && b < n_blocks) {
-            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(n_blocks) + b;
-            acc_g = q4k_row_dot_regpin(w_gate + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
-            acc_u = q4k_row_dot_regpin(w_up   + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_g = q4k_row_dot_regpin(wg_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_u = q4k_row_dot_regpin(wu_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
         }
         const float ga = ult::subwarp16_reduce_sum(acc_g);
         const float ua = ult::subwarp16_reduce_sum(acc_u);
@@ -3340,15 +3337,16 @@ void gemv_q4k_swiglu_q8_1_k2048_reg_kernel(
         dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16)); sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
     }
 
+    const BlockQ4_K* wg_p = w_gate + static_cast<size_t>(base_row + wid * 8) * static_cast<size_t>(n_blocks) + b;
+    const BlockQ4_K* wu_p = w_up   + static_cast<size_t>(base_row + wid * 8) * static_cast<size_t>(n_blocks) + b;
 #pragma unroll 1
-    for (int iter = 0; iter < 8; ++iter) {
+    for (int iter = 0; iter < 8; ++iter, wg_p += n_blocks, wu_p += n_blocks) {
         const int local_r = wid * 8 + iter;
         const int row     = base_row + local_r;
         float acc_g = 0.0f, acc_u = 0.0f;
         if (row < out_features && b < n_blocks) {
-            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(n_blocks) + b;
-            acc_g = q4k_row_dot_regpin(w_gate + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
-            acc_u = q4k_row_dot_regpin(w_up   + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_g = q4k_row_dot_regpin(wg_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_u = q4k_row_dot_regpin(wu_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
         }
         const float ga = ult::warp_reduce_sum(acc_g);
         const float ua = ult::warp_reduce_sum(acc_u);
@@ -3401,15 +3399,16 @@ void gemv_q4k_swiglu_q8_1_k2048_reg64_kernel(
         dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16)); sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
     }
 
+    const BlockQ4_K* wg_p = w_gate + static_cast<size_t>(base_row + wid * 16) * static_cast<size_t>(n_blocks) + b;
+    const BlockQ4_K* wu_p = w_up   + static_cast<size_t>(base_row + wid * 16) * static_cast<size_t>(n_blocks) + b;
 #pragma unroll 1
-    for (int iter = 0; iter < 16; ++iter) {
+    for (int iter = 0; iter < 16; ++iter, wg_p += n_blocks, wu_p += n_blocks) {
         const int local_r = wid * 16 + iter;
         const int row     = base_row + local_r;
         float acc_g = 0.0f, acc_u = 0.0f;
         if (row < out_features && b < n_blocks) {
-            const size_t off = static_cast<size_t>(row) * static_cast<size_t>(n_blocks) + b;
-            acc_g = q4k_row_dot_regpin(w_gate + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
-            acc_u = q4k_row_dot_regpin(w_up   + off, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_g = q4k_row_dot_regpin(wg_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
+            acc_u = q4k_row_dot_regpin(wu_p, 0, c, sh0, 1, x0a, x0b, x1a, x1b, dx0, sx0, dx1, sx1);
         }
         const float ga = ult::warp_reduce_sum(acc_g);
         const float ua = ult::warp_reduce_sum(acc_u);
