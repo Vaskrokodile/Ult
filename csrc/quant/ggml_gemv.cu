@@ -3915,7 +3915,7 @@ void gemv_q6k_soa_m16_tcb_warp_kernel(
     const bool out_aligned4 = (((out_features & 1) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u));
     const int step = static_cast<int>(gridDim.x) * 64;
 
-    for (int n_base = (bid * 8 + wid) * 8; n_base < out_features; n_base += step) {
+    for (int n_base = (wid * static_cast<int>(gridDim.x) + bid) * 8; n_base < out_features; n_base += step) {
         const bool ok0 = (n_base + c0_loc < out_features);
         const bool ok1 = (n_base + c1_loc < out_features);
 
@@ -4879,7 +4879,7 @@ void gemv_q4k_m16_tcb_warp_kernel(
     const bool out_aligned4 = (((out_features & 1) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u));
     const int step = static_cast<int>(gridDim.x) * (kWarps * 8);
 
-    for (int n_base = (bid * kWarps + wid) * 8; n_base < out_features; n_base += step) {
+    for (int n_base = (wid * static_cast<int>(gridDim.x) + bid) * 8; n_base < out_features; n_base += step) {
         const bool ok0 = (n_base + c0_loc < out_features);
         const bool ok1 = (n_base + c1_loc < out_features);
 
@@ -5403,8 +5403,7 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     if (n_blocks <= 4) {
         if (out_features > 1024) {
             const int cap = sms * 4;
-            const int gx32 = static_cast<int>((static_cast<int64_t>(out_features) + 31) / 32);
-            const int gx = (gx32 < cap) ? gx32 : cap;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
             enable_max_smem_carveout_once<33>(gemv_q4k_m16_tcb_warp_kernel<true>);
             gemv_q4k_m16_tcb_warp_kernel<true><<<static_cast<unsigned int>(gx), 128u, 0, cs>>>(
                 weights, activations, out_bf16, out_features, n_blocks, num_tokens);
@@ -5418,8 +5417,7 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     } else if (n_blocks <= 8) {
         if (out_features >= 1024) {
             const int cap = sms * 2;
-            const int gx64 = static_cast<int>((static_cast<int64_t>(out_features) + 63) / 64);
-            const int gx = (gx64 < cap) ? gx64 : cap;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
             enable_max_smem_carveout_once<34>(gemv_q4k_m16_tcb_warp_kernel<false>);
             gemv_q4k_m16_tcb_warp_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
                 weights, activations, out_bf16, out_features, n_blocks, num_tokens);
@@ -5462,8 +5460,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
     if (n_blocks <= 4) {
         if (out_features >= 1024) {
             const int cap = sms * 3;
-            const int gx64 = static_cast<int>((static_cast<int64_t>(out_features) + 63) / 64);
-            const int gx = (gx64 < cap) ? gx64 : cap;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
             enable_max_smem_carveout_once<28>(gemv_q6k_soa_m16_tcb_warp_kernel<true>);
             gemv_q6k_soa_m16_tcb_warp_kernel<true><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
                 weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
@@ -5477,8 +5474,7 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
     } else if (n_blocks <= 8) {
         if (out_features >= 1024) {
             const int cap = sms * 2;
-            const int gx64 = static_cast<int>((static_cast<int64_t>(out_features) + 63) / 64);
-            const int gx = (gx64 < cap) ? gx64 : cap;
+            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
             enable_max_smem_carveout_once<29>(gemv_q6k_soa_m16_tcb_warp_kernel<false>);
             gemv_q6k_soa_m16_tcb_warp_kernel<false><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
                 weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);

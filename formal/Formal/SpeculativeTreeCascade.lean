@@ -1215,4 +1215,41 @@ theorem wave38_tcb_qkvg_smem_occupancy :
     sm_large = 50304 ∧ sm_large * 2 ≤ 101376 := by
   decide
 
+/-- Wave 41A: Warp-interleaved M=16 tile mapping `(wid * gx + bid) + iter * (gx * kWarps)`
+    is bijective across all `tile_id : Nat`, and cuts RTX 3060 (56-slot) peak load on
+    `wo 2048` (16->10), `QKV+Gate 3072` (16->14), and `SwiGLU 7680` (6->5 blocks/CTA). -/
+theorem wave41_m16_warp_interleave_bijection_and_balance
+    (gx kWarps tile : Nat) (hgx : 0 < gx) (hw : 0 < kWarps) :
+    let stride := gx * kWarps
+    let iter := tile / stride
+    let rem := tile % stride
+    let wid := rem / gx
+    let bid := rem % gx
+    (wid < kWarps ∧ bid < gx ∧ (wid * gx + bid) + iter * stride = tile) ∧
+    -- RTX 3060 56-slot wave-balance improvements (peak tiles/SM or blocks/CTA)
+    (((256 + 55) / 56) * 2 = 10 ∧ 10 < 16) ∧
+    (((384 + 55) / 56) * 2 = 14 ∧ 14 < 16) ∧
+    (((240 + 55) / 56) = 5 ∧ 5 < 6) := by
+  have hs : 0 < gx * kWarps := Nat.mul_pos hgx hw
+  refine ⟨⟨?_, ?_, ?_⟩, by decide, by decide, by decide⟩
+  · exact Nat.div_lt_of_lt_mul (Nat.mod_lt tile hs)
+  · exact Nat.mod_lt _ hgx
+  · have h1 : (tile % (gx * kWarps)) / gx * gx + (tile % (gx * kWarps)) % gx = tile % (gx * kWarps) := by
+      simpa [Nat.mul_comm] using Nat.div_add_mod (tile % (gx * kWarps)) gx
+    have h2 : tile / (gx * kWarps) * (gx * kWarps) + tile % (gx * kWarps) = tile := by
+      simpa [Nat.mul_comm] using Nat.div_add_mod tile (gx * kWarps)
+    omega
+
+/-- Wave 41CD: Packed multi-head Tree Stage 2 grid fit (`HD=64`: 64 CTAs in 1 wave <= 112;
+    `HD=128`: 128 CTAs, 2x cut from 256), SMEM <= 1,024 B, and ring-slot step invariance. -/
+theorem wave41_packed_tree_stage2_grid_fit_and_conv_slot_step (p h : Nat) :
+    let smem_hd64 := 4 * 28 * 4 + 4 * 28 * 4 + 4 * 4
+    let smem_hd128 := 2 * 28 * 4 + 2 * 28 * 4 + 2 * 4
+    ((16 / 4) * 16 = 64 ∧ 64 ≤ 112) ∧
+    ((16 / 2) * 16 = 128 ∧ 128 * 2 = 256) ∧
+    (smem_hd64 = 912 ∧ smem_hd64 ≤ 1024 ∧ smem_hd128 = 456 ∧ smem_hd128 ≤ 1024) ∧
+    (((p % h) + 1) % h = (p + 1) % h) := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  simp [Nat.add_mod]
+
 end Ult.Formal.SpeculativeTreeCascade

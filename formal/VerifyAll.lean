@@ -345,3 +345,5 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave38_tcb_qkvg_smem_occupancy
 #print axioms Ult.Formal.PrefillTcQuants.wave40_q6k_s8_xor80_exact
 #print axioms Ult.Formal.PrefillTcQuants.wave40_snake_swizzle_row_involution
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave41_m16_warp_interleave_bijection_and_balance
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave41_packed_tree_stage2_grid_fit_and_conv_slot_step
