@@ -168,15 +168,15 @@ __device__ __forceinline__ float q6k_soa_row_dot_int4_swiz(
             const uint2 x3 = s_q8[0].load_q2(qb + 3, sub, hi8);
             int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             uint32_t l0 = ql0.x, l1 = ql1.x, h0 = qh.x;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.x), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.x), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.x), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.x), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.x), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.x), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.x), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.x), d3);
             l0 = ql0.y; l1 = ql1.y; h0 = qh.y;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.y), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.y), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.y), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.y), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.y), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.y), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.y), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.y), d3);
             const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
             float ss = s_q8[0].load_d(qb + 0) * static_cast<float>(static_cast<int32_t>(__ldg(sc + 0)) * d0);
             ss = fmaf(s_q8[0].load_d(qb + 1), static_cast<float>(static_cast<int32_t>(__ldg(sc + 2)) * d1), ss);
@@ -201,25 +201,25 @@ __device__ __forceinline__ float q6k_soa_row_dot_int4_swiz(
             int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
             uint32_t l0, l1, h0;
             l0 = ql0.x; l1 = ql1.x; h0 = qh.x;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.x), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.x), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.x), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.x), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.x), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.x), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.x), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.x), d3);
             l0 = ql0.y; l1 = ql1.y; h0 = qh.y;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.y), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.y), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.y), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.y), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.y), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.y), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.y), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.y), d3);
             l0 = ql0.z; l1 = ql1.z; h0 = qh.z;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.z), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.z), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.z), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.z), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.z), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.z), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.z), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.z), d3);
             l0 = ql0.w; l1 = ql1.w; h0 = qh.w;
-            d0 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l0 & 0x0F0F0F0Fu) | ((h0 & 0x03030303u) << 4)), static_cast<int32_t>(x0.w), d0);
-            d1 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4((l1 & 0x0F0F0F0Fu) | (((h0 >> 2) & 0x03030303u) << 4)), static_cast<int32_t>(x1.w), d1);
-            d2 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 4) & 0x03030303u) << 4)), static_cast<int32_t>(x2.w), d2);
-            d3 = ult::quant::dp4a(ult::quant::q6_sub32_i8x4(((l1 >> 4) & 0x0F0F0F0Fu) | (((h0 >> 6) & 0x03030303u) << 4)), static_cast<int32_t>(x3.w), d3);
+            d0 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0)), static_cast<int32_t>(x0.w), d0);
+            d1 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(l1, h0)), static_cast<int32_t>(x1.w), d1);
+            d2 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(l0, h0)), static_cast<int32_t>(x2.w), d2);
+            d3 = ult::quant::dp4a(static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(l1, h0)), static_cast<int32_t>(x3.w), d3);
             const int8_t* sc = sc_row + b * 16 + n * 8 + sub;
             float ss = sc_s.load_d(qb + 0) * static_cast<float>(static_cast<int32_t>(__ldg(sc + 0)) * d0);
             ss = fmaf(sc_s.load_d(qb + 1), static_cast<float>(static_cast<int32_t>(__ldg(sc + 2)) * d1), ss);
@@ -1939,10 +1939,24 @@ void gqa_splitk_fused_fast_kernel(
                         }
                     }
                 };
-                for (int t = lo + wid; t < hi_old; t += 8) {
-                    const int slot = kv_ring_slot(t, kv_ring_mask);
-                    const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
-                    step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+                if (kv_ring_mask == 0) {
+                    int t_cur = lo + wid;
+                    const uint2* kp = k_u2 + static_cast<size_t>(t_cur) * 32u + lid;
+                    const uint2* vp = v_u2 + static_cast<size_t>(t_cur) * 32u + lid;
+#pragma unroll 2
+                    for (; t_cur < hi_old; t_cur += 8, kp += 256, vp += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_tok_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
+#else
+                        step_tok_f16(__ldg(kp), __ldg(vp));
+#endif
+                    }
+                } else {
+                    for (int t = lo + wid; t < hi_old; t += 8) {
+                        const int slot = kv_ring_slot(t, kv_ring_mask);
+                        const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
+                        step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+                    }
                 }
                 if (has_cur && ((pos - lo) & 7) == wid) {
                     const uint2 ku = reinterpret_cast<const uint2*>(u_smem.s_cur_kv.k_f16)[lid];
@@ -2093,46 +2107,96 @@ void gqa_splitk_fused_fast_kernel(
                 const float4 q0v = *reinterpret_cast<const float4*>(&smem_q.s_q[0][sl * 4]);
                 const float4 q1v = *reinterpret_cast<const float4*>(&smem_q.s_q[1][sl * 4]);
                 int t_base = lo + wid * 2;
+                if (kv_ring_mask == 0) {
+                    const int t0_p = t_base + sub;
+                    const uint2* kp = k_u2 + static_cast<size_t>(t0_p) * 16u + sl;
+                    const uint2* vp = v_u2 + static_cast<size_t>(t0_p) * 16u + sl;
 #pragma unroll 2
-                for (; t_base + 1 < hi_old; t_base += 16) {
-                    const int t = t_base + sub;
-                    const int slot = kv_ring_slot(t, kv_ring_mask);
-                    const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
-                    const uint2 ku = __ldg(k_u2 + u2_off);
-                    const uint2 vu = __ldg(v_u2 + u2_off);
-                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
-                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
-                    const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
-                    const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
-                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
-                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
-                    const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
-                    const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
-                    float d0 = fmaf(q0v.w, ky1, fmaf(q0v.z, kx1, fmaf(q0v.y, ky0, q0v.x * kx0)));
-                    float d1 = fmaf(q1v.w, ky1, fmaf(q1v.z, kx1, fmaf(q1v.y, ky0, q1v.x * kx0)));
-                    d0 = ult::finite_or_zero(subwarp16_reduce_sum(d0));
-                    d1 = ult::finite_or_zero(subwarp16_reduce_sum(d1));
-                    if (d0 > m0) {
-                        const float a = __expf(m0 - d0);
-                        l0 = fmaf(l0, a, 1.0f); m0 = d0;
-                        o0x = fmaf(o0x, a, vx0); o0y = fmaf(o0y, a, vy0);
-                        o0z = fmaf(o0z, a, vx1); o0w = fmaf(o0w, a, vy1);
-                    } else {
-                        const float p = __expf(d0 - m0);
-                        l0 += p;
-                        o0x = fmaf(p, vx0, o0x); o0y = fmaf(p, vy0, o0y);
-                        o0z = fmaf(p, vx1, o0z); o0w = fmaf(p, vy1, o0w);
+                    for (; t_base + 1 < hi_old; t_base += 16, kp += 256, vp += 256) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        const uint2 ku = ult::ptx::ldg_u2_cs(kp);
+                        const uint2 vu = ult::ptx::ldg_u2_cs(vp);
+#else
+                        const uint2 ku = __ldg(kp);
+                        const uint2 vu = __ldg(vp);
+#endif
+                        const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                        const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                        const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                        const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                        const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                        const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+                        float d0 = fmaf(q0v.w, ky1, fmaf(q0v.z, kx1, fmaf(q0v.y, ky0, q0v.x * kx0)));
+                        float d1 = fmaf(q1v.w, ky1, fmaf(q1v.z, kx1, fmaf(q1v.y, ky0, q1v.x * kx0)));
+                        d0 = ult::finite_or_zero(subwarp16_reduce_sum(d0));
+                        d1 = ult::finite_or_zero(subwarp16_reduce_sum(d1));
+                        if (d0 > m0) {
+                            const float a = __expf(m0 - d0);
+                            l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                            o0x = fmaf(o0x, a, vx0); o0y = fmaf(o0y, a, vy0);
+                            o0z = fmaf(o0z, a, vx1); o0w = fmaf(o0w, a, vy1);
+                        } else {
+                            const float p = __expf(d0 - m0);
+                            l0 += p;
+                            o0x = fmaf(p, vx0, o0x); o0y = fmaf(p, vy0, o0y);
+                            o0z = fmaf(p, vx1, o0z); o0w = fmaf(p, vy1, o0w);
+                        }
+                        if (d1 > m1) {
+                            const float a = __expf(m1 - d1);
+                            l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                            o1x = fmaf(o1x, a, vx0); o1y = fmaf(o1y, a, vy0);
+                            o1z = fmaf(o1z, a, vx1); o1w = fmaf(o1w, a, vy1);
+                        } else {
+                            const float p = __expf(d1 - m1);
+                            l1 += p;
+                            o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
+                            o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                        }
                     }
-                    if (d1 > m1) {
-                        const float a = __expf(m1 - d1);
-                        l1 = fmaf(l1, a, 1.0f); m1 = d1;
-                        o1x = fmaf(o1x, a, vx0); o1y = fmaf(o1y, a, vy0);
-                        o1z = fmaf(o1z, a, vx1); o1w = fmaf(o1w, a, vy1);
-                    } else {
-                        const float p = __expf(d1 - m1);
-                        l1 += p;
-                        o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
-                        o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                } else {
+#pragma unroll 2
+                    for (; t_base + 1 < hi_old; t_base += 16) {
+                        const int t = t_base + sub;
+                        const int slot = kv_ring_slot(t, kv_ring_mask);
+                        const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+                        const uint2 ku = __ldg(k_u2 + u2_off);
+                        const uint2 vu = __ldg(v_u2 + u2_off);
+                        const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                        const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                        const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                        const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                        const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                        const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                        const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                        const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+                        float d0 = fmaf(q0v.w, ky1, fmaf(q0v.z, kx1, fmaf(q0v.y, ky0, q0v.x * kx0)));
+                        float d1 = fmaf(q1v.w, ky1, fmaf(q1v.z, kx1, fmaf(q1v.y, ky0, q1v.x * kx0)));
+                        d0 = ult::finite_or_zero(subwarp16_reduce_sum(d0));
+                        d1 = ult::finite_or_zero(subwarp16_reduce_sum(d1));
+                        if (d0 > m0) {
+                            const float a = __expf(m0 - d0);
+                            l0 = fmaf(l0, a, 1.0f); m0 = d0;
+                            o0x = fmaf(o0x, a, vx0); o0y = fmaf(o0y, a, vy0);
+                            o0z = fmaf(o0z, a, vx1); o0w = fmaf(o0w, a, vy1);
+                        } else {
+                            const float p = __expf(d0 - m0);
+                            l0 += p;
+                            o0x = fmaf(p, vx0, o0x); o0y = fmaf(p, vy0, o0y);
+                            o0z = fmaf(p, vx1, o0z); o0w = fmaf(p, vy1, o0w);
+                        }
+                        if (d1 > m1) {
+                            const float a = __expf(m1 - d1);
+                            l1 = fmaf(l1, a, 1.0f); m1 = d1;
+                            o1x = fmaf(o1x, a, vx0); o1y = fmaf(o1y, a, vy0);
+                            o1z = fmaf(o1z, a, vx1); o1w = fmaf(o1w, a, vy1);
+                        } else {
+                            const float p = __expf(d1 - m1);
+                            l1 += p;
+                            o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
+                            o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                        }
                     }
                 }
                 if (t_base < hi) {

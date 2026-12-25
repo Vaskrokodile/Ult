@@ -215,6 +215,14 @@ __device__ __forceinline__ uint4 ldg_u4_cs(const void* ptr) {
     return val;
 }
 
+__device__ __forceinline__ uint2 ldg_u2_cs(const void* ptr) {
+    uint2 val;
+    asm("ld.global.cs.nc.v2.u32 {%0, %1}, [%2];"
+        : "=r"(val.x), "=r"(val.y)
+        : "l"(ptr));
+    return val;
+}
+
 __device__ __forceinline__ uint32_t ldg_u32_cs(const void* ptr) {
     uint32_t val;
     asm("ld.global.cs.nc.u32 %0, [%1];"

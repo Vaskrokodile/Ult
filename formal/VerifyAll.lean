@@ -361,3 +361,5 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave48_hd64_shared_bk_ldsm_cut
 #print axioms Ult.Formal.PrefillTcQuants.wave48_lfm2_qkvg_pure_remainder_4way_sk
 #print axioms Ult.Formal.PrefillTcQuants.wave48_q6k_l1_u2sc_iadd3_exact
+#print axioms Ult.Formal.PrefillTcQuants.wave49_hd128_unpack_xor_invariance
+#print axioms Ult.Formal.PrefillTcQuants.wave49_f16_hoisted_u2_ptr_equiv

@@ -186,6 +186,50 @@ __device__ __forceinline__ uint4 kv_q8_unpack_h2x4(uint32_t u0, uint32_t u1, uin
     );
 }
 
+/* Wave 49B: Unpack 16 signed int8_t (uint4) * raw FP16 scale into two uint4 (8 half2),
+ * computing h1152 and sc_h2 ONCE per 16-byte chunk instead of twice. */
+__device__ __forceinline__ void kv_q8_unpack_h2x8(
+    uint4    r,
+    uint16_t sc_u16,
+    uint4&   out0,
+    uint4&   out1
+) {
+    const uint32_t h1152_bits = 0x64806480u;
+    const __half2 h1152 = *reinterpret_cast<const __half2*>(&h1152_bits);
+    const __half sc_h = *reinterpret_cast<const __half*>(&sc_u16);
+    const __half2 sc_h2 = __halves2half2(sc_h, sc_h);
+    const uint32_t x_off = r.x ^ 0x80808080u;
+    const uint32_t y_off = r.y ^ 0x80808080u;
+    const uint32_t z_off = r.z ^ 0x80808080u;
+    const uint32_t w_off = r.w ^ 0x80808080u;
+    const uint32_t p0 = __byte_perm(x_off, 0x64006400u, 0x5150u);
+    const uint32_t p1 = __byte_perm(x_off, 0x64006400u, 0x5352u);
+    const uint32_t p2 = __byte_perm(y_off, 0x64006400u, 0x5150u);
+    const uint32_t p3 = __byte_perm(y_off, 0x64006400u, 0x5352u);
+    const uint32_t p4 = __byte_perm(z_off, 0x64006400u, 0x5150u);
+    const uint32_t p5 = __byte_perm(z_off, 0x64006400u, 0x5352u);
+    const uint32_t p6 = __byte_perm(w_off, 0x64006400u, 0x5150u);
+    const uint32_t p7 = __byte_perm(w_off, 0x64006400u, 0x5352u);
+    const __half2 o0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p0), h1152), sc_h2);
+    const __half2 o1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p1), h1152), sc_h2);
+    const __half2 o2 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p2), h1152), sc_h2);
+    const __half2 o3 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p3), h1152), sc_h2);
+    const __half2 o4 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p4), h1152), sc_h2);
+    const __half2 o5 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p5), h1152), sc_h2);
+    const __half2 o6 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p6), h1152), sc_h2);
+    const __half2 o7 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p7), h1152), sc_h2);
+    out0 = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&o0),
+        *reinterpret_cast<const uint32_t*>(&o1),
+        *reinterpret_cast<const uint32_t*>(&o2),
+        *reinterpret_cast<const uint32_t*>(&o3));
+    out1 = make_uint4(
+        *reinterpret_cast<const uint32_t*>(&o4),
+        *reinterpret_cast<const uint32_t*>(&o5),
+        *reinterpret_cast<const uint32_t*>(&o6),
+        *reinterpret_cast<const uint32_t*>(&o7));
+}
+
 /* Wave 25: Per-head INT8 Q quantization in prologue with log2-folded FP32 scale.
  * HD==128 uses 32-lane warp (redux.sync.max.u32); HD==64 uses 16-lane sub-warp. */
 template <int HD, bool UseLdg = true>
