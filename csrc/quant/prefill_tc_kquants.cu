@@ -369,12 +369,13 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma(
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int j = half * 2 + k;
-        const float sc_lo     = dw * static_cast<float>((d03 >> (j * 8)) & 0xFFu);
+        /* Wave 51C: 0-ULP exact 0x4B000000 magic byte_perm replaces XU-pipe I2F for u8 in [0..255]. */
+        const float sc_lo     = dw * (__uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_lo_odd = __shfl_down_sync(0xffffffffu, sc_lo, 1);
         if ((r & 1) == 0) {
             sm_ws[j][r >> 1] = make_float2(sc_lo, sc_lo_odd);
         }
-        const float sc_hi     = dw * static_cast<float>((d47 >> (j * 8)) & 0xFFu);
+        const float sc_hi     = dw * (__uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_hi_odd = __shfl_down_sync(0xffffffffu, sc_hi, 1);
         if ((r & 1) == 0) {
             sm_ws[j + 4][r >> 1] = make_float2(sc_hi, sc_hi_odd);
@@ -427,12 +428,13 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma_bn128_t256(
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int j = half * 2 + k;
-        const float sc_lo     = dw * static_cast<float>((d03 >> (j * 8)) & 0xFFu);
+        /* Wave 51C: 0-ULP exact 0x4B000000 magic byte_perm replaces XU-pipe I2F for u8 in [0..255]. */
+        const float sc_lo     = dw * (__uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_lo_odd = __shfl_down_sync(0xffffffffu, sc_lo, 1);
         if ((r & 1) == 0) {
             sm_ws[j][r >> 1] = make_float2(sc_lo, sc_lo_odd);
         }
-        const float sc_hi     = dw * static_cast<float>((d47 >> (j * 8)) & 0xFFu);
+        const float sc_hi     = dw * (__uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
         const float sc_hi_odd = __shfl_down_sync(0xffffffffu, sc_hi, 1);
         if ((r & 1) == 0) {
             sm_ws[j + 4][r >> 1] = make_float2(sc_hi, sc_hi_odd);

@@ -1120,11 +1120,8 @@ void gqa_splitk_f16_stage1_fast_kernel(
         float o3[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
 
         if constexpr (!Q8Kv) {
-            for (int t = lo + wid; t < hi; t += 8) {
-                const int slot = kv_ring_slot(t, kv_ring_mask);
-                const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
-                const uint2 ku = __ldg(k_u2 + u2_off);
-                const uint2 vu = __ldg(v_u2 + u2_off);
+            /* Wave 51D: kv_ring_mask==0 pointer-increment fast path + streaming .cs loads (0-ULP). */
+            auto step_tok_f16 = [&](const uint2& ku, const uint2& vu) {
                 const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                 const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                 const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
@@ -1155,6 +1152,28 @@ void gqa_splitk_f16_stage1_fast_kernel(
                         o2[g] = fmaf(p, vx1, o2[g]);
                         o3[g] = fmaf(p, vy1, o3[g]);
                     }
+                }
+            };
+            if (kv_ring_mask == 0) {
+                const uint2* kp = k_u2 + static_cast<size_t>(lo + wid) * 32u + lid;
+                const uint2* vp = v_u2 + static_cast<size_t>(lo + wid) * 32u + lid;
+#pragma unroll 2
+                for (int t = lo + wid; t < hi; t += 8, kp += 256u, vp += 256u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
+#else
+                    step_tok_f16(__ldg(kp), __ldg(vp));
+#endif
+                }
+            } else {
+                for (int t = lo + wid; t < hi; t += 8) {
+                    const int slot = kv_ring_slot(t, kv_ring_mask);
+                    const size_t u2_off = static_cast<size_t>(slot) * 32u + lid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
+#else
+                    step_tok_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+#endif
                 }
             }
         } else {
@@ -1283,16 +1302,10 @@ void gqa_splitk_f16_stage1_fast_kernel(
         float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
 
         if constexpr (!Q8Kv) {
+            /* Wave 51D: kv_ring_mask==0 pointer-increment fast path + streaming .cs loads (0-ULP). */
             const float4 q0v = *reinterpret_cast<const float4*>(&smem_q.s_q[0][sl * 4]);
             const float4 q1v = *reinterpret_cast<const float4*>(&smem_q.s_q[1][sl * 4]);
-            int t_base = lo + wid * 2;
-#pragma unroll 2
-            for (; t_base + 1 < hi; t_base += 16) {
-                const int t = t_base + sub;
-                const int slot = kv_ring_slot(t, kv_ring_mask);
-                const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
-                const uint2 ku = __ldg(k_u2 + u2_off);
-                const uint2 vu = __ldg(v_u2 + u2_off);
+            auto step_tok_f16_hd64 = [&](const uint2& ku, const uint2& vu) {
                 const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                 const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                 const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
@@ -1328,6 +1341,31 @@ void gqa_splitk_f16_stage1_fast_kernel(
                     l1 += p;
                     o1x = fmaf(p, vx0, o1x); o1y = fmaf(p, vy0, o1y);
                     o1z = fmaf(p, vx1, o1z); o1w = fmaf(p, vy1, o1w);
+                }
+            };
+            int t_base = lo + wid * 2;
+            if (kv_ring_mask == 0) {
+                const uint2* kp = k_u2 + static_cast<size_t>(t_base + sub) * 16u + sl;
+                const uint2* vp = v_u2 + static_cast<size_t>(t_base + sub) * 16u + sl;
+#pragma unroll 2
+                for (; t_base + 1 < hi; t_base += 16, kp += 256u, vp += 256u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_f16_hd64(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
+#else
+                    step_tok_f16_hd64(__ldg(kp), __ldg(vp));
+#endif
+                }
+            } else {
+#pragma unroll 2
+                for (; t_base + 1 < hi; t_base += 16) {
+                    const int t = t_base + sub;
+                    const int slot = kv_ring_slot(t, kv_ring_mask);
+                    const size_t u2_off = static_cast<size_t>(slot) * 16u + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    step_tok_f16_hd64(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
+#else
+                    step_tok_f16_hd64(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+#endif
                 }
             }
             if (t_base < hi) {

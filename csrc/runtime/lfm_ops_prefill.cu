@@ -1729,13 +1729,10 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<64, 32, 32, false><<<dim3(n_q, gy_tc), 64, kSm, s>>>(
                     q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
-            } else if (M >= 1024 && gqa_pair && (n_q & 1) == 0) {
-                constexpr size_t kSm = sizeof(FlashTcSmemU<64, 64, 64, false>);
-                enable_max_smem_carveout_once_pf<15>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, false, 1, 2>, kSm);
-                const int gy_tc = (M + 63) / 64;
-                gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, false, 1, 2><<<dim3(n_q / 2, gy_tc), 128, kSm, s>>>(
-                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
+                /* Wave 51A isolated A/B (20/20 wins, 0-ULP): tag 2 (kQHeadsLoop=1, 3 CTAs/SM)
+                 * beats tag 15 (kQHeadsLoop=2, 2 CTAs/SM) by 1.4161x/1.2820x/1.0957x/1.0398x
+                 * across M=512/1024/2048/4096 on HD=64 F16. Q8_0 tag 16 stays untouched. */
                 constexpr size_t kSm = sizeof(FlashTcSmemU<64, 64, 64, false>);
                 enable_max_smem_carveout_once_pf<2>(gqa_prefill_flash_tc_f16_q8_1_kernel<64, 64, 64, false>, kSm);
                 const int gy_tc = (M + 63) / 64;
