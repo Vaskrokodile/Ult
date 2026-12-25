@@ -349,3 +349,5 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave41_packed_tree_stage2_grid_fit_and_conv_slot_step
 #print axioms Ult.Formal.PrefillTcQuants.wave42_tail_sk_partition_and_max2_sms
 #print axioms Ult.Formal.PrefillTcQuants.wave42_tail_sk_rtx3060_256tiles_bounds
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave43_smallk_tile_cover_exact
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave43_hoisted_q8_ptr_equiv

@@ -1410,7 +1410,7 @@ int32_t LfmRunner::prefill_token_by_token(const std::vector<int32_t>& prompt_ids
 bool LfmRunner::launch_tc_gemm(const void* w, GgmlType t, const BlockQ8_1* x_q8, uint16_t* out, int M, int N, int K) {
     if (M >= 8) {
         if (t == GgmlType::Q4_K) {
-            if (d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 1024) {
+            if (d_sk_partial_ && d_sk_flags_ && M >= 128 && N >= 128 && K >= 2048) {
                 const int64_t t128 = static_cast<int64_t>((N + 127) / 128) * static_cast<int64_t>((M + 127) / 128);
                 if (t128 >= 112) {
                     return ult_prefill_tc_q4k_sk(x_q8, static_cast<const BlockQ4_K*>(w), out,

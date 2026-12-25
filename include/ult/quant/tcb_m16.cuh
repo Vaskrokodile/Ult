@@ -262,6 +262,17 @@ __device__ __forceinline__ int32_t q6k_sc_u4_get(const uint4& sc4, int idx) {
     return static_cast<int32_t>(static_cast<int8_t>((w >> ((idx & 3) * 8)) & 0xFFu));
 }
 
+/* Wave 43C: Zero-IADD3 Wave-40 scale unpack (^ 0x80808080 + __byte_perm - 8388736.0f). */
+__device__ __forceinline__ float q6k_sc_u4_get_f32(const uint4& sc4, int idx) {
+    const uint32_t w = (idx < 4) ? sc4.x : ((idx < 8) ? sc4.y : ((idx < 12) ? sc4.z : sc4.w));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t u = w ^ 0x80808080u;
+    return __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u + static_cast<uint32_t>(idx & 3))) - 8388736.0f;
+#else
+    return q6k_s8_to_f32_magic(static_cast<int32_t>(static_cast<int8_t>((w >> ((idx & 3) * 8)) & 0xFFu)));
+#endif
+}
+
 /* Evaluates ALL 4 chunks c=0..3 from 1x-loaded TcbQ4kWarpSmem (bit-exact vs B=1 DP4A!). */
 __device__ __forceinline__ void q4k_tile8_mma_4c(
     const TcbQ4kWarpSmem&         sm,
@@ -423,7 +434,9 @@ __device__ __forceinline__ void q4k_tile8_mma_4c_smem(
     }
 }
 
-/* 1x coalesced 128-byte LDG.E.128.CS load of 8 Q6_K_SoA rows into warp-private XOR-swizzled SMEM. */
+/* 1x coalesced 128-byte LDG.E.128 load of 8 Q6_K_SoA rows into warp-private XOR-swizzled SMEM.
+ * Wave 43A: StreamW=false keeps SmallK (<= 1 MiB) Q6_K_SoA weights L2-cached on sm_86. */
+template <bool StreamW = true>
 __device__ __forceinline__ void load_q6k_tile8_warp(
     TcbQ6kWarpSmem&               sm,
     const uint8_t*   __restrict__ weights_soa,
@@ -440,13 +453,13 @@ __device__ __forceinline__ void load_q6k_tile8_warp(
     const int gr1 = gr0 + 4;
     if (gr0 < out_features) {
         const uint8_t* rp = weights_soa + static_cast<size_t>(gr0) * row_stride;
-        sm.ql[r0][u ^ r0] = ldg_u4_stream(rp + b * 128 + u * 16);
+        sm.ql[r0][u ^ r0] = ldg_u4_q4k_mode<StreamW>(rp + b * 128 + u * 16);
     } else {
         sm.ql[r0][u ^ r0] = make_uint4(0u, 0u, 0u, 0u);
     }
     if (gr1 < out_features) {
         const uint8_t* rp = weights_soa + static_cast<size_t>(gr1) * row_stride;
-        sm.ql[r0 + 4][u ^ (r0 + 4)] = ldg_u4_stream(rp + b * 128 + u * 16);
+        sm.ql[r0 + 4][u ^ (r0 + 4)] = ldg_u4_q4k_mode<StreamW>(rp + b * 128 + u * 16);
     } else {
         sm.ql[r0 + 4][u ^ (r0 + 4)] = make_uint4(0u, 0u, 0u, 0u);
     }
@@ -455,7 +468,7 @@ __device__ __forceinline__ void load_q6k_tile8_warp(
     const int gr_qh = n_base + r_qh;
     if (gr_qh < out_features) {
         const uint8_t* rp = weights_soa + static_cast<size_t>(gr_qh) * row_stride;
-        sm.qh[r_qh][u_qh ^ (r_qh >> 1)] = ldg_u4_stream(rp + n_blocks * 128 + b * 64 + u_qh * 16);
+        sm.qh[r_qh][u_qh ^ (r_qh >> 1)] = ldg_u4_q4k_mode<StreamW>(rp + n_blocks * 128 + b * 64 + u_qh * 16);
     } else {
         sm.qh[r_qh][u_qh ^ (r_qh >> 1)] = make_uint4(0u, 0u, 0u, 0u);
     }
@@ -463,7 +476,7 @@ __device__ __forceinline__ void load_q6k_tile8_warp(
         const int gr = n_base + lane;
         if (gr < out_features) {
             const uint8_t* rp = weights_soa + static_cast<size_t>(gr) * row_stride;
-            sm.sc[lane] = ldg_u4_stream(rp + n_blocks * 192 + b * 16);
+            sm.sc[lane] = ldg_u4_q4k_mode<StreamW>(rp + n_blocks * 192 + b * 16);
             sm.d[lane]  = __ldg(reinterpret_cast<const uint16_t*>(rp + n_blocks * 208) + b);
         } else {
             sm.sc[lane] = make_uint4(0u, 0u, 0u, 0u);
@@ -523,18 +536,16 @@ __device__ __forceinline__ void q6k_tile8_mma_4c(
                 fa[1] = __ldg(reinterpret_cast<const uint32_t*>(a1->qs) + sub * 4 + tid_in_grp);
                 da1   = ult::f16_to_f32(__ldg(&a1->d_f16));
             }
-            uint32_t q6_u;
-            if (g == 0)      q6_u = (ql0_v & 0x0F0F0F0Fu) | ((qh_v & 0x03030303u) << 4);
-            else if (g == 1) q6_u = (ql1_v & 0x0F0F0F0Fu) | (((qh_v >> 2) & 0x03030303u) << 4);
-            else if (g == 2) q6_u = ((ql0_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 4) & 0x03030303u) << 4);
-            else             q6_u = ((ql1_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 6) & 0x03030303u) << 4);
-            const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
+            uint32_t q6_w;
+            if (g == 0)      q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0_v, qh_v);
+            else if (g == 1) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1_v, qh_v);
+            else if (g == 2) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0_v, qh_v);
+            else             q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1_v, qh_v);
+            const uint32_t fb[1] = { q6_w };
             int32_t d_i32[4];
             safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
-            const int32_t s0_v = q6k_sc_u4_get(sc0_u4, sc_off + 2 * g);
-            const int32_t s1_v = q6k_sc_u4_get(sc1_u4, sc_off + 2 * g);
-            const float fs0 = q6k_s8_to_f32_magic(s0_v);
-            const float fs1 = q6k_s8_to_f32_magic(s1_v);
+            const float fs0 = q6k_sc_u4_get_f32(sc0_u4, sc_off + 2 * g);
+            const float fs1 = q6k_sc_u4_get_f32(sc1_u4, sc_off + 2 * g);
             const float nfs0 = -(fs0 * 12582912.0f);
             const float nfs1 = -(fs1 * 12582912.0f);
             const float p0 = q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);
@@ -608,18 +619,16 @@ __device__ __forceinline__ void q6k_tile8_mma_4c_smem(
             const uint2 dsu = s_a_ds[qb + g][group_id];
             const float da0 = __low2float(*reinterpret_cast<const __half2*>(&dsu.x));
             const float da1 = __low2float(*reinterpret_cast<const __half2*>(&dsu.y));
-            uint32_t q6_u;
-            if (g == 0)      q6_u = (ql0_v & 0x0F0F0F0Fu) | ((qh_v & 0x03030303u) << 4);
-            else if (g == 1) q6_u = (ql1_v & 0x0F0F0F0Fu) | (((qh_v >> 2) & 0x03030303u) << 4);
-            else if (g == 2) q6_u = ((ql0_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 4) & 0x03030303u) << 4);
-            else             q6_u = ((ql1_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 6) & 0x03030303u) << 4);
-            const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
+            uint32_t q6_w;
+            if (g == 0)      q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0_v, qh_v);
+            else if (g == 1) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1_v, qh_v);
+            else if (g == 2) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0_v, qh_v);
+            else             q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1_v, qh_v);
+            const uint32_t fb[1] = { q6_w };
             int32_t d_i32[4];
             safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
-            const int32_t s0_v = q6k_sc_u4_get(sc0_u4, sc_off + 2 * g);
-            const int32_t s1_v = q6k_sc_u4_get(sc1_u4, sc_off + 2 * g);
-            const float fs0 = q6k_s8_to_f32_magic(s0_v);
-            const float fs1 = q6k_s8_to_f32_magic(s1_v);
+            const float fs0 = q6k_sc_u4_get_f32(sc0_u4, sc_off + 2 * g);
+            const float fs1 = q6k_sc_u4_get_f32(sc1_u4, sc_off + 2 * g);
             const float nfs0 = -(fs0 * 12582912.0f);
             const float nfs1 = -(fs1 * 12582912.0f);
             const float p0 = q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);

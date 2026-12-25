@@ -208,6 +208,14 @@ __device__ __forceinline__ uint4 ldg_u4_cs(const void* ptr) {
     return val;
 }
 
+__device__ __forceinline__ uint32_t ldg_u32_cs(const void* ptr) {
+    uint32_t val;
+    asm("ld.global.cs.nc.u32 %0, [%1];"
+        : "=r"(val)
+        : "l"(ptr));
+    return val;
+}
+
 __device__ __forceinline__ uint4 ldg_u4_l1_noalloc(const void* ptr) {
     uint4 val;
     asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
