@@ -1097,6 +1097,174 @@ __device__ __forceinline__ void compute_q4k_half_mma_cloc_m4(
     }
 }
 
+/* Wave 45B: Piggyback helpers for dim_gate <= 16 inside qkv_gate_128x128 (bx == 0).
+ * 8-warp 128x16 mapping: 32x8 per warp = 8 FP32 acc_g regs/thread, 0 idle warps. */
+__device__ __forceinline__ void prescale_q4k_bn16_t16(
+    const BlockQ4_K* sm_bg_cur,
+    float2           (&sm_wsg)[8][8],
+    uint32_t         (&sm_mg_h2)[16][4],
+    float2           (&sm_ndming)[8],
+    int              tid
+) {
+    if (tid >= 16) return;
+    const int r       = tid;
+    const BlockQ4_K& b = sm_bg_cur[r];
+    const float dw     = ult::f16_to_f32(b.d);
+    const float nmnw   = -ult::f16_to_f32(b.dmin);
+    const uint8_t* sc  = b.scales;
+    const uint32_t s0  = *reinterpret_cast<const uint32_t*>(sc + 0);
+    const uint32_t s1  = *reinterpret_cast<const uint32_t*>(sc + 4);
+    const uint32_t s2  = *reinterpret_cast<const uint32_t*>(sc + 8);
+    const uint32_t d03 = s0 & 0x3F3F3F3Fu;
+    const uint32_t m03 = s1 & 0x3F3F3F3Fu;
+    const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
+    const uint32_t m47 = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float sc_lo     = dw * static_cast<float>((d03 >> (j * 8)) & 0xFFu);
+        const float sc_lo_odd = __shfl_down_sync(0x0000FFFFu, sc_lo, 1);
+        if ((r & 1) == 0) sm_wsg[j][r >> 1] = make_float2(sc_lo, sc_lo_odd);
+        const float sc_hi     = dw * static_cast<float>((d47 >> (j * 8)) & 0xFFu);
+        const float sc_hi_odd = __shfl_down_sync(0x0000FFFFu, sc_hi, 1);
+        if ((r & 1) == 0) sm_wsg[j + 4][r >> 1] = make_float2(sc_hi, sc_hi_odd);
+    }
+    constexpr uint32_t kFp16Magic1024 = 0x64006400u;
+    const __half2 h1024 = *reinterpret_cast<const __half2*>(&kFp16Magic1024);
+    const uint32_t p01 = __byte_perm(m03, kFp16Magic1024, 0x5150u);
+    const uint32_t p23 = __byte_perm(m03, kFp16Magic1024, 0x5352u);
+    const uint32_t p45 = __byte_perm(m47, kFp16Magic1024, 0x5150u);
+    const uint32_t p67 = __byte_perm(m47, kFp16Magic1024, 0x5352u);
+    const __half2 h01  = __hsub2(*reinterpret_cast<const __half2*>(&p01), h1024);
+    const __half2 h23  = __hsub2(*reinterpret_cast<const __half2*>(&p23), h1024);
+    const __half2 h45  = __hsub2(*reinterpret_cast<const __half2*>(&p45), h1024);
+    const __half2 h67  = __hsub2(*reinterpret_cast<const __half2*>(&p67), h1024);
+    sm_mg_h2[r][0] = *reinterpret_cast<const uint32_t*>(&h01);
+    sm_mg_h2[r][1] = *reinterpret_cast<const uint32_t*>(&h23);
+    sm_mg_h2[r][2] = *reinterpret_cast<const uint32_t*>(&h45);
+    sm_mg_h2[r][3] = *reinterpret_cast<const uint32_t*>(&h67);
+    const float nmnw_odd = __shfl_down_sync(0x0000FFFFu, nmnw, 1);
+    if ((r & 1) == 0) sm_ndming[r >> 1] = make_float2(nmnw, nmnw_odd);
+}
+
+__device__ __forceinline__ void apply_q4k_hmma_bias_g16(
+    const uint32_t (&sag_frag)[2][2],
+    const uint32_t (&sm_mg_h2)[16][4],
+    const float2   (&sm_ndming)[8],
+    float          (&acc_g)[2][4],
+    int            gn_w,
+    int            group_id,
+    int            tid_in_grp
+) {
+    const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t fb_m[1] = { sm_mg_h2[gn_w + group_id][tid_in_grp] };
+    const float2 ndm = sm_ndming[(gn_w >> 1) + tid_in_grp];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        float bias[4];
+        safe_mma_m16n8k8_f16(bias, sag_frag[mt], fb_m, zero4);
+        acc_g[mt][0] = fmaf(ndm.x, bias[0], acc_g[mt][0]);
+        acc_g[mt][1] = fmaf(ndm.y, bias[1], acc_g[mt][1]);
+        acc_g[mt][2] = fmaf(ndm.x, bias[2], acc_g[mt][2]);
+        acc_g[mt][3] = fmaf(ndm.y, bias[3], acc_g[mt][3]);
+    }
+}
+
+__device__ __forceinline__ void compute_q4k_half_mma_g16(
+    const SmemAHalfRow* sm_a_cur,
+    const BlockQ4_K*    sm_bg_cur,
+    const float2        (&sm_wsg)[8][8],
+    float               (&acc_g)[2][4],
+    int                 grow0_base,
+    int                 gn_w,
+    int                 group_id,
+    int                 tid_in_grp,
+    int                 half_idx
+) {
+    constexpr int32_t kMagicI32 = 0x4B400000;
+    constexpr float   kNegMagic = -12582912.0f;
+    const int32_t c_magic[4] = {kMagicI32, kMagicI32, kMagicI32, kMagicI32};
+    const int pair_col = (gn_w >> 1) + tid_in_grp;
+#pragma unroll
+    for (int c_loc = 0; c_loc < 2; ++c_loc) {
+        const int c       = half_idx * 2 + c_loc;
+        const int sb0_loc = c_loc * 2;
+        const int sb1_loc = sb0_loc + 1;
+        const int sb0     = 2 * c;
+        const int sb1     = sb0 + 1;
+        const uint32_t* qs_u = reinterpret_cast<const uint32_t*>(sm_bg_cur[gn_w + group_id].qs + c * 32);
+        const uint32_t raw0  = qs_u[tid_in_grp];
+        const uint32_t raw1  = qs_u[tid_in_grp + 4];
+        const uint32_t fb_lo[2] = { raw0 & 0x0F0F0F0Fu, raw1 & 0x0F0F0F0Fu };
+        const uint32_t fb_hi[2] = { (raw0 >> 4) & 0x0F0F0F0Fu, (raw1 >> 4) & 0x0F0F0F0Fu };
+        const float2 ws_lo = sm_wsg[sb0][pair_col];
+        const float2 ws_hi = sm_wsg[sb1][pair_col];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int r0 = grow0_base + mt * 16;
+            const int r1 = r0 + 8;
+            {
+                const BlockQ8_1& a0 = sm_a_cur[r0].blk[sb0_loc];
+                const BlockQ8_1& a1 = sm_a_cur[r1].blk[sb0_loc];
+                const uint32_t* a0_u = reinterpret_cast<const uint32_t*>(a0.qs);
+                const uint32_t* a1_u = reinterpret_cast<const uint32_t*>(a1.qs);
+                const uint32_t fa[4] = { a0_u[tid_in_grp], a1_u[tid_in_grp],
+                                         a0_u[tid_in_grp + 4], a1_u[tid_in_grp + 4] };
+                const float da0 = ult::f16_to_f32(a0.d_f16);
+                const float da1 = ult::f16_to_f32(a1.d_f16);
+                int32_t d[4];
+                safe_mma_m16n8k32_s8(d, fa, fb_lo, c_magic);
+                acc_g[mt][0] = fmaf(ws_lo.x, fmaf(__int_as_float(d[0]), da0, kNegMagic * da0), acc_g[mt][0]);
+                acc_g[mt][1] = fmaf(ws_lo.y, fmaf(__int_as_float(d[1]), da0, kNegMagic * da0), acc_g[mt][1]);
+                acc_g[mt][2] = fmaf(ws_lo.x, fmaf(__int_as_float(d[2]), da1, kNegMagic * da1), acc_g[mt][2]);
+                acc_g[mt][3] = fmaf(ws_lo.y, fmaf(__int_as_float(d[3]), da1, kNegMagic * da1), acc_g[mt][3]);
+            }
+            {
+                const BlockQ8_1& a0 = sm_a_cur[r0].blk[sb1_loc];
+                const BlockQ8_1& a1 = sm_a_cur[r1].blk[sb1_loc];
+                const uint32_t* a0_u = reinterpret_cast<const uint32_t*>(a0.qs);
+                const uint32_t* a1_u = reinterpret_cast<const uint32_t*>(a1.qs);
+                const uint32_t fa[4] = { a0_u[tid_in_grp], a1_u[tid_in_grp],
+                                         a0_u[tid_in_grp + 4], a1_u[tid_in_grp + 4] };
+                const float da0 = ult::f16_to_f32(a0.d_f16);
+                const float da1 = ult::f16_to_f32(a1.d_f16);
+                int32_t d[4];
+                safe_mma_m16n8k32_s8(d, fa, fb_hi, c_magic);
+                acc_g[mt][0] = fmaf(ws_hi.x, fmaf(__int_as_float(d[0]), da0, kNegMagic * da0), acc_g[mt][0]);
+                acc_g[mt][1] = fmaf(ws_hi.y, fmaf(__int_as_float(d[1]), da0, kNegMagic * da0), acc_g[mt][1]);
+                acc_g[mt][2] = fmaf(ws_hi.x, fmaf(__int_as_float(d[2]), da1, kNegMagic * da1), acc_g[mt][2]);
+                acc_g[mt][3] = fmaf(ws_hi.y, fmaf(__int_as_float(d[3]), da1, kNegMagic * da1), acc_g[mt][3]);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void store_epilogue_bf16_g16(
+    const float (&acc_g)[2][4],
+    uint16_t*   out_gate,
+    int         bm_base,
+    int         grow0_base,
+    int         gn_w,
+    int         tid_in_grp,
+    int         M,
+    int         dim_gate
+) {
+    const int c0 = gn_w + tid_in_grp * 2;
+    const int c1 = c0 + 1;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int r0 = bm_base + grow0_base + mt * 16;
+        const int r1 = r0 + 8;
+        if (r0 < M) {
+            if (c0 < dim_gate) out_gate[static_cast<int64_t>(r0) * dim_gate + c0] = ult::f32_to_bf16(acc_g[mt][0]);
+            if (c1 < dim_gate) out_gate[static_cast<int64_t>(r0) * dim_gate + c1] = ult::f32_to_bf16(acc_g[mt][1]);
+        }
+        if (r1 < M) {
+            if (c0 < dim_gate) out_gate[static_cast<int64_t>(r1) * dim_gate + c0] = ult::f32_to_bf16(acc_g[mt][2]);
+            if (c1 < dim_gate) out_gate[static_cast<int64_t>(r1) * dim_gate + c1] = ult::f32_to_bf16(acc_g[mt][3]);
+        }
+    }
+}
+
 template <bool UnrollCLoc = true>
 __device__ __forceinline__ void compute_q4k_half_mma_m4(
     const SmemAHalfRow* sm_a_cur,
@@ -1714,7 +1882,7 @@ void prefill_tc_q4k_qkv_gate_kernel(
  *   - 256 threads (2x4 warps), 64x32 warp tile, 1 CTA/SM, 80,384 B SMEM
  *   - Halves BOTH A and B DRAM traffic vs BM=64, BN=64 (168-200 CTAs on LFM3)
  * ========================================================================= */
-template <bool Aligned16>
+template <bool Aligned16, bool PiggyGate16 = false>
 __global__ __launch_bounds__(256, 1)
 void prefill_tc_q4k_qkv_gate_128x128_kernel(
     const BlockQ8_1* __restrict__ activations,
@@ -1756,12 +1924,17 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
                 weights = wv_opt; out_bf16 = out_v_opt; bn_base = r1 * BN; N = dim_kv;
             } else {
                 const int r2 = r1 - (wv_opt ? tiles_v : 0);
-                if (!wgate_opt) return;
-                weights = wgate_opt; out_bf16 = out_gate_opt; bn_base = r2 * BN; N = dim_gate;
+                if constexpr (PiggyGate16) {
+                    return;
+                } else {
+                    if (!wgate_opt) return;
+                    weights = wgate_opt; out_bf16 = out_gate_opt; bn_base = r2 * BN; N = dim_gate;
+                }
             }
         }
     }
 
+    const bool do_gate16 = PiggyGate16 && (bx == 0);
     const int tid        = static_cast<int>(threadIdx.x);
     const int warp_id    = tid >> 5;
     const int lane       = tid & 31;
@@ -1773,10 +1946,14 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
     const int nb_k256    = K >> 8;
 
     extern __shared__ alignas(16) uint8_t smem_dyn[];
-    constexpr size_t kOffB     = sizeof(SmemAHalfRow) * 2 * BM;
-    constexpr size_t kOffWs    = kOffB + sizeof(BlockQ4_K) * 2 * BN;
-    constexpr size_t kOffMH2   = kOffWs + sizeof(float2) * 2 * 8 * (BN / 2);
-    constexpr size_t kOffNdmin = kOffMH2 + sizeof(uint32_t) * 2 * BN * 4;
+    constexpr size_t kOffB      = sizeof(SmemAHalfRow) * 2 * BM;
+    constexpr size_t kOffWs     = kOffB + sizeof(BlockQ4_K) * 2 * BN;
+    constexpr size_t kOffMH2    = kOffWs + sizeof(float2) * 2 * 8 * (BN / 2);
+    constexpr size_t kOffNdmin  = kOffMH2 + sizeof(uint32_t) * 2 * BN * 4;
+    constexpr size_t kOffBG     = kOffNdmin + sizeof(float2) * 2 * (BN / 2); /* 87,040 B */
+    constexpr size_t kOffWsg    = kOffBG + sizeof(BlockQ4_K) * 2 * 16;       /* 91,648 B */
+    constexpr size_t kOffMGh2   = kOffWsg + sizeof(float2) * 2 * 8 * 8;      /* 92,672 B */
+    constexpr size_t kOffNdming = kOffMGh2 + sizeof(uint32_t) * 2 * 16 * 4;  /* 93,184 B */
     auto& sm_a     = *reinterpret_cast<SmemAHalfRow(*)[2][BM]>(smem_dyn);
     auto& sm_b     = *reinterpret_cast<BlockQ4_K(*)[2][BN]>(smem_dyn + kOffB);
     auto& sm_ws    = *reinterpret_cast<float2(*)[2][8][64]>(smem_dyn + kOffWs);
@@ -1791,15 +1968,30 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
             acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f; acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
         }
     }
-    const int row0_base = warp_m * 64 + group_id;
-    const int r0_ld     = tid / 9;
-    const int ch0_ld    = tid - r0_ld * 9;
-    const bool full_m   = (bm_base + BM <= M);
-    const bool full_n   = (bn_base + BN <= N);
+    float acc_g[2][4];
+    if constexpr (PiggyGate16) {
+        acc_g[0][0] = 0.0f; acc_g[0][1] = 0.0f; acc_g[0][2] = 0.0f; acc_g[0][3] = 0.0f;
+        acc_g[1][0] = 0.0f; acc_g[1][1] = 0.0f; acc_g[1][2] = 0.0f; acc_g[1][3] = 0.0f;
+    }
+    const int gm_w       = (warp_id >> 1) * 32;
+    const int gn_w       = (warp_id & 1) * 8;
+    const int grow0_base = gm_w + group_id;
+    const int row0_base  = warp_m * 64 + group_id;
+    const int r0_ld      = tid / 9;
+    const int ch0_ld     = tid - r0_ld * 9;
+    const bool full_m    = (bm_base + BM <= M);
+    const bool full_n    = (bn_base + BN <= N);
+    const bool full_g    = (dim_gate == 16);
 
     if constexpr (Aligned16) {
         if (nb_k256 > 0) {
             load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[0], weights, bn_base, 0, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    load_b_tile_q4k_pre<true, 16, NTHREADS>(sm_bg[0], wgate_opt, 0, 0, dim_gate, nb_k256, tid, r0_ld, ch0_ld, full_g);
+                }
+            }
             load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, 0, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
@@ -1807,6 +1999,15 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
 #endif
             __syncthreads();
             prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[0], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg     = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    auto& sm_wsg    = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                    auto& sm_mg_h2  = *reinterpret_cast<uint32_t(*)[2][16][4]>(smem_dyn + kOffMGh2);
+                    auto& sm_ndming = *reinterpret_cast<float2(*)[2][8]>(smem_dyn + kOffNdming);
+                    prescale_q4k_bn16_t16(sm_bg[0], sm_wsg[0], sm_mg_h2[0], sm_ndming[0], tid);
+                }
+            }
             __syncthreads();
         }
         for (int kb = 0; kb < nb_k256; ++kb) {
@@ -1815,12 +2016,28 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
             load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
             if (kb + 1 < nb_k256) {
                 load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[nxt], weights, bn_base, kb + 1, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+                if constexpr (PiggyGate16) {
+                    if (do_gate16) {
+                        auto& sm_bg = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                        load_b_tile_q4k_pre<true, 16, NTHREADS>(sm_bg[nxt], wgate_opt, 0, kb + 1, dim_gate, nb_k256, tid, r0_ld, ch0_ld, full_g);
+                    }
+                }
             }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
 #endif
             compute_q4k_half_mma_m4(sm_a[0], sm_b[cur], sm_ws[cur], acc,
                                     row0_base, warp_n, group_id, tid_in_grp, 0);
+            uint32_t sag_frag[2][2];
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg  = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    auto& sm_wsg = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                    compute_q4k_half_mma_g16(sm_a[0], sm_bg[cur], sm_wsg[cur], acc_g,
+                                             grow0_base, gn_w, group_id, tid_in_grp, 0);
+                    load_q8_s_f16_half<2>(sm_a[0], sag_frag, grow0_base, 0, tid_in_grp);
+                }
+            }
             uint32_t sa_frag[4][2];
             load_q8_s_f16_half<4>(sm_a[0], sa_frag, row0_base, 0, tid_in_grp);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1834,11 +2051,32 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
                 ult::ptx::cp_async_commit();
 #endif
                 prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[nxt], sm_ws[nxt], sm_m_h2[nxt], sm_ndmin[nxt], tid);
+                if constexpr (PiggyGate16) {
+                    if (do_gate16) {
+                        auto& sm_bg     = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                        auto& sm_wsg    = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                        auto& sm_mg_h2  = *reinterpret_cast<uint32_t(*)[2][16][4]>(smem_dyn + kOffMGh2);
+                        auto& sm_ndming = *reinterpret_cast<float2(*)[2][8]>(smem_dyn + kOffNdming);
+                        prescale_q4k_bn16_t16(sm_bg[nxt], sm_wsg[nxt], sm_mg_h2[nxt], sm_ndming[nxt], tid);
+                    }
+                }
             }
             load_q8_s_f16_half<4>(sm_a[1], sa_frag, row0_base, 1, tid_in_grp);
             apply_q4k_hmma_bias<4, BN>(sa_frag, sm_m_h2[cur], sm_ndmin[cur], acc, warp_n, group_id, tid_in_grp);
             compute_q4k_half_mma_m4(sm_a[1], sm_b[cur], sm_ws[cur], acc,
                                     row0_base, warp_n, group_id, tid_in_grp, 1);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg     = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    auto& sm_wsg    = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                    auto& sm_mg_h2  = *reinterpret_cast<uint32_t(*)[2][16][4]>(smem_dyn + kOffMGh2);
+                    auto& sm_ndming = *reinterpret_cast<float2(*)[2][8]>(smem_dyn + kOffNdming);
+                    load_q8_s_f16_half<2>(sm_a[1], sag_frag, grow0_base, 1, tid_in_grp);
+                    apply_q4k_hmma_bias_g16(sag_frag, sm_mg_h2[cur], sm_ndming[cur], acc_g, gn_w, group_id, tid_in_grp);
+                    compute_q4k_half_mma_g16(sm_a[1], sm_bg[cur], sm_wsg[cur], acc_g,
+                                             grow0_base, gn_w, group_id, tid_in_grp, 1);
+                }
+            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (kb + 1 < nb_k256) ult::ptx::cp_async_wait_all();
 #endif
@@ -1850,8 +2088,23 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
             load_a_half_q8<BM, false, NTHREADS>(sm_a[0], activations, bm_base, kb, 0, M, nb_k32, tid);
             load_a_half_q8<BM, false, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
             load_b_tile_q4k<false, BN, NTHREADS>(sm_b[cur], weights, bn_base, kb, N, nb_k256, tid);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    load_b_tile_q4k<false, 16, NTHREADS>(sm_bg[cur], wgate_opt, 0, kb, dim_gate, nb_k256, tid);
+                }
+            }
             __syncthreads();
             prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[cur], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg     = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    auto& sm_wsg    = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                    auto& sm_mg_h2  = *reinterpret_cast<uint32_t(*)[2][16][4]>(smem_dyn + kOffMGh2);
+                    auto& sm_ndming = *reinterpret_cast<float2(*)[2][8]>(smem_dyn + kOffNdming);
+                    prescale_q4k_bn16_t16(sm_bg[cur], sm_wsg[0], sm_mg_h2[0], sm_ndming[0], tid);
+                }
+            }
             __syncthreads();
             uint32_t sa_frag[4][2];
             load_q8_s_f16_half<4>(sm_a[0], sa_frag, row0_base, 0, tid_in_grp);
@@ -1861,10 +2114,31 @@ void prefill_tc_q4k_qkv_gate_128x128_kernel(
             apply_q4k_hmma_bias<4, BN>(sa_frag, sm_m_h2[0], sm_ndmin[0], acc, warp_n, group_id, tid_in_grp);
             compute_q4k_half_mma_m4(sm_a[1], sm_b[cur], sm_ws[0], acc,
                                     row0_base, warp_n, group_id, tid_in_grp, 1);
+            if constexpr (PiggyGate16) {
+                if (do_gate16) {
+                    auto& sm_bg     = *reinterpret_cast<BlockQ4_K(*)[2][16]>(smem_dyn + kOffBG);
+                    auto& sm_wsg    = *reinterpret_cast<float2(*)[2][8][8]>(smem_dyn + kOffWsg);
+                    auto& sm_mg_h2  = *reinterpret_cast<uint32_t(*)[2][16][4]>(smem_dyn + kOffMGh2);
+                    auto& sm_ndming = *reinterpret_cast<float2(*)[2][8]>(smem_dyn + kOffNdming);
+                    uint32_t sag_frag[2][2];
+                    load_q8_s_f16_half<2>(sm_a[0], sag_frag, grow0_base, 0, tid_in_grp);
+                    load_q8_s_f16_half<2>(sm_a[1], sag_frag, grow0_base, 1, tid_in_grp);
+                    compute_q4k_half_mma_g16(sm_a[0], sm_bg[cur], sm_wsg[0], acc_g,
+                                             grow0_base, gn_w, group_id, tid_in_grp, 0);
+                    apply_q4k_hmma_bias_g16(sag_frag, sm_mg_h2[0], sm_ndming[0], acc_g, gn_w, group_id, tid_in_grp);
+                    compute_q4k_half_mma_g16(sm_a[1], sm_bg[cur], sm_wsg[0], acc_g,
+                                             grow0_base, gn_w, group_id, tid_in_grp, 1);
+                }
+            }
             __syncthreads();
         }
     }
     store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+    if constexpr (PiggyGate16) {
+        if (do_gate16) {
+            store_epilogue_bf16_g16(acc_g, out_gate_opt, bm_base, grow0_base, gn_w, tid_in_grp, M, dim_gate);
+        }
+    }
 }
 
 
@@ -3507,6 +3781,12 @@ inline constexpr size_t swiglu_128x128_smem_bytes() {
            2u * (sizeof(float2) * 8u * 64u + sizeof(uint32_t) * 128u * 4u + sizeof(float2) * 64u);
 }
 
+inline constexpr size_t qkvg_128x128_piggy_gate16_extra_smem_bytes() {
+    /* Wave 45B: 4,608 (sm_bg[2][16]) + 1,024 (sm_wsg) + 512 (sm_mg_h2) + 128 (sm_ndming) = 6,272 B */
+    return sizeof(BlockQ4_K) * 2u * 16u +
+           2u * (sizeof(float2) * 8u * 8u + sizeof(uint32_t) * 16u * 4u + sizeof(float2) * 8u);
+}
+
 inline constexpr size_t q6k_soa_smem_bytes(int BM) {
     const size_t a_stages = (BM == 32) ? 1u : 2u;
     return sizeof(SmemAHalfRow) * a_stages * static_cast<size_t>(BM) +
@@ -3855,7 +4135,8 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
     const int64_t tq128 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_q), 128);
     const int64_t tk128 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_kv), 128);
     const int64_t tv128 = wv_opt ? tk128 : 0;
-    const int64_t tg128 = wgate_opt ? ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_gate), 128) : 0;
+    const bool piggy_gate16 = (wgate_opt != nullptr) && (dim_gate > 0) && (dim_gate <= 16) && (tq128 >= 1);
+    const int64_t tg128 = (wgate_opt && !piggy_gate16) ? ult::quant::tc::ceil_div_i64(static_cast<int64_t>(dim_gate), 128) : 0;
     const int64_t total_tiles128 = tq128 + tk128 + tv128 + tg128;
     if (ult::quant::tc::use_bm32(M, total_n)) {
         const int64_t gy64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), 32);
@@ -3878,16 +4159,31 @@ ULT_API ult_status_t ult_prefill_tc_q4k_qkv_gate(
         if (!ult::quant::tc::grid_y_valid(gy64)) return ULT_ERR_INVALID_ARG;
         const unsigned int gy = static_cast<unsigned int>(gy64);
         const unsigned int tt128 = static_cast<unsigned int>(total_tiles128);
-        const size_t sm = ult::quant::tc::q4k_smem_bytes(128, 128);
-        if (aligned16) {
-            ult::quant::tc::enable_max_smem_carveout_once_tc<23>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true>, sm);
-            ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
+        const size_t sm = ult::quant::tc::q4k_smem_bytes(128, 128) +
+                          (piggy_gate16 ? ult::quant::tc::qkvg_128x128_piggy_gate16_extra_smem_bytes() : 0u);
+        if (piggy_gate16) {
+            if (aligned16) {
+                ult::quant::tc::enable_max_smem_carveout_once_tc<28>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true, true>, sm);
+                ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true, true><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
+                    activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt,
+                    M, dim_q, dim_kv, dim_gate, K,
+                    static_cast<int>(tq128), static_cast<int>(tk128), static_cast<int>(tv128));
+            } else {
+                ult::quant::tc::enable_max_smem_carveout_once_tc<29>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false, true>, sm);
+                ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false, true><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
+                    activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt,
+                    M, dim_q, dim_kv, dim_gate, K,
+                    static_cast<int>(tq128), static_cast<int>(tk128), static_cast<int>(tv128));
+            }
+        } else if (aligned16) {
+            ult::quant::tc::enable_max_smem_carveout_once_tc<23>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true, false>, sm);
+            ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<true, false><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
                 activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt,
                 M, dim_q, dim_kv, dim_gate, K,
                 static_cast<int>(tq128), static_cast<int>(tk128), static_cast<int>(tv128));
         } else {
-            ult::quant::tc::enable_max_smem_carveout_once_tc<24>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false>, sm);
-            ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
+            ult::quant::tc::enable_max_smem_carveout_once_tc<24>(ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false, false>, sm);
+            ult::quant::tc::prefill_tc_q4k_qkv_gate_128x128_kernel<false, false><<<dim3(tt128, gy, 1u), 256, sm, st>>>(
                 activations, wq, wk, wv_opt, wgate_opt, out_q, out_k, out_v_opt, out_gate_opt,
                 M, dim_q, dim_kv, dim_gate, K,
                 static_cast<int>(tq128), static_cast<int>(tk128), static_cast<int>(tv128));

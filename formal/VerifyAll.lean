@@ -353,3 +353,4 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave43_hoisted_q8_ptr_equiv
 #print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_kv_index
 #print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_smem_and_traffic
+#print axioms Ult.Formal.PrefillTcQuants.wave45_qkvg_gate16_piggyback_bounds_and_smem
