@@ -2729,24 +2729,22 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 8 : 6) void gemv_q6k_soa_m4_
         const int bo     = sub * 16;
         const int qb     = (b << 3) + n * 4;
         const int stride = static_cast<int>(gridDim.x) * 8;
-        for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride) {
+        const uint32_t ql0_off  = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+        const uint32_t qh_off   = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+        const uint32_t sc_off   = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+        const uint32_t d_off    = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+        const size_t   row_step = static_cast<size_t>(stride) * row_stride;
+        const uint8_t* row_ptr  = weights_soa + static_cast<size_t>(static_cast<int>(blockIdx.x) * 8 + sub_id) * row_stride;
+        for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride, row_ptr += row_step) {
             const int row = row_base + sub_id;
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
             if (row < out_features && b < n_blocks) {
-                const uint8_t*  row_ptr = weights_soa + static_cast<size_t>(row) * row_stride;
-                const uint8_t*  ql_row  = row_ptr;
-                const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
-                const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
-                const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-                const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
-                const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
-                const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + bo);
-                const int8_t* sc_base = sc_row + b * 16 + n * 8 + sub;
-                const int32_t sc0 = static_cast<int32_t>(__ldg(sc_base + 0));
-                const int32_t sc1 = static_cast<int32_t>(__ldg(sc_base + 2));
-                const int32_t sc2 = static_cast<int32_t>(__ldg(sc_base + 4));
-                const int32_t sc3 = static_cast<int32_t>(__ldg(sc_base + 6));
-                const float db = ult::f16_to_f32(__ldg(d_row + b));
+                const uint4 ql0 = ult::quant::ldg_u4_exact(row_ptr + ql0_off);
+                const uint4 ql1 = ult::quant::ldg_u4_exact(row_ptr + ql0_off + 32u);
+                const uint4 qh  = ult::quant::ldg_u4_exact(row_ptr + qh_off);
+                int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+                ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(row_ptr + sc_off), 0, 0, sub, sc0, sc1, sc2, sc3);
+                const float db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_ptr + d_off)));
 
                 const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
                 const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -2813,23 +2811,21 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 8 : 6) void gemv_q6k_soa_m4_
         const int sub     = lane & 1;
         const int bo      = sub * 16;
         const int qb      = (b << 3) + n * 4;
-        for (int row = bid * kGemvWarpsPerCta + warp_id; row < out_features; row += stride) {
+        const uint32_t ql0_off  = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+        const uint32_t qh_off   = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+        const uint32_t sc_off   = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+        const uint32_t d_off    = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+        const size_t   row_step = static_cast<size_t>(stride) * row_stride;
+        const uint8_t* row_ptr  = weights_soa + static_cast<size_t>(bid * kGemvWarpsPerCta + warp_id) * row_stride;
+        for (int row = bid * kGemvWarpsPerCta + warp_id; row < out_features; row += stride, row_ptr += row_step) {
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
             if (b < n_blocks) {
-                const uint8_t*  row_ptr = weights_soa + static_cast<size_t>(row) * row_stride;
-                const uint8_t*  ql_row  = row_ptr;
-                const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
-                const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
-                const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-                const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
-                const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
-                const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + bo);
-                const int8_t* sc_base = sc_row + b * 16 + n * 8 + sub;
-                const int32_t sc0 = static_cast<int32_t>(__ldg(sc_base + 0));
-                const int32_t sc1 = static_cast<int32_t>(__ldg(sc_base + 2));
-                const int32_t sc2 = static_cast<int32_t>(__ldg(sc_base + 4));
-                const int32_t sc3 = static_cast<int32_t>(__ldg(sc_base + 6));
-                const float db = ult::f16_to_f32(__ldg(d_row + b));
+                const uint4 ql0 = ult::quant::ldg_u4_exact(row_ptr + ql0_off);
+                const uint4 ql1 = ult::quant::ldg_u4_exact(row_ptr + ql0_off + 32u);
+                const uint4 qh  = ult::quant::ldg_u4_exact(row_ptr + qh_off);
+                int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+                ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(row_ptr + sc_off), 0, 0, sub, sc0, sc1, sc2, sc3);
+                const float db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_ptr + d_off)));
                 int32_t d0[4] = {}, d1[4] = {}, d2[4] = {}, d3[4] = {};
                 auto accum_word = [&](uint32_t l0, uint32_t l1, uint32_t h0, auto pick) {
                     const int32_t w0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(l0, h0));
@@ -3257,11 +3253,7 @@ __global__ __launch_bounds__(kArgmaxThreads, (MaxM == 16) ? (SmallK ? 4 : 2) : (
                 const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
                 const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
                 const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64  + n * 32 + bo);
-                const int8_t* sc_b = sc_row + b * 16 + n * 8 + sub;
-                sc0 = static_cast<int32_t>(__ldg(sc_b + 0));
-                sc1 = static_cast<int32_t>(__ldg(sc_b + 2));
-                sc2 = static_cast<int32_t>(__ldg(sc_b + 4));
-                sc3 = static_cast<int32_t>(__ldg(sc_b + 6));
+                ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n, sub, sc0, sc1, sc2, sc3);
                 db = ult::f16_to_f32(__ldg(d_row + b));
                 w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
                 w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -3431,30 +3423,35 @@ __global__ __launch_bounds__(kArgmaxThreads, (MaxM == 16) ? (SmallK ? 4 : 2) : (
         const int bo = sub * 16;
         const int qb = (b << 3) + n * 4;
         const int step = n_ctas * kArgmaxWarps;
-        for (int row_a = bid * kArgmaxWarps + warp_id; row_a < vocab_size; row_a += step * 2) {
+        const uint32_t ql0_off    = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+        const uint32_t qh_off     = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+        const uint32_t sc_off     = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+        const uint32_t d_off      = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+        const size_t   step_bytes = static_cast<size_t>(step) * row_stride;
+        const uint8_t* rpA        = weights_soa + static_cast<size_t>(bid * kArgmaxWarps + warp_id) * row_stride;
+        for (int row_a = bid * kArgmaxWarps + warp_id; row_a < vocab_size; row_a += step * 2, rpA += step_bytes * 2u) {
             const int row_b = row_a + step;
             const bool has_b = (row_b < vocab_size);
             float ssA[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             float ssB[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             float dbA = 0.f, dbB = 0.f;
             if (b < n_blocks) {
-                const uint8_t* rpA = weights_soa + static_cast<size_t>(row_a) * row_stride;
-                const uint4 ql0A = ult::quant::ldg_u4_exact(rpA + b * 128 + n * 64 + bo);
-                const uint4 ql1A = ult::quant::ldg_u4_exact(rpA + b * 128 + n * 64 + 32 + bo);
-                const uint4 qhA  = ult::quant::ldg_u4_exact(rpA + n_blocks * 128 + b * 64 + n * 32 + bo);
+                const uint4 ql0A = ult::quant::ldg_u4_exact(rpA + ql0_off);
+                const uint4 ql1A = ult::quant::ldg_u4_exact(rpA + ql0_off + 32u);
+                const uint4 qhA  = ult::quant::ldg_u4_exact(rpA + qh_off);
                 int32_t scA[4];
-                q6k_soa_load_sc4_u2(reinterpret_cast<const int8_t*>(rpA + n_blocks * 192), b, n, sub, scA[0], scA[1], scA[2], scA[3]);
-                dbA = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rpA + n_blocks * 208) + b));
+                q6k_soa_load_sc4_u2(reinterpret_cast<const int8_t*>(rpA + sc_off), 0, 0, sub, scA[0], scA[1], scA[2], scA[3]);
+                dbA = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rpA + d_off)));
 
                 uint4 ql0B = make_uint4(0u, 0u, 0u, 0u), ql1B = make_uint4(0u, 0u, 0u, 0u), qhB = make_uint4(0u, 0u, 0u, 0u);
                 int32_t scB[4] = {0, 0, 0, 0};
                 if (has_b) {
-                    const uint8_t* rpB = weights_soa + static_cast<size_t>(row_b) * row_stride;
-                    ql0B = ult::quant::ldg_u4_exact(rpB + b * 128 + n * 64 + bo);
-                    ql1B = ult::quant::ldg_u4_exact(rpB + b * 128 + n * 64 + 32 + bo);
-                    qhB  = ult::quant::ldg_u4_exact(rpB + n_blocks * 128 + b * 64 + n * 32 + bo);
-                    q6k_soa_load_sc4_u2(reinterpret_cast<const int8_t*>(rpB + n_blocks * 192), b, n, sub, scB[0], scB[1], scB[2], scB[3]);
-                    dbB = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rpB + n_blocks * 208) + b));
+                    const uint8_t* rpB = rpA + step_bytes;
+                    ql0B = ult::quant::ldg_u4_exact(rpB + ql0_off);
+                    ql1B = ult::quant::ldg_u4_exact(rpB + ql0_off + 32u);
+                    qhB  = ult::quant::ldg_u4_exact(rpB + qh_off);
+                    q6k_soa_load_sc4_u2(reinterpret_cast<const int8_t*>(rpB + sc_off), 0, 0, sub, scB[0], scB[1], scB[2], scB[3]);
+                    dbB = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rpB + d_off)));
                 }
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
@@ -4654,8 +4651,8 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q6k_soa_m8_ktiled_kernel
         const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n_half * 64 + bo);
         const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n_half * 64 + 32 + bo);
         const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n_half * 32 + bo);
-        const int8_t* sb = sc_row + b * 16 + n_half * 8 + sub;
-        const int32_t sc0 = __ldg(sb + 0), sc1 = __ldg(sb + 2), sc2 = __ldg(sb + 4), sc3 = __ldg(sb + 6);
+        int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+        ult::quant::q6k_soa_load_sc4_u2_shared(sc_row, b, n_half, sub, sc0, sc1, sc2, sc3);
         const float db = ult::f16_to_f32(__ldg(d_row + b));
         const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
         const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
@@ -4779,22 +4776,23 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 6 : 4) void gemv_q6k_soa_m8_
         const int bo     = sub * 16;
         const int qb     = (b << 3) + n * 4;
         const int stride = static_cast<int>(gridDim.x) * 8;
-        for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride) {
+        const uint32_t ql0_off  = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+        const uint32_t qh_off   = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+        const uint32_t sc_off   = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+        const uint32_t d_off    = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+        const size_t   row_step = static_cast<size_t>(stride) * row_stride;
+        const uint8_t* row_ptr  = weights_soa + static_cast<size_t>(static_cast<int>(blockIdx.x) * 8 + sub_id) * row_stride;
+        for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride, row_ptr += row_step) {
             const int row = row_base + sub_id;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
             float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
             if (row < out_features && b < n_blocks) {
-                const uint8_t*  row_ptr = weights_soa + static_cast<size_t>(row) * row_stride;
-                const uint8_t*  ql_row  = row_ptr;
-                const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
-                const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
-                const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-                const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
-                const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
-                const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n * 32 + bo);
-                const int8_t* sb = sc_row + b * 16 + n * 8 + sub;
-                const int32_t sc0 = __ldg(sb + 0), sc1 = __ldg(sb + 2), sc2 = __ldg(sb + 4), sc3 = __ldg(sb + 6);
-                const float db = ult::f16_to_f32(__ldg(d_row + b));
+                const uint4 ql0 = ult::quant::ldg_u4_exact(row_ptr + ql0_off);
+                const uint4 ql1 = ult::quant::ldg_u4_exact(row_ptr + ql0_off + 32u);
+                const uint4 qh  = ult::quant::ldg_u4_exact(row_ptr + qh_off);
+                int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+                ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(row_ptr + sc_off), 0, 0, sub, sc0, sc1, sc2, sc3);
+                const float db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_ptr + d_off)));
                 const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
                 const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
                 const int32_t w2_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.x, qh.x));
@@ -4860,21 +4858,22 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 6 : 4) void gemv_q6k_soa_m8_
         const int stride  = static_cast<int>(gridDim.x) * kGemvWarpsPerCta;
         const int b = lane >> 2, n = (lane >> 1) & 1, sub = lane & 1;
         const int bo = sub * 16, qb = (b << 3) + n * 4;
-        for (int row = bid * kGemvWarpsPerCta + warp_id; row < out_features; row += stride) {
+        const uint32_t ql0_off  = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+        const uint32_t qh_off   = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+        const uint32_t sc_off   = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+        const uint32_t d_off    = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+        const size_t   row_step = static_cast<size_t>(stride) * row_stride;
+        const uint8_t* row_ptr  = weights_soa + static_cast<size_t>(bid * kGemvWarpsPerCta + warp_id) * row_stride;
+        for (int row = bid * kGemvWarpsPerCta + warp_id; row < out_features; row += stride, row_ptr += row_step) {
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
             float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
             if (b < n_blocks) {
-                const uint8_t*  row_ptr = weights_soa + static_cast<size_t>(row) * row_stride;
-                const uint8_t*  ql_row  = row_ptr;
-                const uint8_t*  qh_row  = row_ptr + n_blocks * 128;
-                const int8_t*   sc_row  = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
-                const uint16_t* d_row   = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
-                const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
-                const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
-                const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n * 32 + bo);
-                const int8_t* sb = sc_row + b * 16 + n * 8 + sub;
-                const int32_t sc0 = __ldg(sb + 0), sc1 = __ldg(sb + 2), sc2 = __ldg(sb + 4), sc3 = __ldg(sb + 6);
-                const float db = ult::f16_to_f32(__ldg(d_row + b));
+                const uint4 ql0 = ult::quant::ldg_u4_exact(row_ptr + ql0_off);
+                const uint4 ql1 = ult::quant::ldg_u4_exact(row_ptr + ql0_off + 32u);
+                const uint4 qh  = ult::quant::ldg_u4_exact(row_ptr + qh_off);
+                int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+                ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(row_ptr + sc_off), 0, 0, sub, sc0, sc1, sc2, sc3);
+                const float db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(row_ptr + d_off)));
                 const int32_t w0_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0.x, qh.x));
                 const int32_t w1_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1.x, qh.x));
                 const int32_t w2_0 = static_cast<int32_t>(ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0.x, qh.x));
@@ -5216,19 +5215,24 @@ __global__ __launch_bounds__(SmallK ? kGemvThreads : 256, SmallK ? 4 : 2) void g
     const int bo     = sub * 16;
     const int qb     = (b << 3) + n * 4;
     const int stride = static_cast<int>(gridDim.x) * 8;
-    for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride) {
+    const uint32_t ql0_off  = static_cast<uint32_t>(b * 128 + n * 64 + bo);
+    const uint32_t qh_off   = static_cast<uint32_t>(n_blocks * 128 + b * 64 + n * 32 + bo);
+    const uint32_t sc_off   = static_cast<uint32_t>(n_blocks * 192 + b * 16 + n * 8);
+    const uint32_t d_off    = static_cast<uint32_t>(n_blocks * 208 + b * 2);
+    const size_t   row_step = static_cast<size_t>(stride) * row_stride;
+    const uint8_t* rp       = weights_soa + static_cast<size_t>(static_cast<int>(blockIdx.x) * 8 + sub_id) * row_stride;
+    for (int row_base = static_cast<int>(blockIdx.x) * 8; row_base < out_features; row_base += stride, rp += row_step) {
         const int row = row_base + sub_id;
         const bool valid = (row < out_features && b < n_blocks);
         uint4 ql0 = make_uint4(0u, 0u, 0u, 0u), ql1 = make_uint4(0u, 0u, 0u, 0u), qh = make_uint4(0u, 0u, 0u, 0u);
         int32_t sc[4] = {0, 0, 0, 0};
         float db = 0.f;
         if (valid) {
-            const uint8_t* rp = weights_soa + static_cast<size_t>(row) * row_stride;
-            ql0 = ult::quant::ldg_u4_exact(rp + b * 128 + n * 64 + bo);
-            ql1 = ult::quant::ldg_u4_exact(rp + b * 128 + n * 64 + 32 + bo);
-            qh  = ult::quant::ldg_u4_exact(rp + n_blocks * 128 + b * 64 + n * 32 + bo);
-            ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(rp + n_blocks * 192), b, n, sub, sc[0], sc[1], sc[2], sc[3]);
-            db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rp + n_blocks * 208) + b));
+            ql0 = ult::quant::ldg_u4_exact(rp + ql0_off);
+            ql1 = ult::quant::ldg_u4_exact(rp + ql0_off + 32u);
+            qh  = ult::quant::ldg_u4_exact(rp + qh_off);
+            ult::quant::q6k_soa_load_sc4_u2_shared(reinterpret_cast<const int8_t*>(rp + sc_off), 0, 0, sub, sc[0], sc[1], sc[2], sc[3]);
+            db = ult::f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(rp + d_off)));
         }
         /* 1x Q6_K unpack across all 16 tokens (g-outer). */
         float ss[16] = {0.f};

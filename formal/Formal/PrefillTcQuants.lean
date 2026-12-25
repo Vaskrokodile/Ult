@@ -1370,4 +1370,29 @@ theorem wave59_q4k_prescale_fma_magic_exact
   rw [Int.mul_add, Int.add_comm (dw * 8388608) (dw * (u : Int)), Int.add_assoc,
       Int.add_right_neg, Int.add_zero]
 
+/-! === Wave 60 (v0.2.60) Q6_K_SoA `cp.async` Strength-Reduced Swizzle Invariance === -/
+
+/-- Wave 60D: In `prefill_tc_q6k_soa_128x128_kernel` (`BN=128, NTHREADS=256`), advancing
+    the `sm_ql` row index by `i * 32` (`i < 4`) preserves `r % 8`, and advancing the `sm_qh`
+    row index by `i * 64` (`i < 2`) preserves both `r % 2` and `(r / 2) % 4` while stepping
+    `p = r / 2` by `i * 32`. -/
+theorem wave60_q6k_soa_cpasync_swizzle_step_invariant
+    (tid : Fin 256) (i4 : Fin 4) (i2 : Fin 2) :
+    let r0_ql := tid.val / 8
+    let r_ql  := (tid.val + i4.val * 256) / 8
+    let r0_qh := tid.val / 4
+    let r_qh  := (tid.val + i2.val * 256) / 4
+    r_ql = r0_ql + i4.val * 32 ∧
+    r_ql < 128 ∧
+    r_ql % 8 = r0_ql % 8 ∧
+    (tid.val + i4.val * 256) % 8 = tid.val % 8 ∧
+    r_qh = r0_qh + i2.val * 64 ∧
+    r_qh < 128 ∧
+    r_qh % 2 = r0_qh % 2 ∧
+    r_qh / 2 = r0_qh / 2 + i2.val * 32 ∧
+    (r_qh / 2) % 4 = (r0_qh / 2) % 4 ∧
+    (tid.val + i2.val * 256) % 4 = tid.val % 4 := by
+  refine ⟨by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, by omega, by omega, by omega⟩
+
 end Ult.Formal.PrefillTcQuants
