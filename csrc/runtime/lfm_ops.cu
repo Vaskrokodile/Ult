@@ -382,9 +382,16 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
                 }
                 v0 = ult::finite_or_zero(v0 + bv0);
                 v1 = ult::finite_or_zero(v1 + bv1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t vb01 = ult::ptx::cvt_rn_bf16x2_f32(v0, v1);
+                const uint16_t vb0 = static_cast<uint16_t>(vb01 & 0xFFFFu);
+                const uint16_t vb1 = static_cast<uint16_t>(vb01 >> 16);
+                o2[i2] = vb01;
+#else
                 const uint16_t vb0 = ult::f32_to_bf16(v0);
                 const uint16_t vb1 = ult::f32_to_bf16(v1);
                 o2[i2] = static_cast<uint32_t>(vb0) | (static_cast<uint32_t>(vb1) << 16);
+#endif
                 v0 = ult::finite_or_zero(ult::bf16_to_f32(vb0));
                 v1 = ult::finite_or_zero(ult::bf16_to_f32(vb1));
             }

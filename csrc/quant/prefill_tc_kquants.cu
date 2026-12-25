@@ -418,13 +418,12 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma(
 ) {
     const int r    = tid & 63;
     const int half = tid >> 6;
-    const BlockQ4_K& b = sm_b_cur[r];
-    const float dw     = ult::f16_to_f32(b.d);
-    const float nmnw   = -ult::f16_to_f32(b.dmin);
-    const uint8_t* sc  = b.scales;
-    const uint32_t s0  = *reinterpret_cast<const uint32_t*>(sc + 0);
-    const uint32_t s1  = *reinterpret_cast<const uint32_t*>(sc + 4);
-    const uint32_t s2  = *reinterpret_cast<const uint32_t*>(sc + 8);
+    const uint4 hdr    = *reinterpret_cast<const uint4*>(&sm_b_cur[r]);
+    const float dw     = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    const float nmnw   = -ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t s0  = hdr.y;
+    const uint32_t s1  = hdr.z;
+    const uint32_t s2  = hdr.w;
     const uint32_t d03 = s0 & 0x3F3F3F3Fu;
     const uint32_t m03 = s1 & 0x3F3F3F3Fu;
     const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
@@ -480,14 +479,13 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma_bn128_t256(
 ) {
     const int r    = tid & 127;
     const int half = tid >> 7; /* 0..1 across 256 threads; warp-uniform */
-    const BlockQ4_K& b = sm_b_cur[r];
-    const float dw     = ult::f16_to_f32(b.d);
+    const uint4 hdr    = *reinterpret_cast<const uint4*>(&sm_b_cur[r]);
+    const float dw     = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
     const float neg_dw_magic = UseFmaMagic ? (dw * -8388608.0f) : 0.0f;
-    const float nmnw   = -ult::f16_to_f32(b.dmin);
-    const uint8_t* sc  = b.scales;
-    const uint32_t s0  = *reinterpret_cast<const uint32_t*>(sc + 0);
-    const uint32_t s1  = *reinterpret_cast<const uint32_t*>(sc + 4);
-    const uint32_t s2  = *reinterpret_cast<const uint32_t*>(sc + 8);
+    const float nmnw   = -ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t s0  = hdr.y;
+    const uint32_t s1  = hdr.z;
+    const uint32_t s2  = hdr.w;
     const uint32_t d03 = s0 & 0x3F3F3F3Fu;
     const uint32_t m03 = s1 & 0x3F3F3F3Fu;
     const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
@@ -1276,13 +1274,12 @@ __device__ __forceinline__ void prescale_q4k_bn16_t16(
 ) {
     if (tid >= 16) return;
     const int r       = tid;
-    const BlockQ4_K& b = sm_bg_cur[r];
-    const float dw     = ult::f16_to_f32(b.d);
-    const float nmnw   = -ult::f16_to_f32(b.dmin);
-    const uint8_t* sc  = b.scales;
-    const uint32_t s0  = *reinterpret_cast<const uint32_t*>(sc + 0);
-    const uint32_t s1  = *reinterpret_cast<const uint32_t*>(sc + 4);
-    const uint32_t s2  = *reinterpret_cast<const uint32_t*>(sc + 8);
+    const uint4 hdr    = *reinterpret_cast<const uint4*>(&sm_bg_cur[r]);
+    const float dw     = ult::f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    const float nmnw   = -ult::f16_to_f32(static_cast<uint16_t>(hdr.x >> 16));
+    const uint32_t s0  = hdr.y;
+    const uint32_t s1  = hdr.z;
+    const uint32_t s2  = hdr.w;
     const uint32_t d03 = s0 & 0x3F3F3F3Fu;
     const uint32_t m03 = s1 & 0x3F3F3F3Fu;
     const uint32_t d47 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
@@ -4531,6 +4528,8 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
     const int nb_k32     = K >> 5;
     const int nb_k256    = K >> 8;
     const int row0_base  = warp_m * 64 + group_id;
+    const int r0_ld      = Aligned16 ? (tid / 9) : 0;
+    const int ch0_ld     = Aligned16 ? (tid - r0_ld * 9) : 0;
 
     const int total_tiles = gx * gy;
     const int dp_waves    = (total_tiles / num_sms) - 1;
@@ -4568,8 +4567,7 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
         swizzle_lin_2d<4>(lin, gx, gy, bx, by);
         const int bm_base = by * BM;
         const int bn_base = bx * BN;
-
-        /* Wave 57A: Compute plane offsets as uint32_t inside lambda (frees live regs vs size_t). */
+        const bool full_m = Aligned16 ? (bm_base + BM <= M) : false;
         auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
             const uint32_t qh_plane_off = static_cast<uint32_t>(nb_k256) * 128u;
             const uint32_t sc_plane_off = static_cast<uint32_t>(nb_k256) * 192u;
@@ -4642,7 +4640,7 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
         if (k_start < k_end) {
             issue_load_q6_b(k_start & 1, k_start);
             if constexpr (Aligned16) {
-                load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, k_start, 0, M, nb_k32, tid);
+                load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, k_start, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
             }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             ult::ptx::cp_async_commit();
@@ -4653,7 +4651,7 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
             const int cur = kb & 1;
             const int nxt = cur ^ 1;
             if constexpr (Aligned16) {
-                load_a_half_q8<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+                load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
                 ult::ptx::cp_async_wait_group<1>();
@@ -4676,7 +4674,7 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
                 __syncthreads();
 
                 if (kb + 1 < k_end) {
-                    load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid);
+                    load_a_half_q8_pre<BM, true, NTHREADS, false>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     ult::ptx::cp_async_commit();
 #endif
