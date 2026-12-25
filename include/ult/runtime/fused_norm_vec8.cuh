@@ -74,7 +74,13 @@ void fused_norm_res_rmsnorm_q8_1_vec8_kernel(
     float rb[8];
     float inv_post = 1.0f;
     if constexpr (FusePostNorm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const uint4 bp = (gridDim.x >= 64u)
+            ? ult::ptx::ldg_u4_cs(b_row + i0)
+            : reinterpret_cast<const uint4*>(b_row)[tid];
+#else
         const uint4 bp = reinterpret_cast<const uint4*>(b_row)[tid];
+#endif
         unpack_u4_bf16(bp, rb);
         float sqp = fmaf(rb[0], rb[0], fmaf(rb[1], rb[1],
                     fmaf(rb[2], rb[2], fmaf(rb[3], rb[3],
@@ -115,7 +121,13 @@ void fused_norm_res_rmsnorm_q8_1_vec8_kernel(
         const uint4 bp_rn = pack_bf16x8(tmp);
         unpack_u4_bf16(bp_rn, bv);
     } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const uint4 bp = (gridDim.x >= 64u)
+            ? ult::ptx::ldg_u4_cs(b_row + i0)
+            : reinterpret_cast<const uint4*>(b_row)[tid];
+#else
         const uint4 bp = reinterpret_cast<const uint4*>(b_row)[tid];
+#endif
         unpack_u4_bf16(bp, bv);
     }
 
