@@ -371,3 +371,4 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave53_q4k_q5k_dot_4b400000_exact_bound
 #print axioms Ult.Formal.PrefillTcQuants.wave54_swiglu_dual_partial_slot_pack_bijective_and_bounds
 #print axioms Ult.Formal.PrefillTcQuants.wave59_q4k_prescale_fma_magic_exact
+#print axioms Ult.Formal.PrefillTcQuants.wave60_q6k_soa_cpasync_swizzle_step_invariant
