@@ -4407,12 +4407,13 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
 
     const int total_tiles = gx * gy;
     const int dp_waves    = (total_tiles / num_sms) - 1;
-    const int dp_tiles    = dp_waves * num_sms;
-    const int R           = total_tiles - dp_tiles;
+    const int R           = total_tiles - dp_waves * num_sms;
     const int W           = R * nb_k256;
+    const int p_idx0      = static_cast<int>(blockIdx.x);
     const int q_sm        = W / num_sms;
     const int r_sm        = W - q_sm * num_sms;
-    int w_cur             = static_cast<int>(blockIdx.x) * q_sm + min(static_cast<int>(blockIdx.x), r_sm);
+    int w_cur             = p_idx0 * q_sm + min(p_idx0, r_sm);
+    const int w_lim       = (p_idx0 + 1) * q_sm + min(p_idx0 + 1, r_sm);
 
     extern __shared__ alignas(16) uint8_t smem_dyn[];
     constexpr size_t kOffQl = sizeof(SmemAHalfRow) * 2 * BM;
@@ -4425,20 +4426,14 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
     auto& sm_sc = *reinterpret_cast<int8_t(*)[2][BN][16]>(smem_dyn + kOffSc);
     auto& sm_d  = *reinterpret_cast<uint16_t(*)[2][BN]>(smem_dyn + kOffD);
 
-    const size_t qh_plane_off = static_cast<size_t>(nb_k256) * 128u;
-    const size_t sc_plane_off = static_cast<size_t>(nb_k256) * 192u;
-    const size_t d_plane_off  = static_cast<size_t>(nb_k256) * 208u;
-
     for (int iter = 0; ; ++iter) {
         int lin = 0, k_start = 0, k_end = nb_k256;
         if (iter < dp_waves) {
             lin = iter * num_sms + static_cast<int>(blockIdx.x);
         } else {
-            const int p_idx = static_cast<int>(blockIdx.x);
-            const int w_lim = (p_idx + 1) * q_sm + min(p_idx + 1, r_sm);
             if (w_cur >= w_lim) break;
             const int t_rel = w_cur / nb_k256;
-            lin     = dp_tiles + t_rel;
+            lin     = dp_waves * num_sms + t_rel;
             k_start = w_cur - t_rel * nb_k256;
             k_end   = min(nb_k256, w_lim - t_rel * nb_k256);
         }
@@ -4447,7 +4442,11 @@ void prefill_tc_q6k_soa_128x128_sk_kernel(
         const int bm_base = by * BM;
         const int bn_base = bx * BN;
 
+        /* Wave 57A: Compute plane offsets as uint32_t inside lambda (frees live regs vs size_t). */
         auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
+            const uint32_t qh_plane_off = static_cast<uint32_t>(nb_k256) * 128u;
+            const uint32_t sc_plane_off = static_cast<uint32_t>(nb_k256) * 192u;
+            const uint32_t d_plane_off  = static_cast<uint32_t>(nb_k256) * 208u;
             for (int c = tid; c < BN * 8; c += NTHREADS) {
                 const int r       = c >> 3;
                 const int ch      = c & 7;

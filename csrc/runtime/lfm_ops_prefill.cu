@@ -1657,7 +1657,7 @@ void launch_shortconv_gated_q8_1_ring_chunk_inout(
     /* Wave 31 Option 1: Gate vec4<2,64> strictly on L==3 && M>=1024 (1.214x cudaEvent win on LFM2 M=2048).
      * All other L in [1..8] use single-launch disjoint (state_in, state_out) on the low-reg 64t fixed kernel
      * (eliminates 2nd commit launch with ZERO register/CTA loss!). */
-    const bool vec4_ok = (L == 3 && M >= 1024 && (H & 127) == 0 &&
+    const bool vec4_ok = (L == 3 && M >= 512 && (H & 127) == 0 &&
                           ((reinterpret_cast<uintptr_t>(bcx) & 7u) == 0u) &&
                           (((reinterpret_cast<uintptr_t>(state_in) | reinterpret_cast<uintptr_t>(state_out)) & 15u) == 0u));
     if (vec4_ok) {
@@ -1765,6 +1765,13 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<3>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false>, kSm);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false><<<dim3(n_q, gy_tc), 64, kSm, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
+            } else if (M < 2048 && ((n_q / n_kv) % 4) == 0 && (n_q % 4) == 0) {
+                /* Wave 57B: HD=128 F16 kQHeads=4 (free tag 18) for M<2048, mirroring Q8Kv tag 14. */
+                constexpr size_t kSm = sizeof(FlashTcSmemU<128, 64, 64, false>);
+                enable_max_smem_carveout_once_pf<18>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false, 4>, kSm);
+                const int gy_tc = (M + 15) / 16;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false, 4><<<dim3(n_q / 4, gy_tc), 128, kSm, s>>>(
                     q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else if (((n_q / n_kv) % 2) == 0 && (n_q % 2) == 0) {
                 /* Wave 56B: HD=128 F16 kQHeads=2 (free tag 17), mirroring W50D Q8Kv tag 9. */
