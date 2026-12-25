@@ -1970,13 +1970,25 @@ void gqa_splitk_fused_fast_kernel(
                     }
                 };
                 if (kv_ring_mask == 0) {
-                    for (int t = s_meta[1] + (static_cast<int>(threadIdx.x) >> 5); t < min(s_meta[2], s_meta[0]); t += 8) {
-                        const size_t tok_i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx) + static_cast<size_t>(t);
-                        const size_t u1_i  = tok_i * 32u + (static_cast<int>(threadIdx.x) & 31);
+                    const int t_lim  = min(s_meta[2], s_meta[0]);
+                    const int w_id   = static_cast<int>(threadIdx.x) >> 5;
+                    const int l_id   = static_cast<int>(threadIdx.x) & 31;
+                    int t_cur        = s_meta[1] + w_id;
+                    const size_t cap = static_cast<size_t>((kv_cap > 0) ? kv_cap : max_ctx);
+                    size_t tok_i     = static_cast<size_t>(blockIdx.x) * cap + static_cast<size_t>(t_cur);
+                    for (; t_cur < t_lim; t_cur += 8, tok_i += 8u) {
+                        const size_t u1_i = (tok_i << 5) + static_cast<size_t>(l_id);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_tok_q8(ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
+                                    ult::ptx::ldg_u32_cs(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
+                                    __ldg(k_scale_f16 + tok_i),
+                                    __ldg(v_scale_f16 + tok_i));
+#else
                         step_tok_q8(__ldg(reinterpret_cast<const uint32_t*>(k_cache_v) + u1_i),
                                     __ldg(reinterpret_cast<const uint32_t*>(v_cache_v) + u1_i),
                                     __ldg(k_scale_f16 + tok_i),
                                     __ldg(v_scale_f16 + tok_i));
+#endif
                     }
                 } else {
                     for (int t = s_meta[1] + (static_cast<int>(threadIdx.x) >> 5); t < min(s_meta[2], s_meta[0]); t += 8) {
@@ -2209,7 +2221,11 @@ void gqa_splitk_fused_fast_kernel(
                     const uint16_t* vsp = v_sc_head + t0;
 #pragma unroll 2
                     for (; t_base + 1 < hi_old; t_base += 16, kp += 256, vp += 256, ksp += 16, vsp += 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_tok_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
+#else
                         step_tok_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
+#endif
                     }
                 } else {
 #pragma unroll 2

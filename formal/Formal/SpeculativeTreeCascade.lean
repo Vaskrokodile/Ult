@@ -1252,4 +1252,37 @@ theorem wave41_packed_tree_stage2_grid_fit_and_conv_slot_step (p h : Nat) :
   refine ⟨by decide, by decide, by decide, ?_⟩
   simp [Nat.add_mod]
 
+/-! === Wave 43 (v0.2.43) SmallK Contiguous M=16 Sizing & 16K Q8_0 Pointer Hoisting === -/
+
+/-- Wave 43A: Selective `SmallK` contiguous M=16 CTA sizing (`gx = ceil(T / W)`)
+    eliminates dead warps & redundant SMEM staging on LFM2 (`Q6_K_SoA 1024x1024`:
+    `84 -> 16`, `Q4_K 3072x1024`: `112 -> 96`, `QKV 2048x1024`: `112 -> 64`), and
+    preserves bijective tile cover with `idle <= W - 1`. -/
+theorem wave43_smallk_tile_cover_exact (T W : Nat) (hW : 0 < W) :
+    let gx := (T + W - 1) / W
+    (gx * W ≥ T ∧ gx * W - T < W) ∧
+    ((128 + 7) / 8 = 16 ∧ 16 * 8 = 128 ∧ 16 < 84) ∧
+    ((384 + 3) / 4 = 96 ∧ 96 * 4 = 384 ∧ 96 < 112) ∧
+    ((256 + 3) / 4 = 64 ∧ 64 * 4 = 256 ∧ 64 < 112) := by
+  refine ⟨⟨?_, ?_⟩, by decide, by decide, by decide⟩
+  · have hdiv := Nat.div_add_mod (T + W - 1) W
+    have hmod := Nat.mod_lt (T + W - 1) hW
+    have hmul : ((T + W - 1) / W) * W = W * ((T + W - 1) / W) := Nat.mul_comm _ _
+    omega
+  · have hdiv := Nat.div_add_mod (T + W - 1) W
+    have hmul : ((T + W - 1) / W) * W = W * ((T + W - 1) / W) := Nat.mul_comm _ _
+    omega
+
+/-- Wave 43B: Hoisted Q8_0 pointer stepping equivalence for `kv_ring_mask = 0`
+    (`s = 8, HD = 128` and `s = 16, HD = 64` both advance by `256` `uint32`s per step),
+    and `q6_unpack` disjoint mask sum equals bitwise OR. -/
+theorem wave43_hoisted_q8_ptr_equiv (t0 lane_u2 i : Nat) (ql : Fin 16) (qh : Fin 4) :
+    ((t0 * 32 + lane_u2) + i * 256 = (t0 + 8 * i) * 32 + lane_u2) ∧
+    ((t0 * 16 + lane_u2) + i * 256 = (t0 + 16 * i) * 16 + lane_u2) ∧
+    ((ql.val + qh.val * 16) = (ql.val ||| (qh.val <<< 4))) := by
+  refine ⟨by omega, by omega, ?_⟩
+  have h : ∀ a : Fin 16, ∀ b : Fin 4,
+      (a.val + b.val * 16) = (a.val ||| (b.val <<< 4)) := by decide
+  exact h ql qh
+
 end Ult.Formal.SpeculativeTreeCascade

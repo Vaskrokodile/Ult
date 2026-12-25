@@ -3718,16 +3718,16 @@ void gemv_q6k_soa_argmax_tcb_warp_stage1_kernel(
                         fa[1] = 0u;
                         da0 = s_a_d[qb + g][group_id];
                     }
-                    uint32_t q6_u;
-                    if (g == 0)      q6_u = (ql0_v & 0x0F0F0F0Fu) | ((qh_v & 0x03030303u) << 4);
-                    else if (g == 1) q6_u = (ql1_v & 0x0F0F0F0Fu) | (((qh_v >> 2) & 0x03030303u) << 4);
-                    else if (g == 2) q6_u = ((ql0_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 4) & 0x03030303u) << 4);
-                    else             q6_u = ((ql1_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 6) & 0x03030303u) << 4);
-                    const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
+                    uint32_t q6_w;
+                    if (g == 0)      q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0_v, qh_v);
+                    else if (g == 1) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1_v, qh_v);
+                    else if (g == 2) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0_v, qh_v);
+                    else             q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1_v, qh_v);
+                    const uint32_t fb[1] = { q6_w };
                     int32_t d_i32[4];
                     ult::quant::tcb::safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
-                    const float fs0  = ult::quant::tcb::q6k_s8_to_f32_magic(ult::quant::tcb::q6k_sc_u4_get(sc0_u4, sc_off + 2 * g));
-                    const float fs1  = ult::quant::tcb::q6k_s8_to_f32_magic(ult::quant::tcb::q6k_sc_u4_get(sc1_u4, sc_off + 2 * g));
+                    const float fs0  = ult::quant::tcb::q6k_sc_u4_get_f32(sc0_u4, sc_off + 2 * g);
+                    const float fs1  = ult::quant::tcb::q6k_sc_u4_get_f32(sc1_u4, sc_off + 2 * g);
                     const float nfs0 = -(fs0 * 12582912.0f);
                     const float nfs1 = -(fs1 * 12582912.0f);
                     const float p0 = ult::quant::tcb::q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);
@@ -3915,7 +3915,8 @@ void gemv_q6k_soa_m16_tcb_warp_kernel(
     const bool out_aligned4 = (((out_features & 1) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u));
     const int step = static_cast<int>(gridDim.x) * 64;
 
-    for (int n_base = (wid * static_cast<int>(gridDim.x) + bid) * 8; n_base < out_features; n_base += step) {
+    const int n_start = SmallK ? ((bid * 8 + wid) * 8) : ((wid * static_cast<int>(gridDim.x) + bid) * 8);
+    for (int n_base = n_start; n_base < out_features; n_base += step) {
         const bool ok0 = (n_base + c0_loc < out_features);
         const bool ok1 = (n_base + c1_loc < out_features);
 
@@ -3929,7 +3930,7 @@ void gemv_q6k_soa_m16_tcb_warp_kernel(
                 }
                 return;
             }
-            ult::quant::tcb::load_q6k_tile8_warp(sm, weights_soa, row_stride, out_features, n_blocks, n_base, b, lane);
+            ult::quant::tcb::load_q6k_tile8_warp<!SmallK>(sm, weights_soa, row_stride, out_features, n_blocks, n_base, b, lane);
             const float db0 = ok0 ? ult::f16_to_f32(sm.d[c0_loc]) : 0.0f;
             const float db1 = ok1 ? ult::f16_to_f32(sm.d[c1_loc]) : 0.0f;
             const uint4 sc0_u4 = ok0 ? sm.sc[c0_loc] : make_uint4(0u, 0u, 0u, 0u);
@@ -3950,16 +3951,16 @@ void gemv_q6k_soa_m16_tcb_warp_kernel(
                     const uint32_t fa[2] = { aq.x, aq.y };
                     const uint32_t adh = s_a_d[qb + g][group_id];
                     const float2 df = __half22float2(*reinterpret_cast<const __half2*>(&adh));
-                    uint32_t q6_u;
-                    if (g == 0)      q6_u = (ql0_v & 0x0F0F0F0Fu) | ((qh_v & 0x03030303u) << 4);
-                    else if (g == 1) q6_u = (ql1_v & 0x0F0F0F0Fu) | (((qh_v >> 2) & 0x03030303u) << 4);
-                    else if (g == 2) q6_u = ((ql0_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 4) & 0x03030303u) << 4);
-                    else             q6_u = ((ql1_v >> 4) & 0x0F0F0F0Fu) | (((qh_v >> 6) & 0x03030303u) << 4);
-                    const uint32_t fb[1] = { static_cast<uint32_t>(ult::quant::q6_sub32_i8x4(q6_u)) };
+                    uint32_t q6_w;
+                    if (g == 0)      q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0_v, qh_v);
+                    else if (g == 1) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql1_v, qh_v);
+                    else if (g == 2) q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0_v, qh_v);
+                    else             q6_w = ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql1_v, qh_v);
+                    const uint32_t fb[1] = { q6_w };
                     int32_t d_i32[4];
                     ult::quant::tcb::safe_mma_m16n8k16_s8(d_i32, fa, fb, c_zero);
-                    const float fs0  = ult::quant::tcb::q6k_s8_to_f32_magic(ult::quant::tcb::q6k_sc_u4_get(sc0_u4, sc_off + 2 * g));
-                    const float fs1  = ult::quant::tcb::q6k_s8_to_f32_magic(ult::quant::tcb::q6k_sc_u4_get(sc1_u4, sc_off + 2 * g));
+                    const float fs0  = ult::quant::tcb::q6k_sc_u4_get_f32(sc0_u4, sc_off + 2 * g);
+                    const float fs1  = ult::quant::tcb::q6k_sc_u4_get_f32(sc1_u4, sc_off + 2 * g);
                     const float nfs0 = -(fs0 * 12582912.0f);
                     const float nfs1 = -(fs1 * 12582912.0f);
                     const float p0 = ult::quant::tcb::q6k_mul_i32_magic(fs0, nfs0, d_i32[0]);
@@ -4879,7 +4880,8 @@ void gemv_q4k_m16_tcb_warp_kernel(
     const bool out_aligned4 = (((out_features & 1) == 0) && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u));
     const int step = static_cast<int>(gridDim.x) * (kWarps * 8);
 
-    for (int n_base = (wid * static_cast<int>(gridDim.x) + bid) * 8; n_base < out_features; n_base += step) {
+    const int n_start = SmallK ? ((bid * kWarps + wid) * 8) : ((wid * static_cast<int>(gridDim.x) + bid) * 8);
+    for (int n_base = n_start; n_base < out_features; n_base += step) {
         const bool ok0 = (n_base + c0_loc < out_features);
         const bool ok1 = (n_base + c1_loc < out_features);
 
@@ -5403,7 +5405,8 @@ ULT_API ult_status_t ult_quant_gemv_q4k_m16(
     if (n_blocks <= 4) {
         if (out_features > 1024) {
             const int cap = sms * 4;
-            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            const int raw_gx = static_cast<int>((grid_x8 + 3) / 4);
+            const int gx = (raw_gx < cap) ? raw_gx : cap;
             enable_max_smem_carveout_once<33>(gemv_q4k_m16_tcb_warp_kernel<true>);
             gemv_q4k_m16_tcb_warp_kernel<true><<<static_cast<unsigned int>(gx), 128u, 0, cs>>>(
                 weights, activations, out_bf16, out_features, n_blocks, num_tokens);
@@ -5460,7 +5463,8 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_m16(
     if (n_blocks <= 4) {
         if (out_features >= 1024) {
             const int cap = sms * 3;
-            const int gx = (grid_x8 < cap) ? static_cast<int>(grid_x8) : cap;
+            const int raw_gx = static_cast<int>((grid_x8 + 7) / 8);
+            const int gx = (raw_gx < cap) ? raw_gx : cap;
             enable_max_smem_carveout_once<28>(gemv_q6k_soa_m16_tcb_warp_kernel<true>);
             gemv_q6k_soa_m16_tcb_warp_kernel<true><<<static_cast<unsigned int>(gx), 256u, 0, cs>>>(
                 weights_soa, activations, out_bf16, out_features, n_blocks, row_stride, num_tokens);
