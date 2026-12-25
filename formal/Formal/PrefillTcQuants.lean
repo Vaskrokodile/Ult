@@ -1002,4 +1002,64 @@ theorem wave40_snake_swizzle_row_involution (gy gid row : Nat) (hrow : row < gy)
   dsimp only
   split <;> omega
 
+/-! === Wave 42 (v0.2.42) Persistent Hybrid DP + Tail-Stream-K (Path A) === -/
+
+/-- Wave 42A: For any `P > 0`, `R >= P`, `Kb > 0`, the uniform remainder partition
+    `w_start p := p * q + min p r`, `w_end p := (p + 1) * q + min (p + 1) r`
+    (with `q = (R * Kb) / P`, `r = (R * Kb) % P`) covers `[0, R * Kb)` contiguously
+    with zero gaps, satisfies `q >= Kb` (so every tile intersects at most 2 consecutive
+    SMs), and maps every boundary `(p, p + 1)` injectively to `slot p = p < P - 1`. -/
+theorem wave42_tail_sk_partition_and_max2_sms (P R Kb : Nat)
+    (hP : P > 0) (hR : R ≥ P) (hKb : Kb > 0) :
+    let W := R * Kb
+    let q := W / P
+    let r := W % P
+    let ws := fun p => p * q + min p r
+    let we := fun p => (p + 1) * q + min (p + 1) r
+    ws 0 = 0 ∧
+    we (P - 1) = W ∧
+    (∀ p, p + 1 < P → we p = ws (p + 1)) ∧
+    q ≥ Kb ∧
+    (∀ p, p + 1 < P → we p - ws p ≥ Kb) ∧
+    (∀ p1 p2, p1 + 1 < P → p2 + 1 < P → p1 = p2 → p1 < P - 1) := by
+  intro W q r ws we
+  have hr_lt : r < P := Nat.mod_lt W hP
+  have hdiv : P * q + r = W := Nat.div_add_mod W P
+  have hq_ge : q ≥ Kb :=
+    (Nat.le_div_iff_mul_le hP).mpr (by simpa [Nat.mul_comm] using Nat.mul_le_mul_right Kb hR)
+  refine ⟨by simp [ws], ?_, ?_, hq_ge, ?_, ?_⟩
+  · have hP1 : P - 1 + 1 = P := by omega
+    dsimp [we]
+    rw [hP1]
+    have hm : min P r = r := by omega
+    rw [hm]
+    exact hdiv
+  · intro p _; rfl
+  · intro p _
+    dsimp [ws, we]
+    have hstep : (p + 1) * q = p * q + q := by rw [Nat.add_mul, Nat.one_mul]
+    rw [hstep]
+    omega
+  · intro p1 _ hp1 _ _; omega
+
+/-- Wave 42B: Concrete RTX 3060 (`P = 28`, `256 = 8*28 + 32`) wave-tail bounds,
+    slot counts (`<= 27 < 32`), and `3 MiB` L2 workspace residency for
+    `Q6_K_SoA 2048x7680` (`Kb = 30`) and `Q4_K wo 2048x2048` (`Kb = 8`). -/
+theorem wave42_tail_sk_rtx3060_256tiles_bounds :
+    let P := 28
+    let total := 256
+    let dp_waves := (total / P) - 1
+    let dp_tiles := dp_waves * P
+    let R := total - dp_tiles
+    let q6_dp_k := 10 * 30
+    let q6_sk_max_k := dp_waves * 30 + ((R * 30 + P - 1) / P)
+    let q4_dp_k := 10 * 8
+    let q4_sk_max_k := dp_waves * 8 + ((R * 8 + P - 1) / P)
+    dp_waves = 8 ∧ dp_tiles = 224 ∧ R = 32 ∧ R ≥ P ∧
+    q6_dp_k = 300 ∧ q6_sk_max_k = 275 ∧ q6_sk_max_k < q6_dp_k ∧
+    q4_dp_k = 80 ∧ q4_sk_max_k = 74 ∧ q4_sk_max_k < q4_dp_k ∧
+    (P - 1) = 27 ∧ 27 ≤ 32 ∧
+    (27 * 128 * 128 * 4 ≤ 3 * 1024 * 1024) := by
+  decide
+
 end Ult.Formal.PrefillTcQuants

@@ -22,21 +22,26 @@ struct alignas(16) SmemAHalfRow {
 static_assert(sizeof(SmemAHalfRow) == 144u, "SmemAHalfRow must be 144 bytes (16B aligned, bank-free, 0 padding)");
 
 template <int kSwz = 8>
-__device__ __forceinline__ void swizzle_cta_2d(int gx, int gy, int& out_bx, int& out_by) {
+__device__ __forceinline__ void swizzle_lin_2d(int lin, int gx, int gy, int& out_bx, int& out_by) {
     if (gy <= 1 || gx <= kSwz) {
-        out_bx = static_cast<int>(blockIdx.x);
-        out_by = static_cast<int>(blockIdx.y);
+        out_by = lin / gx;
+        out_bx = lin - out_by * gx;
         return;
     }
-    const int lin        = static_cast<int>(blockIdx.y) * gx + static_cast<int>(blockIdx.x);
     const int group_size = kSwz * gy;
     const int gid        = lin / group_size;
     const int n0         = gid * kSwz;
     const int gw         = min(kSwz, gx - n0);
     const int in_g       = lin - gid * group_size;
-    const int row_in_g = in_g / gw;
+    const int row_in_g   = in_g / gw;
     out_bx = n0 + (in_g - row_in_g * gw);
     out_by = (gid & 1) ? (gy - 1 - row_in_g) : row_in_g;
+}
+
+template <int kSwz = 8>
+__device__ __forceinline__ void swizzle_cta_2d(int gx, int gy, int& out_bx, int& out_by) {
+    swizzle_lin_2d<kSwz>(static_cast<int>(blockIdx.y) * gx + static_cast<int>(blockIdx.x),
+                         gx, gy, out_bx, out_by);
 }
 
 __device__ __forceinline__ void safe_mma_m16n8k32_s8(
@@ -1245,6 +1250,256 @@ void prefill_tc_q4k_128x128_kernel(
         }
     }
     store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+}
+
+/* Wave 42: Path A (persistent grid = num_sms) Tail-Stream-K epilogue.
+ * Tail (k_start > 0) writes partial to slot = p - 1, all 256t __threadfence(),
+ * __syncthreads(), tid==0 st_release_gpu_u32(flag, 1).
+ * Head (k_end < nb_k256) waits tid==0 ld_acquire_gpu_u32(flag) on slot = p,
+ * resets flag to 0u, __syncthreads(), merges via __ldcg, and stores BF16. */
+__device__ __forceinline__ void sk_tail_publish(
+    const float (&acc)[4][4][4],
+    float*       sk_partial,
+    uint32_t*    sk_flags,
+    int          slot,
+    int          tid
+) {
+    float4* dst = reinterpret_cast<float4*>(
+        sk_partial + static_cast<size_t>(slot) * (128u * 128u));
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            dst[(mt * 4 + nt) * 256 + tid] =
+                make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        ult::ptx::st_release_gpu_u32(&sk_flags[slot], 1u);
+#else
+        __threadfence();
+        atomicExch(&sk_flags[slot], 1u);
+#endif
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void sk_head_wait_merge_and_store(
+    float      (&acc)[4][4][4],
+    float*       sk_partial,
+    uint32_t*    sk_flags,
+    uint16_t*    out_bf16,
+    int          slot,
+    int          bm_base,
+    int          bn_base,
+    int          row0_base,
+    int          warp_n,
+    int          tid_in_grp,
+    int          tid,
+    int          M,
+    int          N
+) {
+    if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        while (ult::ptx::ld_acquire_gpu_u32(&sk_flags[slot]) == 0u) {}
+        ult::ptx::st_release_gpu_u32(&sk_flags[slot], 0u);
+#else
+        while (atomicAdd(&sk_flags[slot], 0u) == 0u) {}
+        atomicExch(&sk_flags[slot], 0u);
+#endif
+    }
+    __syncthreads();
+    const float4* src = reinterpret_cast<const float4*>(
+        sk_partial + static_cast<size_t>(slot) * (128u * 128u));
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float4 pv = __ldcg(&src[(mt * 4 + nt) * 256 + tid]);
+            acc[mt][nt][0] += pv.x;
+            acc[mt][nt][1] += pv.y;
+            acc[mt][nt][2] += pv.z;
+            acc[mt][nt][3] += pv.w;
+        }
+    }
+    store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+    __syncthreads();
+}
+
+/* =========================================================================
+ * Kernel 1B-SK (Wave 42): Persistent Hybrid DP + Tail-Stream-K Q4_K 128x128
+ * ========================================================================= */
+template <bool Aligned16>
+__global__ __launch_bounds__(256, 1)
+void prefill_tc_q4k_128x128_sk_kernel(
+    const BlockQ8_1* __restrict__ activations,
+    const BlockQ4_K* __restrict__ weights,
+    uint16_t*        __restrict__ out_bf16,
+    float*           __restrict__ sk_partial,
+    uint32_t*        __restrict__ sk_flags,
+    int                           M,
+    int                           N,
+    int                           K,
+    int                           gx,
+    int                           gy,
+    int                           num_sms
+) {
+    constexpr int BM       = 128;
+    constexpr int BN       = 128;
+    constexpr int NTHREADS = 256;
+
+    const int p          = static_cast<int>(blockIdx.x);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp_id    = tid >> 5;
+    const int lane       = tid & 31;
+    const int warp_m     = warp_id >> 2;
+    const int warp_n     = warp_id & 3;
+    const int group_id   = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int nb_k32     = K >> 5;
+    const int nb_k256    = K >> 8;
+    const int row0_base  = warp_m * 64 + group_id;
+    const int r0_ld      = tid / 9;
+    const int ch0_ld     = tid - r0_ld * 9;
+
+    const int total_tiles = gx * gy;
+    const int dp_waves    = (total_tiles / num_sms) - 1;
+    const int dp_tiles    = dp_waves * num_sms;
+    const int R           = total_tiles - dp_tiles;
+    const int W           = R * nb_k256;
+    const int q_sm        = W / num_sms;
+    const int r_sm        = W - q_sm * num_sms;
+    int w_cur             = p * q_sm + min(p, r_sm);
+    const int w_lim       = (p + 1) * q_sm + min(p + 1, r_sm);
+
+    extern __shared__ alignas(16) uint8_t smem_dyn[];
+    constexpr size_t kOffB     = sizeof(SmemAHalfRow) * 2 * BM;
+    constexpr size_t kOffWs    = kOffB + sizeof(BlockQ4_K) * 2 * BN;
+    constexpr size_t kOffMH2   = kOffWs + sizeof(float2) * 2 * 8 * (BN / 2);
+    constexpr size_t kOffNdmin = kOffMH2 + sizeof(uint32_t) * 2 * BN * 4;
+    auto& sm_a     = *reinterpret_cast<SmemAHalfRow(*)[2][BM]>(smem_dyn);
+    auto& sm_b     = *reinterpret_cast<BlockQ4_K(*)[2][BN]>(smem_dyn + kOffB);
+    auto& sm_ws    = *reinterpret_cast<float2(*)[2][8][64]>(smem_dyn + kOffWs);
+    auto& sm_m_h2  = *reinterpret_cast<uint32_t(*)[2][128][4]>(smem_dyn + kOffMH2);
+    auto& sm_ndmin = *reinterpret_cast<float2(*)[2][64]>(smem_dyn + kOffNdmin);
+
+    for (int iter = 0; ; ++iter) {
+        int lin = 0, k_start = 0, k_end = nb_k256;
+        if (iter < dp_waves) {
+            lin = iter * num_sms + p;
+        } else {
+            if (w_cur >= w_lim) break;
+            const int t_rel = w_cur / nb_k256;
+            lin     = dp_tiles + t_rel;
+            k_start = w_cur - t_rel * nb_k256;
+            k_end   = min(nb_k256, w_lim - t_rel * nb_k256);
+        }
+        int bx = 0, by = 0;
+        swizzle_lin_2d<8>(lin, gx, gy, bx, by);
+        const int bm_base = by * BM;
+        const int bn_base = bx * BN;
+        const bool full_m = (bm_base + BM <= M);
+        const bool full_n = (bn_base + BN <= N);
+
+        float acc[4][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f; acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
+            }
+        }
+
+        if constexpr (Aligned16) {
+            if (k_start < k_end) {
+                const int c0 = k_start & 1;
+                load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[c0], weights, bn_base, k_start, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, k_start, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_commit();
+                ult::ptx::cp_async_wait_all();
+#endif
+                __syncthreads();
+                prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[c0], sm_ws[c0], sm_m_h2[c0], sm_ndmin[c0], tid);
+                __syncthreads();
+            }
+            for (int kb = k_start; kb < k_end; ++kb) {
+                const int cur = kb & 1;
+                const int nxt = cur ^ 1;
+                load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+                if (kb + 1 < k_end) {
+                    load_b_tile_q4k_pre<true, BN, NTHREADS>(sm_b[nxt], weights, bn_base, kb + 1, N, nb_k256, tid, r0_ld, ch0_ld, full_n);
+                }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_commit();
+#endif
+                compute_q4k_half_mma_m4(sm_a[0], sm_b[cur], sm_ws[cur], acc,
+                                        row0_base, warp_n, group_id, tid_in_grp, 0);
+                uint32_t sa_frag[4][2];
+                load_q8_s_f16_half<4>(sm_a[0], sa_frag, row0_base, 0, tid_in_grp);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_wait_all();
+#endif
+                __syncthreads();
+
+                if (kb + 1 < k_end) {
+                    load_a_half_q8_pre<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid, r0_ld, ch0_ld, full_m);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_commit();
+#endif
+                    prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[nxt], sm_ws[nxt], sm_m_h2[nxt], sm_ndmin[nxt], tid);
+                }
+                load_q8_s_f16_half<4>(sm_a[1], sa_frag, row0_base, 1, tid_in_grp);
+                apply_q4k_hmma_bias<4, BN>(sa_frag, sm_m_h2[cur], sm_ndmin[cur], acc, warp_n, group_id, tid_in_grp);
+                compute_q4k_half_mma_m4(sm_a[1], sm_b[cur], sm_ws[cur], acc,
+                                        row0_base, warp_n, group_id, tid_in_grp, 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if (kb + 1 < k_end) ult::ptx::cp_async_wait_all();
+#endif
+                __syncthreads();
+            }
+        } else {
+            for (int kb = k_start; kb < k_end; ++kb) {
+                const int cur = kb & 1;
+                load_a_half_q8<BM, false, NTHREADS>(sm_a[0], activations, bm_base, kb, 0, M, nb_k32, tid);
+                load_a_half_q8<BM, false, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+                load_b_tile_q4k<false, BN, NTHREADS>(sm_b[cur], weights, bn_base, kb, N, nb_k256, tid);
+                __syncthreads();
+                prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[cur], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
+                __syncthreads();
+                uint32_t sa_frag[4][2];
+                load_q8_s_f16_half<4>(sm_a[0], sa_frag, row0_base, 0, tid_in_grp);
+                load_q8_s_f16_half<4>(sm_a[1], sa_frag, row0_base, 1, tid_in_grp);
+                compute_q4k_half_mma_m4(sm_a[0], sm_b[cur], sm_ws[0], acc,
+                                        row0_base, warp_n, group_id, tid_in_grp, 0);
+                apply_q4k_hmma_bias<4, BN>(sa_frag, sm_m_h2[0], sm_ndmin[0], acc, warp_n, group_id, tid_in_grp);
+                compute_q4k_half_mma_m4(sm_a[1], sm_b[cur], sm_ws[0], acc,
+                                        row0_base, warp_n, group_id, tid_in_grp, 1);
+                __syncthreads();
+            }
+        }
+
+        if (iter < dp_waves) {
+            store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+        } else {
+            const int ks_end = w_cur - (w_cur % nb_k256);
+            const bool is_tail = (w_cur != ks_end);
+            const bool is_head = (k_end != nb_k256);
+            if (is_tail) {
+                if (is_head) return; /* Unreachable when R >= num_sms */
+                sk_tail_publish(acc, sk_partial, sk_flags, p - 1, tid);
+            } else if (is_head) {
+                sk_head_wait_merge_and_store(acc, sk_partial, sk_flags, out_bf16, p,
+                                             bm_base, bn_base, row0_base, warp_n, tid_in_grp, tid, M, N);
+            } else {
+                store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+            }
+            w_cur = ks_end + k_end;
+        }
+    }
 }
 
 /* =========================================================================
@@ -2920,6 +3175,240 @@ void prefill_tc_q6k_soa_128x128_kernel(
     store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
 }
 
+/* =========================================================================
+ * Kernel 4B-SK (Wave 42): Persistent Hybrid DP + Tail-Stream-K Q6_K_SoA 128x128
+ *   Single unified K-loop keeps sk_partial/sk_flags/slot outside K-loop live range
+ *   so REG stays <= 255 with STACK:0, LOCAL:0!
+ * ========================================================================= */
+template <bool Aligned16>
+__global__ __launch_bounds__(256, 1)
+void prefill_tc_q6k_soa_128x128_sk_kernel(
+    const BlockQ8_1* __restrict__ activations,
+    const uint8_t*   __restrict__ weights_soa,
+    uint16_t*        __restrict__ out_bf16,
+    float*           __restrict__ sk_partial,
+    uint32_t*        __restrict__ sk_flags,
+    int                           M,
+    int                           N,
+    int                           K,
+    size_t                        row_stride,
+    int                           gx,
+    int                           gy,
+    int                           num_sms
+) {
+    constexpr int BM       = 128;
+    constexpr int BN       = 128;
+    constexpr int NTHREADS = 256;
+
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp_id    = tid >> 5;
+    const int lane       = tid & 31;
+    const int warp_m     = warp_id >> 2;
+    const int warp_n     = warp_id & 3;
+    const int group_id   = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int nb_k32     = K >> 5;
+    const int nb_k256    = K >> 8;
+    const int row0_base  = warp_m * 64 + group_id;
+
+    const int total_tiles = gx * gy;
+    const int dp_waves    = (total_tiles / num_sms) - 1;
+    const int dp_tiles    = dp_waves * num_sms;
+    const int R           = total_tiles - dp_tiles;
+    const int W           = R * nb_k256;
+    const int q_sm        = W / num_sms;
+    const int r_sm        = W - q_sm * num_sms;
+    int w_cur             = static_cast<int>(blockIdx.x) * q_sm + min(static_cast<int>(blockIdx.x), r_sm);
+
+    extern __shared__ alignas(16) uint8_t smem_dyn[];
+    constexpr size_t kOffQl = sizeof(SmemAHalfRow) * 2 * BM;
+    constexpr size_t kOffQh = kOffQl + sizeof(uint8_t) * 2 * BN * 128;
+    constexpr size_t kOffSc = kOffQh + sizeof(uint8_t) * 2 * (BN / 2) * 128;
+    constexpr size_t kOffD  = kOffSc + sizeof(int8_t) * 2 * BN * 16;
+    auto& sm_a  = *reinterpret_cast<SmemAHalfRow(*)[2][BM]>(smem_dyn);
+    auto& sm_ql = *reinterpret_cast<uint8_t(*)[2][BN][128]>(smem_dyn + kOffQl);
+    auto& sm_qh = *reinterpret_cast<uint8_t(*)[2][BN / 2][128]>(smem_dyn + kOffQh);
+    auto& sm_sc = *reinterpret_cast<int8_t(*)[2][BN][16]>(smem_dyn + kOffSc);
+    auto& sm_d  = *reinterpret_cast<uint16_t(*)[2][BN]>(smem_dyn + kOffD);
+
+    const size_t qh_plane_off = static_cast<size_t>(nb_k256) * 128u;
+    const size_t sc_plane_off = static_cast<size_t>(nb_k256) * 192u;
+    const size_t d_plane_off  = static_cast<size_t>(nb_k256) * 208u;
+
+    for (int iter = 0; ; ++iter) {
+        int lin = 0, k_start = 0, k_end = nb_k256;
+        if (iter < dp_waves) {
+            lin = iter * num_sms + static_cast<int>(blockIdx.x);
+        } else {
+            const int p_idx = static_cast<int>(blockIdx.x);
+            const int w_lim = (p_idx + 1) * q_sm + min(p_idx + 1, r_sm);
+            if (w_cur >= w_lim) break;
+            const int t_rel = w_cur / nb_k256;
+            lin     = dp_tiles + t_rel;
+            k_start = w_cur - t_rel * nb_k256;
+            k_end   = min(nb_k256, w_lim - t_rel * nb_k256);
+        }
+        int bx = 0, by = 0;
+        swizzle_lin_2d<4>(lin, gx, gy, bx, by);
+        const int bm_base = by * BM;
+        const int bn_base = bx * BN;
+
+        auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
+            for (int c = tid; c < BN * 8; c += NTHREADS) {
+                const int r       = c >> 3;
+                const int ch      = c & 7;
+                const int ch_swiz = ch ^ (r & 7);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_ql[buf_idx][r] + ch_swiz * 16;
+                if (gn < N) {
+                    const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
+                                         static_cast<size_t>(kb_idx) * 128u + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            for (int c = tid; c < BN * 4; c += NTHREADS) {
+                const int r       = c >> 2;
+                const int ch      = c & 3;
+                const int p       = r >> 1;
+                const int c8_swiz = (((r & 1) << 2) | ch) ^ (p & 3);
+                const int gn      = bn_base + r;
+                uint8_t* dst      = sm_qh[buf_idx][p] + c8_swiz * 16;
+                if (gn < N) {
+                    const uint8_t* src = weights_soa + static_cast<size_t>(gn) * row_stride +
+                                         qh_plane_off + static_cast<size_t>(kb_idx) * 64u + ch * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            if (tid < BN) {
+                const int gn = bn_base + tid;
+                int8_t* dst_sc = sm_sc[buf_idx][tid];
+                if (gn < N) {
+                    const uint8_t* row_p = weights_soa + static_cast<size_t>(gn) * row_stride;
+                    const uint8_t* src_sc = row_p + sc_plane_off + static_cast<size_t>(kb_idx) * 16u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst_sc, src_sc);
+#else
+                    *reinterpret_cast<uint4*>(dst_sc) = *reinterpret_cast<const uint4*>(src_sc);
+#endif
+                    sm_d[buf_idx][tid] = __ldg(reinterpret_cast<const uint16_t*>(row_p + d_plane_off) + kb_idx);
+                } else {
+                    *reinterpret_cast<uint4*>(dst_sc) = make_uint4(0u, 0u, 0u, 0u);
+                    sm_d[buf_idx][tid] = 0u;
+                }
+            }
+        };
+
+        float acc[4][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f; acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
+            }
+        }
+
+        if (k_start < k_end) {
+            issue_load_q6_b(k_start & 1, k_start);
+            if constexpr (Aligned16) {
+                load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, k_start, 0, M, nb_k32, tid);
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            ult::ptx::cp_async_commit();
+#endif
+        }
+
+        for (int kb = k_start; kb < k_end; ++kb) {
+            const int cur = kb & 1;
+            const int nxt = cur ^ 1;
+            if constexpr (Aligned16) {
+                load_a_half_q8<BM, true, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_commit();
+                ult::ptx::cp_async_wait_group<1>();
+#endif
+                __syncthreads();
+
+                if (kb + 1 < k_end) {
+                    issue_load_q6_b(nxt, kb + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_commit();
+#endif
+                }
+                compute_q6k_half_mma_reuse_m4_raw<0>(
+                    sm_a[0], sm_ql[cur], sm_qh[cur], sm_sc[cur], sm_d[cur], acc,
+                    row0_base, warp_n, group_id, tid_in_grp);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if (kb + 1 < k_end) ult::ptx::cp_async_wait_group<1>();
+                else                ult::ptx::cp_async_wait_all();
+#endif
+                __syncthreads();
+
+                if (kb + 1 < k_end) {
+                    load_a_half_q8<BM, true, NTHREADS>(sm_a[0], activations, bm_base, kb + 1, 0, M, nb_k32, tid);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_commit();
+#endif
+                }
+                compute_q6k_half_mma_reuse_m4_raw<1>(
+                    sm_a[1], sm_ql[cur], sm_qh[cur], sm_sc[cur], sm_d[cur], acc,
+                    row0_base, warp_n, group_id, tid_in_grp);
+                __syncthreads();
+            } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                ult::ptx::cp_async_wait_all();
+#endif
+                load_a_half_q8<BM, false, NTHREADS>(sm_a[0], activations, bm_base, kb, 0, M, nb_k32, tid);
+                load_a_half_q8<BM, false, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
+                __syncthreads();
+                if (kb + 1 < k_end) {
+                    issue_load_q6_b(nxt, kb + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_commit();
+#endif
+                }
+                compute_q6k_half_mma_reuse_m4_raw<0>(
+                    sm_a[0], sm_ql[cur], sm_qh[cur], sm_sc[cur], sm_d[cur], acc,
+                    row0_base, warp_n, group_id, tid_in_grp);
+                compute_q6k_half_mma_reuse_m4_raw<1>(
+                    sm_a[1], sm_ql[cur], sm_qh[cur], sm_sc[cur], sm_d[cur], acc,
+                    row0_base, warp_n, group_id, tid_in_grp);
+                __syncthreads();
+            }
+        }
+
+        if (iter < dp_waves) {
+            store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+        } else {
+            const int p_idx = static_cast<int>(blockIdx.x);
+            const int ks_end = w_cur - (w_cur % nb_k256);
+            const bool is_tail = (w_cur != ks_end);
+            const bool is_head = (k_end != nb_k256);
+            if (is_tail) {
+                if (is_head) return; /* Unreachable when R >= num_sms */
+                sk_tail_publish(acc, sk_partial, sk_flags, p_idx - 1, tid);
+            } else if (is_head) {
+                sk_head_wait_merge_and_store(acc, sk_partial, sk_flags, out_bf16, p_idx,
+                                             bm_base, bn_base, row0_base, warp_n, tid_in_grp, tid, M, N);
+            } else {
+                store_epilogue_bf16<4>(acc, out_bf16, bm_base, bn_base, row0_base, warp_n, tid_in_grp, M, N);
+            }
+            w_cur = ks_end + k_end;
+        }
+    }
+}
+
 inline ult_status_t err_to_status(cudaError_t err) {
     if (err == cudaSuccess) return ULT_OK;
     if (err == cudaErrorMemoryAllocation) return ULT_ERR_OOM;
@@ -2937,6 +3426,20 @@ inline bool is_ampere_or_newer() {
         cached_dev = dev;
     }
     return cached_ok;
+}
+
+inline int device_sm_count() {
+    thread_local int cached_dev = -1;
+    thread_local int cached_sms = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (dev != cached_dev) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
+        cached_sms = sms;
+        cached_dev = dev;
+    }
+    return cached_sms;
 }
 
 inline bool grid_y_valid(int64_t gy) {
@@ -3157,6 +3660,94 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
             ult::quant::tc::prefill_tc_q6k_soa_kernel<64, false><<<dim3(gx, gy, 1u), 128, sm, st>>>(activations, weights_soa, out_bf16, M, N, K, row_stride);
         }
     }
+    return ult::quant::tc::err_to_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_prefill_tc_q4k_sk(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* weights,
+    uint16_t*        out_bf16,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              N,
+    int              K,
+    void*            stream
+) {
+    if (!activations || !weights || !out_bf16 || !sk_partial || !sk_flags) return ULT_ERR_INVALID_ARG;
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
+    if (((reinterpret_cast<uintptr_t>(sk_partial) & 15u) != 0u)) return ULT_ERR_INVALID_ARG;
+    if (!ult::quant::tc::is_ampere_or_newer()) return ULT_ERR_UNSUPPORTED;
+    const int dev_sms = ult::quant::tc::device_sm_count();
+    if (num_sms == 0) num_sms = (dev_sms > 32) ? 32 : dev_sms;
+    if (num_sms < 2 || num_sms > 32 || num_sms > dev_sms || !ult::quant::tc::use_bm128_q4k(M, N, K)) {
+        return ult_prefill_tc_q4k(activations, weights, out_bf16, M, N, K, stream);
+    }
+    const int64_t gx64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(N), 128);
+    const int64_t gy64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), 128);
+    if (!ult::quant::tc::grid_y_valid(gy64) || gx64 <= 0 || gx64 > 65535) return ULT_ERR_INVALID_ARG;
+    const int64_t total_tiles = gx64 * gy64;
+    if (total_tiles <= num_sms || (total_tiles % num_sms) == 0 || total_tiles > 2000000000LL) {
+        return ult_prefill_tc_q4k(activations, weights, out_bf16, M, N, K, stream);
+    }
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(activations) | reinterpret_cast<uintptr_t>(weights)) & 15u) == 0u);
+    const size_t sm = ult::quant::tc::q4k_smem_bytes(128, 128);
+    if (aligned16) {
+        ult::quant::tc::enable_max_smem_carveout_once_tc<25>(ult::quant::tc::prefill_tc_q4k_128x128_sk_kernel<true>, sm);
+        ult::quant::tc::prefill_tc_q4k_128x128_sk_kernel<true><<<static_cast<unsigned int>(num_sms), 256, sm, st>>>(
+            activations, weights, out_bf16, sk_partial, sk_flags, M, N, K,
+            static_cast<int>(gx64), static_cast<int>(gy64), num_sms);
+    } else {
+        ult::quant::tc::enable_max_smem_carveout_once_tc<26>(ult::quant::tc::prefill_tc_q4k_128x128_sk_kernel<false>, sm);
+        ult::quant::tc::prefill_tc_q4k_128x128_sk_kernel<false><<<static_cast<unsigned int>(num_sms), 256, sm, st>>>(
+            activations, weights, out_bf16, sk_partial, sk_flags, M, N, K,
+            static_cast<int>(gx64), static_cast<int>(gy64), num_sms);
+    }
+    return ult::quant::tc::err_to_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_prefill_tc_q6k_soa_sk(
+    const BlockQ8_1* activations,
+    const uint8_t*   weights_soa,
+    uint16_t*        out_bf16,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              N,
+    int              K,
+    void*            stream
+) {
+    if (!activations || !weights_soa || !out_bf16 || !sk_partial || !sk_flags) return ULT_ERR_INVALID_ARG;
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return ULT_ERR_INVALID_ARG;
+    if (((reinterpret_cast<uintptr_t>(weights_soa) | reinterpret_cast<uintptr_t>(sk_partial)) & 15u) != 0u) return ULT_ERR_INVALID_ARG;
+    if (!ult::quant::tc::is_ampere_or_newer()) return ULT_ERR_UNSUPPORTED;
+    const int dev_sms = ult::quant::tc::device_sm_count();
+    if (num_sms == 0) num_sms = (dev_sms > 32) ? 32 : dev_sms;
+    if (num_sms < 2 || num_sms > 32 || num_sms > dev_sms || !ult::quant::tc::use_bm128_q6k(M, N, K)) {
+        return ult_prefill_tc_q6k_soa(activations, weights_soa, out_bf16, M, N, K, stream);
+    }
+    const size_t row_stride = ult_quant_q6k_soa_row_stride(K);
+    if (row_stride == 0) return ULT_ERR_INVALID_ARG;
+    const int64_t gx64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(N), 128);
+    const int64_t gy64 = ult::quant::tc::ceil_div_i64(static_cast<int64_t>(M), 128);
+    if (!ult::quant::tc::grid_y_valid(gy64) || gx64 <= 0 || gx64 > 65535) return ULT_ERR_INVALID_ARG;
+    const int64_t total_tiles = gx64 * gy64;
+    if (total_tiles <= num_sms || (total_tiles % num_sms) == 0 || total_tiles > 2000000000LL) {
+        return ult_prefill_tc_q6k_soa(activations, weights_soa, out_bf16, M, N, K, stream);
+    }
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool a_aligned16 = ((reinterpret_cast<uintptr_t>(activations) & 15u) == 0u);
+    if (!a_aligned16) {
+        return ult_prefill_tc_q6k_soa(activations, weights_soa, out_bf16, M, N, K, stream);
+    }
+    const size_t sm = ult::quant::tc::q6k_soa_128x128_smem_bytes();
+    ult::quant::tc::enable_max_smem_carveout_once_tc<27>(ult::quant::tc::prefill_tc_q6k_soa_128x128_sk_kernel<true>, sm);
+    ult::quant::tc::prefill_tc_q6k_soa_128x128_sk_kernel<true><<<static_cast<unsigned int>(num_sms), 256, sm, st>>>(
+        activations, weights_soa, out_bf16, sk_partial, sk_flags, M, N, K, row_stride,
+        static_cast<int>(gx64), static_cast<int>(gy64), num_sms);
     return ult::quant::tc::err_to_status(cudaGetLastError());
 }
 

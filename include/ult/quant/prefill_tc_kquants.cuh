@@ -39,6 +39,36 @@ ULT_API ult_status_t ult_prefill_tc_q6k_soa(
     void*            stream
 );
 
+/* Wave 42: Persistent Hybrid DP + Tail-Stream-K (Path A, grid = num_sms, 2 MiB workspace).
+ * sk_partial : [>= 32, 128 * 128] FP32 (16B-aligned).
+ * sk_flags   : [>= 32] uint32_t, zero-initialized once and self-reset to 0u per launch.
+ * Falls back cleanly to standard DP when shape does not benefit or num_sms not in [2..32]. */
+ULT_API ult_status_t ult_prefill_tc_q4k_sk(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* weights,
+    uint16_t*        out_bf16,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              N,
+    int              K,
+    void*            stream
+);
+
+ULT_API ult_status_t ult_prefill_tc_q6k_soa_sk(
+    const BlockQ8_1* activations,
+    const uint8_t*   weights_soa,
+    uint16_t*        out_bf16,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              N,
+    int              K,
+    void*            stream
+);
+
 /* Fused Direct-Quantized INT8 Tensor-Core Q4_K Gate + Up -> SiLU(Gate)*Up -> BlockQ8_1.
  * Shares sm_a across gate & up and stages the epilogue via a zero-extra-SMEM union.
  * Requirements: M > 0, I > 0, (I % 32) == 0, K > 0, (K % 256) == 0. */
