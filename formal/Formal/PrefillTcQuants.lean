@@ -1210,4 +1210,27 @@ theorem wave48_q6k_l1_u2sc_iadd3_exact :
     max_d = 65024 ∧ max_d < 4194304 ∧ max_sd < 16777216 := by
   decide
 
+/-! === Wave 49 (v0.2.49) HD=128 Unpack/Stage XOR Invariance & Hoisted F16 uint2 Pointer Stride === -/
+
+/-- Wave 49B: For `HD=128, kThreads=128`, stepping `tk` by `16` (`stage_q8_raw` / `unpack_q8_to_fp16`)
+    or by `8` (`stage_kv_tile`) leaves `tk % 8` invariant across all iterations, so XOR-swizzled
+    column indices are 100% loop-invariant and row indices bijectively cover `[0..64)`. -/
+theorem wave49_hd128_unpack_xor_invariance (tk0 i : Nat) :
+    ((tk0 + 16 * i) % 8 = tk0 % 8) ∧
+    ((tk0 + 8 * i) % 8 = tk0 % 8) ∧
+    (tk0 < 16 → i < 4 → tk0 + 16 * i < 64) ∧
+    (tk0 < 8 → i < 8 → tk0 + 8 * i < 64) := by
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+/-- Wave 49C/D: Hoisting `uint2` KV pointers with step `kParts * kU2Row` matches
+    `(t0 + step * kParts) * kU2Row + lane_u2` identically for `B=1` (`HD=128`: `8*32=256`,
+    `HD=64`: `16*16=256`) and tree `stage1` Loop 1A. -/
+theorem wave49_f16_hoisted_u2_ptr_equiv (t0 step kParts kU2Row lane_u2 : Nat) :
+    (t0 * kU2Row + lane_u2) + step * (kParts * kU2Row) =
+    (t0 + step * kParts) * kU2Row + lane_u2 := by
+  have h : step * (kParts * kU2Row) = step * kParts * kU2Row := by
+    rw [Nat.mul_assoc]
+  rw [h]
+  rw [Nat.add_right_comm, ← Nat.add_mul]
+
 end Ult.Formal.PrefillTcQuants

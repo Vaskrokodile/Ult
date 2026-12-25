@@ -1627,12 +1627,13 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
         } else {
             ops::launch_rmsnorm_f32w_q8_1(xa, d_out_norm_, d_xq8_, H, eps, st);
         }
-        if (ult_quant_gemv_q6k_soa_argmax_stage1(d_embd_soa_, d_xq8_, d_logits_, d_argmax_val_, d_argmax_idx_,
-                                                 cfg_.vocab_size, H, stream_) != ULT_OK) {
+        if (ult_quant_gemv_q6k_soa_argmax_fused(
+                d_embd_soa_, d_xq8_, d_logits_,
+                d_argmax_val_, d_argmax_idx_, d_lm_done_,
+                d_tok_out_, nullptr, nullptr, nullptr, nullptr,
+                kGenRingCap, cfg_.vocab_size, H, stream_) != ULT_OK) {
             return false;
         }
-        ops::launch_argmax_stage2(d_argmax_val_, d_argmax_idx_, d_tok_out_, nullptr, nullptr, nullptr, nullptr,
-                                  kGenRingCap, ult_quant_lm_head_ctas(), st);
         if (out_last_tok) {
             if (cudaMemcpyAsync(out_last_tok, d_tok_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
                 return false;
