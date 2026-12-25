@@ -45,10 +45,10 @@ __device__ __forceinline__ void q4k_row_dot_m4_sub16_partials(
     const int sh0 = (c & 1) * 16;
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
-    const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-    const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-    const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-    const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+    const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+    const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+    const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+    const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
     const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
     const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
     const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
@@ -84,8 +84,8 @@ __device__ __forceinline__ void q4k_row_dot_m4_sub16_partials(
         dt1 = ult::quant::dp4a(q1h_z, static_cast<int32_t>(xb.z), dt1);
         dt0 = ult::quant::dp4a(q1l_w, static_cast<int32_t>(xa.w), dt0);
         dt1 = ult::quant::dp4a(q1h_w, static_cast<int32_t>(xb.w), dt1);
-        const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), static_cast<float>(dt0),
-                                 sc1 * s_q8[m].load_d(i1) * static_cast<float>(dt1));
+        const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                 sc1 * s_q8[m].load_d(i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
         const float sum_m = fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1));
         a = fmaf(d, sum_d, -dmin * sum_m);
     };
@@ -194,10 +194,10 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
             const int i0 = (b << 3) + (2 * c + 0);
             const int i1 = i0 + 1;
@@ -214,8 +214,8 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.z), dt1);
                 dt0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dt0);
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dt1);
-                float r = d * fmaf(sc0 * s_q8[m].load_d(i0), static_cast<float>(dt0),
-                                   sc1 * s_q8[m].load_d(i1) * static_cast<float>(dt1));
+                float r = d * fmaf(sc0 * s_q8[m].load_d(i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                   sc1 * s_q8[m].load_d(i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
                 if (half == 0) {
                     r = fmaf(-dmin, fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1)), r);
                 }
@@ -238,10 +238,10 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
             ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
             const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
             const int i0 = (b << 3) + (2 * c + 0);
@@ -269,8 +269,8 @@ __device__ __forceinline__ float q4k_row_dot_m4_int4_swiz(
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(xb.z), dt1);
                 dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), static_cast<int32_t>(xa.w), dt0);
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(xb.w), dt1);
-                const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), static_cast<float>(dt0),
-                                         sc1 * s_q8[m].load_d(i1) * static_cast<float>(dt1));
+                const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                         sc1 * s_q8[m].load_d(i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
                 const float sum_m = fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1));
                 a += fmaf(d, sum_d, -dmin * sum_m);
             };
@@ -788,10 +788,10 @@ void gemv_q4k_swiglu_q8_1_m4_kernel(
                     ult::quant::q4k_load_header_u4_cs(bu, du, dmu, ud03, um03, ud47, um47);
                     const uint32_t gdp = (c < 2) ? gd03 : gd47, gmp = (c < 2) ? gm03 : gm47;
                     const uint32_t udp = (c < 2) ? ud03 : ud47, ump = (c < 2) ? um03 : um47;
-                    const float gsc0 = static_cast<float>((gdp >> sh0) & 0xFFu), gsc1 = static_cast<float>((gdp >> (sh0 + 8)) & 0xFFu);
-                    const float gmn0 = static_cast<float>((gmp >> sh0) & 0xFFu), gmn1 = static_cast<float>((gmp >> (sh0 + 8)) & 0xFFu);
-                    const float usc0 = static_cast<float>((udp >> sh0) & 0xFFu), usc1 = static_cast<float>((udp >> (sh0 + 8)) & 0xFFu);
-                    const float umn0 = static_cast<float>((ump >> sh0) & 0xFFu), umn1 = static_cast<float>((ump >> (sh0 + 8)) & 0xFFu);
+                    const float gsc0 = ult::quant::q4k_u8_to_f32_shift(gdp, sh0), gsc1 = ult::quant::q4k_u8_to_f32_shift(gdp, (sh0 + 8));
+                    const float gmn0 = ult::quant::q4k_u8_to_f32_shift(gmp, sh0), gmn1 = ult::quant::q4k_u8_to_f32_shift(gmp, (sh0 + 8));
+                    const float usc0 = ult::quant::q4k_u8_to_f32_shift(udp, sh0), usc1 = ult::quant::q4k_u8_to_f32_shift(udp, (sh0 + 8));
+                    const float umn0 = ult::quant::q4k_u8_to_f32_shift(ump, sh0), umn1 = ult::quant::q4k_u8_to_f32_shift(ump, (sh0 + 8));
                     const uint4 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
                     const uint4 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
                     const uint4 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);
@@ -907,10 +907,10 @@ void gemv_q4k_swiglu_q8_1_m4_kernel(
                         ult::quant::q4k_load_header_u4_cs(bu, du, dmu, ud03, um03, ud47, um47);
                         const uint32_t gdp = (c < 2) ? gd03 : gd47, gmp = (c < 2) ? gm03 : gm47;
                         const uint32_t udp = (c < 2) ? ud03 : ud47, ump = (c < 2) ? um03 : um47;
-                        const float gsc0 = static_cast<float>((gdp >> sh0) & 0xFFu), gsc1 = static_cast<float>((gdp >> (sh0 + 8)) & 0xFFu);
-                        const float gmn0 = static_cast<float>((gmp >> sh0) & 0xFFu), gmn1 = static_cast<float>((gmp >> (sh0 + 8)) & 0xFFu);
-                        const float usc0 = static_cast<float>((udp >> sh0) & 0xFFu), usc1 = static_cast<float>((udp >> (sh0 + 8)) & 0xFFu);
-                        const float umn0 = static_cast<float>((ump >> sh0) & 0xFFu), umn1 = static_cast<float>((ump >> (sh0 + 8)) & 0xFFu);
+                        const float gsc0 = ult::quant::q4k_u8_to_f32_shift(gdp, sh0), gsc1 = ult::quant::q4k_u8_to_f32_shift(gdp, (sh0 + 8));
+                        const float gmn0 = ult::quant::q4k_u8_to_f32_shift(gmp, sh0), gmn1 = ult::quant::q4k_u8_to_f32_shift(gmp, (sh0 + 8));
+                        const float usc0 = ult::quant::q4k_u8_to_f32_shift(udp, sh0), usc1 = ult::quant::q4k_u8_to_f32_shift(udp, (sh0 + 8));
+                        const float umn0 = ult::quant::q4k_u8_to_f32_shift(ump, sh0), umn1 = ult::quant::q4k_u8_to_f32_shift(ump, (sh0 + 8));
                         const uint4 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
                         const uint4 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
                         const uint4 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);
@@ -957,9 +957,9 @@ void gemv_q4k_swiglu_q8_1_m4_kernel(
                             dut1 = ult::quant::dp4a(static_cast<int32_t>((vu1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(xb.w), dut1);
                             const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
                             const float sx0 = s_q8[m].load_s(i0), sx1 = s_q8[m].load_s(i1);
-                            ag += fmaf(dg, fmaf(gsc0 * dx0, static_cast<float>(dgt0), gsc1 * dx1 * static_cast<float>(dgt1)),
+                            ag += fmaf(dg, fmaf(gsc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dgt0), gsc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dgt1)),
                                        -dmg * fmaf(gmn0, sx0, gmn1 * sx1));
-                            au += fmaf(du, fmaf(usc0 * dx0, static_cast<float>(dut0), usc1 * dx1 * static_cast<float>(dut1)),
+                            au += fmaf(du, fmaf(usc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dut0), usc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dut1)),
                                        -dmu * fmaf(umn0, sx0, umn1 * sx1));
                         };
                         eval_m(0, g0, u0);
@@ -1691,11 +1691,7 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             if constexpr (!Q8Kv) {
                 const float4 qv = *reinterpret_cast<const float4*>(&smem_q.s_q[lid * 4]);
-                for (int t = lo + wid; t < hi; t += 8) {
-                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-                    const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
-                    const uint2 ku = __ldg(k_u2 + u2_off);
-                    const uint2 vu = __ldg(v_u2 + u2_off);
+                auto step_f16 = [&](const uint2& ku, const uint2& vu) {
                     const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                     const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                     const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
@@ -1723,17 +1719,35 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                         o2 = fmaf(p, vx1, o2);
                         o3 = fmaf(p, vy1, o3);
                     }
+                };
+                if (kv_ring_mask == 0) {
+                    const uint2* kp = k_u2 + static_cast<size_t>(lo + wid) * kU2Row + lid;
+                    const uint2* vp = v_u2 + static_cast<size_t>(lo + wid) * kU2Row + lid;
+#pragma unroll 2
+                    for (int t = lo + wid; t < hi; t += 8, kp += 8 * kU2Row, vp += 8 * kU2Row) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_f16(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
+#else
+                        step_f16(__ldg(kp), __ldg(vp));
+#endif
+                    }
+                } else {
+                    for (int t = lo + wid; t < hi; t += 8) {
+                        const int ts = t & kv_ring_mask;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_f16(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
+#else
+                        step_f16(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+#endif
+                    }
                 }
             } else {
                 const uint32_t q_i8 = smem_q.s_q_i8[0][lid];
                 const float    q_sc = smem_q.s_q_sc[0];
-                for (int t = lo + wid; t < hi; t += 8) {
-                    const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
-                    const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
-                    const uint32_t ku = __ldg(k_u1 + u2_off);
-                    const uint32_t vu = __ldg(v_u1 + u2_off);
-                    const float k_sc = ult::f16_to_f32(__ldg(k_sc_head + ts));
-                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, __ldg(v_sc_head + ts));
+                auto step_q8 = [&](uint32_t ku, uint32_t vu, uint16_t k_sc_u, uint16_t v_sc_u) {
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
                     const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(q_i8), static_cast<int32_t>(ku), 0);
                     const float dot  = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_warp_reduce_sum_s32(dp)) * (q_sc * k_sc));
                     if (dot > m_val) {
@@ -1751,6 +1765,30 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                         o1 = fmaf(p, vf.y, o1);
                         o2 = fmaf(p, vf.z, o2);
                         o3 = fmaf(p, vf.w, o3);
+                    }
+                };
+                if (kv_ring_mask == 0) {
+                    const uint32_t* kp  = k_u1 + static_cast<size_t>(lo + wid) * kU2Row + lid;
+                    const uint32_t* vp  = v_u1 + static_cast<size_t>(lo + wid) * kU2Row + lid;
+                    const uint16_t* ksp = k_sc_head + (lo + wid);
+                    const uint16_t* vsp = v_sc_head + (lo + wid);
+#pragma unroll 2
+                    for (int t = lo + wid; t < hi; t += 8, kp += 8 * kU2Row, vp += 8 * kU2Row, ksp += 8, vsp += 8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_q8(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
+#else
+                        step_q8(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
+#endif
+                    }
+                } else {
+                    for (int t = lo + wid; t < hi; t += 8) {
+                        const int ts = t & kv_ring_mask;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + lid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_q8(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
+#else
+                        step_q8(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
+#endif
                     }
                 }
             }
@@ -1797,8 +1835,13 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     if (valid) {
                         const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        const uint2 ku = ult::ptx::ldg_u2_cs(k_u2 + u2_off);
+                        const uint2 vu = ult::ptx::ldg_u2_cs(v_u2 + u2_off);
+#else
                         const uint2 ku = __ldg(k_u2 + u2_off);
                         const uint2 vu = __ldg(v_u2 + u2_off);
+#endif
                         const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
                         const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
                         kx0 = __low2float(kh0); ky0 = __high2float(kh0);
@@ -1840,8 +1883,13 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
                     if (valid) {
                         const int ts = kv_ring_mask ? (t & kv_ring_mask) : t;
                         const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ku = ult::ptx::ldg_u32_cs(k_u1 + u2_off);
+                        vu = ult::ptx::ldg_u32_cs(v_u1 + u2_off);
+#else
                         ku = __ldg(k_u1 + u2_off);
                         vu = __ldg(v_u1 + u2_off);
+#endif
                         k_sc_u = __ldg(k_sc_head + ts);
                         v_sc_u = __ldg(v_sc_head + ts);
                     }
@@ -2423,10 +2471,10 @@ __device__ __forceinline__ void q4k_row_dot_m8_sub16_partials(
     const int sh0 = (c & 1) * 16;
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
-    const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-    const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-    const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-    const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+    const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+    const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+    const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+    const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
     const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
     const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
     const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
@@ -2461,8 +2509,8 @@ __device__ __forceinline__ void q4k_row_dot_m8_sub16_partials(
         dt1 = ult::quant::dp4a(q1h_z, static_cast<int32_t>(xb.z), dt1);
         dt0 = ult::quant::dp4a(q1l_w, static_cast<int32_t>(xa.w), dt0);
         dt1 = ult::quant::dp4a(q1h_w, static_cast<int32_t>(xb.w), dt1);
-        const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), static_cast<float>(dt0),
-                                 sc1 * s_q8[m].load_d(i1) * static_cast<float>(dt1));
+        const float sum_d = fmaf(sc0 * s_q8[m].load_d(i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                 sc1 * s_q8[m].load_d(i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
         const float sum_m = fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1));
         a = fmaf(d, sum_d, -dmin * sum_m);
     };
@@ -2579,10 +2627,10 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
             const int i0 = (b << 3) + (2 * c + 0);
             const int i1 = (b << 3) + (2 * c + 1);
@@ -2599,7 +2647,7 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
                 dt0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dt0);
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dt1);
                 const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
-                float r = d * fmaf(sc0 * dx0, static_cast<float>(dt0), sc1 * dx1 * static_cast<float>(dt1));
+                float r = d * fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dt0), sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
                 if (half == 0) r = fmaf(-dmin, fmaf(mn0, s_q8[m].load_s(i0), mn1 * s_q8[m].load_s(i1)), r);
                 a = r;
             };
@@ -2622,10 +2670,10 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
             ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
             const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
             const int i0 = (b << 3) + (2 * c + 0);
@@ -2654,7 +2702,7 @@ __device__ __forceinline__ float q4k_row_dot_m8_soa(
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(xb.w), dt1);
                 const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
                 const float sx0 = s_q8[m].load_s(i0), sx1 = s_q8[m].load_s(i1);
-                const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dt0), sc1 * dx1 * static_cast<float>(dt1));
+                const float sum_d = fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dt0), sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
                 const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
                 a += fmaf(d, sum_d, -dmin * sum_m);
             };
@@ -2975,10 +3023,10 @@ void gemv_q4k_swiglu_q8_1_m8_kernel(
                     ult::quant::q4k_load_header_u4_cs(bu, du, dmu, ud03, um03, ud47, um47);
                     const uint32_t gdp = (c < 2) ? gd03 : gd47, gmp = (c < 2) ? gm03 : gm47;
                     const uint32_t udp = (c < 2) ? ud03 : ud47, ump = (c < 2) ? um03 : um47;
-                    const float gsc0 = static_cast<float>((gdp >> sh0) & 0xFFu), gsc1 = static_cast<float>((gdp >> (sh0 + 8)) & 0xFFu);
-                    const float gmn0 = static_cast<float>((gmp >> sh0) & 0xFFu), gmn1 = static_cast<float>((gmp >> (sh0 + 8)) & 0xFFu);
-                    const float usc0 = static_cast<float>((udp >> sh0) & 0xFFu), usc1 = static_cast<float>((udp >> (sh0 + 8)) & 0xFFu);
-                    const float umn0 = static_cast<float>((ump >> sh0) & 0xFFu), umn1 = static_cast<float>((ump >> (sh0 + 8)) & 0xFFu);
+                    const float gsc0 = ult::quant::q4k_u8_to_f32_shift(gdp, sh0), gsc1 = ult::quant::q4k_u8_to_f32_shift(gdp, (sh0 + 8));
+                    const float gmn0 = ult::quant::q4k_u8_to_f32_shift(gmp, sh0), gmn1 = ult::quant::q4k_u8_to_f32_shift(gmp, (sh0 + 8));
+                    const float usc0 = ult::quant::q4k_u8_to_f32_shift(udp, sh0), usc1 = ult::quant::q4k_u8_to_f32_shift(udp, (sh0 + 8));
+                    const float umn0 = ult::quant::q4k_u8_to_f32_shift(ump, sh0), umn1 = ult::quant::q4k_u8_to_f32_shift(ump, (sh0 + 8));
                     const uint4 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
                     const uint4 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
                     const uint4 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);
@@ -3098,10 +3146,10 @@ void gemv_q4k_swiglu_q8_1_m8_kernel(
                         ult::quant::q4k_load_header_u4_cs(bu, du, dmu, ud03, um03, ud47, um47);
                         const uint32_t gdp = (c < 2) ? gd03 : gd47, gmp = (c < 2) ? gm03 : gm47;
                         const uint32_t udp = (c < 2) ? ud03 : ud47, ump = (c < 2) ? um03 : um47;
-                        const float gsc0 = static_cast<float>((gdp >> sh0) & 0xFFu), gsc1 = static_cast<float>((gdp >> (sh0 + 8)) & 0xFFu);
-                        const float gmn0 = static_cast<float>((gmp >> sh0) & 0xFFu), gmn1 = static_cast<float>((gmp >> (sh0 + 8)) & 0xFFu);
-                        const float usc0 = static_cast<float>((udp >> sh0) & 0xFFu), usc1 = static_cast<float>((udp >> (sh0 + 8)) & 0xFFu);
-                        const float umn0 = static_cast<float>((ump >> sh0) & 0xFFu), umn1 = static_cast<float>((ump >> (sh0 + 8)) & 0xFFu);
+                        const float gsc0 = ult::quant::q4k_u8_to_f32_shift(gdp, sh0), gsc1 = ult::quant::q4k_u8_to_f32_shift(gdp, (sh0 + 8));
+                        const float gmn0 = ult::quant::q4k_u8_to_f32_shift(gmp, sh0), gmn1 = ult::quant::q4k_u8_to_f32_shift(gmp, (sh0 + 8));
+                        const float usc0 = ult::quant::q4k_u8_to_f32_shift(udp, sh0), usc1 = ult::quant::q4k_u8_to_f32_shift(udp, (sh0 + 8));
+                        const float umn0 = ult::quant::q4k_u8_to_f32_shift(ump, sh0), umn1 = ult::quant::q4k_u8_to_f32_shift(ump, (sh0 + 8));
                         const uint4 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
                         const uint4 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
                         const uint4 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);
@@ -3148,9 +3196,9 @@ void gemv_q4k_swiglu_q8_1_m8_kernel(
                             dut1 = ult::quant::dp4a(static_cast<int32_t>((vu1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(xb.w), dut1);
                             const float dx0 = s_q8[m].load_d(i0), dx1 = s_q8[m].load_d(i1);
                             const float sx0 = s_q8[m].load_s(i0), sx1 = s_q8[m].load_s(i1);
-                            ag += fmaf(dg, fmaf(gsc0 * dx0, static_cast<float>(dgt0), gsc1 * dx1 * static_cast<float>(dgt1)),
+                            ag += fmaf(dg, fmaf(gsc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dgt0), gsc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dgt1)),
                                        -dmg * fmaf(gmn0, sx0, gmn1 * sx1));
-                            au += fmaf(du, fmaf(usc0 * dx0, static_cast<float>(dut0), usc1 * dx1 * static_cast<float>(dut1)),
+                            au += fmaf(du, fmaf(usc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dut0), usc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dut1)),
                                        -dmu * fmaf(umn0, sx0, umn1 * sx1));
                         };
                         eval_m(0, g0, u0);
@@ -3534,10 +3582,10 @@ void fused_qkv_gate_gemv_m16_kernel(
                 }
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
-                sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-                sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-                mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-                mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+                sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+                sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+                mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+                mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
                 q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu);
                 q0l_y = static_cast<int32_t>(v0.y & 0x0F0F0F0Fu);
                 q0l_z = static_cast<int32_t>(v0.z & 0x0F0F0F0Fu);
@@ -3612,8 +3660,8 @@ void fused_qkv_gate_gemv_m16_kernel(
                             dt1 = ult::quant::dp4a(q1h_z, static_cast<int32_t>(xb.z), dt1);
                             dt0 = ult::quant::dp4a(q1l_w, static_cast<int32_t>(xa.w), dt0);
                             dt1 = ult::quant::dp4a(q1h_w, static_cast<int32_t>(xb.w), dt1);
-                            const float sum_d = fmaf(sc0 * s_q8[m].load_d(q4_i0), static_cast<float>(dt0),
-                                                     sc1 * s_q8[m].load_d(q4_i1) * static_cast<float>(dt1));
+                            const float sum_d = fmaf(sc0 * s_q8[m].load_d(q4_i0), ult::quant::q4k_i32_to_f32_magic(dt0),
+                                                     sc1 * s_q8[m].load_d(q4_i1) * ult::quant::q4k_i32_to_f32_magic(dt1));
                             const float sum_m = fmaf(mn0, s_q8[m].load_s(q4_i0), mn1 * s_q8[m].load_s(q4_i1));
                             a[j] = fmaf(d4, sum_d, -dmin4 * sum_m);
                         }
@@ -3698,10 +3746,10 @@ void gemv_q4k_swiglu_q8_1_m16_kernel(
                 ult::quant::q4k_load_header_u4_cs(bu, du, dmu, ud03, um03, ud47, um47);
                 const uint32_t gdp = (c < 2) ? gd03 : gd47, gmp = (c < 2) ? gm03 : gm47;
                 const uint32_t udp = (c < 2) ? ud03 : ud47, ump = (c < 2) ? um03 : um47;
-                gsc0 = static_cast<float>((gdp >> sh0) & 0xFFu); gsc1 = static_cast<float>((gdp >> (sh0 + 8)) & 0xFFu);
-                gmn0 = static_cast<float>((gmp >> sh0) & 0xFFu); gmn1 = static_cast<float>((gmp >> (sh0 + 8)) & 0xFFu);
-                usc0 = static_cast<float>((udp >> sh0) & 0xFFu); usc1 = static_cast<float>((udp >> (sh0 + 8)) & 0xFFu);
-                umn0 = static_cast<float>((ump >> sh0) & 0xFFu); umn1 = static_cast<float>((ump >> (sh0 + 8)) & 0xFFu);
+                gsc0 = ult::quant::q4k_u8_to_f32_shift(gdp, sh0); gsc1 = ult::quant::q4k_u8_to_f32_shift(gdp, (sh0 + 8));
+                gmn0 = ult::quant::q4k_u8_to_f32_shift(gmp, sh0); gmn1 = ult::quant::q4k_u8_to_f32_shift(gmp, (sh0 + 8));
+                usc0 = ult::quant::q4k_u8_to_f32_shift(udp, sh0); usc1 = ult::quant::q4k_u8_to_f32_shift(udp, (sh0 + 8));
+                umn0 = ult::quant::q4k_u8_to_f32_shift(ump, sh0); umn1 = ult::quant::q4k_u8_to_f32_shift(ump, (sh0 + 8));
                 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
                 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
                 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);

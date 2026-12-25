@@ -62,10 +62,10 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
             const int sh0 = (c & 1) * 16;
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v = ult::quant::ldg_u4_exact(blk->qs + c * 32 + half * 16);
             const int q0 = (b << 3) + (2 * c + 0);
             const int q1 = q0 + 1;
@@ -82,8 +82,8 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
             dt1 = ult::quant::dp4a(static_cast<int32_t>((v.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.z), dt1);
             dt0 = ult::quant::dp4a(static_cast<int32_t>(v.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dt0);
             dt1 = ult::quant::dp4a(static_cast<int32_t>((v.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dt1);
-            acc = d * fmaf(sc0 * dx0, static_cast<float>(dt0),
-                           sc1 * dx1 * static_cast<float>(dt1));
+            acc = d * fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dt0),
+                           sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
             if (half == 0) {
                 acc = fmaf(-dmin, fmaf(mn0, sx0, mn1 * sx1), acc);
             }
@@ -100,10 +100,10 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
             ult::quant::get_scales_mins_k4_branchless(blk->scales, d03, m03, d47, m47);
             const uint32_t dp = (c < 2) ? d03 : d47;
             const uint32_t mp = (c < 2) ? m03 : m47;
-            const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-            const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-            const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-            const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+            const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+            const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+            const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+            const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
             const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
             const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
             const int ch = b >> 3;
@@ -133,8 +133,8 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
             dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.z), dt1);
             dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.w), dt0);
             dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.w), dt1);
-            const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dt0),
-                                     sc1 * dx1 * static_cast<float>(dt1));
+            const float sum_d = fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dt0),
+                                     sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
             const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
             acc += fmaf(d, sum_d, -dmin * sum_m);
         }
@@ -2831,10 +2831,10 @@ __device__ __forceinline__ float q4k_row_dot_regpin(
     ult::quant::q4k_load_header_u4_cs(blk, d, dmin, d03, m03, d47, m47);
     const uint32_t dp = (c < 2) ? d03 : d47;
     const uint32_t mp = (c < 2) ? m03 : m47;
-    const float sc0 = static_cast<float>((dp >> sh0) & 0xFFu);
-    const float sc1 = static_cast<float>((dp >> (sh0 + 8)) & 0xFFu);
-    const float mn0 = static_cast<float>((mp >> sh0) & 0xFFu);
-    const float mn1 = static_cast<float>((mp >> (sh0 + 8)) & 0xFFu);
+    const float sc0 = ult::quant::q4k_u8_to_f32_shift(dp, sh0);
+    const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
+    const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
+    const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
     const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
     const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
     int32_t dt0 = 0, dt1 = 0;
@@ -2854,8 +2854,8 @@ __device__ __forceinline__ float q4k_row_dot_regpin(
     dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.z), dt1);
     dt0 = ult::quant::dp4a(static_cast<int32_t>(v1.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0b.w), dt0);
     dt1 = ult::quant::dp4a(static_cast<int32_t>((v1.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1b.w), dt1);
-    const float sum_d = fmaf(sc0 * dx0, static_cast<float>(dt0),
-                             sc1 * dx1 * static_cast<float>(dt1));
+    const float sum_d = fmaf(sc0 * dx0, ult::quant::q4k_i32_to_f32_magic(dt0),
+                             sc1 * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
     const float sum_m = fmaf(mn0, sx0, mn1 * sx1);
     return fmaf(d, sum_d, -dmin * sum_m);
 }
@@ -3128,9 +3128,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((vg.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.z), dt1);
                 dt0 = ult::quant::dp4a(static_cast<int32_t>(vg.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dt0);
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((vg.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dt1);
-                acc_g = d * fmaf(static_cast<float>((dp >> sh0) & 0xFFu) * dx0, static_cast<float>(dt0),
-                                 static_cast<float>((dp >> (sh0 + 8)) & 0xFFu) * dx1 * static_cast<float>(dt1));
-                if (half == 0) acc_g = fmaf(-dmin, fmaf(static_cast<float>((mp >> sh0) & 0xFFu), sx0, static_cast<float>((mp >> (sh0 + 8)) & 0xFFu) * sx1), acc_g);
+                acc_g = d * fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(dt0),
+                                 ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8)) * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
+                if (half == 0) acc_g = fmaf(-dmin, fmaf(ult::quant::q4k_u8_to_f32_shift(mp, sh0), sx0, ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8)) * sx1), acc_g);
             }
             {
                 const float d = ult::f16_to_f32(__ldg(&bu->d));
@@ -3148,9 +3148,9 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((vu.z >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.z), dt1);
                 dt0 = ult::quant::dp4a(static_cast<int32_t>(vu.w & 0x0F0F0F0Fu), static_cast<int32_t>(x0.w), dt0);
                 dt1 = ult::quant::dp4a(static_cast<int32_t>((vu.w >> 4) & 0x0F0F0F0Fu), static_cast<int32_t>(x1.w), dt1);
-                acc_u = d * fmaf(static_cast<float>((dp >> sh0) & 0xFFu) * dx0, static_cast<float>(dt0),
-                                 static_cast<float>((dp >> (sh0 + 8)) & 0xFFu) * dx1 * static_cast<float>(dt1));
-                if (half == 0) acc_u = fmaf(-dmin, fmaf(static_cast<float>((mp >> sh0) & 0xFFu), sx0, static_cast<float>((mp >> (sh0 + 8)) & 0xFFu) * sx1), acc_u);
+                acc_u = d * fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(dt0),
+                                 ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8)) * dx1 * ult::quant::q4k_i32_to_f32_magic(dt1));
+                if (half == 0) acc_u = fmaf(-dmin, fmaf(ult::quant::q4k_u8_to_f32_shift(mp, sh0), sx0, ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8)) * sx1), acc_u);
             }
         }
     } else {
@@ -3214,10 +3214,10 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 ult::quant::get_scales_mins_k4_branchless(bg->scales, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
-                const float sd = fmaf(static_cast<float>((dp >> sh0) & 0xFFu) * dx0, static_cast<float>(dg0),
-                                      static_cast<float>((dp >> (sh0 + 8)) & 0xFFu) * dx1 * static_cast<float>(dg1));
-                const float sm = fmaf(static_cast<float>((mp >> sh0) & 0xFFu), sx0,
-                                      static_cast<float>((mp >> (sh0 + 8)) & 0xFFu) * sx1);
+                const float sd = fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(dg0),
+                                      ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8)) * dx1 * ult::quant::q4k_i32_to_f32_magic(dg1));
+                const float sm = fmaf(ult::quant::q4k_u8_to_f32_shift(mp, sh0), sx0,
+                                      ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8)) * sx1);
                 acc_g += fmaf(d, sd, -dmin * sm);
             }
             {
@@ -3227,10 +3227,10 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
                 ult::quant::get_scales_mins_k4_branchless(bu->scales, d03, m03, d47, m47);
                 const uint32_t dp = (c < 2) ? d03 : d47;
                 const uint32_t mp = (c < 2) ? m03 : m47;
-                const float sd = fmaf(static_cast<float>((dp >> sh0) & 0xFFu) * dx0, static_cast<float>(du0),
-                                      static_cast<float>((dp >> (sh0 + 8)) & 0xFFu) * dx1 * static_cast<float>(du1));
-                const float sm = fmaf(static_cast<float>((mp >> sh0) & 0xFFu), sx0,
-                                      static_cast<float>((mp >> (sh0 + 8)) & 0xFFu) * sx1);
+                const float sd = fmaf(ult::quant::q4k_u8_to_f32_shift(dp, sh0) * dx0, ult::quant::q4k_i32_to_f32_magic(du0),
+                                      ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8)) * dx1 * ult::quant::q4k_i32_to_f32_magic(du1));
+                const float sm = fmaf(ult::quant::q4k_u8_to_f32_shift(mp, sh0), sx0,
+                                      ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8)) * sx1);
                 acc_u += fmaf(d, sd, -dmin * sm);
             }
         }
