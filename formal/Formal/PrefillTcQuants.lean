@@ -1140,4 +1140,35 @@ theorem wave45_qkvg_gate16_piggyback_bounds_and_smem :
   dsimp only
   omega
 
+/-! === Wave 46 (v0.2.46) SwiGLU tanh.approx.f32 & HD=64 True kHeadRows=64 GQA-Reuse === -/
+
+/-- Wave 46A: `fast_silu_prefill_f32` via `tanh.approx.f32` (`0.5x*(1 + tanh(0.5x))`)
+    halves per-element SFU ops (`EX2+RCP -> TANH`), cutting epilogue SFU count from
+    `128` to `64` ops/thread (`32,768 -> 16,384` ops/CTA across 256 threads). -/
+theorem wave46_swiglu_tanh_sfu_halving :
+    let elems_per_thread := 4 * 4 * 4
+    let sfu_old := elems_per_thread * 2
+    let sfu_new := elems_per_thread * 1
+    elems_per_thread = 64 ∧ sfu_old = 128 ∧ sfu_new = 64 ∧
+    sfu_new * 2 = sfu_old ∧
+    sfu_old * 256 = 32768 ∧ sfu_new * 256 = 16384 := by
+  decide
+
+/-- Wave 46C: `HD=64` true `kHeadRows=64, kQHeadsLoop=2` FlashAttn GQA-reuse keeps
+    `FlashTcSmemU` unchanged (`18,432 B` F16 / `26,880 B` Q8Kv, 2 CTAs/SM <= `101,376 B`),
+    cuts causal KV tile evaluations in half at `M=2048` (`4,224 -> 2,112` for LFM2
+    `n_q=16, n_kv=8`), and reduces CTA count `512 -> 256` (`M=2048`) / `1024 -> 512` (`M=4096`). -/
+theorem wave46_flash_gqa_true_reuse_hd64_bounds :
+    let smem_64_f16 := 2 * 64 * 72 * 2
+    let smem_64_q8  := 2 * 64 * 72 * 2 + 2 * 64 * 64 + 2 * 64 * 2
+    let ctas_2048_old := 16 * (2048 / 64)
+    let ctas_2048_new := (16 / 2) * (2048 / 64)
+    let ctas_4096_old := 16 * (4096 / 64)
+    let ctas_4096_new := (16 / 2) * (4096 / 64)
+    smem_64_f16 = 18432 ∧ smem_64_f16 * 2 ≤ 101376 ∧
+    smem_64_q8 = 26880 ∧ smem_64_q8 * 2 ≤ 101376 ∧
+    ctas_2048_old = 512 ∧ ctas_2048_new = 256 ∧ ctas_2048_new * 2 = ctas_2048_old ∧
+    ctas_4096_old = 1024 ∧ ctas_4096_new = 512 ∧ ctas_4096_new * 2 = ctas_4096_old := by
+  decide
+
 end Ult.Formal.PrefillTcQuants

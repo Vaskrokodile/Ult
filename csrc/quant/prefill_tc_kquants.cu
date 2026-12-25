@@ -566,9 +566,11 @@ __device__ __forceinline__ void load_a_half_q8_sync(
 
 __device__ __forceinline__ float fast_silu_prefill_f32(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const float neg_x_log2e = -x * 1.4426950408889634f;
-    if (neg_x_log2e > 88.0f) return 0.0f;
-    return x * ult::ptx::rcp_approx_ftz_f32(1.0f + ult::ptx::ex2_approx_ftz_f32(neg_x_log2e));
+    /* Wave 46A: silu(x) = 0.5*x*(1 + tanh(0.5*x)) — 1 MUFU.TANH vs EX2+RCP (2x fewer SFU ops). */
+    const float hx = 0.5f * x;
+    float th;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(hx));
+    return fmaf(hx, th, hx);
 #else
     return ult::silu_exact(x);
 #endif

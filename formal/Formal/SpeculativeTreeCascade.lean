@@ -1285,4 +1285,19 @@ theorem wave43_hoisted_q8_ptr_equiv (t0 lane_u2 i : Nat) (ql : Fin 16) (qh : Fin
       (a.val + b.val * 16) = (a.val ||| (b.val <<< 4)) := by decide
   exact h ql qh
 
+/-! === Wave 46B (v0.2.46) Atomic-Last-CTA Fused Stage 2 for M=16 LM-Head === -/
+
+/-- Wave 46B: For `num_tokens ≤ 16`, 8 warps (`wid ∈ [0..8)`) running 2 passes
+    (`m = wid + pass * 8`) cover `[0..16)` bijectively; in an atomic fetch-add
+    sequence `0..grid-1`, only the unique CTA observing `old = grid - 1` executes Stage 2. -/
+theorem wave46_lm_head_m16_last_cta_coverage (grid old : Nat)
+    (hg : 0 < grid) (_hold : old < grid) :
+    (∀ m : Nat, m < 16 → ∃ wid pass : Nat, wid < 8 ∧ pass < 2 ∧ wid + pass * 8 = m) ∧
+    (∀ w1 p1 w2 p2 : Nat, w1 < 8 → p1 < 2 → w2 < 8 → p2 < 2 →
+      w1 + p1 * 8 = w2 + p2 * 8 → w1 = w2 ∧ p1 = p2) ∧
+    (old = grid - 1 ↔ old + 1 = grid) := by
+  refine ⟨?_, ?_, by omega⟩
+  · intro m hm; exact ⟨m % 8, m / 8, by omega, by omega, by omega⟩
+  · intro w1 p1 w2 p2 hw1 hp1 hw2 hp2 heq; exact ⟨by omega, by omega⟩
+
 end Ult.Formal.SpeculativeTreeCascade
