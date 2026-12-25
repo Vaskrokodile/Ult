@@ -83,6 +83,23 @@ ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1(
     void*            stream
 );
 
+/* Wave 54A: Pure-remainder multi-split persistent Stream-K SwiGLU 128x128.
+ * Uses single-flag dual-partial slot packing (2*R*(ns-1) <= 32 slots, pair < 16).
+ * Falls back cleanly to ult_prefill_tc_q4k_swiglu_q8_1 when preconditions are not met. */
+ULT_API ult_status_t ult_prefill_tc_q4k_swiglu_q8_1_sk(
+    const BlockQ8_1* activations,
+    const BlockQ4_K* w_gate,
+    const BlockQ4_K* w_up,
+    BlockQ8_1*       out_q8,
+    float*           sk_partial,
+    uint32_t*        sk_flags,
+    int              num_sms,
+    int              M,
+    int              I,
+    int              K,
+    void*            stream
+);
+
 /* Block-partitioned Fused INT8 Tensor-Core Q4_K QKV (+ optional Gate) projection.
  * wv_opt may be nullptr (e.g., when W_v is Q6_K_SoA); wgate_opt may be nullptr.
  * Requirements: M > 0, dim_q > 0, dim_kv > 0, K > 0, (K % 256) == 0. */

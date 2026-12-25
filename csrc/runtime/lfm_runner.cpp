@@ -1596,10 +1596,17 @@ bool LfmRunner::step_prefill_chunk(const int32_t* d_toks, int M, int base_pos, b
         }
 
         if (M >= 8 && lw.fg_t == GgmlType::Q4_K && lw.fu_t == GgmlType::Q4_K && (I & 31) == 0 && (H & 255) == 0) {
-            if (ult_prefill_tc_q4k_swiglu_q8_1(d_xq8_64_,
-                                               static_cast<const BlockQ4_K*>(lw.ffn_gate),
-                                               static_cast<const BlockQ4_K*>(lw.ffn_up),
-                                               d_ff_q8_64_, M, I, H, stream_) != ULT_OK) {
+            const ult_status_t sw_st = (d_sk_partial_ && d_sk_flags_)
+                ? ult_prefill_tc_q4k_swiglu_q8_1_sk(d_xq8_64_,
+                                                    static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                                    static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                                    d_ff_q8_64_, d_sk_partial_, d_sk_flags_, 0,
+                                                    M, I, H, stream_)
+                : ult_prefill_tc_q4k_swiglu_q8_1(d_xq8_64_,
+                                                 static_cast<const BlockQ4_K*>(lw.ffn_gate),
+                                                 static_cast<const BlockQ4_K*>(lw.ffn_up),
+                                                 d_ff_q8_64_, M, I, H, stream_);
+            if (sw_st != ULT_OK) {
                 return false;
             }
         } else {
