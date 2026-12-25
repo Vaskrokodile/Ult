@@ -1116,4 +1116,28 @@ theorem wave44_flash_gqa_paired_smem_and_traffic :
     ((16 / 2) * (2048 / 32) = 512) ∧ ((16 / 4) * (2048 / 16) = 512) := by
   decide
 
+/-! === Wave 45 (v0.2.45) QKVG Gate-16 Piggyback === -/
+
+/-- Wave 45: `qkv_gate_128x128` Option 2A piggybacks `dim_gate <= 16` onto `bx == 0`
+    using an 8-warp `32x8` mapping (`8` FP32 `acc_g` regs/thread, zero idle warps),
+    adds exactly `6,272 B` SMEM (`93,312 <= 101,376 B`), and eliminates 1 full wave on
+    LFM3 `pp1024` (`200 -> 192`, `8 -> 7`), `pp2048` (`400 -> 384`, `15 -> 14`),
+    and `pp4096` (`800 -> 768`, `29 -> 28`). -/
+theorem wave45_qkvg_gate16_piggyback_bounds_and_smem :
+    let smem_base := 87040
+    let smem_extra := 2 * 16 * 144 + 2 * (8 * 8 * 8 + 16 * 4 * 4 + 8 * 8)
+    let ceil_div := fun (a b : Nat) => (a + b - 1) / b
+    smem_extra = 6272 ∧ smem_base + smem_extra = 93312 ∧ smem_base + smem_extra ≤ 101376 ∧
+    (∀ wid : Nat, wid < 8 →
+      let gm := (wid / 2) * 32
+      let gn := (wid % 2) * 8
+      gm + 32 ≤ 128 ∧ gn + 8 ≤ 16) ∧
+    (25 * 8 = 200 ∧ 24 * 8 = 192 ∧ ceil_div 200 28 = 8 ∧ ceil_div 192 28 = 7) ∧
+    (25 * 16 = 400 ∧ 24 * 16 = 384 ∧ ceil_div 400 28 = 15 ∧ ceil_div 384 28 = 14) ∧
+    (25 * 32 = 800 ∧ 24 * 32 = 768 ∧ ceil_div 800 28 = 29 ∧ ceil_div 768 28 = 28) := by
+  refine ⟨by decide, by decide, by decide, ?_, by decide, by decide, by decide⟩
+  intro wid hwid
+  dsimp only
+  omega
+
 end Ult.Formal.PrefillTcQuants

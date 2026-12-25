@@ -1773,6 +1773,132 @@ ULT_TEST(prefill_tc_kquants_and_m8_argmax) {
         cudaFree(dx64_pad); cudaFree(dx64_aligned); cudaFree(dg64); cudaFree(du64);
         cudaFree(ds64); cudaFree(og64); cudaFree(ou64); cudaFree(ok64); cudaFree(ogt64);
         cudaFree(rg64); cudaFree(ru64);
+
+        /* 6. Wave 45 coverage: 128x128 SwiGLU half-split dual-A + QKVG dim_gate<=16 piggyback (aligned & unaligned). */
+        {
+            const int M128 = 517, K128 = 1024, I128 = 1024; /* gy=5, gx128=8 -> 40? Bump M128=517, I128=3072 -> gy=5,gx128=24 -> 120>=112! */
+            (void)M128; (void)K128; (void)I128;
+            const int Mw = 517, Kw = 1024, Iw = 3072, dq_w = 2048, dk_w = 512, dg_w = 16;
+            const int nb_kw = Kw / 256;
+            const int nq8_kw = Kw / 32;
+            const int nq8_iw = Iw / 32;
+            auto make_q4k_w = [&](int rows) {
+                std::vector<BlockQ4_K> hw(static_cast<size_t>(rows) * nb_kw);
+                for (auto& b : hw) {
+                    b.d = ult::f32_to_f16(dist_d(rng));
+                    b.dmin = ult::f32_to_f16(dist_d(rng));
+                    for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(dist_u8(rng));
+                    for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(dist_u8(rng));
+                }
+                return hw;
+            };
+            auto hwg = make_q4k_w(Iw), hwu = make_q4k_w(Iw);
+            auto hwq = make_q4k_w(dq_w), hwk = make_q4k_w(dk_w), hwg16 = make_q4k_w(dg_w);
+            std::vector<float> hxw(static_cast<size_t>(Mw) * Kw);
+            for (auto& v : hxw) v = dist_x(rng);
+            std::vector<BlockQ8_1> hxw_q8;
+            cpu_quantize_q8_1(hxw, hxw_q8, Mw, Kw);
+
+            BlockQ8_1 *dxw = nullptr, *dxw_pad = nullptr, *dout_sw = nullptr;
+            BlockQ4_K *dwg = nullptr, *dwu = nullptr, *dwq_w = nullptr, *dwk_w = nullptr, *dwg16_w = nullptr;
+            uint16_t *ogw = nullptr, *ouw = nullptr, *oqw = nullptr, *okw = nullptr, *ovw = nullptr, *og16w = nullptr;
+            uint16_t *rqw = nullptr, *rkw = nullptr, *rg16w = nullptr;
+            ULT_CHECK(cudaMalloc(&dxw, hxw_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dxw_pad, (hxw_q8.size() + 1) * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dout_sw, static_cast<size_t>(Mw) * nq8_iw * sizeof(BlockQ8_1)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dwg, hwg.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dwu, hwu.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dwq_w, hwq.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dwk_w, hwk.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&dwg16_w, hwg16.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&ogw, static_cast<size_t>(Mw) * Iw * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&ouw, static_cast<size_t>(Mw) * Iw * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&oqw, static_cast<size_t>(Mw) * dq_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&okw, static_cast<size_t>(Mw) * dk_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&ovw, static_cast<size_t>(Mw) * dk_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&og16w, static_cast<size_t>(Mw) * dg_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&rqw, static_cast<size_t>(Mw) * dq_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&rkw, static_cast<size_t>(Mw) * dk_w * 2) == cudaSuccess);
+            ULT_CHECK(cudaMalloc(&rg16w, static_cast<size_t>(Mw) * dg_w * 2) == cudaSuccess);
+
+            ULT_CHECK(cudaMemcpy(dxw, hxw_q8.data(), hxw_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dxw_pad + 1, hxw_q8.data(), hxw_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwg, hwg.data(), hwg.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwu, hwu.data(), hwu.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwq_w, hwq.data(), hwq.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwk_w, hwk.data(), hwk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            ULT_CHECK(cudaMemcpy(dwg16_w, hwg16.data(), hwg16.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+            (void)nq8_kw;
+
+            /* 6a. SwiGLU 128x128 aligned & unaligned (odd M=517 triggers partial tile + tail). */
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwg, ogw, Mw, Iw, Kw, nullptr));
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwu, ouw, Mw, Iw, Kw, nullptr));
+            for (int al = 0; al < 2; ++al) {
+                const BlockQ8_1* xin = (al == 0) ? dxw : (dxw_pad + 1);
+                ULT_CHECK_STATUS(ult_prefill_tc_q4k_swiglu_q8_1(xin, dwg, dwu, dout_sw, Mw, Iw, Kw, nullptr));
+                ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                std::vector<BlockQ8_1> h_sw(static_cast<size_t>(Mw) * nq8_iw);
+                std::vector<uint16_t> h_og(static_cast<size_t>(Mw) * Iw), h_ou(static_cast<size_t>(Mw) * Iw);
+                ULT_CHECK(cudaMemcpy(h_sw.data(), dout_sw, h_sw.size() * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(h_og.data(), ogw, h_og.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(h_ou.data(), ouw, h_ou.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                std::vector<float> f_sw(static_cast<size_t>(Mw) * Iw), f_rf(static_cast<size_t>(Mw) * Iw);
+                for (int m = 0; m < Mw; ++m) {
+                    for (int blk = 0; blk < nq8_iw; ++blk) {
+                        const BlockQ8_1& q = h_sw[static_cast<size_t>(m) * nq8_iw + blk];
+                        const float d = ult::f16_to_f32(q.d_f16);
+                        for (int l = 0; l < 32; ++l) {
+                            const size_t idx = static_cast<size_t>(m) * Iw + blk * 32 + l;
+                            f_sw[idx] = d * static_cast<float>(q.qs[l]);
+                            const float g = ult::bf16_to_f32(h_og[idx]);
+                            const float u = ult::bf16_to_f32(h_ou[idx]);
+                            f_rf[idx] = ult::bf16_to_f32(ult::f32_to_bf16((g / (1.0f + std::exp(-g))) * u));
+                        }
+                    }
+                }
+                const double c_sw = ult::test::compute_cosine_f32(f_sw.data(), f_rf.data(), static_cast<int>(f_rf.size()));
+                ULT_CHECK(c_sw >= 0.9999);
+            }
+
+            /* 6b. QKVG 128x128 dim_gate=16 piggyback (LFM3 shape, gy=5, tt128=24 -> 120 >= 112), aligned & unaligned + tail dim_gate=13. */
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwq_w, rqw, Mw, dq_w, Kw, nullptr));
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwk_w, rkw, Mw, dk_w, Kw, nullptr));
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwg16_w, rg16w, Mw, dg_w, Kw, nullptr));
+            for (int al = 0; al < 2; ++al) {
+                const BlockQ8_1* xin = (al == 0) ? dxw : (dxw_pad + 1);
+                ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(
+                    xin, dwq_w, dwk_w, dwk_w, dwg16_w, oqw, okw, ovw, og16w,
+                    Mw, dq_w, dk_w, dg_w, Kw, nullptr));
+                ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                auto chk_eq = [&](const uint16_t* a, const uint16_t* b, int n) {
+                    std::vector<uint16_t> ha(n), hb(n);
+                    ULT_CHECK(cudaMemcpy(ha.data(), a, static_cast<size_t>(n) * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    ULT_CHECK(cudaMemcpy(hb.data(), b, static_cast<size_t>(n) * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    ULT_CHECK(ha == hb);
+                };
+                chk_eq(oqw, rqw, Mw * dq_w);
+                chk_eq(okw, rkw, Mw * dk_w);
+                chk_eq(ovw, rkw, Mw * dk_w);
+                chk_eq(og16w, rg16w, Mw * dg_w);
+            }
+            /* Also check odd dim_gate=13 partial gate tile! */
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k(dxw, dwg16_w, rg16w, Mw, 13, Kw, nullptr));
+            ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(
+                dxw, dwq_w, dwk_w, nullptr, dwg16_w, oqw, okw, nullptr, og16w,
+                Mw, dq_w, dk_w, 13, Kw, nullptr));
+            ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            {
+                std::vector<uint16_t> ha(Mw * 13), hb(Mw * 13);
+                ULT_CHECK(cudaMemcpy(ha.data(), og16w, ha.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(cudaMemcpy(hb.data(), rg16w, hb.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+                ULT_CHECK(ha == hb);
+            }
+
+            cudaFree(dxw); cudaFree(dxw_pad); cudaFree(dout_sw);
+            cudaFree(dwg); cudaFree(dwu); cudaFree(dwq_w); cudaFree(dwk_w); cudaFree(dwg16_w);
+            cudaFree(ogw); cudaFree(ouw); cudaFree(oqw); cudaFree(okw); cudaFree(ovw); cudaFree(og16w);
+            cudaFree(rqw); cudaFree(rkw); cudaFree(rg16w);
+        }
     }
     std::printf("    [TC Q4_K / Q6_K_SoA / SwiGLU / QKV+Gate + M8 Argmax] ALL PASS\n");
 }
