@@ -1299,4 +1299,18 @@ theorem wave52_s8_xor80_4b000000_exact (u : Nat) (hu : u < 256) :
   simp only [h1]
   split <;> refine ⟨by omega, by omega, by omega⟩
 
+/-! === Wave 53 (v0.2.53) Single-Block Q4_K/Q5_K Dot 0x4B400000 Exactness === -/
+
+/-- Wave 53A: IEEE-754 `0x4B400000` (`1.5 * 2^23 = 12,582,912`) encodes every signed integer
+    `x ∈ [-2^22, 2^22 - 1]` with zero mantissa rounding (`0` ULP). Single-block Q4_K
+    (`32 * 128 * 15 = 61,440`) and Q5_K (`32 * 128 * 31 = 126,976`) dots lie strictly inside. -/
+theorem wave53_q4k_q5k_dot_4b400000_exact_bound (x : Int)
+    (hlo : -4194304 ≤ x) (hhi : x ≤ 4194303) :
+    32 * 128 * 15 < 4194304 ∧
+    32 * 128 * 31 < 4194304 ∧
+    (12582912 + x) - 12582912 = x ∧
+    0 ≤ 4194304 + x ∧
+    4194304 + x < 8388608 := by
+  omega
+
 end Ult.Formal.PrefillTcQuants

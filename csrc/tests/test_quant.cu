@@ -2548,6 +2548,17 @@ ULT_TEST(wave52_s8_xor80_4b000000_and_q4k_exact) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_o);
 }
 
+ULT_TEST(wave53_q4k_i32_4b400000_exact_bound) {
+    /* Exhaustive 0-ULP check of 0x4B400000 - 12582912.0f across [-131072, 131072]
+     * (covers all single-block Q4_K +-61,440 and Q5_K +-126,976 dots). */
+    for (int32_t x = -131072; x <= 131072; ++x) {
+        const uint32_t bits = 0x4B400000u + static_cast<uint32_t>(x);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        ULT_CHECK((f - 12582912.0f) == static_cast<float>(x));
+    }
+}
+
 #ifdef ULT_TEST_QUANT_MAIN
 int main() {
     return ult::test::run_all_tests();

@@ -360,6 +360,22 @@ __device__ __forceinline__ void q6k_soa_load_sc4_u2_shared(
     }
 }
 
+/* Wave 53A: Shared 0-ULP exact IEEE-754 magic conversions for Q4_K / Q5_K / W2_G128.
+ * - u8 in [0..255]: 0x4B000000 (2^23 = 8,388,608.0f) via byte_perm replaces XU I2F.
+ * - single-block dot |x| <= 2^22 (Q4_K <= 61,440, Q5_K <= 126,976, W2_G128 <= 12,288):
+ *   0x4B400000 (1.5 * 2^23 = 12,582,912.0f) replaces XU I2F. NEVER use on Q6_K sc0*d0! */
+__device__ __forceinline__ float q4k_u8_to_f32_shift(uint32_t pack, int shift_bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __uint_as_float(__byte_perm(pack, 0x4B000000u, 0x7650u + static_cast<uint32_t>(shift_bits >> 3))) - 8388608.0f;
+#else
+    return static_cast<float>((pack >> shift_bits) & 0xFFu);
+#endif
+}
+
+__device__ __forceinline__ float q4k_i32_to_f32_magic(int32_t x) {
+    return __uint_as_float(0x4B400000u + static_cast<uint32_t>(x)) - 12582912.0f;
+}
+
 /* =========================================================================
  * 2. Q4_K x Q8_1 exact block dot product (256 weights = 8 x BlockQ8_1)
  * ========================================================================= */
@@ -383,10 +399,10 @@ __device__ __forceinline__ float vecdot_q4_k_q8_1(
         const int shift0 = (c & 1) * 16;
         const int shift1 = shift0 + 8;
 
-        const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
-        const float sc1 = static_cast<float>((d_pack >> shift1) & 0xFFu);
-        const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
-        const float mn1 = static_cast<float>((m_pack >> shift1) & 0xFFu);
+        const float sc0 = q4k_u8_to_f32_shift(d_pack, shift0);
+        const float sc1 = q4k_u8_to_f32_shift(d_pack, shift1);
+        const float mn0 = q4k_u8_to_f32_shift(m_pack, shift0);
+        const float mn1 = q4k_u8_to_f32_shift(m_pack, shift1);
 
         const BlockQ8_1* bq0 = x_q8 + (2 * c + 0);
         const BlockQ8_1* bq1 = x_q8 + (2 * c + 1);
@@ -411,8 +427,8 @@ __device__ __forceinline__ float vecdot_q4_k_q8_1(
         const float dx1 = ult::f16_to_f32(bq1->d_f16);
         const float sx1 = ult::f16_to_f32(bq1->s_f16);
 
-        sum_d = fmaf(sc0 * dx0, static_cast<float>(dot0), sum_d);
-        sum_d = fmaf(sc1 * dx1, static_cast<float>(dot1), sum_d);
+        sum_d = fmaf(sc0 * dx0, q4k_i32_to_f32_magic(dot0), sum_d);
+        sum_d = fmaf(sc1 * dx1, q4k_i32_to_f32_magic(dot1), sum_d);
         sum_m = fmaf(mn0, sx0, sum_m);
         sum_m = fmaf(mn1, sx1, sum_m);
     }
@@ -443,10 +459,10 @@ __device__ __forceinline__ float vecdot_q5_k_q8_1(
         const int shift0 = (c & 1) * 16;
         const int shift1 = shift0 + 8;
 
-        const float sc0 = static_cast<float>((d_pack >> shift0) & 0xFFu);
-        const float sc1 = static_cast<float>((d_pack >> shift1) & 0xFFu);
-        const float mn0 = static_cast<float>((m_pack >> shift0) & 0xFFu);
-        const float mn1 = static_cast<float>((m_pack >> shift1) & 0xFFu);
+        const float sc0 = q4k_u8_to_f32_shift(d_pack, shift0);
+        const float sc1 = q4k_u8_to_f32_shift(d_pack, shift1);
+        const float mn0 = q4k_u8_to_f32_shift(m_pack, shift0);
+        const float mn1 = q4k_u8_to_f32_shift(m_pack, shift1);
 
         const BlockQ8_1* bq0 = x_q8 + (2 * c + 0);
         const BlockQ8_1* bq1 = x_q8 + (2 * c + 1);
@@ -475,8 +491,8 @@ __device__ __forceinline__ float vecdot_q5_k_q8_1(
         const float dx1 = ult::f16_to_f32(__ldg(&bq1->d_f16));
         const float sx1 = ult::f16_to_f32(__ldg(&bq1->s_f16));
 
-        sum_d = fmaf(sc0 * dx0, static_cast<float>(dot0), sum_d);
-        sum_d = fmaf(sc1 * dx1, static_cast<float>(dot1), sum_d);
+        sum_d = fmaf(sc0 * dx0, q4k_i32_to_f32_magic(dot0), sum_d);
+        sum_d = fmaf(sc1 * dx1, q4k_i32_to_f32_magic(dot1), sum_d);
         sum_m = fmaf(mn0, sx0, sum_m);
         sum_m = fmaf(mn1, sx1, sum_m);
     }
@@ -675,8 +691,8 @@ __device__ __forceinline__ float vecdot_w2_g64_pre(
     dot1 = dp4a(static_cast<int32_t>((v.w >> 6) & 0x03030303u), x1[7], dot1);
 
     const float neg_s3_pair = bq0.neg_s3 + bq1.neg_s3;
-    float res = dw * fmaf(bq0.d2, static_cast<float>(dot0),
-                          fmaf(bq1.d2, static_cast<float>(dot1), neg_s3_pair));
+    float res = dw * fmaf(bq0.d2, q4k_i32_to_f32_magic(dot0),
+                          fmaf(bq1.d2, q4k_i32_to_f32_magic(dot1), neg_s3_pair));
     if (mw != 0.0f) {
         res = fmaf(mw, -neg_s3_pair * (1.0f / 3.0f), res);
     }

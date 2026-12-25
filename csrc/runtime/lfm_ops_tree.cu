@@ -1966,8 +1966,13 @@ void gqa_tree_splitk_stage1_kernel(
                 if (t_ld >= 0 && t_ld < shared_end_max) {
                     const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
                     const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ku = ult::ptx::ldg_u2_cs(k_u2 + off);
+                    vu = ult::ptx::ldg_u2_cs(v_u2 + off);
+#else
                     ku = __ldg(k_u2 + off);
                     vu = __ldg(v_u2 + off);
+#endif
                 }
                 u_smem.ring.kx[r_row][col] = ku.x;
                 u_smem.ring.ky[r_row][col] = ku.y;
@@ -1979,8 +1984,13 @@ void gqa_tree_splitk_stage1_kernel(
                 if (t_ld >= 0 && t_ld < shared_end_max) {
                     const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
                     const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    k1 = ult::ptx::ldg_u32_cs(k_u1 + off);
+                    v1 = ult::ptx::ldg_u32_cs(v_u1 + off);
+#else
                     k1 = __ldg(k_u1 + off);
                     v1 = __ldg(v_u1 + off);
+#endif
                     if (col == 0) {
                         ks_u = __ldg(k_sc_head + ts);
                         vs_u = __ldg(v_sc_head + ts);
