@@ -343,3 +343,5 @@ import Formal
 #print axioms Ult.Formal.SpeculativeTreeCascade.mega_fusion_swa_ring_cur_pos_disjoint
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave38_q8kv_double_buf_disjoint_and_smem_fit
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave38_tcb_qkvg_smem_occupancy
+#print axioms Ult.Formal.PrefillTcQuants.wave40_q6k_s8_xor80_exact
+#print axioms Ult.Formal.PrefillTcQuants.wave40_snake_swizzle_row_involution
