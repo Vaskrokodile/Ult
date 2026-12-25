@@ -1977,14 +1977,19 @@ void gqa_tree_splitk_stage1_kernel(
         /* Path 2: SWA-Shifted Double-Buffered Bank-Free SMEM Ring (1x KV load across shifted windows!) */
         const int tok_off = tid / kU2Row;
         const int col     = tid & (kU2Row - 1);
+        constexpr ptrdiff_t kRingStep = static_cast<ptrdiff_t>(kParts) * kU2Row;
+        static_assert(kRingStep == 256, "Path 2 ring stride must equal 256");
+        ptrdiff_t ring_kv_off = static_cast<ptrdiff_t>(lo_min + tok_off) * kU2Row + col;
+        ptrdiff_t ring_sc_off = static_cast<ptrdiff_t>(lo_min + tok_off);
         auto load_ring_half = [&](int half, int t_ld_base) {
             const int r_row = half * kParts + tok_off;
             const int t_ld  = t_ld_base + tok_off;
             if constexpr (!Q8Kv) {
                 uint2 ku = make_uint2(0u, 0u), vu = make_uint2(0u, 0u);
                 if (t_ld >= 0 && t_ld < shared_end_max) {
-                    const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-                    const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+                    const ptrdiff_t off = kv_ring_mask
+                        ? (static_cast<ptrdiff_t>(t_ld & kv_ring_mask) * kU2Row + col)
+                        : ring_kv_off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     ku = ult::ptx::ldg_u2_cs(k_u2 + off);
                     vu = ult::ptx::ldg_u2_cs(v_u2 + off);
@@ -2001,8 +2006,12 @@ void gqa_tree_splitk_stage1_kernel(
                 uint32_t k1 = 0u, v1 = 0u;
                 uint16_t ks_u = 0u, vs_u = 0u;
                 if (t_ld >= 0 && t_ld < shared_end_max) {
-                    const int ts = kv_ring_mask ? (t_ld & kv_ring_mask) : t_ld;
-                    const size_t off = static_cast<size_t>(ts) * kU2Row + col;
+                    const ptrdiff_t ts = kv_ring_mask
+                        ? static_cast<ptrdiff_t>(t_ld & kv_ring_mask)
+                        : ring_sc_off;
+                    const ptrdiff_t off = kv_ring_mask
+                        ? (ts * kU2Row + col)
+                        : ring_kv_off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     k1 = ult::ptx::ldg_u32_cs(k_u1 + off);
                     v1 = ult::ptx::ldg_u32_cs(v_u1 + off);
@@ -2022,6 +2031,8 @@ void gqa_tree_splitk_stage1_kernel(
                     u_smem.q8_ring.vs[r_row] = vs_u;
                 }
             }
+            ring_kv_off += kRingStep;
+            ring_sc_off += kParts;
         };
         if (shared_end_max > lo_min) {
             load_ring_half(0, lo_min);

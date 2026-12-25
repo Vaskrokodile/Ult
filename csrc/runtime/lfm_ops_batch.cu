@@ -536,8 +536,16 @@ void fused_norm_res_rmsnorm_q8_1_batch_kernel(
                         rb0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
                         rb1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
                     }
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2)))));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1)))));
+                    const float f0 = rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2));
+                    const float f1 = rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t bv01 = ult::ptx::cvt_rn_bf16x2_f32(f0, f1);
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 & 0xFFFFu)));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 >> 16)));
+#else
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f0)));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f1)));
+#endif
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
