@@ -351,3 +351,5 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave42_tail_sk_rtx3060_256tiles_bounds
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave43_smallk_tile_cover_exact
 #print axioms Ult.Formal.SpeculativeTreeCascade.wave43_hoisted_q8_ptr_equiv
+#print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_kv_index
+#print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_smem_and_traffic

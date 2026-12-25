@@ -1062,4 +1062,58 @@ theorem wave42_tail_sk_rtx3060_256tiles_bounds :
     (27 * 128 * 128 * 4 ≤ 3 * 1024 * 1024) := by
   decide
 
+/-! === Wave 44 (v0.2.44) GQA-Paired Shared-KV FlashAttn TC (`kQHeads = 2, 4`) === -/
+
+/-- Wave 44A: When `kQHeads ∣ G` (`G = n_q / n_kv`), every sibling query head inside a
+    CTA (`qh_base + h` for `h < kQHeads`, `qh_base = qh_group * kQHeads`) maps to the
+    exact same KV head `qh_group * kQHeads / G`. -/
+theorem wave44_flash_gqa_paired_kv_index (G kQHeads qh_group h : Nat)
+    (hG : 0 < G) (hdvd : kQHeads ∣ G) (hh : h < kQHeads) :
+    (qh_group * kQHeads + h) / G = (qh_group * kQHeads) / G := by
+  rcases hdvd with ⟨m, hm⟩
+  have hG_eq : G = kQHeads * m := hm
+  have hm_pos : 0 < m := by
+    by_cases h0 : m = 0
+    · rw [h0, Nat.mul_zero] at hG_eq; omega
+    · omega
+  have hdiv : qh_group = m * (qh_group / m) + qh_group % m := (Nat.div_add_mod qh_group m).symm
+  have hmod : qh_group % m < m := Nat.mod_lt qh_group hm_pos
+  have hmul : qh_group * kQHeads = G * (qh_group / m) + (qh_group % m) * kQHeads := by
+    calc qh_group * kQHeads
+        = (m * (qh_group / m) + qh_group % m) * kQHeads := by rw [← hdiv]
+      _ = m * (qh_group / m) * kQHeads + (qh_group % m) * kQHeads := Nat.add_mul _ _ _
+      _ = G * (qh_group / m) + (qh_group % m) * kQHeads := by
+          rw [hG_eq]; congr 1
+          calc m * (qh_group / m) * kQHeads
+              = m * ((qh_group / m) * kQHeads) := Nat.mul_assoc _ _ _
+            _ = m * (kQHeads * (qh_group / m)) := by rw [Nat.mul_comm (qh_group / m) kQHeads]
+            _ = (kQHeads * m) * (qh_group / m) := by rw [← Nat.mul_assoc, Nat.mul_comm m kQHeads]
+  have hrem_lt : (qh_group % m) * kQHeads + h < G := by
+    have h1 : (qh_group % m + 1) * kQHeads ≤ m * kQHeads := Nat.mul_le_mul_right kQHeads hmod
+    rw [Nat.add_mul, Nat.one_mul] at h1
+    rw [hG_eq, Nat.mul_comm kQHeads m]
+    omega
+  have hrem0_lt : (qh_group % m) * kQHeads < G := by omega
+  have h_lhs : (qh_group * kQHeads + h) / G = qh_group / m := by
+    rw [hmul, Nat.add_assoc, Nat.add_comm (G * _), Nat.add_mul_div_left _ _ hG, Nat.div_eq_of_lt hrem_lt, Nat.zero_add]
+  have h_rhs : (qh_group * kQHeads) / G = qh_group / m := by
+    rw [hmul, Nat.add_comm (G * _), Nat.add_mul_div_left _ _ hG, Nat.div_eq_of_lt hrem0_lt, Nat.zero_add]
+  rw [h_lhs, h_rhs]
+
+/-- Wave 44B: GQA-grouped FlashAttn TC keeps `FlashTcSmemU` byte sizes unchanged
+    (`<= 49,408 B`, 2 CTAs/SM on `HD=128`, 3 CTAs/SM on `HD=64`), preserves `512` CTAs
+    at `M = 2048` (`(16/4) * (2048/16) = 512`), and shrinks per-CTA query height `64 -> 16`
+    on `HD=128 Q8Kv` for tighter causal-tail masking and `Q8Kv` L2 locality. -/
+theorem wave44_flash_gqa_paired_smem_and_traffic :
+    let smem_128_f16 := 2 * 64 * 128 * 2
+    let smem_128_q8  := 2 * 64 * 128 * 2 + 2 * 64 * 128 + 2 * 64 * 2
+    let smem_64_f16  := 2 * 64 * 72 * 2
+    let smem_64_q8   := 2 * 64 * 72 * 2 + 2 * 64 * 64 + 2 * 64 * 2
+    smem_128_f16 = 32768 ∧ smem_128_f16 * 2 ≤ 101376 ∧
+    smem_128_q8 = 49408 ∧ smem_128_q8 * 2 ≤ 101376 ∧
+    smem_64_f16 = 18432 ∧ smem_64_f16 * 3 ≤ 101376 ∧
+    smem_64_q8 = 26880 ∧ smem_64_q8 * 3 ≤ 101376 ∧
+    ((16 / 2) * (2048 / 32) = 512) ∧ ((16 / 4) * (2048 / 16) = 512) := by
+  decide
+
 end Ult.Formal.PrefillTcQuants
