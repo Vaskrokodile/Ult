@@ -2352,6 +2352,92 @@ ULT_TEST(wave48_lfm2_qkvg_pure_remainder_4way_sk_exact_and_stress) {
     cudaFree(d_sk_p); cudaFree(d_sk_f);
 }
 
+/* =========================================================================
+ * TEST: Wave 50B Balanced n_splits-Way Pure-Remainder SK + Tight Slot Pack
+ *   - LFM2 wo/conv_out M=4096 (N=1024, K=1024, R=4, ns=4, 12 slots)
+ *   - LFM2 conv_in     M=4096 (N=3072, K=1024, R=12, ns=2, 12 slots)
+ *   - LFM2 qkv_gate    M=4096 (R=8, ns=2, 8 slots)
+ *   + 100-launch consecutive flag self-reset stress.
+ * ========================================================================= */
+ULT_TEST(wave50_balanced_nsplits_rem_sk_exact_and_stress) {
+    constexpr int K = 1024, NB = K / 256, M = 4096;
+    std::mt19937 rng(50501u);
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dist_d(0.01f, 0.04f);
+    std::uniform_int_distribution<int> dist_u8(0, 255);
+    auto make_q4 = [&](int N) {
+        std::vector<BlockQ4_K> w(static_cast<size_t>(N) * NB);
+        for (auto& b : w) {
+            b.d = ult::f32_to_f16(dist_d(rng));
+            b.dmin = ult::f32_to_f16(dist_d(rng) * 0.5f);
+            for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(dist_u8(rng));
+            for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(dist_u8(rng));
+        }
+        return w;
+    };
+    std::vector<float> hx(static_cast<size_t>(M) * K);
+    for (auto& v : hx) v = dist_x(rng);
+    std::vector<BlockQ8_1> hx_q8;
+    cpu_quantize_q8_1(hx, hx_q8, M, K);
+    auto hwk = make_q4(3072);
+
+    BlockQ8_1* d_x = nullptr; BlockQ4_K* d_w = nullptr;
+    uint16_t *d_ref = nullptr, *d_sk = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    uint16_t *d_qr = nullptr, *d_kr = nullptr, *d_vr = nullptr;
+    float* d_sk_p = nullptr; uint32_t* d_sk_f = nullptr;
+    ULT_CHECK(cudaMalloc(&d_x, hx_q8.size() * sizeof(BlockQ8_1)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_w, hwk.size() * sizeof(BlockQ4_K)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_ref, static_cast<size_t>(M) * 3072 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_sk,  static_cast<size_t>(M) * 3072 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_q,   static_cast<size_t>(M) * 1024 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_k,   static_cast<size_t>(M) * 512 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_v,   static_cast<size_t>(M) * 512 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_qr,  static_cast<size_t>(M) * 1024 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_kr,  static_cast<size_t>(M) * 512 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_vr,  static_cast<size_t>(M) * 512 * 2) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_sk_p, 32u * 128u * 128u * sizeof(float)) == cudaSuccess);
+    ULT_CHECK(cudaMalloc(&d_sk_f, 32u * sizeof(uint32_t)) == cudaSuccess);
+    ULT_CHECK(cudaMemset(d_sk_f, 0, 32u * sizeof(uint32_t)) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_x, hx_q8.data(), hx_q8.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice) == cudaSuccess);
+    ULT_CHECK(cudaMemcpy(d_w, hwk.data(), hwk.size() * sizeof(BlockQ4_K), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    auto check_cos = [&](const uint16_t* da, const uint16_t* db, size_t n, const char* nm) {
+        std::vector<uint16_t> ha(n), hb(n);
+        ULT_CHECK(cudaMemcpy(ha.data(), da, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        ULT_CHECK(cudaMemcpy(hb.data(), db, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double va = ult::bf16_to_f32(ha[i]), vb = ult::bf16_to_f32(hb[i]);
+            dot += va * vb; na += va * va; nb += vb * vb;
+        }
+        const double cos = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+        std::printf("    [w50b %s] cos=%.7f\n", nm, cos);
+        ULT_CHECK(cos >= 0.99999);
+    };
+
+    for (int N : {1024, 3072}) {
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k(d_x, d_w, d_ref, M, N, K, nullptr));
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_sk(d_x, d_w, d_sk, d_sk_p, d_sk_f, 28, M, N, K, nullptr));
+        ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        check_cos(d_ref, d_sk, static_cast<size_t>(M) * N, N == 1024 ? "q4k_wo_m4096_ns4" : "q4k_convin_m4096_ns2");
+    }
+    for (int it = 0; it < 100; ++it) {
+        ULT_CHECK_STATUS(ult_prefill_tc_q4k_sk(d_x, d_w, d_sk, d_sk_p, d_sk_f, 28, M, 1024, K, nullptr));
+    }
+    ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate(d_x, d_w, d_w + 1024 * NB, d_w + 1536 * NB, nullptr, d_qr, d_kr, d_vr, nullptr, M, 1024, 512, 0, K, nullptr));
+    ULT_CHECK_STATUS(ult_prefill_tc_q4k_qkv_gate_sk(d_x, d_w, d_w + 1024 * NB, d_w + 1536 * NB, nullptr, d_q, d_k, d_v, nullptr, d_sk_p, d_sk_f, 28, M, 1024, 512, 0, K, nullptr));
+    ULT_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    check_cos(d_qr, d_q, static_cast<size_t>(M) * 1024, "qkvg_m4096_ns2_Q");
+    check_cos(d_vr, d_v, static_cast<size_t>(M) * 512,  "qkvg_m4096_ns2_V");
+    std::vector<uint32_t> hflags(32, 99u);
+    ULT_CHECK(cudaMemcpy(hflags.data(), d_sk_f, 32u * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int i = 0; i < 32; ++i) ULT_CHECK(hflags[i] == 0u);
+
+    cudaFree(d_x); cudaFree(d_w); cudaFree(d_ref); cudaFree(d_sk);
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_qr); cudaFree(d_kr); cudaFree(d_vr);
+    cudaFree(d_sk_p); cudaFree(d_sk_f);
+}
+
 #ifdef ULT_TEST_QUANT_MAIN
 int main() {
     return ult::test::run_all_tests();
