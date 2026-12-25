@@ -6098,3 +6098,71 @@ void run_wave38_exact_tests(int& pass, int& fail) {
     ok_pf = ok_pf && run_wave28_flash_q8_case(16, 4, 128, 768, 128, 512, 256, true,  512);
     check_op(ok_pf, "wave38_prefill_tc_512t_and_q8_flash_exact", pass, fail);
 }
+
+__global__ void wave40a_xor80_byteperm_test_kernel(int* out_diffs) {
+    int diffs = 0;
+    for (int s = -128; s <= 127; ++s) {
+        const float expected = static_cast<float>(s);
+        const uint32_t b = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(s)));
+        const uint32_t packed = b | (b << 8) | (b << 16) | (b << 24);
+        const uint32_t u_xor80 = packed ^ 0x80808080u;
+        for (int i = 0; i < 4; ++i) {
+            const float got = __uint_as_float(__byte_perm(u_xor80, 0x4B000000u, 0x7650u + static_cast<uint32_t>(i))) - 8388736.0f;
+            if (__float_as_uint(got) != __float_as_uint(expected)) ++diffs;
+        }
+    }
+    *out_diffs = diffs;
+}
+
+void run_wave40_exact_tests(int& pass, int& fail) {
+    /* 40A: Exhaustive GPU PTX __byte_perm + ^0x80808080 s8->f32 (256x4 = 1,024 checks) + Q6_K_SoA 128x128. */
+    int* d_diffs = nullptr;
+    int h_diffs = -1;
+    cudaMalloc(&d_diffs, sizeof(int));
+    wave40a_xor80_byteperm_test_kernel<<<1, 1>>>(d_diffs);
+    const cudaError_t ce = cudaDeviceSynchronize();
+    cudaMemcpy(&h_diffs, d_diffs, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaFree(d_diffs);
+    bool ok_a = (ce == cudaSuccess && h_diffs == 0);
+    if (!ok_a) std::fprintf(stderr, "  FAIL wave40a byte_perm diffs=%d ce=%d\n", h_diffs, static_cast<int>(ce));
+    ok_a = ok_a && run_wave17_tc_q6k_case(2048, 2048, 7680, false);
+    ok_a = ok_a && run_wave17_tc_q6k_case(2048, 1024, 2048, false);
+    ok_a = ok_a && run_wave17_tc_q6k_case( 137, 1024,  512, false);
+    ok_a = ok_a && run_wave17_tc_q6k_case( 137, 1024,  512, true);
+    check_op(ok_a, "wave40a_q6k_s8_xor80_byteperm_and_prefill_exact", pass, fail);
+
+    /* 40B: Exhaustive snake/zig-zag CTA swizzle bijection + Q4_K / SwiGLU / QKV+Gate 128x128. */
+    struct SwzCfg { int gx, gy, kswz; };
+    const SwzCfg cfgs[] = { {16, 16, 4}, {60, 16, 4}, {16, 16, 8}, {17, 13, 4}, {7, 5, 8}, {1, 8, 4}, {8, 1, 4} };
+    bool ok_b = true;
+    for (const auto& cfg : cfgs) {
+        std::vector<uint8_t> seen(static_cast<size_t>(cfg.gx) * static_cast<size_t>(cfg.gy), 0u);
+        for (int by_in = 0; by_in < cfg.gy && ok_b; ++by_in) {
+            for (int bx_in = 0; bx_in < cfg.gx && ok_b; ++bx_in) {
+                int out_bx = 0, out_by = 0;
+                if (cfg.gy <= 1 || cfg.gx <= cfg.kswz) {
+                    out_bx = bx_in; out_by = by_in;
+                } else {
+                    const int lin        = by_in * cfg.gx + bx_in;
+                    const int group_size = cfg.kswz * cfg.gy;
+                    const int gid        = lin / group_size;
+                    const int n0         = gid * cfg.kswz;
+                    const int gw         = std::min(cfg.kswz, cfg.gx - n0);
+                    const int in_g       = lin - gid * group_size;
+                    const int row_in_g   = in_g / gw;
+                    out_bx = n0 + (in_g - row_in_g * gw);
+                    out_by = (gid & 1) ? (cfg.gy - 1 - row_in_g) : row_in_g;
+                }
+                if (out_bx < 0 || out_bx >= cfg.gx || out_by < 0 || out_by >= cfg.gy) { ok_b = false; break; }
+                uint8_t& slot = seen[static_cast<size_t>(out_by) * static_cast<size_t>(cfg.gx) + static_cast<size_t>(out_bx)];
+                if (slot != 0u) { ok_b = false; break; }
+                slot = 1u;
+            }
+        }
+        for (uint8_t v : seen) if (v != 1u) { ok_b = false; break; }
+    }
+    ok_b = ok_b && run_wave17_tc_q4k_case(2048, 2048, 2048, false);
+    ok_b = ok_b && run_wave17_tc_swiglu_case(2048, 4608, 1024, false);
+    ok_b = ok_b && run_wave17_tc_qkv_gate_case(2048, 2048, 512, 16, 2048);
+    check_op(ok_b, "wave40b_snake_swizzle_bijection_and_prefill_exact", pass, fail);
+}

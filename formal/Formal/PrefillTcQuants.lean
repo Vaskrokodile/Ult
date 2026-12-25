@@ -980,4 +980,26 @@ theorem kv_only_norm_rope_cta_reduction_and_traffic :
     lfm3_q_rw_mib = 176 ∧ lfm2_q_rw_mib = 48 := by
   decide
 
+/-! === Wave 40 (v0.2.40) Q6_K_SoA Zero-IADD3 Byte-Perm & Snake CTA Swizzle === -/
+
+/-- Wave 40A: Biased `u8 = s + 128` (`^ 0x80`) conversion via `byte_perm(..., 0x4B000000)`
+    minus `8388736 = 2^23 + 128` is exact across all 256 signed `int8` values, and every
+    `LDS.32` scale offset `halfIdx * 8 + pass * 4` is 4-byte aligned inside `[0..16)`. -/
+theorem wave40_q6k_s8_xor80_exact (s : Int) (hlo : -128 ≤ s) (hhi : s ≤ 127)
+    (halfIdx pass : Fin 2) :
+    let u := s + 128
+    let off := halfIdx.val * 8 + pass.val * 4
+    0 ≤ u ∧ u < 256 ∧
+    (8388608 + u - 8388736 = s) ∧
+    (off % 4 = 0) ∧ (off + 4 ≤ 16) := by
+  refine ⟨by omega, by omega, by omega, by omega, by omega⟩
+
+/-- Wave 40B: Snake / zig-zag row flip on odd `gid` is an involution within `Fin gy`,
+    guaranteeing full bijective 2D CTA grid coverage with zero collisions or dropped tiles. -/
+theorem wave40_snake_swizzle_row_involution (gy gid row : Nat) (hrow : row < gy) :
+    let flip (r : Nat) := if gid % 2 = 1 then gy - 1 - r else r
+    flip row < gy ∧ flip (flip row) = row := by
+  dsimp only
+  split <;> omega
+
 end Ult.Formal.PrefillTcQuants

@@ -34,8 +34,9 @@ __device__ __forceinline__ void swizzle_cta_2d(int gx, int gy, int& out_bx, int&
     const int n0         = gid * kSwz;
     const int gw         = min(kSwz, gx - n0);
     const int in_g       = lin - gid * group_size;
-    out_by = in_g / gw;
-    out_bx = n0 + (in_g - out_by * gw);
+    const int row_in_g = in_g / gw;
+    out_bx = n0 + (in_g - row_in_g * gw);
+    out_by = (gid & 1) ? (gy - 1 - row_in_g) : row_in_g;
 }
 
 __device__ __forceinline__ void safe_mma_m16n8k32_s8(
@@ -2563,8 +2564,12 @@ __device__ __forceinline__ void compute_q6k_half_mma_reuse_m4_raw(
     constexpr int32_t kMagicI32 = 0x4B400000; /* 12582912.0f = 3 * 2^22 */
     constexpr float   kNegMagic = -12582912.0f;
     const int32_t c_magic[4] = {kMagicI32, kMagicI32, kMagicI32, kMagicI32};
-    auto s8_to_f32_m = [](int32_t s) -> float {
-        return __uint_as_float(0x4B400000u + static_cast<uint32_t>(s)) - 12582912.0f;
+    auto u8_to_s8_f32 = [](uint32_t u_xor80, int byte_idx) -> float {
+        /* u_xor80 bytes hold (int8_t(s) ^ 0x80) = (s + 128) in [0..255].
+         * __byte_perm(u, 0x4B000000u, 0x7650 + byte_idx) = 2^23 + (s + 128) = 8388736.0f + s.
+         * Subtracting 8388736.0f recovers s with 0-ULP exactness for all 256 int8 values.
+         * DO NOT fold -8388736.0f into fmaf with d0_c[nt] (that causes +/-0.75*d rounding error). */
+        return __uint_as_float(__byte_perm(u_xor80, 0x4B000000u, 0x7650u + static_cast<uint32_t>(byte_idx))) - 8388736.0f;
     };
 
     const int bo0     = tid_in_grp * 4;
@@ -2598,8 +2603,6 @@ __device__ __forceinline__ void compute_q6k_half_mma_reuse_m4_raw(
         const int ql_in0  = (ql_base + bo0) & 15;
         const int ql_ch1  = (ql_base + bo1) >> 4;
         const int ql_in1  = (ql_base + bo1) & 15;
-        const int sc_a0   = (HalfIdx * 4 + pair) * 2;
-        const int sc_b0   = (HalfIdx * 4 + pair + 2) * 2;
 
         uint32_t ql0_v[4], ql1_v[4];
 #pragma unroll
@@ -2635,10 +2638,13 @@ __device__ __forceinline__ void compute_q6k_half_mma_reuse_m4_raw(
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int c0 = warp_n * 32 + nt * 8 + tid_in_grp * 2;
-                const float wx = d0_c[nt] * s8_to_f32_m(sm_sc_cur[c0][sc_a0]);
-                const float wy = d1_c[nt] * s8_to_f32_m(sm_sc_cur[c0 + 1][sc_a0]);
-                const float wz = d0_c[nt] * s8_to_f32_m(sm_sc_cur[c0][sc_a0 + 1]);
-                const float ww = d1_c[nt] * s8_to_f32_m(sm_sc_cur[c0 + 1][sc_a0 + 1]);
+                const int sc_off_a = HalfIdx * 8;
+                const uint32_t u0 = (*reinterpret_cast<const uint32_t*>(&sm_sc_cur[c0][sc_off_a])) ^ 0x80808080u;
+                const uint32_t u1 = (*reinterpret_cast<const uint32_t*>(&sm_sc_cur[c0 + 1][sc_off_a])) ^ 0x80808080u;
+                const float wx = d0_c[nt] * u8_to_s8_f32(u0, pair * 2);
+                const float wy = d1_c[nt] * u8_to_s8_f32(u1, pair * 2);
+                const float wz = d0_c[nt] * u8_to_s8_f32(u0, pair * 2 + 1);
+                const float ww = d1_c[nt] * u8_to_s8_f32(u1, pair * 2 + 1);
                 const uint32_t fb0[1] = { (pair == 0)
                     ? ult::quant::q6_unpack_iadd3_sub32_i8x4<0, false>(ql0_v[nt], qh0_c[nt])
                     : ult::quant::q6_unpack_iadd3_sub32_i8x4<1, false>(ql0_v[nt], qh0_c[nt]) };
@@ -2690,10 +2696,13 @@ __device__ __forceinline__ void compute_q6k_half_mma_reuse_m4_raw(
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int c0 = warp_n * 32 + nt * 8 + tid_in_grp * 2;
-                const float wx = d0_c[nt] * s8_to_f32_m(sm_sc_cur[c0][sc_b0]);
-                const float wy = d1_c[nt] * s8_to_f32_m(sm_sc_cur[c0 + 1][sc_b0]);
-                const float wz = d0_c[nt] * s8_to_f32_m(sm_sc_cur[c0][sc_b0 + 1]);
-                const float ww = d1_c[nt] * s8_to_f32_m(sm_sc_cur[c0 + 1][sc_b0 + 1]);
+                const int sc_off_b = HalfIdx * 8 + 4;
+                const uint32_t u0 = (*reinterpret_cast<const uint32_t*>(&sm_sc_cur[c0][sc_off_b])) ^ 0x80808080u;
+                const uint32_t u1 = (*reinterpret_cast<const uint32_t*>(&sm_sc_cur[c0 + 1][sc_off_b])) ^ 0x80808080u;
+                const float wx = d0_c[nt] * u8_to_s8_f32(u0, pair * 2);
+                const float wy = d1_c[nt] * u8_to_s8_f32(u1, pair * 2);
+                const float wz = d0_c[nt] * u8_to_s8_f32(u0, pair * 2 + 1);
+                const float ww = d1_c[nt] * u8_to_s8_f32(u1, pair * 2 + 1);
                 const uint32_t fb0[1] = { (pair == 0)
                     ? ult::quant::q6_unpack_iadd3_sub32_i8x4<0, true>(ql0_v[nt], qh0_c[nt])
                     : ult::quant::q6_unpack_iadd3_sub32_i8x4<1, true>(ql0_v[nt], qh0_c[nt]) };
