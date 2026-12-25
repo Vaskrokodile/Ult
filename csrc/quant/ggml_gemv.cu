@@ -686,8 +686,8 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 8 : 6) void gemv_q4k_m4_smem
                 const float sc1 = ult::quant::q4k_u8_to_f32_shift(d_pack, (shift0 + 8));
                 const float mn0 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift0);
                 const float mn1 = ult::quant::q4k_u8_to_f32_shift(m_pack, (shift0 + 8));
-                const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
-                const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+                const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
+                const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
                 const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
                 const int32_t q0l_y = static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), q0h_y = static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu);
                 const int32_t q0l_z = static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), q0h_z = static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu);
@@ -757,8 +757,8 @@ __global__ __launch_bounds__(kGemvThreads, SmallK ? 8 : 6) void gemv_q4k_m4_smem
                 const float sc1 = ult::quant::q4k_u8_to_f32_shift(d_pack, (shift0 + 8));
                 const float mn0 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift0);
                 const float mn1 = ult::quant::q4k_u8_to_f32_shift(m_pack, (shift0 + 8));
-                const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
-                const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+                const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
+                const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
                 const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
                 const int32_t q0l_y = static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), q0h_y = static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu);
                 const int32_t q0l_z = static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), q0h_z = static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu);
@@ -845,8 +845,8 @@ __global__ __launch_bounds__(kGemvThreads, 4) void gemv_q4k_m4_ktiled_128t_kerne
         const float sc1 = ult::quant::q4k_u8_to_f32_shift(d_pack, shift1);
         const float mn0 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift0);
         const float mn1 = ult::quant::q4k_u8_to_f32_shift(m_pack, shift1);
-        const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
-        const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+        const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
+        const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
         const int32_t q0l_x = static_cast<int32_t>(v0.x & 0x0F0F0F0Fu), q0h_x = static_cast<int32_t>((v0.x >> 4) & 0x0F0F0F0Fu);
         const int32_t q0l_y = static_cast<int32_t>(v0.y & 0x0F0F0F0Fu), q0h_y = static_cast<int32_t>((v0.y >> 4) & 0x0F0F0F0Fu);
         const int32_t q0l_z = static_cast<int32_t>(v0.z & 0x0F0F0F0Fu), q0h_z = static_cast<int32_t>((v0.z >> 4) & 0x0F0F0F0Fu);

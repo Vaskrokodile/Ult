@@ -104,8 +104,8 @@ __device__ __forceinline__ float q4k_row_dot_int4_swiz(
             const float sc1 = ult::quant::q4k_u8_to_f32_shift(dp, (sh0 + 8));
             const float mn0 = ult::quant::q4k_u8_to_f32_shift(mp, sh0);
             const float mn1 = ult::quant::q4k_u8_to_f32_shift(mp, (sh0 + 8));
-            const uint4 v0 = ult::quant::ldg_u4_exact(blk->qs + c * 32);
-            const uint4 v1 = ult::quant::ldg_u4_exact(blk->qs + c * 32 + 16);
+            const uint4 v0 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32);
+            const uint4 v1 = ult::quant::ldg_u4_cs_exact(blk->qs + c * 32 + 16);
             const int ch = b >> 3;
             const int q0 = ((b & 7) << 3) + (2 * c + 0);
             const int q1 = q0 + 1;
@@ -188,9 +188,9 @@ __device__ __forceinline__ float q6k_soa_row_dot_int4_swiz(
         const int b_lane = lane >> 2, n = (lane >> 1) & 1, sub = lane & 1;
         const int bo = sub * 16;
         for (int b = b_lane; b < n_blocks; b += 8) {
-            const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + bo);
-            const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n * 64 + 32 + bo);
-            const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n * 32 + bo);
+            const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + bo);
+            const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n * 64 + 32 + bo);
+            const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n * 32 + bo);
             const int ch = b >> 3;
             const int qb = ((b & 7) << 3) + n * 4;
             const auto& sc_s = s_q8[ch];
@@ -2872,9 +2872,9 @@ __device__ __forceinline__ float q6k_soa_row_dot_l1_u2sc(
     const int8_t*   sc_row = reinterpret_cast<const int8_t*>(row_ptr + n_blocks * 192);
     const uint16_t* d_row  = reinterpret_cast<const uint16_t*>(row_ptr + n_blocks * 208);
     const int bo = sub * 16;
-    const uint4 ql0 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n_half * 64 + bo);
-    const uint4 ql1 = ult::quant::ldg_u4_exact(ql_row + b * 128 + n_half * 64 + 32 + bo);
-    const uint4 qh  = ult::quant::ldg_u4_exact(qh_row + b * 64 + n_half * 32 + bo);
+    const uint4 ql0 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n_half * 64 + bo);
+    const uint4 ql1 = ult::quant::ldg_u4_cs_exact(ql_row + b * 128 + n_half * 64 + 32 + bo);
+    const uint4 qh  = ult::quant::ldg_u4_cs_exact(qh_row + b * 64 + n_half * 32 + bo);
     const BlockQ8_1* bq = activations + (b << 3) + n_half * 4;
     const uint4 x0 = ult::quant::ldg_q8_half4(bq + 0, sub);
     const uint4 x1 = ult::quant::ldg_q8_half4(bq + 1, sub);
@@ -3164,10 +3164,10 @@ __device__ __forceinline__ void q4k_dual_row_dot_int4_swiz(
             const auto& sc_s = s_q8[ch];
             const BlockQ4_K* bg = wg_row + b;
             const BlockQ4_K* bu = wu_row + b;
-            const uint4 vg0 = ult::quant::ldg_u4_exact(bg->qs + c * 32);
-            const uint4 vg1 = ult::quant::ldg_u4_exact(bg->qs + c * 32 + 16);
-            const uint4 vu0 = ult::quant::ldg_u4_exact(bu->qs + c * 32);
-            const uint4 vu1 = ult::quant::ldg_u4_exact(bu->qs + c * 32 + 16);
+            const uint4 vg0 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32);
+            const uint4 vg1 = ult::quant::ldg_u4_cs_exact(bg->qs + c * 32 + 16);
+            const uint4 vu0 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32);
+            const uint4 vu1 = ult::quant::ldg_u4_cs_exact(bu->qs + c * 32 + 16);
             const uint4 x0a = sc_s.load_q4(q0, 0);
             const uint4 x1a = sc_s.load_q4(q1, 0);
             const uint4 x0b = sc_s.load_q4(q0, 1);
