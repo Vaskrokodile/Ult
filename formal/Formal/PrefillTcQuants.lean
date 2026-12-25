@@ -1313,4 +1313,46 @@ theorem wave53_q4k_q5k_dot_4b400000_exact_bound (x : Int)
     4194304 + x < 8388608 := by
   omega
 
+/-! === Wave 54 (v0.2.54) SwiGLU 128x128 Dual-Partial Stream-K Slot Packing === -/
+
+/-- Wave 54A: Under `2 * R * (ns - 1) ≤ 32`, packing each non-head split's `(gate, up)`
+    partial accumulators into consecutive slots `(2 * pair, 2 * pair + 1)` with
+    `pair = t_rel * (ns - 1) + (s - 1)` is:
+    1. Strictly bounded: `pair < 16`, `2 * pair < 32`, `2 * pair + 1 < 32`;
+    2. Gate/Up disjoint: `2 * pair ≠ 2 * pair' + 1` for all `(pair, pair')`;
+    3. Bijective across distinct `(t_rel, s)` pairs. -/
+theorem wave54_swiglu_dual_partial_slot_pack_bijective_and_bounds
+    (R ns t1 s1 t2 s2 : Nat)
+    (hns : 2 ≤ ns)
+    (hcap : 2 * R * (ns - 1) ≤ 32)
+    (ht1 : t1 < R) (hs1_lo : 1 ≤ s1) (hs1_hi : s1 < ns)
+    (ht2 : t2 < R) (hs2_lo : 1 ≤ s2) (hs2_hi : s2 < ns) :
+    let p1 := t1 * (ns - 1) + (s1 - 1)
+    let p2 := t2 * (ns - 1) + (s2 - 1)
+    p1 < 16 ∧
+    2 * p1 < 32 ∧
+    2 * p1 + 1 < 32 ∧
+    2 * p1 ≠ 2 * p2 + 1 ∧
+    (p1 = p2 → t1 = t2 ∧ s1 = s2) := by
+  have hm_pos : 0 < ns - 1 := by omega
+  have hp1_ub : t1 * (ns - 1) + (s1 - 1) < R * (ns - 1) := by
+    have h1 : t1 * (ns - 1) + (s1 - 1) < t1 * (ns - 1) + (ns - 1) := by omega
+    have h2 : t1 * (ns - 1) + (ns - 1) = (t1 + 1) * (ns - 1) := by
+      rw [Nat.add_mul, Nat.one_mul]
+    have h3 : (t1 + 1) * (ns - 1) ≤ R * (ns - 1) := Nat.mul_le_mul_right (ns - 1) ht1
+    omega
+  have hr_ub : R * (ns - 1) ≤ 16 := by
+    have hcomm : 2 * (R * (ns - 1)) = 2 * R * (ns - 1) := (Nat.mul_assoc 2 R (ns - 1)).symm
+    omega
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  intro heq
+  have hd1 : (t1 * (ns - 1) + (s1 - 1)) / (ns - 1) = t1 := by
+    rw [Nat.mul_comm, Nat.mul_add_div hm_pos, Nat.div_eq_of_lt (by omega : s1 - 1 < ns - 1), Nat.add_zero]
+  have hd2 : (t2 * (ns - 1) + (s2 - 1)) / (ns - 1) = t2 := by
+    rw [Nat.mul_comm, Nat.mul_add_div hm_pos, Nat.div_eq_of_lt (by omega : s2 - 1 < ns - 1), Nat.add_zero]
+  have ht_eq : t1 = t2 := by
+    rw [← hd1, heq, hd2]
+  subst ht_eq
+  omega
+
 end Ult.Formal.PrefillTcQuants
