@@ -6667,3 +6667,19 @@ void run_wave46_exact_tests(int& pass, int& fail) {
     ok_fa = ok_fa && run_wave46_flash_hd64_q8_gqa2_case(1037, 0, 256, true, true);
     check_op(ok_fa, "wave46_flash_tc_hd64_gqa_loop2_exact", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 47 (v0.2.47): Fused M<=8 LM-Head Stage 2 (47A/47B reverted per A/B)
+ * ========================================================================= */
+void run_wave47_exact_tests(int& pass, int& fail) {
+    bool ok_lm = true;
+    for (int K : {1024, 2048}) {
+        for (int M : {1, 2, 4, 5, 7, 8}) {
+            ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, K, M, false);
+        }
+    }
+    ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 2048, 4, true);
+    ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 2048, 8, true);
+    ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 1024, 8, true);
+    check_op(ok_lm, "wave47_lm_head_m4_m8_fused_exact_and_100launch_stress", pass, fail);
+}

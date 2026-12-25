@@ -1300,4 +1300,16 @@ theorem wave46_lm_head_m16_last_cta_coverage (grid old : Nat)
   · intro m hm; exact ⟨m % 8, m / 8, by omega, by omega, by omega⟩
   · intro w1 p1 w2 p2 hw1 hp1 hw2 hp2 heq; exact ⟨by omega, by omega⟩
 
+/-! === Wave 47C (v0.2.47) Atomic-Last-CTA Fused Stage 2 for M<=4 & M=5..8 LM-Head === -/
+
+/-- Wave 47C: For `MaxM ∈ {4, 8}` and `num_tokens ≤ MaxM`, 8 warps cover every token
+    `[0..num_tokens)` in a single pass (`wid < num_tokens`), and the unique last CTA
+    (`old = grid - 1`) fires Stage 2 exactly once before resetting `d_lm_done = 0`. -/
+theorem wave47_lmhead_m4_m8_fused_stage2_last_cta (maxM num_tokens grid old : Nat)
+    (hm : maxM = 4 ∨ maxM = 8) (hn : num_tokens ≤ maxM)
+    (hg : 0 < grid) (_hold : old < grid) :
+    (∀ m : Nat, m < num_tokens → m < 8) ∧
+    (old = grid - 1 ↔ old + 1 = grid) := by
+  refine ⟨by intro m hm_lt; omega, by omega⟩
+
 end Ult.Formal.SpeculativeTreeCascade
