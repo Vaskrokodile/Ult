@@ -1,0 +1,919 @@
+{
+  "wave": 56,
+  "version": "v0.2.56",
+  "date": "2026-12-25",
+  "gpu": "NVIDIA GeForce RTX 3060 (12 GiB, sm_86, 28 SMs, 3 MiB L2)",
+  "cuobjdump": {
+    "passed": 459,
+    "total": 459,
+    "spills": 0,
+    "stack_0": true,
+    "local_0": true,
+    "fast_math": false,
+    "per_binary": {
+      "ult_kernels.dll": {
+        "kernels": 131,
+        "spills": 0
+      },
+      "ult_run.exe": {
+        "kernels": 162,
+        "spills": 0
+      },
+      "ult_serve.exe": {
+        "kernels": 162,
+        "spills": 0
+      },
+      "ult_hot_sm86.cubin": {
+        "kernels": 4,
+        "spills": 0
+      }
+    },
+    "new_or_touched_regs": {
+      "hd128_f16_kqheads2_tag17": {
+        "reg": 234,
+        "stack": 0,
+        "local": 0
+      },
+      "q6k_soa_128x128_dp_tag21": {
+        "reg": 255,
+        "stack": 0,
+        "local": 0
+      },
+      "q6k_soa_128x128_dp_tag22": {
+        "reg": 254,
+        "stack": 0,
+        "local": 0
+      },
+      "q6k_soa_128x128_sk_tag27": {
+        "reg": 255,
+        "stack": 0,
+        "local": 0
+      }
+    }
+  },
+  "lean": {
+    "version": "4.34.1",
+    "modules": 14,
+    "theorems": 353,
+    "sorry": 0,
+    "warnings": 0,
+    "custom_axioms": 0,
+    "elapsed_s": 23.18
+  },
+  "tests": {
+    "ult_tests": "33/33 PASS",
+    "ult_runtime_tests": "133/133 PASS",
+    "ult_server_tests": "21/21 PASS",
+    "pytest": "32/32 PASS",
+    "cargo_test": "10/10 PASS",
+    "total": "229/229 PASS"
+  },
+  "features": {
+    "56A": "Fixed choose_pure_rem_splits (csrc/quant/prefill_tc_kquants.cu) to select the smallest n_splits tying min ceil(nb_k256/ns) within R*(ns-1)<=32 (trims (R=4,nbK=8): 7->4 = -50% merge traffic & spin-waits: 1.5 MiB -> 768 KiB; (R=8,nbK=4): 3->2). 0 new tags, 0 reg/SMEM delta, 0-ULP.",
+    "56B": "Added HD=128 F16 FlashAttn TC kQHeads=2 (csrc/runtime/lfm_ops_prefill.cu, free tag 17, REG:234 STACK:0) when M>128 && ((n_q/n_kv)%2)==0 && (n_q%2)==0, mirroring W50D Q8Kv tag 9.",
+    "56C": "Decoupled Q6_K_SoA 128x128 sm_d scalar __ldg latency from compute<0> on non-SK DP tag 21 (REG:255 STACK:0). Reverted 56C inside sk_kernel tag 27 after it spilled STACK:8.",
+    "56D": "Converted ShortConv vec4 bcx loads (12 MiB on LFM2 pp2048) to ult::ptx::ldg_u2_cs in lfm_ops_prefill.cu + surgical Loop 1A/1B kv_ring_mask!=0 / prefix loads (lines 1859, 1870-1871, 1899-1903) to ldg_u2_cs/ldg_u32_cs in lfm_ops_tree.cu."
+  },
+  "reverted_ablations": {
+    "56C_q6k_soa_sk_tag27_reverted": "Hoisting uint16_t d_nxt across compute<0> inside prefill_tc_q6k_soa_128x128_sk_kernel<true> (tag 27) caused REG:255 STACK:8. Reverted inside tag 27 only; kept on non-SK DP tag 21 (1.0205x 5/5)."
+  },
+  "isolated_ab": {
+    "56A_56C_vs_w55_5pair_0x38": {
+      "q4k_r4_k2048_704t": {
+        "w55_us": 1229.5372,
+        "w56_us": 1220.9767,
+        "speedup": 1.007,
+        "pair_wins": 4
+      },
+      "q4k_r8_k1024_288t": {
+        "w55_us": 293.1917,
+        "w56_us": 291.7786,
+        "speedup": 1.0048,
+        "pair_wins": 3
+      },
+      "q6k_dp_m1024_k7680": {
+        "w55_us": 1223.5571,
+        "w56_us": 1199.0016,
+        "speedup": 1.0205,
+        "pair_wins": 5
+      },
+      "q6k_sk_lfm2_m4096": {
+        "w55_us": 1360.8551,
+        "w56_us": 1359.2327,
+        "speedup": 1.0012,
+        "pair_wins": 4
+      },
+      "q6k_sk_lfm3_m2048": {
+        "w55_us": 2223.4932,
+        "w56_us": 2231.2141,
+        "speedup": 0.9965,
+        "pair_wins": 2
+      },
+      "q6k_sk_lfm3_m4096": {
+        "w55_us": 4438.7124,
+        "w56_us": 4457.1445,
+        "speedup": 0.9959,
+        "pair_wins": 1
+      }
+    }
+  },
+  "live_ab_vs_w55_3pair": {
+    "smi_start": "2 %, 1777 MHz, 43, 1991 MiB",
+    "prefill_ab": {
+      "lfm2_pp512_f16": {
+        "ms_w52": 10.88,
+        "ms_w54": 10.8,
+        "tps_w52": 47068.77,
+        "tps_w54": 47405.21,
+        "speedup": 1.0071,
+        "cos_w54": [
+          0.998544,
+          0.998544,
+          0.998544
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "81 %, 1920 MHz, 50, 1991 MiB",
+          "79 %, 1935 MHz, 52, 1992 MiB",
+          "80 %, 1935 MHz, 52, 1992 MiB"
+        ],
+        "smi_w54": [
+          "80 %, 1935 MHz, 51, 1991 MiB",
+          "80 %, 1935 MHz, 51, 1991 MiB",
+          "79 %, 1935 MHz, 53, 1992 MiB"
+        ]
+      },
+      "lfm2_pp2048_f16": {
+        "ms_w52": 38.0,
+        "ms_w54": 37.7,
+        "tps_w52": 53899.13,
+        "tps_w54": 54327.64,
+        "speedup": 1.008,
+        "cos_w54": [
+          0.999023,
+          0.999023,
+          0.999023
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "46 %, 1927 MHz, 57, 1992 MiB",
+          "84 %, 1920 MHz, 57, 2000 MiB",
+          "89 %, 1897 MHz, 61, 1991 MiB"
+        ],
+        "smi_w54": [
+          "85 %, 1942 MHz, 55, 1991 MiB",
+          "85 %, 1935 MHz, 56, 1991 MiB",
+          "94 %, 1890 MHz, 61, 1991 MiB"
+        ]
+      },
+      "lfm2_pp2048_q8_0": {
+        "ms_w52": 38.27,
+        "ms_w54": 37.93,
+        "tps_w52": 53520.94,
+        "tps_w54": 53987.23,
+        "speedup": 1.0087,
+        "cos_w54": [
+          0.999157,
+          0.999157,
+          0.999157
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "84 %, 1927 MHz, 59, 1991 MiB",
+          "83 %, 1912 MHz, 61, 1991 MiB",
+          "84 %, 1912 MHz, 62, 1991 MiB"
+        ],
+        "smi_w54": [
+          "84 %, 1927 MHz, 60, 1991 MiB",
+          "90 %, 1897 MHz, 64, 1991 MiB",
+          "84 %, 1912 MHz, 62, 2000 MiB"
+        ]
+      },
+      "lfm3_pp512_f16": {
+        "ms_w52": 48.24,
+        "ms_w54": 48.14,
+        "tps_w52": 10614.28,
+        "tps_w54": 10636.31,
+        "speedup": 1.0021,
+        "cos_w54": [
+          0.99931,
+          0.99931,
+          0.99931
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "96 %, 1860 MHz, 67, 1991 MiB",
+          "96 %, 1837 MHz, 68, 1991 MiB",
+          "94 %, 1845 MHz, 68, 1991 MiB"
+        ],
+        "smi_w54": [
+          "98 %, 1912 MHz, 67, 1991 MiB",
+          "87 %, 1912 MHz, 63, 1991 MiB",
+          "96 %, 1905 MHz, 67, 1991 MiB"
+        ]
+      },
+      "lfm3_pp2048_f16": {
+        "ms_w52": 173.81,
+        "ms_w54": 173.29,
+        "tps_w52": 11782.8,
+        "tps_w54": 11818.36,
+        "speedup": 1.003,
+        "cos_w54": [
+          0.999768,
+          0.999768,
+          0.999768
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "100 %, 1837 MHz, 69, 1991 MiB",
+          "100 %, 1837 MHz, 69, 1991 MiB",
+          "100 %, 1837 MHz, 69, 1991 MiB"
+        ],
+        "smi_w54": [
+          "100 %, 1837 MHz, 69, 1991 MiB",
+          "100 %, 1837 MHz, 69, 2000 MiB",
+          "100 %, 1845 MHz, 70, 1991 MiB"
+        ]
+      },
+      "lfm3_pp2048_q8_0": {
+        "ms_w52": 173.69,
+        "ms_w54": 173.65,
+        "tps_w52": 11791.45,
+        "tps_w54": 11793.8,
+        "speedup": 1.0002,
+        "cos_w54": [
+          0.999721,
+          0.999721,
+          0.999721
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "99 %, 1845 MHz, 69, 1991 MiB",
+          "100 %, 1845 MHz, 70, 1991 MiB",
+          "100 %, 1845 MHz, 69, 1991 MiB"
+        ],
+        "smi_w54": [
+          "100 %, 1845 MHz, 70, 1991 MiB",
+          "2 %, 1905 MHz, 62, 1991 MiB",
+          "29 %, 1905 MHz, 70, 1991 MiB"
+        ]
+      },
+      "lfm3_pp4096_f16": {
+        "ms_w52": 354.52,
+        "ms_w54": 355.0,
+        "tps_w52": 11553.49,
+        "tps_w54": 11537.93,
+        "speedup": 0.9987,
+        "cos_w54": [
+          0.999736,
+          0.999736,
+          0.999736
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "100 %, 1845 MHz, 70, 1991 MiB",
+          "6 %, 1905 MHz, 63, 1996 MiB",
+          "100 %, 1852 MHz, 71, 1991 MiB"
+        ],
+        "smi_w54": [
+          "2 %, 1905 MHz, 64, 1991 MiB",
+          "100 %, 1852 MHz, 71, 1991 MiB",
+          "100 %, 1845 MHz, 70, 1991 MiB"
+        ]
+      },
+      "lfm3_pp4096_q8_0": {
+        "ms_w52": 356.64,
+        "ms_w54": 356.49,
+        "tps_w52": 11484.98,
+        "tps_w54": 11489.73,
+        "speedup": 1.0004,
+        "cos_w54": [
+          0.999782,
+          0.999782,
+          0.999782
+        ],
+        "match_w54": [
+          "EXACT",
+          "EXACT",
+          "EXACT"
+        ],
+        "smi_w52": [
+          "100 %, 1890 MHz, 70, 1991 MiB",
+          "2 %, 1905 MHz, 63, 1991 MiB",
+          "100 %, 1852 MHz, 70, 1991 MiB"
+        ],
+        "smi_w54": [
+          "100 %, 1845 MHz, 70, 1991 MiB",
+          "100 %, 1867 MHz, 70, 1991 MiB",
+          "2 %, 1905 MHz, 66, 1991 MiB"
+        ]
+      }
+    },
+    "prefill_median_speedup": 1.0025,
+    "prefill_exact_count": 8,
+    "parity_pass": 12,
+    "parity": [
+      {
+        "model": "LFM2",
+        "ctx": 0,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM2",
+        "ctx": 0,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM2",
+        "ctx": 4096,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM2",
+        "ctx": 4096,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM2",
+        "ctx": 16384,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM2",
+        "ctx": 16384,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 0,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 0,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 4096,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 4096,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 16384,
+        "kv": "f16",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      },
+      {
+        "model": "LFM3",
+        "ctx": 16384,
+        "kv": "q8_0",
+        "ok": true,
+        "detail": "PARITY CHECK: EXACT MATCH (128/128 tokens bit-for-bit identical: sync-step == zero-sync chained)"
+      }
+    ],
+    "pulse_ab": {
+      "lfm2_ctx0_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 949.32,
+            "b1_w54": 975.95,
+            "b1_ratio": 1.0281,
+            "pulse_w52": 1576.84,
+            "pulse_w54": 1581.45,
+            "pulse_ratio": 1.0029,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 991.63,
+            "b1_w54": 959.33,
+            "b1_ratio": 0.9674,
+            "pulse_w52": 1881.62,
+            "pulse_w54": 1824.17,
+            "pulse_ratio": 0.9695,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 884.53,
+            "b1_w54": 876.3,
+            "b1_ratio": 0.9907,
+            "pulse_w52": 2083.81,
+            "pulse_w54": 2094.22,
+            "pulse_ratio": 1.005,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 848.14,
+            "b1_w54": 874.04,
+            "b1_ratio": 1.0305,
+            "pulse_w52": 927.31,
+            "pulse_w54": 922.39,
+            "pulse_ratio": 0.9947,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 966.79,
+            "b1_w54": 996.62,
+            "b1_ratio": 1.0309,
+            "pulse_w52": 1824.9,
+            "pulse_w54": 1848.6,
+            "pulse_ratio": 1.013,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "91 %, 1905 MHz, 66, 2070 MiB",
+          "92 %, 1920 MHz, 65, 2073 MiB",
+          "90 %, 1920 MHz, 65, 2067 MiB"
+        ],
+        "smi_w54": [
+          "94 %, 1905 MHz, 65, 2070 MiB",
+          "99 %, 1905 MHz, 65, 2079 MiB",
+          "98 %, 1920 MHz, 65, 2064 MiB"
+        ]
+      },
+      "lfm2_ctx0_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 944.88,
+            "b1_w54": 965.83,
+            "b1_ratio": 1.0222,
+            "pulse_w52": 1863.19,
+            "pulse_w54": 1967.59,
+            "pulse_ratio": 1.056,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 986.03,
+            "b1_w54": 983.86,
+            "b1_ratio": 0.9978,
+            "pulse_w52": 1908.15,
+            "pulse_w54": 1866.28,
+            "pulse_ratio": 0.9781,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 995.42,
+            "b1_w54": 986.82,
+            "b1_ratio": 0.9914,
+            "pulse_w52": 2112.86,
+            "pulse_w54": 1845.06,
+            "pulse_ratio": 0.8733,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 965.91,
+            "b1_w54": 996.12,
+            "b1_ratio": 1.0313,
+            "pulse_w52": 924.66,
+            "pulse_w54": 893.46,
+            "pulse_ratio": 0.9663,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 1007.62,
+            "b1_w54": 986.7,
+            "b1_ratio": 0.9792,
+            "pulse_w52": 1722.84,
+            "pulse_w54": 1744.03,
+            "pulse_ratio": 1.0123,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "78 %, 1920 MHz, 64, 2069 MiB",
+          "2 %, 1920 MHz, 60, 2072 MiB",
+          "91 %, 1920 MHz, 63, 2166 MiB"
+        ],
+        "smi_w54": [
+          "92 %, 1920 MHz, 64, 2066 MiB",
+          "95 %, 1920 MHz, 64, 2064 MiB",
+          "90 %, 1920 MHz, 63, 2229 MiB"
+        ]
+      },
+      "lfm2_ctx16384_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 654.42,
+            "b1_w54": 639.49,
+            "b1_ratio": 0.9772,
+            "pulse_w52": 866.43,
+            "pulse_w54": 869.09,
+            "pulse_ratio": 1.0031,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 641.86,
+            "b1_w54": 633.72,
+            "b1_ratio": 0.9873,
+            "pulse_w52": 571.23,
+            "pulse_w54": 579.12,
+            "pulse_ratio": 1.0138,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 667.61,
+            "b1_w54": 658.11,
+            "b1_ratio": 0.9858,
+            "pulse_w52": 1309.83,
+            "pulse_w54": 1318.49,
+            "pulse_ratio": 1.0066,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 641.69,
+            "b1_w54": 664.82,
+            "b1_ratio": 1.036,
+            "pulse_w52": 595.61,
+            "pulse_w54": 572.05,
+            "pulse_ratio": 0.9604,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 652.15,
+            "b1_w54": 642.08,
+            "b1_ratio": 0.9846,
+            "pulse_w52": 1147.91,
+            "pulse_w54": 1180.98,
+            "pulse_ratio": 1.0288,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "95 %, 1905 MHz, 67, 2141 MiB",
+          "93 %, 1905 MHz, 68, 2097 MiB",
+          "100 %, 1905 MHz, 69, 2101 MiB"
+        ],
+        "smi_w54": [
+          "95 %, 1905 MHz, 66, 2114 MiB",
+          "100 %, 1905 MHz, 68, 2098 MiB",
+          "100 %, 1905 MHz, 69, 2082 MiB"
+        ]
+      },
+      "lfm3_ctx0_f16": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 248.77,
+            "b1_w54": 245.63,
+            "b1_ratio": 0.9874,
+            "pulse_w52": 1056.73,
+            "pulse_w54": 1059.22,
+            "pulse_ratio": 1.0024,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 244.32,
+            "b1_w54": 243.39,
+            "b1_ratio": 0.9962,
+            "pulse_w52": 745.39,
+            "pulse_w54": 748.21,
+            "pulse_ratio": 1.0038,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 248.53,
+            "b1_w54": 250.21,
+            "b1_ratio": 1.0068,
+            "pulse_w52": 513.12,
+            "pulse_w54": 512.26,
+            "pulse_ratio": 0.9983,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 249.1,
+            "b1_w54": 248.2,
+            "b1_ratio": 0.9964,
+            "pulse_w52": 1261.16,
+            "pulse_w54": 1266.42,
+            "pulse_ratio": 1.0042,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 240.09,
+            "b1_w54": 245.11,
+            "b1_ratio": 1.0209,
+            "pulse_w52": 1336.68,
+            "pulse_w54": 1329.03,
+            "pulse_ratio": 0.9943,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "96 %, 1882 MHz, 69, 2078 MiB",
+          "3 %, 1905 MHz, 61, 2078 MiB",
+          "97 %, 1905 MHz, 68, 2096 MiB"
+        ],
+        "smi_w54": [
+          "69 %, 1905 MHz, 63, 2078 MiB",
+          "27 %, 1905 MHz, 62, 2078 MiB",
+          "97 %, 1905 MHz, 68, 2101 MiB"
+        ]
+      },
+      "lfm3_ctx0_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 251.02,
+            "b1_w54": 239.39,
+            "b1_ratio": 0.9537,
+            "pulse_w52": 1073.92,
+            "pulse_w54": 1124.09,
+            "pulse_ratio": 1.0467,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 252.38,
+            "b1_w54": 246.96,
+            "b1_ratio": 0.9785,
+            "pulse_w52": 821.21,
+            "pulse_w54": 883.32,
+            "pulse_ratio": 1.0756,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 245.81,
+            "b1_w54": 249.74,
+            "b1_ratio": 1.016,
+            "pulse_w52": 500.79,
+            "pulse_w54": 491.63,
+            "pulse_ratio": 0.9817,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 248.46,
+            "b1_w54": 241.73,
+            "b1_ratio": 0.9729,
+            "pulse_w52": 284.09,
+            "pulse_w54": 284.19,
+            "pulse_ratio": 1.0004,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 238.89,
+            "b1_w54": 251.78,
+            "b1_ratio": 1.054,
+            "pulse_w52": 1289.11,
+            "pulse_w54": 1244.42,
+            "pulse_ratio": 0.9653,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "97 %, 1905 MHz, 67, 2084 MiB",
+          "48 %, 1905 MHz, 67, 2084 MiB",
+          "5 %, 1905 MHz, 63, 2089 MiB"
+        ],
+        "smi_w54": [
+          "96 %, 1905 MHz, 67, 2084 MiB",
+          "96 %, 1905 MHz, 67, 2084 MiB",
+          "3 %, 1905 MHz, 62, 2084 MiB"
+        ]
+      },
+      "lfm3_ctx16384_q8_0": {
+        "cases": {
+          "code_edit": {
+            "b1_w52": 215.98,
+            "b1_w54": 215.77,
+            "b1_ratio": 0.999,
+            "pulse_w52": 493.8,
+            "pulse_w54": 483.72,
+            "pulse_ratio": 0.9796,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "json_repeat": {
+            "b1_w52": 225.3,
+            "b1_w54": 215.22,
+            "b1_ratio": 0.9553,
+            "pulse_w52": 645.79,
+            "pulse_w54": 643.73,
+            "pulse_ratio": 0.9968,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "multi_branch_code": {
+            "b1_w52": 221.73,
+            "b1_w54": 224.94,
+            "b1_ratio": 1.0145,
+            "pulse_w52": 407.25,
+            "pulse_w54": 406.65,
+            "pulse_ratio": 0.9985,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "open_prose": {
+            "b1_w52": 217.26,
+            "b1_w54": 218.26,
+            "b1_ratio": 1.0046,
+            "pulse_w52": 221.24,
+            "pulse_w54": 214.45,
+            "pulse_ratio": 0.9693,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          },
+          "rag_copy": {
+            "b1_w52": 224.21,
+            "b1_w54": 227.19,
+            "b1_ratio": 1.0133,
+            "pulse_w52": 472.16,
+            "pulse_w54": 490.93,
+            "pulse_ratio": 1.0398,
+            "match_w54": [
+              "EXACT",
+              "EXACT",
+              "EXACT"
+            ]
+          }
+        },
+        "smi_w52": [
+          "96 %, 1897 MHz, 70, 2089 MiB",
+          "3 %, 1897 MHz, 66, 2087 MiB",
+          "96 %, 1897 MHz, 70, 2086 MiB"
+        ],
+        "smi_w54": [
+          "97 %, 1897 MHz, 69, 2086 MiB",
+          "77 %, 1897 MHz, 66, 2086 MiB",
+          "97 %, 1897 MHz, 69, 2086 MiB"
+        ]
+      }
+    },
+    "pulse_summary": {
+      "n_cases": 30,
+      "b1_median_ratio": 0.9971,
+      "b1_wins": 13,
+      "b1_lfm2_median": 0.9914,
+      "b1_lfm3_median": 0.999,
+      "pulse_median_ratio": 1.0014,
+      "pulse_wins": 16,
+      "pulse_lfm2_median": 1.0031,
+      "pulse_lfm3_median": 0.9985,
+      "pulse_diffs": 0
+    },
+    "smi_end": "97 %, 1897 MHz, 69, 2086 MiB"
+  }
+}

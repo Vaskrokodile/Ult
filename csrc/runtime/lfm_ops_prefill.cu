@@ -214,8 +214,13 @@ void shortconv_gated_q8_1_ring_chunk_vec4_kernel(
         if (by > 0 && src_m >= 0) {
             const uint16_t* bs = bcx + static_cast<size_t>(src_m) * stride_bcx;
             float bg[4], xv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bs + i0)), bg);
+            unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bs + 2 * H + i0)), xv);
+#else
             unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bs + i0)), bg);
             unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bs + 2 * H + i0)), xv);
+#endif
 #pragma unroll
             for (int c = 0; c < 4; ++c) r[c][k] = bg[c] * xv[c];
         } else {
@@ -228,9 +233,15 @@ void shortconv_gated_q8_1_ring_chunk_vec4_kernel(
     for (int m = m0; m < m1; ++m) {
         const uint16_t* bm = bcx + static_cast<size_t>(m) * stride_bcx;
         float bg[4], cg[4], xv[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bm + i0)), bg);
+        unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bm + H + i0)), cg);
+        unpack_bf16x4(ult::ptx::ldg_u2_cs(reinterpret_cast<const uint2*>(bm + 2 * H + i0)), xv);
+#else
         unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + i0)), bg);
         unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + H + i0)), cg);
         unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(bm + 2 * H + i0)), xv);
+#endif
         float y[4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -1754,6 +1765,13 @@ bool launch_gqa_prefill_flash_f16_q8_1(
                 enable_max_smem_carveout_once_pf<3>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false>, kSm);
                 const int gy_tc = (M + 31) / 32;
                 gqa_prefill_flash_tc_f16_q8_1_kernel<128, 32, 32, false><<<dim3(n_q, gy_tc), 64, kSm, s>>>(
+                    q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
+            } else if (((n_q / n_kv) % 2) == 0 && (n_q % 2) == 0) {
+                /* Wave 56B: HD=128 F16 kQHeads=2 (free tag 17), mirroring W50D Q8Kv tag 9. */
+                constexpr size_t kSm = sizeof(FlashTcSmemU<128, 64, 64, false>);
+                enable_max_smem_carveout_once_pf<17>(gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false, 2>, kSm);
+                const int gy_tc = (M + 31) / 32;
+                gqa_prefill_flash_tc_f16_q8_1_kernel<128, 64, 64, false, 2><<<dim3(n_q / 2, gy_tc), 128, kSm, s>>>(
                     q_bf16, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, attn_gate_bf16, out_q8, base_pos, max_ctx, n_q, n_kv, swa_window, scale, M, kv_cap, kv_ring_mask, q_norm_w, rope_lut, norm_eps);
             } else {
                 constexpr size_t kSm = sizeof(FlashTcSmemU<128, 64, 64, false>);
