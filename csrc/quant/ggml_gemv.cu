@@ -3594,7 +3594,7 @@ __global__ __launch_bounds__(kArgmaxThreads, (MaxM == 16) ? (SmallK ? 4 : 2) : (
  *   - Bank-free qh swizzle + 1x LDS.128 sc + 0-ULP 0x4B400000 fused-FMA magic
  *   - Exact B=1 XOR-butterfly b order: {0,4,2,6,1,5,3,7} (or {0,2,1,3} SmallK)
  * ========================================================================= */
-template <bool SmallK, int MaxM>
+template <bool SmallK, int MaxM, bool FusedStage2 = false>
 __global__ __launch_bounds__(256, (!SmallK && MaxM == 16) ? 2 : 3)
 void gemv_q6k_soa_argmax_tcb_warp_stage1_kernel(
     const uint8_t*   __restrict__ weights_soa,
@@ -3605,7 +3605,9 @@ void gemv_q6k_soa_argmax_tcb_warp_stage1_kernel(
     int                           n_blocks,
     size_t                        row_stride,
     int                           num_tokens,
-    int                           n_ctas
+    int                           n_ctas,
+    uint32_t*        __restrict__ d_lm_done = nullptr,
+    int32_t*         __restrict__ out_toks = nullptr
 ) {
     static_assert(MaxM == 8 || MaxM == 16, "TC-B warp argmax supports MaxM in {8, 16}");
     constexpr int kMaxQ8   = SmallK ? 32 : 64;
@@ -3620,6 +3622,7 @@ void gemv_q6k_soa_argmax_tcb_warp_stage1_kernel(
         struct {
             float   bv[MaxM][8];
             int32_t bi[MaxM][8];
+            int     is_last;
         } red;
     } u_smem;
 
@@ -3856,6 +3859,45 @@ void gemv_q6k_soa_argmax_tcb_warp_stage1_kernel(
         }
         part_val[static_cast<size_t>(tid) * n_ctas + bid] = best_v;
         part_idx[static_cast<size_t>(tid) * n_ctas + bid] = best_i;
+    }
+    if constexpr (FusedStage2) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const uint32_t old = ult::ptx::atom_add_acq_rel_gpu_u32(d_lm_done, 1u);
+#else
+            const uint32_t old = atomicAdd(d_lm_done, 1u);
+#endif
+            const bool last = (old == static_cast<uint32_t>(gridDim.x - 1));
+            u_smem.red.is_last = last ? 1 : 0;
+            if (last) *d_lm_done = 0u;
+        }
+        __syncthreads();
+        if (!u_smem.red.is_last) return;
+        /* 8 warps reduce tokens m = wid and m = wid + 8 (for MaxM == 16). */
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int m = wid + pass * 8;
+            if (m < num_tokens) {
+                const float*   pv_row = part_val + static_cast<size_t>(m) * n_ctas;
+                const int32_t* pi_row = part_idx + static_cast<size_t>(m) * n_ctas;
+                float   wv = -FLT_MAX;
+                int32_t wi = 0;
+                for (int p = lane; p < n_ctas; p += 32) {
+                    const float   pv = __ldcg(&pv_row[p]);
+                    const int32_t pi = __ldcg(&pi_row[p]);
+                    if (pv > wv || (pv == wv && pi < wi)) { wv = pv; wi = pi; }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float   ov = __shfl_down_sync(0xffffffffu, wv, off);
+                    const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
+                    if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+                }
+                if (lane == 0) out_toks[m] = (wi < 0) ? 0 : wi;
+            }
+        }
     }
 }
 
@@ -5554,6 +5596,48 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
         }
     }
     argmax_batch_stage2_kernel<<<num_tokens, 32, 0, cuda_stream>>>(part_val, part_idx, out_toks, n_ctas);
+    return cuda_err_to_ult_status(cudaGetLastError());
+}
+
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch_fused(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    float*           part_val,
+    int32_t*         part_idx,
+    int32_t*         out_toks,
+    int              vocab_size,
+    int              in_features,
+    int              num_tokens,
+    uint32_t*        d_lm_done,
+    void*            stream
+) {
+    if (!d_lm_done || num_tokens <= 8) {
+        return ult_quant_gemv_q6k_soa_argmax_batch(
+            weights_soa, activations, part_val, part_idx, out_toks,
+            vocab_size, in_features, num_tokens, stream);
+    }
+    if (!weights_soa || !activations || !part_val || !part_idx || !out_toks) return ULT_ERR_INVALID_ARG;
+    if (vocab_size <= 0 || in_features <= 0 || (in_features % 256) != 0) return ULT_ERR_INVALID_ARG;
+    if (num_tokens > 16) return ULT_ERR_INVALID_ARG;
+    if ((reinterpret_cast<uintptr_t>(weights_soa) & 15u) != 0u) return ULT_ERR_INVALID_ARG;
+    const int n_blocks = in_features >> 8;
+    if (n_blocks > 8) return ULT_ERR_UNSUPPORTED;
+    const size_t row_stride = ult_quant_q6k_soa_row_stride(in_features);
+    const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+    const int sms = gpu_sm_count_for_device();
+    if (n_blocks <= 4) {
+        const int n_ctas16 = (sms * 3 <= 128) ? (sms * 3) : 128;
+        enable_max_smem_carveout_once<35>(gemv_q6k_soa_argmax_tcb_warp_stage1_kernel<true, 16, true>);
+        gemv_q6k_soa_argmax_tcb_warp_stage1_kernel<true, 16, true><<<n_ctas16, 256u, 0, cuda_stream>>>(
+            weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16,
+            d_lm_done, out_toks);
+    } else {
+        const int n_ctas16 = (sms * 2 <= 128) ? (sms * 2) : 128;
+        enable_max_smem_carveout_once<36>(gemv_q6k_soa_argmax_tcb_warp_stage1_kernel<false, 16, true>);
+        gemv_q6k_soa_argmax_tcb_warp_stage1_kernel<false, 16, true><<<n_ctas16, 256u, 0, cuda_stream>>>(
+            weights_soa, activations, part_val, part_idx, vocab_size, n_blocks, row_stride, num_tokens, n_ctas16,
+            d_lm_done, out_toks);
+    }
     return cuda_err_to_ult_status(cudaGetLastError());
 }
 

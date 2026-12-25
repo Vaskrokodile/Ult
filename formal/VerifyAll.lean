@@ -354,3 +354,6 @@ import Formal
 #print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_kv_index
 #print axioms Ult.Formal.PrefillTcQuants.wave44_flash_gqa_paired_smem_and_traffic
 #print axioms Ult.Formal.PrefillTcQuants.wave45_qkvg_gate16_piggyback_bounds_and_smem
+#print axioms Ult.Formal.PrefillTcQuants.wave46_swiglu_tanh_sfu_halving
+#print axioms Ult.Formal.PrefillTcQuants.wave46_flash_gqa_true_reuse_hd64_bounds
+#print axioms Ult.Formal.SpeculativeTreeCascade.wave46_lm_head_m16_last_cta_coverage

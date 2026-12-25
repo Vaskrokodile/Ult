@@ -1347,8 +1347,8 @@ bool LfmRunner::step_batch(const int32_t* tokens, int M, bool compute_logits, in
             ops::launch_rmsnorm_f32w_q8_1_batch(d_x4_, d_out_norm_, d_xq8_4_, H, eps, M, st);
         }
         if (embd_t_ == GgmlType::Q6_K && H <= 2048) {
-            if (ult_quant_gemv_q6k_soa_argmax_batch(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
-                                                    cfg_.vocab_size, H, M, stream_) != ULT_OK) {
+            if (ult_quant_gemv_q6k_soa_argmax_batch_fused(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
+                                                          cfg_.vocab_size, H, M, d_lm_done_, stream_) != ULT_OK) {
                 return false;
             }
         } else {
@@ -1791,8 +1791,8 @@ bool LfmRunner::record_tree_verify_ops(int M) {
     }
 
     /* Fused LM-Head + Argmax across all M tree nodes in ONE weight read (ZERO HBM logits write!). */
-    if (ult_quant_gemv_q6k_soa_argmax_batch(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
-                                            cfg_.vocab_size, H, M, stream_) != ULT_OK) {
+    if (ult_quant_gemv_q6k_soa_argmax_batch_fused(d_embd_soa_, d_xq8_4_, d_lm_pv8_, d_lm_pi8_, d_arg4_,
+                                                  cfg_.vocab_size, H, M, d_lm_done_, stream_) != ULT_OK) {
         return false;
     }
     return cudaGetLastError() == cudaSuccess;

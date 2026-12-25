@@ -202,6 +202,21 @@ ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch(
     void*            stream
 );
 
+/* Wave 46B: Atomic-last-CTA fused Stage 2 for M in [9..16] (eliminates Stage 2 launch + sync).
+ * Falls back cleanly to ult_quant_gemv_q6k_soa_argmax_batch when d_lm_done == nullptr or num_tokens <= 8. */
+ULT_API ult_status_t ult_quant_gemv_q6k_soa_argmax_batch_fused(
+    const uint8_t*   weights_soa,
+    const BlockQ8_1* activations,
+    float*           part_val,
+    int32_t*         part_idx,
+    int32_t*         out_toks,
+    int              vocab_size,
+    int              in_features,
+    int              num_tokens,
+    uint32_t*        d_lm_done,
+    void*            stream
+);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

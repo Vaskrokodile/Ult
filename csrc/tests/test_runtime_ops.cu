@@ -6454,3 +6454,216 @@ void run_wave42_exact_tests(int& pass, int& fail) {
     check_op(ok_stress && ce == cudaSuccess && nonzero_flags == 0,
              "wave42_tail_sk_100launch_flag_self_reset_stress", pass, fail);
 }
+
+/* =========================================================================
+ * Wave 46 (v0.2.46): Fused M=16 LM-Head Stage 2 + HD=64 FlashAttn kQHeadsLoop=2
+ * ========================================================================= */
+static bool run_wave46_lm_head_fused_case(int vocab, int K, int M, bool stress_100) {
+    const int nb256 = K / 256;
+    const int nq8 = K / 32;
+    const size_t stride = ult_quant_q6k_soa_row_stride(K);
+    std::mt19937 rng(46000 + vocab + K + M);
+    std::vector<uint8_t> hw;
+    fill_rand_q6k_soa(hw, vocab, nb256, stride, rng);
+    std::vector<BlockQ8_1> hx(static_cast<size_t>(M) * nq8);
+    std::uniform_int_distribution<int> qi(-32, 32);
+    for (auto& b : hx) {
+        int s = 0;
+        for (int i = 0; i < 32; ++i) { b.qs[i] = static_cast<int8_t>(qi(rng)); s += b.qs[i]; }
+        b.d_f16 = ult::f32_to_f16(0.02f);
+        b.s_f16 = ult::f32_to_f16(0.02f * static_cast<float>(s));
+    }
+    uint8_t* dw = nullptr;
+    BlockQ8_1* dx = nullptr;
+    float* dpv = nullptr;
+    int32_t *dpi = nullptr, *dout_ref = nullptr, *dout_f = nullptr;
+    uint32_t* d_done = nullptr;
+    cudaMalloc(&dw, hw.size());
+    cudaMalloc(&dx, hx.size() * sizeof(BlockQ8_1));
+    cudaMalloc(&dpv, 16u * 128u * sizeof(float));
+    cudaMalloc(&dpi, 16u * 128u * sizeof(int32_t));
+    cudaMalloc(&dout_ref, static_cast<size_t>(M) * sizeof(int32_t));
+    cudaMalloc(&dout_f, static_cast<size_t>(M) * sizeof(int32_t));
+    cudaMalloc(&d_done, sizeof(uint32_t));
+    cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), hx.size() * sizeof(BlockQ8_1), cudaMemcpyHostToDevice);
+    cudaMemset(d_done, 0, sizeof(uint32_t));
+
+    bool ok = (ult_quant_gemv_q6k_soa_argmax_batch(dw, dx, dpv, dpi, dout_ref, vocab, K, M, nullptr) == ULT_OK);
+    const int reps = stress_100 ? 100 : 1;
+    for (int r = 0; r < reps && ok; ++r) {
+        ok = ok && (ult_quant_gemv_q6k_soa_argmax_batch_fused(dw, dx, dpv, dpi, dout_f, vocab, K, M, d_done, nullptr) == ULT_OK);
+    }
+    const cudaError_t ce = cudaDeviceSynchronize();
+    std::vector<int32_t> h_ref(M), h_f(M);
+    uint32_t h_done = 999u;
+    cudaMemcpy(h_ref.data(), dout_ref, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_f.data(), dout_f, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_done, d_done, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    int diffs = 0;
+    for (int m = 0; m < M; ++m) if (h_ref[m] != h_f[m]) ++diffs;
+    cudaFree(dw); cudaFree(dx); cudaFree(dpv); cudaFree(dpi); cudaFree(dout_ref); cudaFree(dout_f); cudaFree(d_done);
+    if (!ok || ce != cudaSuccess || diffs != 0 || h_done != 0u) {
+        std::fprintf(stderr, "  FAIL w46 lm_fused V=%d K=%d M=%d diffs=%d done=%u err=%d\n",
+                     vocab, K, M, diffs, h_done, static_cast<int>(ce));
+        return false;
+    }
+    return true;
+}
+
+static bool run_wave46_flash_hd64_q8_gqa2_case(int M, int base_pos, int swa, bool use_gate, bool use_qnorm) {
+    constexpr int n_q = 16, n_kv = 8, hd = 64, g_ratio = 2;
+    const int max_ctx = base_pos + M;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float eps = 1e-5f;
+    std::mt19937 rng(46500 + M + base_pos + swa + (use_gate ? 1 : 0) + (use_qnorm ? 2 : 0));
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    std::vector<uint16_t> q_bf16(static_cast<size_t>(M) * n_q * hd);
+    std::vector<float> q_f32(q_bf16.size());
+    for (size_t i = 0; i < q_bf16.size(); ++i) {
+        q_bf16[i] = ult::f32_to_bf16(dist(rng));
+        q_f32[i] = ult::bf16_to_f32(q_bf16[i]);
+    }
+    std::vector<float> qn_w(hd, 1.0f);
+    std::vector<float2> rope(static_cast<size_t>(max_ctx) * (hd / 2));
+    if (use_qnorm) {
+        for (int d = 0; d < hd; ++d) qn_w[d] = 0.7f + 0.6f * (static_cast<float>(d) / hd);
+        for (int p = 0; p < max_ctx; ++p) {
+            for (int d = 0; d < hd / 2; ++d) {
+                const float ang = static_cast<float>(p) * std::pow(10000.0f, -2.0f * d / hd);
+                rope[static_cast<size_t>(p) * (hd / 2) + d] = make_float2(std::cos(ang), std::sin(ang));
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            const int p = base_pos + m;
+            for (int qh = 0; qh < n_q; ++qh) {
+                float* qp = q_f32.data() + (static_cast<size_t>(m) * n_q + qh) * hd;
+                double sq = 0.0;
+                for (int d = 0; d < hd; ++d) sq += static_cast<double>(qp[d]) * qp[d];
+                const float inv = 1.0f / std::sqrt(static_cast<float>(sq / hd) + eps);
+                std::vector<float> tmp(hd);
+                for (int d = 0; d < hd; ++d) tmp[d] = qp[d] * inv * qn_w[d];
+                for (int d = 0; d < hd / 2; ++d) {
+                    const float2 cs = rope[static_cast<size_t>(p) * (hd / 2) + d];
+                    qp[d]          = tmp[d] * cs.x - tmp[d + 32] * cs.y;
+                    qp[d + 32]     = tmp[d] * cs.y + tmp[d + 32] * cs.x;
+                }
+            }
+        }
+    }
+
+    const size_t kv_toks = static_cast<size_t>(n_kv) * max_ctx;
+    std::vector<int8_t> k_q8(kv_toks * hd), v_q8(kv_toks * hd);
+    std::vector<uint16_t> k_sc(kv_toks), v_sc(kv_toks);
+    std::vector<float> k_f32(kv_toks * hd), v_f32(kv_toks * hd);
+    for (size_t t = 0; t < kv_toks; ++t) {
+        const float ks = 0.008f + 0.004f * (t & 7), vs = 0.008f + 0.004f * ((t + 3) & 7);
+        k_sc[t] = ult::f32_to_f16(ks);
+        v_sc[t] = ult::f32_to_f16(vs);
+        const float ksf = ult::f16_to_f32(k_sc[t]), vsf = ult::f16_to_f32(v_sc[t]);
+        for (int d = 0; d < hd; ++d) {
+            const int8_t kb = static_cast<int8_t>(((t * 13 + d * 7) % 127) - 63);
+            const int8_t vb = static_cast<int8_t>(((t * 17 + d * 11) % 127) - 63);
+            k_q8[t * hd + d] = kb; v_q8[t * hd + d] = vb;
+            k_f32[t * hd + d] = ksf * kb; v_f32[t * hd + d] = vsf * vb;
+        }
+    }
+    std::vector<uint16_t> gate_bf16(static_cast<size_t>(M) * n_q, ult::f32_to_bf16(0.0f));
+    std::vector<float> gate_f32(gate_bf16.size(), 1.0f);
+    if (use_gate) {
+        for (size_t i = 0; i < gate_bf16.size(); ++i) {
+            gate_bf16[i] = ult::f32_to_bf16(dist(rng) * 2.0f);
+            gate_f32[i] = 1.0f / (1.0f + std::exp(-ult::bf16_to_f32(gate_bf16[i])));
+        }
+    }
+
+    /* Spot-check 64 rows spread across tile boundaries + tail to keep runtime fast */
+    std::vector<int> check_rows;
+    for (int r = 0; r < M; r += 31) check_rows.push_back(r);
+    if (check_rows.back() != M - 1) check_rows.push_back(M - 1);
+
+    const size_t n_q8 = static_cast<size_t>(M) * n_q * (hd / 32);
+    uint16_t *dq = nullptr, *dks = nullptr, *dvs = nullptr, *dg = nullptr;
+    int8_t *dkq = nullptr, *dvq = nullptr;
+    float* dqn = nullptr; float2* drope = nullptr;
+    BlockQ8_1* dout = nullptr;
+    cudaMalloc(&dq, q_bf16.size() * 2);
+    cudaMalloc(&dkq, k_q8.size()); cudaMalloc(&dvq, v_q8.size());
+    cudaMalloc(&dks, k_sc.size() * 2); cudaMalloc(&dvs, v_sc.size() * 2);
+    cudaMalloc(&dout, n_q8 * sizeof(BlockQ8_1));
+    cudaMemcpy(dq, q_bf16.data(), q_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dkq, k_q8.data(), k_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dvq, v_q8.data(), v_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dks, k_sc.data(), k_sc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dvs, v_sc.data(), v_sc.size() * 2, cudaMemcpyHostToDevice);
+    if (use_gate) { cudaMalloc(&dg, gate_bf16.size() * 2); cudaMemcpy(dg, gate_bf16.data(), gate_bf16.size() * 2, cudaMemcpyHostToDevice); }
+    if (use_qnorm) {
+        cudaMalloc(&dqn, qn_w.size() * 4); cudaMemcpy(dqn, qn_w.data(), qn_w.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&drope, rope.size() * sizeof(float2)); cudaMemcpy(drope, rope.data(), rope.size() * sizeof(float2), cudaMemcpyHostToDevice);
+    }
+    const bool ok_l = ult::runtime::ops::launch_gqa_prefill_flash_q8_q8_1(
+        dq, dkq, dvq, dks, dvs, dg, dout, base_pos, max_ctx, n_q, n_kv, hd, swa, scale, M, nullptr, 0, 0, dqn, drope, eps);
+    const cudaError_t err = cudaDeviceSynchronize();
+    std::vector<BlockQ8_1> h_out(n_q8);
+    cudaMemcpy(h_out.data(), dout, n_q8 * sizeof(BlockQ8_1), cudaMemcpyDeviceToHost);
+    cudaFree(dq); cudaFree(dkq); cudaFree(dvq); cudaFree(dks); cudaFree(dvs); cudaFree(dout);
+    if (dg) cudaFree(dg);
+    if (dqn) cudaFree(dqn);
+    if (drope) cudaFree(drope);
+    if (!ok_l || err != cudaSuccess) return false;
+
+    std::vector<float> got_all;
+    dequant_q8_1(h_out, got_all);
+    std::vector<float> sub_got, sub_ref;
+    sub_got.reserve(check_rows.size() * n_q * hd);
+    sub_ref.reserve(check_rows.size() * n_q * hd);
+    for (int m : check_rows) {
+        const int seq_len = base_pos + m + 1;
+        const int t_lo = (swa > 0 && seq_len > swa) ? (seq_len - swa) : 0;
+        for (int qh = 0; qh < n_q; ++qh) {
+            const int kvh = qh / g_ratio;
+            const float* qp = q_f32.data() + (static_cast<size_t>(m) * n_q + qh) * hd;
+            std::vector<double> scores(seq_len - t_lo);
+            double mx = -1e300;
+            for (int t = t_lo; t < seq_len; ++t) {
+                const float* kp = k_f32.data() + (static_cast<size_t>(kvh) * max_ctx + t) * hd;
+                double s = 0.0;
+                for (int d = 0; d < hd; ++d) s += qp[d] * kp[d];
+                s *= scale; scores[t - t_lo] = s; if (s > mx) mx = s;
+            }
+            double denom = 0.0;
+            for (double& s : scores) { s = std::exp(s - mx); denom += s; }
+            const double mult = (denom > 0.0 ? 1.0 / denom : 0.0) * gate_f32[static_cast<size_t>(m) * n_q + qh];
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (int t = t_lo; t < seq_len; ++t) acc += scores[t - t_lo] * v_f32[(static_cast<size_t>(kvh) * max_ctx + t) * hd + d];
+                sub_ref.push_back(static_cast<float>(acc * mult));
+                sub_got.push_back(got_all[(static_cast<size_t>(m) * n_q + qh) * hd + d]);
+            }
+        }
+    }
+    const double cos = cosine_f32(sub_got, sub_ref);
+    std::printf("  [w46 flash_q8 hd=64 gqa2 M=%d base=%d swa=%d gate=%d qn=%d] cos=%.6f\n",
+                M, base_pos, swa, use_gate ? 1 : 0, use_qnorm ? 1 : 0, cos);
+    return cos >= 0.999;
+}
+
+void run_wave46_exact_tests(int& pass, int& fail) {
+    bool ok_lm = true;
+    for (int K : {1024, 2048}) {
+        for (int M : {9, 13, 16}) {
+            ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, K, M, false);
+        }
+    }
+    ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 2048, 16, true);
+    ok_lm = ok_lm && run_wave46_lm_head_fused_case(8197, 1024, 16, true);
+    check_op(ok_lm, "wave46_lm_head_m16_fused_exact_and_100launch_stress", pass, fail);
+
+    bool ok_fa = true;
+    ok_fa = ok_fa && run_flash_tc_case(16, 8, 64, 1024, 0, 1024, 0, false);
+    ok_fa = ok_fa && run_flash_tc_case(16, 8, 64, 1037, 0, 1037, 256, true);
+    ok_fa = ok_fa && run_wave46_flash_hd64_q8_gqa2_case(1024, 0, 0, false, false);
+    ok_fa = ok_fa && run_wave46_flash_hd64_q8_gqa2_case(1037, 0, 256, true, true);
+    check_op(ok_fa, "wave46_flash_tc_hd64_gqa_loop2_exact", pass, fail);
+}
