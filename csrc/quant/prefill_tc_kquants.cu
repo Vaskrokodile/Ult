@@ -3690,12 +3690,51 @@ void prefill_tc_q6k_soa_kernel(
     const int r0_ld     = (kAStages == 2 && Aligned16) ? (tid / 9) : 0;
     const int ch0_ld    = (kAStages == 2 && Aligned16) ? (tid - r0_ld * 9) : 0;
     const bool full_m   = (kAStages == 2 && Aligned16) ? (bm_base + BM <= M) : false;
+    const bool full_n   = (Aligned16 && BN == 64 && NTHREADS == 128) ? (bn_base + BN <= N) : false;
 
     const uint32_t qh_plane_off = static_cast<uint32_t>(nb_k256) * 128u;
     const uint32_t sc_plane_off = static_cast<uint32_t>(nb_k256) * 192u;
     const uint32_t d_plane_off  = static_cast<uint32_t>(nb_k256) * 208u;
 
     auto issue_load_q6_b = [&](int buf_idx, int kb_idx) {
+        if constexpr (Aligned16 && BN == 64 && NTHREADS == 128) {
+            if (full_n) {
+                const int r0_ql   = tid >> 3;
+                const int ch_ql   = tid & 7;
+                const int ch_swiz = ch_ql ^ (r0_ql & 7);
+                const size_t row_step_16 = static_cast<size_t>(16) * row_stride;
+                const uint8_t* src_ql = weights_soa + static_cast<size_t>(bn_base + r0_ql) * row_stride +
+                                        static_cast<size_t>(kb_idx) * 128u + ch_ql * 16;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint8_t* dst = sm_ql[buf_idx][r0_ql + i * 16] + ch_swiz * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src_ql);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src_ql);
+#endif
+                    src_ql += row_step_16;
+                }
+                const int r0_qh   = tid >> 2;
+                const int ch_qh   = tid & 3;
+                const int p0_qh   = r0_qh >> 1;
+                const int c8_swiz = (((r0_qh & 1) << 2) | ch_qh) ^ (p0_qh & 3);
+                const size_t row_step_32 = static_cast<size_t>(32) * row_stride;
+                const uint8_t* src_qh = weights_soa + static_cast<size_t>(bn_base + r0_qh) * row_stride +
+                                        qh_plane_off + static_cast<size_t>(kb_idx) * 64u + ch_qh * 16;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    uint8_t* dst = sm_qh[buf_idx][p0_qh + i * 16] + c8_swiz * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src_qh);
+#else
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src_qh);
+#endif
+                    src_qh += row_step_32;
+                }
+                return;
+            }
+        }
         for (int c = tid; c < BN * 8; c += NTHREADS) {
             const int r       = c >> 3;
             const int ch      = c & 7;

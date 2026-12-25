@@ -373,8 +373,16 @@ void fused_norm_res_rmsnorm_q8_1_kernel(
                         rb0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
                         rb1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp >> 16)));
                     }
-                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2)))));
-                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1)))));
+                    const float f0 = rb0 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2));
+                    const float f1 = rb1 * inv_post * ult::finite_or_zero(__ldg(w_post_f32 + i2 * 2 + 1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const uint32_t bv01 = ult::ptx::cvt_rn_bf16x2_f32(f0, f1);
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 & 0xFFFFu)));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bv01 >> 16)));
+#else
+                    bv0 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f0)));
+                    bv1 = ult::finite_or_zero(ult::bf16_to_f32(ult::f32_to_bf16(f1)));
+#endif
                 } else {
                     const uint32_t bp = b2[i2];
                     bv0 = ult::finite_or_zero(ult::bf16_to_f32(static_cast<uint16_t>(bp & 0xFFFFu)));
@@ -1713,8 +1721,12 @@ void gqa_splitk_fused_fast_kernel(
         {
             const float2* cs_row = rope_lut + static_cast<size_t>(pos) * static_cast<size_t>(HD >> 1);
             auto pack_bf16x2 = [](float lo_f, float hi_f) -> uint32_t {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                return ult::ptx::cvt_rn_bf16x2_f32(lo_f, hi_f);
+#else
                 return static_cast<uint32_t>(ult::f32_to_bf16(lo_f)) |
                        (static_cast<uint32_t>(ult::f32_to_bf16(hi_f)) << 16);
+#endif
             };
             auto pack_f16x2 = [](float lo_f, float hi_f) -> uint32_t {
                 const __half2 h2 = __floats2half2_rn(lo_f, hi_f);
@@ -1749,14 +1761,12 @@ void gqa_splitk_fused_fast_kernel(
                     const float r1 = fmaf(x1, cs.z, -x3 * cs.w);
                     const float r3 = fmaf(x1, cs.w,  x3 * cs.z);
                     if constexpr (!Q8Kv) {
-                        const uint16_t b0 = ult::f32_to_bf16(r0);
-                        const uint16_t b1 = ult::f32_to_bf16(r1);
-                        const uint16_t b2 = ult::f32_to_bf16(r2);
-                        const uint16_t b3 = ult::f32_to_bf16(r3);
-                        smem_q.s_q[wid][i0]      = ult::bf16_to_f32(b0) * scale;
-                        smem_q.s_q[wid][i0 + 1]  = ult::bf16_to_f32(b1) * scale;
-                        smem_q.s_q[wid][64 + i0] = ult::bf16_to_f32(b2) * scale;
-                        smem_q.s_q[wid][65 + i0] = ult::bf16_to_f32(b3) * scale;
+                        const uint32_t b01 = pack_bf16x2(r0, r1);
+                        const uint32_t b23 = pack_bf16x2(r2, r3);
+                        smem_q.s_q[wid][i0]      = ult::bf16_to_f32(static_cast<uint16_t>(b01 & 0xFFFFu)) * scale;
+                        smem_q.s_q[wid][i0 + 1]  = ult::bf16_to_f32(static_cast<uint16_t>(b01 >> 16)) * scale;
+                        smem_q.s_q[wid][64 + i0] = ult::bf16_to_f32(static_cast<uint16_t>(b23 & 0xFFFFu)) * scale;
+                        smem_q.s_q[wid][65 + i0] = ult::bf16_to_f32(static_cast<uint16_t>(b23 >> 16)) * scale;
                     } else {
                         *reinterpret_cast<uint32_t*>(&u_smem.s_cur_kv.q_tmp[wid][i0])      = pack_bf16x2(r0, r1);
                         *reinterpret_cast<uint32_t*>(&u_smem.s_cur_kv.q_tmp[wid][64 + i0]) = pack_bf16x2(r2, r3);
@@ -1859,8 +1869,9 @@ void gqa_splitk_fused_fast_kernel(
                     const float x0 = q0 * inv * __ldg(q_norm_w + lid);
                     const float x1 = q1 * inv * __ldg(q_norm_w + lid + 32);
                     const float2 cs = __ldg(cs_row + lid);
-                    const uint16_t b0 = ult::f32_to_bf16(fmaf(x0, cs.x, -x1 * cs.y));
-                    const uint16_t b1 = ult::f32_to_bf16(fmaf(x0, cs.y,  x1 * cs.x));
+                    const uint32_t b01 = pack_bf16x2(fmaf(x0, cs.x, -x1 * cs.y), fmaf(x0, cs.y, x1 * cs.x));
+                    const uint16_t b0 = static_cast<uint16_t>(b01 & 0xFFFFu);
+                    const uint16_t b1 = static_cast<uint16_t>(b01 >> 16);
                     if constexpr (!Q8Kv) {
                         smem_q.s_q[wid][lid]      = ult::bf16_to_f32(b0) * scale;
                         smem_q.s_q[wid][lid + 32] = ult::bf16_to_f32(b1) * scale;
