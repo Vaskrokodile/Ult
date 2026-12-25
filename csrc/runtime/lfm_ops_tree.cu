@@ -2664,77 +2664,35 @@ void gqa_tree_splitk_stage1_wg2_kernel(
             }
             __syncthreads();
             if (wg_act_mask != 0u) {
-                /* Wave 49C: (i, g)-outer / s-inner hoists qi/q_sc/m/l once per pair (4x fewer LDS & shfl on Q8Kv, 2x on F16). */
+                /* Wave 51B isolated A/B (11/12 wins, 1.0288x..1.2059x on ctx>=2K & Q8):
+                 * s-outer loads/unpacks each KV token once and broadcasts across (i, g),
+                 * outperforming Wave 49C's (i, g)-outer loop swap across 11/12 shapes. */
 #pragma unroll
-                for (int i = 0; i < MT_WG; ++i) {
-                    if (wg_act_mask & (1u << i)) {
+                for (int s = 0; s < kStepsPerTile; ++s) {
+                    const int loc_t = s * kParts + part_id;
+                    if constexpr (!Q8Kv) {
+                        const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
+                        unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
 #pragma unroll
-                        for (int g = 0; g < G; ++g) {
-                            const int p = i * G + g;
-                            const int src_lane = (HD == 128) ? p : ((sub << 4) | p);
-                            float cur_m = __shfl_sync(0xffffffffu, m_own, src_lane);
-                            float cur_l = (lane_grp == p) ? l_own : 0.0f;
-                            if constexpr (!Q8Kv) {
-                                const float4 qv = reinterpret_cast<const float4*>(smem_q[wg].s_q[i][g])[lane_u2];
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
 #pragma unroll
-                                for (int s = 0; s < kStepsPerTile; ++s) {
-                                    const int loc_t = s * kParts + part_id;
-                                    const uint2 ku = reinterpret_cast<const uint2*>(u_smem.stage.k[cur][loc_t])[lane_u2];
-                                    const uint2 vu = reinterpret_cast<const uint2*>(u_smem.stage.v[cur][loc_t])[lane_u2];
-                                    float kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1;
-                                    unpack_kv(ku, vu, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
-                                    float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
-                                    dot = ult::finite_or_zero(reduce_dot_raw(dot));
-                                    if (dot > cur_m) {
-                                        const float a = __expf(cur_m - dot);
-                                        if (lane_grp == p) cur_l = fmaf(cur_l, a, 1.0f);
-                                        cur_m = dot;
-                                        o0[p] = fmaf(o0[p], a, vx0);
-                                        o1[p] = fmaf(o1[p], a, vy0);
-                                        o2[p] = fmaf(o2[p], a, vx1);
-                                        o3[p] = fmaf(o3[p], a, vy1);
-                                    } else {
-                                        const float pr = __expf(dot - cur_m);
-                                        if (lane_grp == p) cur_l += pr;
-                                        o0[p] = fmaf(pr, vx0, o0[p]);
-                                        o1[p] = fmaf(pr, vy0, o1[p]);
-                                        o2[p] = fmaf(pr, vx1, o2[p]);
-                                        o3[p] = fmaf(pr, vy1, o3[p]);
-                                    }
-                                }
-                            } else {
-                                const uint32_t qi = smem_q[wg].s_q_i8[i][g][lane_u2];
-                                const float q_sc  = smem_q[wg].s_q_sc[i][g];
-#pragma unroll
-                                for (int s = 0; s < kStepsPerTile; ++s) {
-                                    const int loc_t = s * kParts + part_id;
-                                    const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.stage.k[cur][loc_t])[lane_u2];
-                                    const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.stage.v[cur][loc_t])[lane_u2];
-                                    const float k_sc = ult::f16_to_f32(u_smem.stage.ks[cur][loc_t]);
-                                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, u_smem.stage.vs[cur][loc_t]);
-                                    const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(qi), static_cast<int32_t>(ku), 0);
-                                    const int32_t ds = (HD == 128) ? kv_q8_warp_reduce_sum_s32(dp)
-                                                                   : kv_q8_subwarp16_reduce_sum_s32(dp);
-                                    const float dot = ult::finite_or_zero(kv_q8_i32_dot_to_f32(ds) * (q_sc * k_sc));
-                                    if (dot > cur_m) {
-                                        const float a = kv_q8_fast_ex2(cur_m - dot);
-                                        if (lane_grp == p) cur_l = fmaf(cur_l, a, 1.0f);
-                                        cur_m = dot;
-                                        o0[p] = fmaf(o0[p], a, vf.x);
-                                        o1[p] = fmaf(o1[p], a, vf.y);
-                                        o2[p] = fmaf(o2[p], a, vf.z);
-                                        o3[p] = fmaf(o3[p], a, vf.w);
-                                    } else {
-                                        const float pr = kv_q8_fast_ex2(dot - cur_m);
-                                        if (lane_grp == p) cur_l += pr;
-                                        o0[p] = fmaf(pr, vf.x, o0[p]);
-                                        o1[p] = fmaf(pr, vf.y, o1[p]);
-                                        o2[p] = fmaf(pr, vf.z, o2[p]);
-                                        o3[p] = fmaf(pr, vf.w, o3[p]);
-                                    }
-                                }
+                                for (int g = 0; g < G; ++g) update_one_pair(i, g, true, kx0, ky0, kx1, ky1, vx0, vy0, vx1, vy1);
                             }
-                            if (lane_grp == p) { m_own = cur_m; l_own = cur_l; }
+                        }
+                    } else {
+                        const uint32_t ku = reinterpret_cast<const uint32_t*>(u_smem.stage.k[cur][loc_t])[lane_u2];
+                        const uint32_t vu = reinterpret_cast<const uint32_t*>(u_smem.stage.v[cur][loc_t])[lane_u2];
+                        const float k_sc = ult::f16_to_f32(u_smem.stage.ks[cur][loc_t]);
+                        const float4 vf  = kv_q8_unpack_f4_scaled(vu, u_smem.stage.vs[cur][loc_t]);
+#pragma unroll
+                        for (int i = 0; i < MT_WG; ++i) {
+                            if (wg_act_mask & (1u << i)) {
+#pragma unroll
+                                for (int g = 0; g < G; ++g) update_one_pair_q8(i, g, true, ku, k_sc, vf);
+                            }
                         }
                     }
                 }

@@ -1264,4 +1264,18 @@ theorem wave50_flash_hd128_kqheads2_l2_and_kv_tiles :
     kv_tiles_kqh2 = 2112 ∧ kv_tiles_kqh2 = kv_tiles_kqh4 := by
   decide
 
+/-! === Wave 51 (v0.2.51) 0x4B000000 Prescale Magic === -/
+
+/-- Wave 51C: For all `x < 256` (including all 6-bit Q4_K scales `x < 64`),
+    packing `x` into the low byte of IEEE-754 `0x4B000000` (`2^23 = 8388608`) produces
+    exact integer `2^23 + x` with zero mantissa rounding, so subtracting `2^23` recovers `x`. -/
+theorem wave51_prescale_4b000000_exact_u8 (x : Nat) (hx : x < 256) :
+    let magic : Nat := 0x4B000000
+    let two23 : Nat := 8388608
+    (magic + x) / 0x00800000 = 0x96 ∧
+    (magic + x) % 0x00800000 = x ∧
+    (two23 + x) - two23 = x ∧
+    x < two23 := by
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
 end Ult.Formal.PrefillTcQuants
