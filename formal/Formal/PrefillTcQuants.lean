@@ -1171,4 +1171,43 @@ theorem wave46_flash_gqa_true_reuse_hd64_bounds :
     ctas_4096_old = 1024 ∧ ctas_4096_new = 512 ∧ ctas_4096_new * 2 = ctas_4096_old := by
   decide
 
+/-! === Wave 48 (v0.2.48) Shared-bk HD=64, 4-Way Pure-Remainder LFM2 QKVG SK & Q6_K ALU === -/
+
+/-- Wave 48B: Sharing `bk` across both query heads in `HD=64, kBkv=64, kQHeadsLoop=2`
+    cuts `Q*K^T` `ldmatrix.x4` instructions from `32` to `16` (`56 -> 40` total). -/
+theorem wave48_hd64_shared_bk_ldsm_cut :
+    let k_tiles := 4
+    let nt_pairs := 4
+    let ldsm_qk_old := 2 * k_tiles * nt_pairs
+    let ldsm_qk_new := k_tiles * nt_pairs
+    let ldsm_pv := 24
+    ldsm_qk_old = 32 ∧ ldsm_qk_new = 16 ∧
+    ldsm_qk_new * 2 = ldsm_qk_old ∧
+    ldsm_qk_old + ldsm_pv = 56 ∧
+    ldsm_qk_new + ldsm_pv = 40 := by
+  decide
+
+/-- Wave 48D: LFM2 `pp2048` `qkv_gate_128x128` (`256` tiles, `P = 28`, `nb_k256 = 4`)
+    yields pure-remainder `dp_waves = 9`, `R = 4`, `W = 16 ≤ 28 ≤ 32` slots, fitting
+    `1.0 MiB ≤ 2.0 MiB` workspace `≤ 3.0 MiB` L2, with bijective slot mapping. -/
+theorem wave48_lfm2_qkvg_pure_remainder_4way_sk (t1 k1 t2 k2 : Nat)
+    (ht1 : t1 < 4) (hk1 : k1 < 4) (_ht2 : t2 < 4) (hk2 : k2 < 4) :
+    let dp_waves := 256 / 28
+    let r_tail := 256 - dp_waves * 28
+    let w_frags := r_tail * 4
+    let ws_bytes := w_frags * 65536
+    dp_waves = 9 ∧ r_tail = 4 ∧ w_frags = 16 ∧ w_frags ≤ 28 ∧ w_frags ≤ 32 ∧
+    ws_bytes = 1048576 ∧ ws_bytes ≤ 2097152 ∧ ws_bytes ≤ 3145728 ∧
+    t1 * 4 + k1 < 16 ∧
+    (t1 * 4 + k1 = t2 * 4 + k2 → t1 = t2 ∧ k1 = k2) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by omega, by intro heq; exact ⟨by omega, by omega⟩⟩
+
+/-- Wave 48E: `q6_unpack_iadd3_sub32_i8x4` integer accumulation stays strictly inside
+    exact FP32 mantissa range (`|d_i32| ≤ 65,024 < 2^22`, `|s * d_i32| < 2^24`). -/
+theorem wave48_q6k_l1_u2sc_iadd3_exact :
+    let max_d := 16 * 127 * 32
+    let max_sd := 128 * max_d
+    max_d = 65024 ∧ max_d < 4194304 ∧ max_sd < 16777216 := by
+  decide
+
 end Ult.Formal.PrefillTcQuants

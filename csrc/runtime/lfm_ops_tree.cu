@@ -1176,7 +1176,11 @@ void gqa_tree_f16_q8_1_kernel(
         float gate = 1.0f;
         if (attn_gate_bf16 != nullptr) {
             const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
             gate = 1.0f / (1.0f + __expf(-gv));
+#endif
         }
         const float mult = inv_l * gate;
         const int d = (wid << 5) + lid;
@@ -2110,7 +2114,11 @@ void gqa_tree_splitk_stage1_kernel(
                     float gate = 1.0f;
                     if (attn_gate_bf16 != nullptr) {
                         const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
                         gate = 1.0f / (1.0f + __expf(-gv));
+#endif
                     }
                     ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid,
                                                    out_q8 + (m * n_q + qh) * kOutWarps + ep_w);
@@ -2871,7 +2879,11 @@ void gqa_tree_splitk_stage1_wg2_kernel(
                         float gate = 1.0f;
                         if (attn_gate_bf16 != nullptr) {
                             const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
                             gate = 1.0f / (1.0f + __expf(-gv));
+#endif
                         }
                         ult::quant::warp_quantize_q8_1(v * (inv_l * gate), lid,
                                                        out_q8 + (m * n_q + qh) * kOutWarps + ep_w);
@@ -2956,7 +2968,11 @@ void gqa_tree_splitk_stage2_q8_1_kernel(
             float gate = 1.0f;
             if (attn_gate_bf16 != nullptr) {
                 const float gv = ult::bf16_to_f32(__ldg(attn_gate_bf16 + static_cast<size_t>(m) * n_q + qh));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                gate = ult::ptx::sigmoid_approx_f32(gv);
+#else
                 gate = 1.0f / (1.0f + __expf(-gv));
+#endif
             }
             s_mult[h_loc] = inv_l * gate;
         }
