@@ -1827,7 +1827,60 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
             float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             if constexpr (!Q8Kv) {
                 const float4 qv = *reinterpret_cast<const float4*>(&smem_q.s_q[sl * 4]);
-                for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
+                auto step_f16_hd64 = [&](const uint2& ku, const uint2& vu) {
+                    const __half2 kh0 = *reinterpret_cast<const __half2*>(&ku.x);
+                    const __half2 kh1 = *reinterpret_cast<const __half2*>(&ku.y);
+                    const float kx0 = __low2float(kh0), ky0 = __high2float(kh0);
+                    const float kx1 = __low2float(kh1), ky1 = __high2float(kh1);
+                    const __half2 vh0 = *reinterpret_cast<const __half2*>(&vu.x);
+                    const __half2 vh1 = *reinterpret_cast<const __half2*>(&vu.y);
+                    const float vx0 = __low2float(vh0), vy0 = __high2float(vh0);
+                    const float vx1 = __low2float(vh1), vy1 = __high2float(vh1);
+                    float dot = fmaf(qv.w, ky1, fmaf(qv.z, kx1, fmaf(qv.y, ky0, qv.x * kx0)));
+                    dot = ult::finite_or_zero(subwarp16_reduce_sum_batch(dot));
+                    if (dot > m_val) {
+                        const float a = __expf(m_val - dot);
+                        l_val = fmaf(l_val, a, 1.0f);
+                        m_val = dot;
+                        o0 = fmaf(o0, a, vx0);
+                        o1 = fmaf(o1, a, vy0);
+                        o2 = fmaf(o2, a, vx1);
+                        o3 = fmaf(o3, a, vy1);
+                    } else {
+                        const float p = __expf(dot - m_val);
+                        l_val += p;
+                        o0 = fmaf(p, vx0, o0);
+                        o1 = fmaf(p, vy0, o1);
+                        o2 = fmaf(p, vx1, o2);
+                        o3 = fmaf(p, vy1, o3);
+                    }
+                };
+                /* Wave 59C: HD=64 kv_ring_mask==0 pointer-increment fast path (mirrors HD=128). */
+                int t_base = lo + wid * 2;
+                if (kv_ring_mask == 0) {
+                    const uint2* kp = k_u2 + static_cast<size_t>(t_base + sub) * kU2Row + sl;
+                    const uint2* vp = v_u2 + static_cast<size_t>(t_base + sub) * kU2Row + sl;
+#pragma unroll 2
+                    for (; t_base + 1 < hi; t_base += 16, kp += 16 * kU2Row, vp += 16 * kU2Row) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_f16_hd64(ult::ptx::ldg_u2_cs(kp), ult::ptx::ldg_u2_cs(vp));
+#else
+                        step_f16_hd64(__ldg(kp), __ldg(vp));
+#endif
+                    }
+                } else {
+#pragma unroll 2
+                    for (; t_base + 1 < hi; t_base += 16) {
+                        const int ts = (t_base + sub) & kv_ring_mask;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_f16_hd64(ult::ptx::ldg_u2_cs(k_u2 + u2_off), ult::ptx::ldg_u2_cs(v_u2 + u2_off));
+#else
+                        step_f16_hd64(__ldg(k_u2 + u2_off), __ldg(v_u2 + u2_off));
+#endif
+                    }
+                }
+                if (t_base < hi) {
                     const int t = t_base + sub;
                     const bool valid = (t < hi);
                     float kx0 = 0.0f, ky0 = 0.0f, kx1 = 0.0f, ky1 = 0.0f;
@@ -1875,7 +1928,56 @@ void gqa_causal_batch_f16_exact_q8_1_kernel(
             } else {
                 const uint32_t q_i8 = smem_q.s_q_i8[0][sl];
                 const float    q_sc = smem_q.s_q_sc[0];
-                for (int t_base = lo + wid * 2; t_base < hi; t_base += 16) {
+                auto step_q8_hd64 = [&](uint32_t ku, uint32_t vu, uint16_t k_sc_u, uint16_t v_sc_u) {
+                    const float k_sc = ult::f16_to_f32(k_sc_u);
+                    const float4 vf  = kv_q8_unpack_f4_scaled(vu, v_sc_u);
+                    const int32_t dp = kv_q8_dp4a_s32(static_cast<int32_t>(q_i8), static_cast<int32_t>(ku), 0);
+                    const float dot  = ult::finite_or_zero(kv_q8_i32_dot_to_f32(kv_q8_subwarp16_reduce_sum_s32(dp)) * (q_sc * k_sc));
+                    if (dot > m_val) {
+                        const float a = kv_q8_fast_ex2(m_val - dot);
+                        l_val = fmaf(l_val, a, 1.0f);
+                        m_val = dot;
+                        o0 = fmaf(o0, a, vf.x);
+                        o1 = fmaf(o1, a, vf.y);
+                        o2 = fmaf(o2, a, vf.z);
+                        o3 = fmaf(o3, a, vf.w);
+                    } else {
+                        const float p = kv_q8_fast_ex2(dot - m_val);
+                        l_val += p;
+                        o0 = fmaf(p, vf.x, o0);
+                        o1 = fmaf(p, vf.y, o1);
+                        o2 = fmaf(p, vf.z, o2);
+                        o3 = fmaf(p, vf.w, o3);
+                    }
+                };
+                int t_base = lo + wid * 2;
+                if (kv_ring_mask == 0) {
+                    const int t0 = t_base + sub;
+                    const uint32_t* kp  = k_u1 + static_cast<size_t>(t0) * kU2Row + sl;
+                    const uint32_t* vp  = v_u1 + static_cast<size_t>(t0) * kU2Row + sl;
+                    const uint16_t* ksp = k_sc_head + t0;
+                    const uint16_t* vsp = v_sc_head + t0;
+#pragma unroll 2
+                    for (; t_base + 1 < hi; t_base += 16, kp += 16 * kU2Row, vp += 16 * kU2Row, ksp += 16, vsp += 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_q8_hd64(ult::ptx::ldg_u32_cs(kp), ult::ptx::ldg_u32_cs(vp), __ldg(ksp), __ldg(vsp));
+#else
+                        step_q8_hd64(__ldg(kp), __ldg(vp), __ldg(ksp), __ldg(vsp));
+#endif
+                    }
+                } else {
+#pragma unroll 2
+                    for (; t_base + 1 < hi; t_base += 16) {
+                        const int ts = (t_base + sub) & kv_ring_mask;
+                        const size_t u2_off = static_cast<size_t>(ts) * kU2Row + sl;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        step_q8_hd64(ult::ptx::ldg_u32_cs(k_u1 + u2_off), ult::ptx::ldg_u32_cs(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
+#else
+                        step_q8_hd64(__ldg(k_u1 + u2_off), __ldg(v_u1 + u2_off), __ldg(k_sc_head + ts), __ldg(v_sc_head + ts));
+#endif
+                    }
+                }
+                if (t_base < hi) {
                     const int t = t_base + sub;
                     const bool valid = (t < hi);
                     uint32_t ku = 0u, vu = 0u;

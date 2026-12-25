@@ -901,38 +901,65 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             const int c4 = tid & 15;
             const int tk0 = tid >> 4;
             const int dst_col = swiz_c4(tk0, c4);
+            /* Wave 59B: CTA-uniform kv_ring_mask==0 && tlen==kBkv unbranched src_p+=128 fast path. */
+            if (kv_ring_mask == 0 && tlen == kBkv) {
+                const uint4* src_p = src_u4 + kv_u4_head_base + static_cast<size_t>(t_start + tk0) * 16u + c4;
 #pragma unroll
-            for (int tk = tk0; tk < kBkv; tk += 8) {
-                uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
-                if (tk < tlen) {
-                    const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
-                    const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * 16u + c4;
+                for (int tk = tk0; tk < kBkv; tk += 8, src_p += 128) {
+                    uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src_p);
 #else
-                    *dst = __ldg(src_u4 + off);
+                    *dst = __ldg(src_p);
 #endif
-                } else {
-                    *dst = make_uint4(0u, 0u, 0u, 0u);
+                }
+            } else {
+#pragma unroll
+                for (int tk = tk0; tk < kBkv; tk += 8) {
+                    uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
+                    if (tk < tlen) {
+                        const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                        const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * 16u + c4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
+#else
+                        *dst = __ldg(src_u4 + off);
+#endif
+                    } else {
+                        *dst = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
             }
         } else if constexpr (kU4Row == 8 && kThreads == 128 && (kBkv % 16) == 0) {
             const int c4 = tid & 7;
             const int tk0 = tid >> 3;
             const int dst_col = swiz_c4(tk0, c4);
+            if (kv_ring_mask == 0 && tlen == kBkv) {
+                const uint4* src_p = src_u4 + kv_u4_head_base + static_cast<size_t>(t_start + tk0) * 8u + c4;
 #pragma unroll
-            for (int tk = tk0; tk < kBkv; tk += 16) {
-                uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
-                if (tk < tlen) {
-                    const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
-                    const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * 8u + c4;
+                for (int tk = tk0; tk < kBkv; tk += 16, src_p += 128) {
+                    uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
+                    ult::ptx::cp_async_cg_16_l2_256(dst, src_p);
 #else
-                    *dst = __ldg(src_u4 + off);
+                    *dst = __ldg(src_p);
 #endif
-                } else {
-                    *dst = make_uint4(0u, 0u, 0u, 0u);
+                }
+            } else {
+#pragma unroll
+                for (int tk = tk0; tk < kBkv; tk += 16) {
+                    uint4* dst = reinterpret_cast<uint4*>(dst_arr[tk]) + dst_col;
+                    if (tk < tlen) {
+                        const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                        const size_t off = kv_u4_head_base + static_cast<size_t>(ts) * 8u + c4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src_u4 + off);
+#else
+                        *dst = __ldg(src_u4 + off);
+#endif
+                    } else {
+                        *dst = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
             }
         } else {
@@ -965,38 +992,64 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
                 const int c16 = tid & 7;
                 const int tk0 = tid >> 3;
                 const int raw_col = c16 ^ (tk0 & 7);
+                if (kv_ring_mask == 0 && tlen == kBkv) {
+                    const uint4* src_p = src_q8_u4 + (kv_tok_base + static_cast<size_t>(t_start + tk0)) * 8u + c16;
 #pragma unroll
-                for (int tk = tk0; tk < kBkv; tk += 16) {
-                    uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
-                    if (tk < tlen) {
-                        const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
-                        const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * 8u + c16;
+                    for (int tk = tk0; tk < kBkv; tk += 16, src_p += 128) {
+                        uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                        ult::ptx::cp_async_cg_16_l2_256(dst, src_q8_u4 + off);
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src_p);
 #else
-                        *dst = __ldg(src_q8_u4 + off);
+                        *dst = __ldg(src_p);
 #endif
-                    } else {
-                        *dst = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                } else {
+#pragma unroll
+                    for (int tk = tk0; tk < kBkv; tk += 16) {
+                        uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
+                        if (tk < tlen) {
+                            const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                            const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * 8u + c16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            ult::ptx::cp_async_cg_16_l2_256(dst, src_q8_u4 + off);
+#else
+                            *dst = __ldg(src_q8_u4 + off);
+#endif
+                        } else {
+                            *dst = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             } else if constexpr (kRawU4Row == 4 && kThreads == 128 && (kBkv % 32) == 0) {
                 const int c16 = tid & 3;
                 const int tk0 = tid >> 2;
                 const int raw_col = c16 ^ (tk0 & 3);
+                if (kv_ring_mask == 0 && tlen == kBkv) {
+                    const uint4* src_p = src_q8_u4 + (kv_tok_base + static_cast<size_t>(t_start + tk0)) * 4u + c16;
 #pragma unroll
-                for (int tk = tk0; tk < kBkv; tk += 32) {
-                    uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
-                    if (tk < tlen) {
-                        const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
-                        const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * 4u + c16;
+                    for (int tk = tk0; tk < kBkv; tk += 32, src_p += 128) {
+                        uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                        ult::ptx::cp_async_cg_16_l2_256(dst, src_q8_u4 + off);
+                        ult::ptx::cp_async_cg_16_l2_256(dst, src_p);
 #else
-                        *dst = __ldg(src_q8_u4 + off);
+                        *dst = __ldg(src_p);
 #endif
-                    } else {
-                        *dst = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                } else {
+#pragma unroll
+                    for (int tk = tk0; tk < kBkv; tk += 32) {
+                        uint4* dst = reinterpret_cast<uint4*>(smem_u.q8.raw[buf][tk]) + raw_col;
+                        if (tk < tlen) {
+                            const int ts = kv_ring_mask ? ((t_start + tk) & kv_ring_mask) : (t_start + tk);
+                            const size_t off = (kv_tok_base + static_cast<size_t>(ts)) * 4u + c16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            ult::ptx::cp_async_cg_16_l2_256(dst, src_q8_u4 + off);
+#else
+                            *dst = __ldg(src_q8_u4 + off);
+#endif
+                        } else {
+                            *dst = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             } else {
@@ -1019,7 +1072,9 @@ void gqa_prefill_flash_tc_f16_q8_1_kernel(
             }
             if constexpr (kBkv <= kThreads) {
                 if (tid < kBkv) {
-                    if (tid < tlen) {
+                    if (kv_ring_mask == 0 && tlen == kBkv) {
+                        smem_u.q8.sc[buf][tid] = __ldg(src_sc + kv_tok_base + static_cast<size_t>(t_start + tid));
+                    } else if (tid < tlen) {
                         const int ts = kv_ring_mask ? ((t_start + tid) & kv_ring_mask) : (t_start + tid);
                         smem_u.q8.sc[buf][tid] = __ldg(src_sc + kv_tok_base + static_cast<size_t>(ts));
                     } else {

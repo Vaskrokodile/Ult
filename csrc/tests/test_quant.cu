@@ -2648,6 +2648,30 @@ ULT_TEST(wave54_swiglu_sk_rem_parity_and_flag_stress) {
     cudaFree(d_dp); cudaFree(d_sk); cudaFree(d_partial); cudaFree(d_flags);
 }
 
+ULT_TEST(wave59_q4k_prescale_fma_magic_exhaustive_exact) {
+    /* Exhaustively verify 0-ULP bit-exactness of Wave 59A fused-FMA prescale magic:
+     * fmaf(dw, float(0x4B000000u | u), dw * -8388608.0f) == dw * float(u)
+     * across ALL finite non-negative FP16 values dw and ALL 6-bit Q4_K scales u in [0..63]. */
+    uint32_t tested = 0;
+    for (uint32_t h = 0; h < 0x7C00u; ++h) {
+        const float dw = ult::f16_to_f32(static_cast<uint16_t>(h));
+        const float neg_dw_magic = dw * -8388608.0f;
+        for (uint32_t u = 0; u < 64u; ++u) {
+            const uint32_t magic_bits = 0x4B000000u | u;
+            float magic_f = 0.0f;
+            std::memcpy(&magic_f, &magic_bits, sizeof(float));
+            const float got = std::fmaf(dw, magic_f, neg_dw_magic);
+            const float ref = dw * static_cast<float>(u);
+            uint32_t got_b = 0, ref_b = 0;
+            std::memcpy(&got_b, &got, sizeof(float));
+            std::memcpy(&ref_b, &ref, sizeof(float));
+            ULT_CHECK(got_b == ref_b);
+            ++tested;
+        }
+    }
+    ULT_CHECK(tested == 0x7C00u * 64u);
+}
+
 #ifdef ULT_TEST_QUANT_MAIN
 int main() {
     return ult::test::run_all_tests();

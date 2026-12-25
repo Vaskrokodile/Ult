@@ -403,7 +403,10 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma(
     }
 }
 
-/* Wave 30 (Prefill V8): 256-thread HMMA.1688 bias fold prescale for BN=128. */
+/* Wave 30 (Prefill V8): 256-thread HMMA.1688 bias fold prescale for BN=128.
+ * Wave 59A: Template UseFmaMagic=true strictly for prefill_tc_q4k_128x128_kernel (REG 187->184, 7/10 wins);
+ * keep SwiGLU/QKV+Gate on false to preserve REG:243/234. */
+template <bool UseFmaMagic = false>
 __device__ __forceinline__ void prescale_q4k_tile_f2_hmma_bn128_t256(
     const BlockQ4_K* sm_b_cur,
     float2           (&sm_ws)[8][64],
@@ -415,6 +418,7 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma_bn128_t256(
     const int half = tid >> 7; /* 0..1 across 256 threads; warp-uniform */
     const BlockQ4_K& b = sm_b_cur[r];
     const float dw     = ult::f16_to_f32(b.d);
+    const float neg_dw_magic = UseFmaMagic ? (dw * -8388608.0f) : 0.0f;
     const float nmnw   = -ult::f16_to_f32(b.dmin);
     const uint8_t* sc  = b.scales;
     const uint32_t s0  = *reinterpret_cast<const uint32_t*>(sc + 0);
@@ -428,13 +432,16 @@ __device__ __forceinline__ void prescale_q4k_tile_f2_hmma_bn128_t256(
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int j = half * 2 + k;
-        /* Wave 51C: 0-ULP exact 0x4B000000 magic byte_perm replaces XU-pipe I2F for u8 in [0..255]. */
-        const float sc_lo     = dw * (__uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
+        const float sc_lo = UseFmaMagic
+            ? fmaf(dw, __uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))), neg_dw_magic)
+            : (dw * (__uint_as_float(__byte_perm(d03, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f));
         const float sc_lo_odd = __shfl_down_sync(0xffffffffu, sc_lo, 1);
         if ((r & 1) == 0) {
             sm_ws[j][r >> 1] = make_float2(sc_lo, sc_lo_odd);
         }
-        const float sc_hi     = dw * (__uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f);
+        const float sc_hi = UseFmaMagic
+            ? fmaf(dw, __uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))), neg_dw_magic)
+            : (dw * (__uint_as_float(__byte_perm(d47, 0x4B000000u, 0x7650u + static_cast<uint32_t>(j))) - 8388608.0f));
         const float sc_hi_odd = __shfl_down_sync(0xffffffffu, sc_hi, 1);
         if ((r & 1) == 0) {
             sm_ws[j + 4][r >> 1] = make_float2(sc_hi, sc_hi_odd);
@@ -1457,7 +1464,7 @@ void prefill_tc_q4k_128x128_kernel(
             ult::ptx::cp_async_wait_all();
 #endif
             __syncthreads();
-            prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[0], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
+            prescale_q4k_tile_f2_hmma_bn128_t256<true>(sm_b[0], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
             __syncthreads();
         }
         for (int kb = 0; kb < nb_k256; ++kb) {
@@ -1484,7 +1491,7 @@ void prefill_tc_q4k_128x128_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 ult::ptx::cp_async_commit();
 #endif
-                prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[nxt], sm_ws[nxt], sm_m_h2[nxt], sm_ndmin[nxt], tid);
+                prescale_q4k_tile_f2_hmma_bn128_t256<true>(sm_b[nxt], sm_ws[nxt], sm_m_h2[nxt], sm_ndmin[nxt], tid);
             }
             load_q8_s_f16_half<4>(sm_a[1], sa_frag, row0_base, 1, tid_in_grp);
             apply_q4k_hmma_bias<4, BN>(sa_frag, sm_m_h2[cur], sm_ndmin[cur], acc, warp_n, group_id, tid_in_grp);
@@ -1502,7 +1509,7 @@ void prefill_tc_q4k_128x128_kernel(
             load_a_half_q8<BM, false, NTHREADS>(sm_a[1], activations, bm_base, kb, 1, M, nb_k32, tid);
             load_b_tile_q4k<false, BN, NTHREADS>(sm_b[cur], weights, bn_base, kb, N, nb_k256, tid);
             __syncthreads();
-            prescale_q4k_tile_f2_hmma_bn128_t256(sm_b[cur], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
+            prescale_q4k_tile_f2_hmma_bn128_t256<true>(sm_b[cur], sm_ws[0], sm_m_h2[0], sm_ndmin[0], tid);
             __syncthreads();
             uint32_t sa_frag[4][2];
             load_q8_s_f16_half<4>(sm_a[0], sa_frag, row0_base, 0, tid_in_grp);
